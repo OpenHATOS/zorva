@@ -1,0 +1,114 @@
+# Contributing to Zorva
+
+Thank you for your interest in Zorva. This guide tells you how to make a
+change that the project can accept. It applies to people and to AI agents.
+
+Please follow the [Code of Conduct](CODE_OF_CONDUCT.md). To report a
+security problem, do not open an issue. Follow [SECURITY.md](SECURITY.md).
+
+## Before you start
+
+1. Read [docs/MISSION.md](docs/MISSION.md). It gives the purpose of Zorva
+   and the principles that each design decision must follow.
+2. Read [AGENTS.md](AGENTS.md). It gives the rules that are easy to break
+   by accident, the repository layout, and the documentation rules. These
+   rules apply to human contributors too.
+3. For a large change, write a proposal first (see
+   [Design documents](#design-documents)).
+
+If a task conflicts with the mission or the rules, stop and ask in an
+issue.
+
+## The rules that matter most
+
+These are short versions. The full text is in [AGENTS.md](AGENTS.md).
+
+1. **The client works without the server.** A client feature must not
+   need enrolment, a network connection or a running server when it can
+   work locally.
+2. **License boundary.** Client code is MIT OR Apache-2.0. Server code is
+   AGPL-3.0-only. Client code never depends on server code. Shared code
+   goes in `client/`.
+3. **No hosted-only features.** The self-hosted server is the real product.
+4. **Transparent to the device user.** No hidden monitoring.
+5. **Small administrators first.** Good defaults over expert options.
+
+## Repository layout
+
+| Folder | Contents | License |
+|--------|----------|---------|
+| `client/` | Rust Cargo workspace: agent, local tools, shared crates | MIT OR Apache-2.0 |
+| `server/` | Rust Cargo workspace: management server | AGPL-3.0-only |
+| `web/` | Documentation website (Astro Starlight) | Content CC BY 4.0, code MIT |
+| `docs/` | Mission and design document templates | Same as the repository |
+
+When you add a dependency, make sure that its license is compatible with
+the zone it goes into.
+
+## Set up and test
+
+### Documentation website
+
+You need Node.js 22.23 or later.
+
+```bash
+cd web
+npm ci
+npm run dev      # local server at http://localhost:4321/zorva/
+npm run build    # this must pass before you commit
+```
+
+### Rust workspaces
+
+The `client/` and `server/` folders are two separate Cargo workspaces.
+Build, lint and test each one on its own:
+
+```bash
+cd client
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Do the same steps in `server/`.
+
+## Keep the documentation current
+
+For each code change, find out if the documentation must change too.
+
+- **Website (`web/`):** if users or administrators see or do something
+  different, update the pages in `web/src/content/docs/` in the same
+  change.
+- **Wiki:** if a PRD, RFC, ADR or research page must change, list the
+  changes in a `## Wiki changes` section of the pull request body. Apply
+  them right after the merge. If no wiki change is necessary, write "None".
+
+## Design documents
+
+PRDs, RFCs, ADRs and research reports live in the
+[project wiki](https://github.com/OpenHATOS/zorva/wiki), not in this
+repository.
+
+1. Copy the template from [docs/templates/](docs/templates/README.md).
+2. Use the next free number for that document type.
+3. Add the document to its index page in the wiki.
+
+The writing rules are in [AGENTS.md](AGENTS.md):
+
+- BCP 14 keywords (RFC 2119 and RFC 8174)
+- EARS syntax for requirements, with SHALL for mandatory requirements
+- ASD-STE100 Simplified Technical English for all other text
+
+## Commits and pull requests
+
+- During early development, maintainers commit directly to `main`. When
+  the project moves to pull requests, this section will change.
+- Write commit messages in the imperative mood, for example "Add the
+  policy schema crate".
+- Keep each change small and about one topic.
+- Say which mission principle a design trade-off favours.
+
+## Get help
+
+Open an [issue](https://github.com/OpenHATOS/zorva/issues) with your
+question or idea.

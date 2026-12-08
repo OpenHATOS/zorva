@@ -11,7 +11,7 @@ decisions must follow.
    could work locally. Enrolled clients keep enforcing the last known
    policy when they are offline.
 2. **License boundary.** Client code is MIT OR Apache-2.0. Server code is
-   AGPL-3.0-or-later. Client code must never depend on server code. Shared
+   AGPL-3.0-only. Client code must never depend on server code. Shared
    code (protocol, policy schema, common types) must be permissively
    licensed. Check the license of each new dependency against the zone it
    goes into.
@@ -31,7 +31,7 @@ This repository is a monorepo with three parts:
 | Folder | Contents | License |
 |--------|----------|---------|
 | `client/` | Rust Cargo workspace (multi-crate) for the client: agent, local tools and shared crates | MIT OR Apache-2.0 |
-| `server/` | Rust Cargo workspace (multi-crate) for the management server | AGPL-3.0-or-later |
+| `server/` | Rust Cargo workspace (multi-crate) for the management server | AGPL-3.0-only |
 | `web/` | Static documentation website for users and administrators, made with Astro Starlight from Markdown | Content (`web/src/content/`): CC BY 4.0. Site code: MIT |
 
 - `client/` and `server/` are two separate Cargo workspaces, each with its

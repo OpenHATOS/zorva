@@ -108,7 +108,7 @@ EARS patterns:
 - **Transparency to the device user:** {What does the user of a managed
   device see?}
 - **License zone:** {Which parts go in the client zone (MIT OR
-  Apache-2.0), and which parts go in the server zone (AGPL-3.0-or-later)?}
+  Apache-2.0), and which parts go in the server zone (AGPL-3.0-only)?}
 
 ## 8. User experience
 

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" role="img" aria-label="Zorva: open source device management, endpoint protection and VPN">
+  <title>Zorva</title>
+  <rect width="1200" height="300" rx="16" fill="#0F172A"/>
+  <g stroke="#475569" stroke-width="2" fill="none" opacity="0.55">
+    <path d="M950 70 L1040 115 L1130 75 M1040 115 L1010 220 L1120 230 L1130 75 M1010 220 L935 185 L950 70"/>
+  </g>
+  <g fill="#818CF8">
+    <circle cx="950" cy="70" r="7"/><circle cx="1040" cy="115" r="9"/><circle cx="1130" cy="75" r="7"/>
+    <circle cx="1010" cy="220" r="7"/><circle cx="1120" cy="230" r="7"/><circle cx="935" cy="185" r="6"/>
+  </g>
+  <g transform="translate(80 70)">
+    <path d="M80 0 L150 26 V82 C150 124 122 150 80 166 C38 150 10 124 10 82 V26 Z" fill="#4338CA"/>
+    <path d="M50 46 H110 L50 112 H110" fill="none" stroke="#F8FAFC" stroke-width="14"
+          stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="290" y="150" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="76" font-weight="800" fill="#F8FAFC">Zorva</text>
+  <text x="292" y="200" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="26" fill="#94A3B8">Device management, endpoint protection and VPN</text>
+  <text x="292" y="236" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="26" fill="#94A3B8">for families, small businesses and nonprofits</text>
+</svg>

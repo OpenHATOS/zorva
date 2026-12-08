@@ -40,7 +40,7 @@ The suite has two parts:
 | Part | What it does | License |
 |------|--------------|---------|
 | **Client** (agent and local tools on each device) | Enforces and checks policy, protects the device, reports status | MIT OR Apache-2.0 |
-| **Server** (management backend) | Central policy, fleet inventory, reporting, enrolment, coordination | AGPL-3.0-or-later |
+| **Server** (management backend) | Central policy, fleet inventory, reporting, enrolment, coordination | AGPL-3.0-only |
 
 ## Who it is for
 
@@ -118,7 +118,7 @@ transparency.
 The two license zones are a design constraint, not only a legal detail.
 
 - Client code (MIT OR Apache-2.0) must **never** depend on server code
-  (AGPL-3.0-or-later).
+  (AGPL-3.0-only).
 - Code that both sides share, such as protocol definitions, policy schemas
   and common types, must be permissively licensed so the client can use it.
 - When you add a dependency, check that its license is compatible with the

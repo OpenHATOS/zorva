@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" role="img" aria-label="Zorva logo: a shield with the letter Z">
+  <title>Zorva</title>
+  <rect width="160" height="160" rx="32" fill="#0F172A"/>
+  <path d="M80 22 L128 40 V78 C128 108 108 128 80 140 C52 128 32 108 32 78 V40 Z"
+        fill="#4338CA" stroke="#818CF8" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M58 58 H102 L58 104 H102" fill="none" stroke="#F8FAFC"
+        stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
