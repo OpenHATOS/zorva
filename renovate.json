@@ -1,0 +1,37 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "description": "Keep npm, Cargo and GitHub Actions dependencies current. Minor and patch npm and Cargo updates merge automatically after the CI workflow passes.",
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "labels": ["dependencies"],
+  "platformAutomerge": true,
+  "ignoreTests": false,
+  "minimumReleaseAge": "3 days",
+  "schedule": ["before 6am on monday"],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "description": "Auto-merge minor, patch and digest updates of npm and Cargo packages after CI passes",
+      "matchManagers": ["npm", "cargo"],
+      "matchUpdateTypes": ["minor", "patch", "digest", "pin", "lockFileMaintenance"],
+      "automerge": true
+    },
+    {
+      "description": "Major updates need a maintainer review",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "labels": ["major-update"]
+    },
+    {
+      "description": "GitHub Actions run in CI with access to the repository, so a maintainer reviews every update",
+      "matchManagers": ["github-actions"],
+      "automerge": false,
+      "labels": ["ci"]
+    }
+  ]
+}

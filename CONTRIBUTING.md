@@ -72,6 +72,15 @@ cargo test
 
 Do the same steps in `server/`.
 
+## Dependency updates
+
+Renovate (see `renovate.json`) opens pull requests for npm, Cargo and
+GitHub Actions updates. The CI workflow must pass before a merge.
+
+- Minor and patch updates of npm and Cargo packages merge automatically.
+- Major updates and GitHub Actions updates wait for a maintainer review.
+- New releases wait three days before Renovate proposes them.
+
 ## Keep the documentation current
 
 For each code change, find out if the documentation must change too.

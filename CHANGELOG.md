@@ -18,6 +18,10 @@ release.
   [GitHub Pages](https://openhatos.github.io/zorva/).
 - Logo, README header banners, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`
   and `SECURITY.md`.
+- Renovate configuration in `renovate.json`. It merges minor and patch
+  updates of npm and Cargo packages after CI passes.
+- CI workflow in `.github/workflows/ci.yml` that builds the documentation
+  website and runs the Rust checks for each workspace that exists.
 
 ### Changed
 

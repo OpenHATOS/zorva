@@ -1,0 +1,87 @@
+name: CI
+
+# This workflow runs on every pull request, with no path filter. Make it a
+# required status check so that Renovate can merge dependency updates only
+# after these checks pass.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Documentation website
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build the site
+        working-directory: web
+        run: npm run build
+
+  rust:
+    name: Rust ${{ matrix.workspace }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace: [client, server]
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Cargo workspaces are added over time. Skip the checks until the
+      # workspace exists, so that this required check still passes.
+      - name: Check whether the workspace exists
+        id: detect
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          if [ -f "$WORKSPACE/Cargo.toml" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check formatting
+        if: steps.detect.outputs.present == 'true'
+        working-directory: ${{ matrix.workspace }}
+        run: cargo fmt --check
+
+      - name: Run clippy
+        if: steps.detect.outputs.present == 'true'
+        working-directory: ${{ matrix.workspace }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        if: steps.detect.outputs.present == 'true'
+        working-directory: ${{ matrix.workspace }}
+        run: cargo test --locked
