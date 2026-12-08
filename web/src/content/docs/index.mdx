@@ -1,0 +1,36 @@
+---
+title: Zorva
+description: Open-source device management, endpoint protection and VPN for families, small businesses and nonprofits.
+template: splash
+hero:
+  tagline: Keep your devices secure and compliant with the same tools that large organizations use. Run it yourself, or use only the client on one computer.
+  actions:
+    - text: Start here
+      link: /zorva/start/introduction/
+      icon: right-arrow
+    - text: View on GitHub
+      link: https://github.com/OpenHATOS/zorva
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+:::caution
+Zorva is in early development. The software is not ready for use. These pages show the planned structure of the documentation.
+:::
+
+<CardGrid>
+	<Card title="Device management" icon="laptop">
+		Set policy for your devices, apply the configuration, and make sure that it stays applied.
+	</Card>
+	<Card title="Endpoint protection" icon="approve-check">
+		Find threats on each device, stop them, and report them.
+	</Card>
+	<Card title="Secure network" icon="random">
+		Connect your devices to each other and to your resources through a VPN.
+	</Card>
+	<Card title="Compliance" icon="list-format">
+		Compare each device with the security baselines that you select, and see the result.
+	</Card>
+</CardGrid>

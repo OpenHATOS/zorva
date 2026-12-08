@@ -26,4 +26,5 @@ Design documents (PRDs, RFCs, ADRs) and research are in the
 
 - Client (`client/`): MIT OR Apache-2.0
 - Server (`server/`): AGPL-3.0-or-later (see [LICENSE](LICENSE))
-- Documentation website (`web/`): [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+- Documentation website (`web/`): content in `web/src/content/` is
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), site code is MIT
