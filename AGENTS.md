@@ -24,6 +24,57 @@ decisions must follow.
 
 If a task conflicts with these rules or with docs/MISSION.md, stop and ask.
 
+## Repository layout
+
+This repository is a monorepo with three parts:
+
+| Folder | Contents | License |
+|--------|----------|---------|
+| `client/` | Rust Cargo workspace (multi-crate) for the client: agent, local tools and shared crates | MIT OR Apache-2.0 |
+| `server/` | Rust Cargo workspace (multi-crate) for the management server | AGPL-3.0-or-later |
+| `web/` | Static documentation website for users and administrators, made with Astro Starlight from Markdown | CC BY 4.0 |
+
+- `client/` and `server/` are two separate Cargo workspaces, each with its
+  own `Cargo.toml` and `Cargo.lock`. There is no workspace at the root.
+- Shared crates (protocol, policy schema, common types) go in the `client/`
+  workspace, because they must be permissively licensed. `server/` crates
+  can depend on `client/` crates with path dependencies. `client/` crates
+  must never depend on `server/` crates.
+- `docs/` holds the project documents that stay in this repository (see
+  below). It is not the documentation website.
+
+## Keep the documentation current
+
+For each code change, find out if the documentation must change too. Do
+this before you report the task as complete.
+
+1. **Website (`web/`).** This is the user and administrator documentation.
+   If the change has an effect on what a user or an administrator sees or
+   does (install, configure, commands, policy settings, screens, error
+   messages, behavior), update the pages in `web/` in the same commit or
+   pull request as the code.
+2. **Wiki.** If the change has an effect on a PRD, RFC, ADR, research page
+   or other wiki page, change the wiki. Examples: a design changes during
+   implementation, an RFC becomes `implemented`, or a requirement changes.
+   - Do not change the wiki before the code change merges. The wiki has
+     only one version, and it must agree with `main`.
+   - In the pull request body, add a section with the heading
+     `## Wiki changes`. List each page to change and the change to make.
+     If no wiki change is necessary, write "None".
+   - Right after the pull request merges, apply the listed changes to the
+     wiki, then add a comment to the pull request with links to the
+     changed pages.
+   - New proposals (a new PRD, RFC or ADR with the status `draft` or
+     `proposed`) are not code changes. You can add them to the wiki at any
+     time.
+3. If neither the website nor the wiki must change, say so in the pull
+   request body or the commit message.
+
+While the temporary git workflow is in effect (see the end of this file),
+there are no pull requests. Put the `Wiki changes` list in the commit
+message, and apply the wiki changes right after you push the commit to
+`main`.
+
 ## Design documents live in the wiki
 
 Keep product and design documents in the GitHub wiki
@@ -43,8 +94,9 @@ document, and the code history stays free of planning churn.
 Only these documents stay in this repository: `README.md`, `AGENTS.md`,
 `CLAUDE.md`, `docs/MISSION.md`, the document templates in
 `docs/templates/`, the license and policy files
-(`CONTRIBUTING.md`, `SECURITY.md` and similar), and documentation that must
-change together with the code (API references, code comments, docstrings).
+(`CONTRIBUTING.md`, `SECURITY.md` and similar), the user and administrator
+documentation website in `web/`, and documentation that must change
+together with the code (API references, code comments, docstrings).
 
 ### How to edit the wiki
 

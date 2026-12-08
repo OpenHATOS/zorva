@@ -10,7 +10,20 @@ offline and without a server.
 - [Mission, vision and purpose](docs/MISSION.md)
 - [Guidance for contributors and AI agents](AGENTS.md)
 
+## Repository layout
+
+| Folder | Contents |
+|--------|----------|
+| `client/` | Rust workspace for the client agent and local tools |
+| `server/` | Rust workspace for the management server |
+| `web/` | Documentation website for users and administrators (Astro Starlight) |
+| `docs/` | Mission document and document templates |
+
+Design documents (PRDs, RFCs, ADRs) and research are in the
+[wiki](https://github.com/OpenHATOS/zorva/wiki).
+
 ## License
 
-- Client: MIT OR Apache-2.0
-- Server: AGPL-3.0-or-later (see [LICENSE](LICENSE))
+- Client (`client/`): MIT OR Apache-2.0
+- Server (`server/`): AGPL-3.0-or-later (see [LICENSE](LICENSE))
+- Documentation website (`web/`): [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
