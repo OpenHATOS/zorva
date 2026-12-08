@@ -43,6 +43,27 @@ jobs:
         working-directory: web
         run: npm run build
 
+  # docs.yml runs this same build for deployment, but only on pushes to
+  # main. This job runs it on every pull request, so an update to the
+  # Pages build action fails the check before a merge.
+  pages-build:
+    name: Documentation Pages build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the site with the Pages build action
+        uses: withastro/action@a8b97df764791eb61fbf3338ef713b0e61ae05c5 # v6.1.4
+        with:
+          path: web
+          node-version: "24"
+          package-manager: npm
+
   rust:
     name: Rust ${{ matrix.workspace }}
     runs-on: ubuntu-latest

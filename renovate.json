@@ -16,8 +16,8 @@
   },
   "packageRules": [
     {
-      "description": "Auto-merge minor, patch and digest updates of npm and Cargo packages after CI passes",
-      "matchManagers": ["npm", "cargo"],
+      "description": "Auto-merge minor, patch and digest updates of npm packages, Cargo crates and GitHub Actions after CI passes",
+      "matchManagers": ["npm", "cargo", "github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest", "pin", "lockFileMaintenance"],
       "automerge": true
     },
@@ -26,12 +26,6 @@
       "matchUpdateTypes": ["major"],
       "automerge": false,
       "labels": ["major-update"]
-    },
-    {
-      "description": "GitHub Actions run in CI with access to the repository, so a maintainer reviews every update",
-      "matchManagers": ["github-actions"],
-      "automerge": false,
-      "labels": ["ci"]
     }
   ]
 }

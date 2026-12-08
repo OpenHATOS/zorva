@@ -77,8 +77,10 @@ Do the same steps in `server/`.
 Renovate (see `renovate.json`) opens pull requests for npm, Cargo and
 GitHub Actions updates. The CI workflow must pass before a merge.
 
-- Minor and patch updates of npm and Cargo packages merge automatically.
-- Major updates and GitHub Actions updates wait for a maintainer review.
+- Minor and patch updates of npm packages, Cargo crates and GitHub Actions
+  merge automatically once the CI checks pass. A broken action update fails
+  the CI checks, so it does not merge.
+- Major updates wait for a maintainer review.
 - New releases wait three days before Renovate proposes them.
 
 ## Keep the documentation current
