@@ -23,3 +23,9 @@ decisions must follow.
    explanations over options that need expert knowledge.
 
 If a task conflicts with these rules or with docs/MISSION.md, stop and ask.
+
+## Git workflow (temporary)
+
+During early development, work and commit directly on `main`. Do not create
+feature branches. This rule will be removed when the project moves to a
+branch and pull request workflow.
