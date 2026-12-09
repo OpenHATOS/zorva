@@ -94,7 +94,10 @@ On an x86-64 Fedora build host with QEMU, KVM, and the RPM build tools,
 run `just fedora-release-candidate`. The test boots two Fedora guests
 and installs, exercises, and removes both packages. It verifies private
 HTTPS through the packaged relay with direct WireGuard UDP blocked.
-On success it saves the tested RPMs and `SHA256SUMS` to `target/fedora-release-candidate`.
+On success it saves the tested RPMs, `SOURCE_COMMIT`, and `SHA256SUMS`
+to `target/fedora-release-candidate`. The build and test inputs must match
+the source commit. Verify a candidate before publication with
+`bash scripts/verify-fedora-release-candidate.sh DIRECTORY EXPECTED_COMMIT`.
 Pass a new output directory as the recipe argument for another build.
 
 To retest an existing pair of RPMs, run

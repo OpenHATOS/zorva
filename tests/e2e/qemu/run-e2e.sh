@@ -57,6 +57,24 @@ if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" &&
     exit 1
 fi
 
+RELEASE_SOURCE=""
+read_release_source() {
+    if [[ -n "$(git -C "$ROOT_DIR" status --porcelain --untracked-files=normal -- \
+        client server scripts tests justfile rust-toolchain.toml)" ]]; then
+        echo "error: commit changes to release build and test inputs before exporting RPMs" >&2
+        return 1
+    fi
+    git -C "$ROOT_DIR" rev-parse --verify HEAD
+}
+if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" ]]; then
+    if [[ "${ZORVA_TEST_RELAY:-0}" != 1 || "${SKIP_CARGO_BUILD:-0}" == 1 ||
+          -n "${ZORVA_TEST_RPM_DIR:-}" || -n "${ZORVA_CONSOLE_BUILD_DIR:-}" ]]; then
+        echo "error: release export requires a source build and the relay test" >&2
+        exit 1
+    fi
+    RELEASE_SOURCE="$(read_release_source)"
+fi
+
 if command -v xorriso >/dev/null 2>&1; then
     ISO_TOOL="xorriso"
 elif command -v genisoimage >/dev/null 2>&1; then
@@ -1036,15 +1054,21 @@ REMOTE_SERVER_REMOVE
 echo "  Server RPM removal stopped the packaged services and preserved the configuration and database."
 
 if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" ]]; then
+    if [[ "$(read_release_source)" != "$RELEASE_SOURCE" ]]; then
+        echo "error: the source changed while building or testing the candidate" >&2
+        exit 1
+    fi
     release_parent="$(dirname -- "$ZORVA_TESTED_RPM_DIR")"
     mkdir -p -- "$release_parent"
     RELEASE_STAGE="$(mktemp -d "$release_parent/.zorva-tested-XXXXXX")"
     cp -- "$AGENT_RPM" "$SERVER_RPM" "$RELEASE_STAGE/"
     (
         cd "$RELEASE_STAGE"
-        sha256sum -- ./*.rpm > SHA256SUMS
+        printf '%s\n' "$RELEASE_SOURCE" > SOURCE_COMMIT
+        sha256sum -- SOURCE_COMMIT ./*.rpm > SHA256SUMS
         sha256sum --check SHA256SUMS
     )
+    bash "$ROOT_DIR/scripts/verify-fedora-release-candidate.sh" "$RELEASE_STAGE" "$RELEASE_SOURCE"
     mv -nT -- "$RELEASE_STAGE" "$ZORVA_TESTED_RPM_DIR"
     if [[ -d "$RELEASE_STAGE" ]]; then
         echo "error: release output already exists: $ZORVA_TESTED_RPM_DIR" >&2
