@@ -408,6 +408,7 @@ Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
 Environment=ZORVA_PROTECTION_IP_FILTER=true
+Environment=ZORVA_PROTECTION_CANARY_DIRS=/var/lib/mdm-service/canaries
 Environment=ZORVA_PROTECTION_DNS_UPSTREAM=127.0.0.1:53
 Environment=ZORVA_PROTECTION_MANAGE_RESOLVED=true
 Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads
@@ -434,7 +435,7 @@ sudo rpm -ivh --nosignature http://10.42.0.10:8081/hatos-test-pkg-1.0.0-1.fc45.n
 sudo dnf5 makecache --refresh
 
 sudo systemctl daemon-reload
-sudo install -d /var/lib/mdm-service/downloads
+sudo install -d /var/lib/mdm-service/downloads /var/lib/mdm-service/canaries
 sudo systemd-run --unit=zorva-test-dns -- /usr/sbin/dnsmasq --keep-in-foreground \
     --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces \
     --listen-address=127.0.0.1 --address=/zorva.test/192.0.2.44 --address=/management.zorva.test/10.42.0.10
@@ -623,9 +624,29 @@ sudo mdm sync | grep -F 'Synced: true (Enrolled)'
 sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$DNS_RULE" >/dev/null
 sudo resolvectl flush-caches
 set_isolation false | jq -e '.protection_status == "protected"' >/dev/null
+echo "  Host isolation kept authenticated hostname-based sync available without DNS."
+mdm protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null
+shopt -s nullglob
+CANARIES=(/var/lib/mdm-service/canaries/.eep-canary-*)
+[[ "${#CANARIES[@]}" -gt 0 ]]
+# Touch only the disposable QA decoy, with no simulated malware.
+sudo mv -- "${CANARIES[0]}" "${CANARIES[0]}.moved"
+for _ in $(seq 1 20); do
+    if mdm protect status --json | jq -e '.protection_status == "isolated"' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+mdm protect status --json | jq -e '.protection_status == "isolated"' >/dev/null
+if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null; then
+    echo "error: automatic isolation did not block the fixture endpoint" >&2
+    exit 1
+fi
+sudo mdm sync | grep -F 'Synced: true (Enrolled)'
+set_isolation false | jq -e '.protection_status == "protected"' >/dev/null
 trap - EXIT
 curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null
-echo "  Host isolation kept authenticated hostname-based sync available without DNS."
+echo "  The ransomware guard isolated the host and preserved authenticated sync."
 REMOTE_ISOLATION
 
 # Authenticate against the real owner bootstrap endpoint in the disposable VM.
@@ -722,6 +743,9 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
         .summary == "Linux startup or scheduled configuration changed")' >/dev/null
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e 'any(.[]; .kind == "network_fqdn_blocked" and .target == "blocked.zorva.test")' >/dev/null
+admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
+    jq -e 'any(.[]; .kind == "ransomware_canary_tripped" and
+        (.target | startswith("/var/lib/mdm-service/canaries/.eep-canary-")))' >/dev/null
 echo "  Queued protection event delivered once over authenticated sync."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'

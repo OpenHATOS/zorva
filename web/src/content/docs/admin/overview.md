@@ -155,6 +155,21 @@ addresses until release. HTTPS continues to verify the original hostname.
 Release isolation before changing the management endpoint or if the server
 has moved to new addresses.
 
+### Enable automatic isolation with ransomware canaries
+
+Set `ZORVA_PROTECTION_CANARY_DIRS` to existing, writable directories that
+the service can access. Use absolute paths separated by colons on Linux.
+The agent places hidden decoy files there and watches for changes. It
+requests host isolation if a decoy changes or the guard detects a burst
+of suspicious file activity. This requires `ZORVA_PROTECTION_IP_FILTER=true`.
+
+The protection status shows when the guard is active and when the device
+is isolated. A local root operator can release isolation with the command
+above. On enrolled devices, automatic isolation uses the same management
+address exception as manual isolation. If the configured management name
+cannot resolve and the agent has no active address pin, the agent records
+the detection and logs the isolation error.
+
 ### Filter DNS queries
 
 Set `ZORVA_PROTECTION_DNS_UPSTREAM` to the address and UDP port of your

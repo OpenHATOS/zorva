@@ -480,21 +480,14 @@ async fn record_canary_trip(path: &Path, action: &str, state: &ServiceState) {
         id: Uuid::new_v4(),
         kind: EventKind::RansomwareCanaryTripped,
         severity: AlertSeverity::Critical,
-        summary: format!(
-            "Ransomware canary `{}` was {action}; activating host isolation",
-            path.display()
-        ),
+        summary: format!("Ransomware canary `{}` was {action}", path.display()),
         target: path.display().to_string(),
         rule_name: Some("ransomware_canary".to_owned()),
         occurred_at: Timestamp::now(),
         process: None,
     };
     let _ = state.store.insert_event(&sec_event);
-    if state.nftables_table.is_some() {
-        let _ = state.set_isolation(true).await;
-    } else {
-        warn!("canary tripped while nftables is disabled; skipping host isolation");
-    }
+    state.request_automatic_isolation().await;
 }
 
 async fn handle_fs_event(
@@ -569,11 +562,7 @@ async fn handle_fs_event(
             process: None,
         };
         let _ = state.store.insert_event(&sec_event);
-        if state.nftables_table.is_some() {
-            let _ = state.set_isolation(true).await;
-        } else {
-            warn!("entropy burst detected while nftables is disabled; skipping host isolation");
-        }
+        state.request_automatic_isolation().await;
     }
 }
 

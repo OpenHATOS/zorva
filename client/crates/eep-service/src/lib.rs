@@ -257,6 +257,15 @@ impl IntoResponse for ServiceError {
     }
 }
 
+/// Delegates automatic isolation to the daemon that owns management connectivity.
+pub trait AutomaticIsolation: std::fmt::Debug + Send + Sync {
+    /// Isolates the host through the owning daemon.
+    fn isolate<'a>(
+        &'a self,
+        protection: &'a ServiceState,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send + 'a>>;
+}
+
 /// Shared runtime state of the local endpoint service.
 #[derive(Debug, Clone)]
 pub struct ServiceState {
@@ -273,6 +282,7 @@ pub struct ServiceState {
     store: Store,
     quarantine_dir: PathBuf,
     nftables_table: Option<nftables::FirewallTable>,
+    automatic_isolation: Option<Arc<dyn AutomaticIsolation>>,
     online_feeds_enabled: bool,
     api_client: Option<ApiClient>,
     api_url: Option<String>,
@@ -307,6 +317,25 @@ impl ServiceState {
         let quarantine_dir = config.data_dir.join("quarantine");
         let store = Store::open(&db_path)?;
         Self::build(config, store, quarantine_dir, api_client)
+    }
+
+    /// Installs the unified daemon's automatic isolation handler.
+    #[must_use]
+    pub fn with_automatic_isolation(mut self, handler: Arc<dyn AutomaticIsolation>) -> Self {
+        self.automatic_isolation = Some(handler);
+        self
+    }
+
+    async fn request_automatic_isolation(&self) {
+        if let Some(handler) = &self.automatic_isolation {
+            if let Err(error) = handler.isolate(self).await {
+                warn!(?error, "automatic host isolation failed");
+            }
+        } else if matches!(self.nftables_table, Some(nftables::FirewallTable::Eep)) {
+            let _ = self.set_isolation(true).await;
+        } else {
+            warn!("automatic host isolation is unavailable");
+        }
     }
 
     /// Assigns the host daemon's device identity to the embedded engine.
@@ -414,6 +443,7 @@ impl ServiceState {
             store,
             quarantine_dir,
             nftables_table: config.enable_nftables.then_some(config.nftables_table),
+            automatic_isolation: None,
             online_feeds_enabled: config.enable_online_feeds,
             api_client,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),

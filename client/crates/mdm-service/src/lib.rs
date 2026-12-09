@@ -116,6 +116,8 @@ pub struct ServiceConfig {
     pub protection_exec_timeout_ms: Option<NonZeroU64>,
     /// Enable periodic persistence auditing with this interval in seconds.
     pub protection_persistence_interval_secs: Option<NonZeroU64>,
+    /// Directories where the ransomware guard places decoys and observes changes.
+    pub protection_canary_dirs: Vec<PathBuf>,
     /// Administrator-selected policy for a standalone device.
     pub local_policy: Option<DeviceSpec>,
     /// Additional trusted CA certificate for a private HTTPS management server.
@@ -147,6 +149,7 @@ impl Default for ServiceConfig {
             protection_watch_dirs: Vec::new(),
             protection_exec_timeout_ms: None,
             protection_persistence_interval_secs: None,
+            protection_canary_dirs: Vec::new(),
             local_policy: None,
             management_ca: None,
             protection_event_sync: false,
@@ -771,8 +774,13 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
             protection_config.enable_persistence_auditor = true;
             protection_config.persistence_interval_secs = interval.get();
         }
+        protection_config.enable_ransomware_guard = !config.protection_canary_dirs.is_empty();
+        protection_config
+            .canary_dirs
+            .clone_from(&config.protection_canary_dirs);
         let protection_state = eep_service::ServiceState::from_config(&protection_config)
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            .map_err(|err| std::io::Error::other(err.to_string()))?
+            .with_automatic_isolation(Arc::new(ProtectionIsolation(Arc::clone(&state.inner))));
         protection_state.set_endpoint_id(device_id.as_uuid()).await;
         if config.protection_event_sync {
             state.protection_event_source = Some(protection_state.clone());
@@ -850,11 +858,39 @@ async fn update_unified_isolation(
             "host isolation requires a root Unix peer".to_owned(),
         ));
     }
+    set_protection_isolation(&management.inner, &protection, request.isolated)
+        .await
+        .map(Json)
+}
+
+#[derive(Debug)]
+struct ProtectionIsolation(Arc<RwLock<InnerState>>);
+
+impl eep_service::AutomaticIsolation for ProtectionIsolation {
+    fn isolate<'a>(
+        &'a self,
+        protection: &'a eep_service::ServiceState,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), eep_service::ServiceError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            set_protection_isolation(&self.0, protection, true)
+                .await
+                .map(|_| ())
+        })
+    }
+}
+
+async fn set_protection_isolation(
+    management: &RwLock<InnerState>,
+    protection: &eep_service::ServiceState,
+    isolated: bool,
+) -> Result<mdm_core::ProtectionServiceStatus, eep_service::ServiceError> {
+    use eep_service::ServiceError;
     let (api_url, existing_pin) = {
-        let guard = management.inner.read().await;
+        let guard = management.read().await;
         (guard.api_url.clone(), guard.management_pin.clone())
     };
-    let pin = if request.isolated {
+    let pin = if isolated {
         if let Some(existing) = existing_pin {
             Some(existing)
         } else if let Some(url) = &api_url {
@@ -866,19 +902,19 @@ async fn update_unified_isolation(
         None
     };
 
-    let mut guard = management.inner.write().await;
-    if request.isolated && guard.api_url != api_url {
+    let mut guard = management.write().await;
+    if isolated && guard.api_url != api_url {
         return Err(ServiceError::BadRequest(
             "management endpoint changed during isolation setup".to_owned(),
         ));
     }
     let addresses = pin.as_ref().map_or(&[][..], |pin| pin.addresses.as_slice());
     let status = protection
-        .set_unified_isolation(request.isolated, addresses)
+        .set_unified_isolation(isolated, addresses)
         .await?;
-    guard.isolation_active = request.isolated;
+    guard.isolation_active = isolated;
     guard.management_pin = pin;
-    Ok(Json(status))
+    Ok(status)
 }
 
 async fn resolve_management_pin(raw: &str) -> Result<ManagementPin, eep_service::ServiceError> {

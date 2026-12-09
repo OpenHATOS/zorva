@@ -145,6 +145,21 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     }
     config.protection_ip_filter = std::env::var("ZORVA_PROTECTION_IP_FILTER")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    if let Some(paths) = std::env::var_os("ZORVA_PROTECTION_CANARY_DIRS") {
+        config.protection_canary_dirs = std::env::split_paths(&paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if !config.protection_canary_dirs.is_empty()
+            && (!config.protection_ip_filter
+                || config.protection_data_dir.is_none()
+                || config
+                    .protection_canary_dirs
+                    .iter()
+                    .any(|path| !path.is_absolute()))
+        {
+            return Err("ZORVA_PROTECTION_CANARY_DIRS requires absolute paths, protection data, and the unified IP filter".into());
+        }
+    }
     config.protection_event_sync = std::env::var("ZORVA_SYNC_PROTECTION_EVENTS")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     Ok(())
