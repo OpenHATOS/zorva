@@ -6,61 +6,43 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
+use chrono::Utc;
+pub use mdm_core::relay::{RelayFrame, RelayRegisterRequest};
+use mdm_core::relay::{RelayTicketSigner, valid_relay_key, valid_relay_payload};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-/// Relay registration request keyed by `WireGuard` public key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayRegisterRequest {
-    /// Base64 `WireGuard` public key.
-    pub wireguard_pubkey: String,
+const MAX_MAILBOXES: usize = 512;
+const MAX_QUEUED_FRAMES: usize = 32;
+
+#[derive(Debug)]
+struct Mailbox {
+    expires_at: i64,
+    frames: VecDeque<RelayFrame>,
 }
 
-/// Opaque encrypted `WireGuard` frame forwarded through the relay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayFrame {
-    /// Sender `WireGuard` public key.
-    pub from_pubkey: String,
-    /// Recipient `WireGuard` public key.
-    pub to_pubkey: String,
-    /// Opaque `WireGuard` ciphertext bytes encoded as standard Base64.
-    pub ciphertext_b64: String,
-}
-
-/// Shared relay state tracking authenticated peer mailboxes.
-#[derive(Debug, Clone)]
+/// Shared relay state tracking individually authenticated peer mailboxes.
+#[derive(Debug, Clone, Default)]
 pub struct RelayState {
-    auth_token: Option<String>,
-    mailboxes: Arc<RwLock<HashMap<String, VecDeque<RelayFrame>>>>,
-}
-
-impl Default for RelayState {
-    fn default() -> Self {
-        Self::new(None)
-    }
+    signer: Option<RelayTicketSigner>,
+    mailboxes: Arc<RwLock<HashMap<String, Mailbox>>>,
 }
 
 impl RelayState {
-    /// Creates a new [`RelayState`] requiring `auth_token` when `Some`.
+    /// Creates a relay with the shared ticket signing key. Without one, only health checks work.
     #[must_use]
-    pub fn new(auth_token: Option<String>) -> Self {
+    pub fn new(signer: Option<RelayTicketSigner>) -> Self {
         Self {
-            auth_token,
-            mailboxes: Arc::new(RwLock::new(HashMap::new())),
+            signer,
+            ..Self::default()
         }
     }
 
-    fn authorized(&self, headers: &HeaderMap) -> bool {
-        let Some(ref expected) = self.auth_token else {
-            return true;
-        };
-        headers
-            .get("x-relay-token")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|tok| tok == expected)
+    fn authorized(&self, headers: &HeaderMap, peer: &str, now: i64) -> Option<i64> {
+        let token = headers.get("x-relay-token")?.to_str().ok()?;
+        self.signer.as_ref()?.verify(peer, token, now)
     }
 }
 
@@ -71,6 +53,7 @@ pub fn build_relay_router(state: RelayState) -> Router {
         .route("/relay/v1/register", post(register_peer))
         .route("/relay/v1/send", post(forward_frame))
         .route("/relay/v1/recv/{pubkey}", get(drain_frames))
+        .layer(axum::extract::DefaultBodyLimit::max(8192))
         .with_state(state)
 }
 
@@ -79,18 +62,25 @@ async fn register_peer(
     headers: HeaderMap,
     Json(req): Json<RelayRegisterRequest>,
 ) -> StatusCode {
-    if !state.authorized(&headers) {
+    let now = Utc::now().timestamp();
+    let Some(expires_at) = state.authorized(&headers, &req.wireguard_pubkey, now) else {
         return StatusCode::UNAUTHORIZED;
+    };
+    let mut mailboxes = state.mailboxes.write().await;
+    mailboxes.retain(|_, mailbox| mailbox.expires_at > now);
+    if let Some(existing) = mailboxes.get_mut(&req.wireguard_pubkey) {
+        existing.expires_at = existing.expires_at.max(expires_at);
+    } else if mailboxes.len() >= MAX_MAILBOXES {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    } else {
+        mailboxes.insert(
+            req.wireguard_pubkey,
+            Mailbox {
+                expires_at,
+                frames: VecDeque::new(),
+            },
+        );
     }
-    if req.wireguard_pubkey.trim().len() < 32 {
-        return StatusCode::BAD_REQUEST;
-    }
-    state
-        .mailboxes
-        .write()
-        .await
-        .entry(req.wireguard_pubkey)
-        .or_default();
     StatusCode::OK
 }
 
@@ -99,20 +89,33 @@ async fn forward_frame(
     headers: HeaderMap,
     Json(frame): Json<RelayFrame>,
 ) -> StatusCode {
-    if !state.authorized(&headers) {
+    let now = Utc::now().timestamp();
+    if state
+        .authorized(&headers, &frame.from_pubkey, now)
+        .is_none()
+    {
         return StatusCode::UNAUTHORIZED;
+    }
+    if !valid_relay_key(&frame.to_pubkey) || !valid_relay_payload(&frame.ciphertext_b64) {
+        return StatusCode::BAD_REQUEST;
     }
     let mut guard = state.mailboxes.write().await;
-    if !guard.contains_key(&frame.from_pubkey) {
+    if guard
+        .get(&frame.from_pubkey)
+        .is_none_or(|mailbox| mailbox.expires_at <= now)
+    {
         return StatusCode::UNAUTHORIZED;
     }
-    let Some(dest) = guard.get_mut(&frame.to_pubkey) else {
+    let Some(dest) = guard
+        .get_mut(&frame.to_pubkey)
+        .filter(|mailbox| mailbox.expires_at > now)
+    else {
         return StatusCode::NOT_FOUND;
     };
-    if dest.len() >= 256 {
-        dest.pop_front();
+    if dest.frames.len() >= MAX_QUEUED_FRAMES {
+        dest.frames.pop_front();
     }
-    dest.push_back(frame);
+    dest.frames.push_back(frame);
     StatusCode::ACCEPTED
 }
 
@@ -120,14 +123,26 @@ async fn drain_frames(
     State(state): State<RelayState>,
     headers: HeaderMap,
     Path(pubkey): Path<String>,
-) -> Result<Json<Vec<RelayFrame>>, StatusCode> {
-    if !state.authorized(&headers) {
+) -> Result<
+    (
+        [(axum::http::HeaderName, &'static str); 1],
+        Json<Vec<RelayFrame>>,
+    ),
+    StatusCode,
+> {
+    let now = Utc::now().timestamp();
+    if state.authorized(&headers, &pubkey, now).is_none() {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let mut guard = state.mailboxes.write().await;
-    let queue = guard.get_mut(&pubkey).ok_or(StatusCode::UNAUTHORIZED)?;
-    let frames: Vec<RelayFrame> = queue.drain(..).collect();
-    Ok(Json(frames))
+    let mailbox = guard
+        .get_mut(&pubkey)
+        .filter(|mailbox| mailbox.expires_at > now)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(mailbox.frames.drain(..).collect()),
+    ))
 }
 
 /// Formats a minimal RFC 5389 STUN Binding Response (`XOR-MAPPED-ADDRESS`) for IPv4 peers.
@@ -165,32 +180,37 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unauthenticated_peers_and_forwards_ciphertext() {
-        let state = RelayState::new(Some("relay-secret".to_owned()));
+        let signer = RelayTicketSigner::from_base64("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")
+            .expect("key");
+        let state = RelayState::new(Some(signer.clone()));
         let app = build_relay_router(state);
-        let peer_a = "A".repeat(44);
-        let peer_b = "B".repeat(44);
+        let peer_a = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".to_owned();
+        let peer_b = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=".to_owned();
+        let now = Utc::now().timestamp();
+        let token_a = signer.issue(&peer_a, now).expect("ticket A").token;
+        let token_b = signer.issue(&peer_b, now).expect("ticket B").token;
 
-        // Missing token -> 401
-        let unauth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/relay/v1/register")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::to_vec(&RelayRegisterRequest {
-                            wireguard_pubkey: peer_a.clone(),
-                        })
-                        .expect("ser"),
-                    ))
-                    .expect("req"),
-            )
-            .await
-            .expect("call");
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        for (peer, token) in [(&peer_a, None), (&peer_b, Some(&token_a))] {
+            let mut request =
+                Request::post("/relay/v1/register").header("content-type", "application/json");
+            if let Some(token) = token {
+                request = request.header("x-relay-token", token);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    request
+                        .body(Body::from(
+                            serde_json::json!({"wireguard_pubkey": peer}).to_string(),
+                        ))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
 
-        for p in [&peer_a, &peer_b] {
+        for (p, token) in [(&peer_a, &token_a), (&peer_b, &token_b)] {
             let reg = app
                 .clone()
                 .oneshot(
@@ -198,7 +218,7 @@ mod tests {
                         .method("POST")
                         .uri("/relay/v1/register")
                         .header("content-type", "application/json")
-                        .header("x-relay-token", "relay-secret")
+                        .header("x-relay-token", token)
                         .body(Body::from(
                             serde_json::to_vec(&RelayRegisterRequest {
                                 wireguard_pubkey: p.clone(),
@@ -213,7 +233,7 @@ mod tests {
         }
 
         let frame = RelayFrame {
-            from_pubkey: peer_a,
+            from_pubkey: peer_a.clone(),
             to_pubkey: peer_b.clone(),
             ciphertext_b64: "d2lyZWd1YXJkLWNpcGhlcnRleHQ=".to_owned(),
         };
@@ -224,7 +244,7 @@ mod tests {
                     .method("POST")
                     .uri("/relay/v1/send")
                     .header("content-type", "application/json")
-                    .header("x-relay-token", "relay-secret")
+                    .header("x-relay-token", &token_a)
                     .body(Body::from(serde_json::to_vec(&frame).expect("ser")))
                     .expect("req"),
             )
@@ -232,11 +252,23 @@ mod tests {
             .expect("call");
         assert_eq!(send.status(), StatusCode::ACCEPTED);
 
+        let stolen = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/relay/v1/recv/{peer_b}"))
+                    .header("x-relay-token", &token_a)
+                    .body(Body::empty())
+                    .expect("receive request"),
+            )
+            .await
+            .expect("receive response");
+        assert_eq!(stolen.status(), StatusCode::UNAUTHORIZED);
+
         let recv = app
             .oneshot(
                 Request::builder()
                     .uri(format!("/relay/v1/recv/{peer_b}"))
-                    .header("x-relay-token", "relay-secret")
+                    .header("x-relay-token", &token_b)
                     .body(Body::empty())
                     .expect("req"),
             )

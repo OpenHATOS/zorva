@@ -82,6 +82,8 @@ pub struct ApiConfig {
     pub tls_files: Option<TlsFiles>,
     /// Build output for the optional administrator console.
     pub console_dir: Option<PathBuf>,
+    /// Optional signer shared with the relay service.
+    pub relay_signer: Option<mdm_core::relay::RelayTicketSigner>,
 }
 
 impl Default for ApiConfig {
@@ -95,6 +97,7 @@ impl Default for ApiConfig {
             device_ca: None,
             tls_files: None,
             console_dir: None,
+            relay_signer: None,
         }
     }
 }
@@ -176,6 +179,7 @@ pub struct AppState {
     device_ca: Arc<DeviceCa>,
     escrow_master_key: [u8; 32],
     oidc: Option<OidcConfig>,
+    relay_signer: Option<mdm_core::relay::RelayTicketSigner>,
 }
 
 impl Default for AppState {
@@ -218,6 +222,7 @@ impl AppState {
             device_ca,
             escrow_master_key: load_escrow_master_key(),
             oidc: OidcConfig::from_env(),
+            relay_signer: None,
         }
     }
 
@@ -260,6 +265,7 @@ impl AppState {
             device_ca: ca,
             escrow_master_key: load_escrow_master_key(),
             oidc: OidcConfig::from_env(),
+            relay_signer: None,
         })
     }
 
@@ -489,6 +495,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/mesh/register", post(mesh::register_mesh_node))
         .route("/api/v1/mesh/map/{id}", get(mesh::get_network_map))
         .route("/api/v1/mesh/certs", post(mesh::issue_mesh_cert))
+        .route(
+            "/api/v1/mesh/relay-ticket/{id}",
+            post(mesh::issue_relay_ticket),
+        )
         .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
         .route(
@@ -734,7 +744,7 @@ fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
 ///
 /// Returns an error if database connection/migration or socket binding fails.
 pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let state = if let Some(ref db_url) = config.database_url {
+    let mut state = if let Some(ref db_url) = config.database_url {
         tracing::info!("connecting to PostgreSQL database");
         AppState::connect_postgres(
             db_url,
@@ -755,6 +765,8 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
             .unwrap_or_else(generate_ephemeral_device_ca);
         AppState::in_memory_with_keys(config.enrollment_token.clone(), signing_key, device_ca)
     };
+
+    state.relay_signer = config.relay_signer;
 
     let tls_config = if let Some(files) = &config.tls_files {
         let cert = std::fs::read_to_string(&files.certificate)?;

@@ -90,6 +90,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         config.device_ca = Some(Arc::new(DeviceCa::from_seed_base64(&raw_ca)?));
     }
+    if let Ok(key) = std::env::var("ZORVA_RELAY_TICKET_KEY") {
+        config.relay_signer = Some(
+            mdm_core::relay::RelayTicketSigner::from_base64(&key)
+                .ok_or("ZORVA_RELAY_TICKET_KEY must encode 32 bytes in Base64")?,
+        );
+    }
     if let Ok(origins) = std::env::var("MDM_CORS_ORIGINS") {
         config.cors_origins = origins
             .split(',')

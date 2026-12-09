@@ -213,6 +213,15 @@ The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for
 the destination to start a connection to the source.
 
+### Configure relay ticket authentication
+
+Set `ZORVA_RELAY_TICKET_KEY` to the same 32-byte Base64 secret in the
+management API and `mdm-relay` environments. The relay listens on
+`127.0.0.1:3478` by default. Use a TLS reverse proxy for remote relay
+clients. Enrolled devices can request a short-lived ticket for their
+registered WireGuard key with `POST /api/v1/mesh/relay-ticket/{id}`.
+The relay checks the ticket on registration, send, and receive.
+
 ### Enable automatic isolation with ransomware canaries
 
 Set `ZORVA_PROTECTION_CANARY_DIRS` to existing, writable directories that

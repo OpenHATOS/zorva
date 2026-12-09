@@ -89,6 +89,11 @@ fn build_mesh_node<'a>(
                 "mesh DNS label is already in use".to_owned(),
             ));
         }
+        if node.wireguard_pubkey == req.wireguard_pubkey {
+            return Err(ApiError::BadRequest(
+                "mesh public key is already in use".to_owned(),
+            ));
+        }
         used_v4.insert(node.ipv4_cgnat);
         used_v6.extend(node.ipv6_ula);
     }
@@ -765,6 +770,50 @@ pub(crate) async fn delete_grant(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Issues a mailbox credential for the enrolled device's registered mesh key.
+pub(crate) async fn issue_relay_ticket(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<TlsPeer>>>,
+    Path(id): Path<String>,
+) -> Result<
+    (
+        [(axum::http::HeaderName, &'static str); 1],
+        Json<mdm_core::relay::RelayTicket>,
+    ),
+    ApiError,
+> {
+    let device = parse_device_id(&id)?;
+    require_device_tls_identity(&state.store, device, peer).await?;
+    let signer = state
+        .relay_signer
+        .as_ref()
+        .ok_or_else(|| ApiError::NotFound("mesh relay is disabled".to_owned()))?;
+    let key: Option<String> = match &state.store {
+        DeviceStore::Memory(mem) => mem
+            .read()
+            .await
+            .mesh
+            .nodes
+            .get(&device)
+            .map(|node| node.wireguard_pubkey.clone()),
+        DeviceStore::Postgres(pool) => {
+            sqlx::query_scalar("SELECT wireguard_pubkey FROM mesh_nodes WHERE device_id = $1")
+                .bind(device.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?
+        }
+    };
+    let key = key.ok_or_else(|| ApiError::NotFound(format!("mesh node {device} not found")))?;
+    let ticket = signer
+        .issue(&key, Utc::now().timestamp())
+        .ok_or(ApiError::Internal)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ticket),
+    ))
+}
+
 /// Issues a short-lived internal TLS certificate for an authorized `MagicDNS` FQDN (`POST /api/v1/mesh/certs`).
 ///
 /// # Errors
@@ -919,6 +968,15 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    fn fixture_mesh_key(first: bool) -> String {
+        if first {
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+        } else {
+            "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+        }
+        .to_owned()
+    }
+
     fn tls_peer(id: DeviceId) -> ConnectInfo<TlsPeer> {
         ConnectInfo(TlsPeer {
             fingerprint: Some(id.to_string()),
@@ -951,7 +1009,7 @@ mod tests {
                 pool,
                 MeshRegisterRequest {
                     device_id,
-                    wireguard_pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
+                    wireguard_pubkey: fixture_mesh_key(device_id == first),
                     endpoints: Vec::new(),
                     advertised_subnets: Vec::new(),
                     magic_dns_label: Some(label),
@@ -1134,6 +1192,33 @@ mod tests {
         let peer = Some(Extension(ConnectInfo(TlsPeer {
             fingerprint: Some(client_cert.fingerprint_sha256),
         })));
+        let mut relay_state = state.clone();
+        let signer = mdm_core::relay::RelayTicketSigner::from_base64(&fixture_mesh_key(true))
+            .expect("relay signer");
+        relay_state.relay_signer = Some(signer.clone());
+        assert!(matches!(
+            issue_relay_ticket(
+                State(relay_state.clone()),
+                peer.clone(),
+                Path(other.device_id.to_string())
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let (_, Json(ticket)) =
+            issue_relay_ticket(State(relay_state), peer.clone(), Path(id.to_string()))
+                .await
+                .expect("relay ticket");
+        let now = Utc::now().timestamp();
+        assert_eq!(
+            signer.verify(&node.wireguard_pubkey, &ticket.token, now),
+            Some(ticket.expires_at)
+        );
+        assert_eq!(
+            signer.verify(&other.wireguard_pubkey, &ticket.token, now),
+            None
+        );
+
         let request = |label: &str| {
             Json(MeshCertRequest {
                 device_id: id,
@@ -1235,7 +1320,7 @@ mod tests {
         for dev in [ws, db] {
             let reg = MeshRegisterRequest {
                 device_id: dev,
-                wireguard_pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
+                wireguard_pubkey: fixture_mesh_key(dev == ws),
                 endpoints: vec!["198.51.100.10:51820".to_owned()],
                 advertised_subnets: vec![],
                 magic_dns_label: None,

@@ -15,6 +15,7 @@ pub mod mesh;
 pub mod mtls;
 pub mod packages;
 pub mod policy;
+pub mod relay;
 pub mod repo_audit;
 pub mod reports;
 pub mod storage;

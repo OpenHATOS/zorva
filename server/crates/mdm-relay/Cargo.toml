@@ -18,6 +18,8 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+mdm-core.workspace = true
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
