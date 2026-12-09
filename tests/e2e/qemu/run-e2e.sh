@@ -543,12 +543,16 @@ if ! mdm protect status --json | jq -e '.engine_health.process_monitor_active' >
     exit 1
 fi
 PROC_FIXTURE="$(mktemp /dev/shm/zproc.XXXXXX)"
+if mdm protect events --json >/dev/null 2>&1; then
+    echo "error: unprivileged user could read local protection events" >&2
+    exit 1
+fi
 cp /usr/bin/sleep "$PROC_FIXTURE"
 chmod u+x "$PROC_FIXTURE"
 "$PROC_FIXTURE" 1
 unlink "$PROC_FIXTURE"
 for _ in $(seq 1 15); do
-    if sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/events?limit=50' |
+    if sudo mdm protect events --limit 50 --json |
         jq -e --arg file "${PROC_FIXTURE##*/}" 'any(.[];
             .kind == "suspicious_process_chain" and .rule_name == "dev_shm_execution"
             and ((.process.lineage // "") | contains($file)))' >/dev/null; then
@@ -556,11 +560,11 @@ for _ in $(seq 1 15); do
     fi
     sleep 1
 done
-if ! sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/events?limit=50' |
+if ! sudo mdm protect events --limit 50 --json |
     jq -e --arg file "${PROC_FIXTURE##*/}" 'any(.[];
         .kind == "suspicious_process_chain" and .rule_name == "dev_shm_execution"
         and ((.process.lineage // "") | contains($file)))' >/dev/null; then
-    sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/events?limit=20' |
+    sudo mdm protect events --limit 20 --json |
         jq -c 'map({kind, rule_name, target, fixture_lineage: .process.lineage})'
     sudo journalctl -u mdm-serviced --no-pager -n 20
     exit 1
@@ -568,6 +572,7 @@ fi
 sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/processes?limit=10' |
     jq -e 'length > 0' >/dev/null
 echo "  The packaged standalone agent recorded kernel process execution and lineage."
+sudo mdm protect events --limit 1 --json | jq -e 'length == 1' >/dev/null
 sudo nft list table inet zorva >/dev/null
 TEST_REPO=http://10.42.0.11:8081/repodata/repomd.xml
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
@@ -701,7 +706,7 @@ if sudo "$EXEC_FIXTURE"; then
     echo "error: execution guard allowed the blocked fixture" >&2
     exit 1
 fi
-protection_get events | jq -e --arg file "$EXEC_FIXTURE" '
+sudo mdm protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
     any(.[]; .kind == "execution_blocked" and .target == $file)' >/dev/null
 echo "  Execution guard blocked the fixture while standalone."
 
@@ -717,7 +722,7 @@ printf '[Desktop Entry]\nType=Application\nHidden=true\nExec=/usr/bin/true zorva
     sudo tee /etc/xdg/autostart/zorva-audit-fixture.desktop >/dev/null
 found_audit=false
 for _ in $(seq 1 20); do
-    if protection_get events | jq -e 'any(.[]; .kind == "persistence_changed" and
+    if sudo mdm protect events --json | jq -e 'any(.[]; .kind == "persistence_changed" and
         .target == "/etc/xdg/autostart/zorva-audit-fixture.desktop" and
         (.summary | contains("Exec=/usr/bin/true zorva-audit-fixture")))' >/dev/null; then
         found_audit=true

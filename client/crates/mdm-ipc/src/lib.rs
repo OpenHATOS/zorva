@@ -194,6 +194,19 @@ impl LocalServiceClient {
         parse_json_response(self.http.get(url).send().await?).await
     }
 
+    /// Fetches recent local endpoint protection events.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent denies access or the request fails.
+    pub async fn protection_events(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<eep_core::SecurityEvent>, IpcError> {
+        let url = format!("{}/v1/protect/events", self.base_url);
+        let resp = self.http.get(url).query(&[("limit", limit)]).send().await?;
+        parse_json_response(resp).await
+    }
+
     /// Scans a local file through the agent's protection module.
     ///
     /// # Errors

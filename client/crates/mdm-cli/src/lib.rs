@@ -125,6 +125,12 @@ pub enum ChecksAction {
 pub enum ProtectionCommand {
     /// Show local protection status.
     Status,
+    /// Show recent local protection events.
+    Events {
+        /// Maximum number of events to return.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
     /// Scan a file as the local administrator.
     Scan {
         /// File to scan.
@@ -226,6 +232,14 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     Ok(serde_json::to_string_pretty(&status)?)
                 } else {
                     Ok(format!("Protection: {:?}", status.protection_status))
+                }
+            }
+            ProtectionCommand::Events { limit } => {
+                let events = client.protection_events(limit).await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&events)?)
+                } else {
+                    Ok(format_protection_events(&events))
                 }
             }
             ProtectionCommand::Quarantine { action } => match action {
@@ -497,6 +511,28 @@ pub fn format_check_detail(
         let _ = writeln!(out, "How to fix: {}", d.remediation_hint);
     }
     Ok(out)
+}
+
+fn format_protection_events(events: &[eep_core::SecurityEvent]) -> String {
+    if events.is_empty() {
+        return "No protection events recorded".to_owned();
+    }
+
+    let mut output = String::new();
+    for event in events {
+        let _ = writeln!(
+            output,
+            "[{}] {:?} {:?}: {} ({})",
+            event.occurred_at, event.severity, event.kind, event.summary, event.target
+        );
+        if let Some(process) = &event.process {
+            let _ = writeln!(output, "  Lineage: {}", process.lineage);
+            if let Some(hash) = &process.process.sha256 {
+                let _ = writeln!(output, "  SHA-256: {hash}");
+            }
+        }
+    }
+    output
 }
 
 async fn run_rollback(

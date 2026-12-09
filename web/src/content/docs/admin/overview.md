@@ -209,6 +209,12 @@ The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for
 the destination to start a connection to the source.
 
+### View local protection events
+
+Use `sudo mdm protect events` to view recent events on the device. Use
+`--limit` to set the number of events and `--json` for structured output.
+This command works before enrolment and when the device is offline.
+
 ### Inspect and restore quarantined files
 
 Run `sudo mdm protect quarantine list` to see quarantined files and their
