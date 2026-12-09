@@ -1,7 +1,10 @@
-use crate::{ApiError, AppState, DeviceStore, admin_auth, parse_device_id};
+use crate::{
+    ApiError, AppState, DeviceStore, admin_auth, parse_device_id, tls::TlsPeer,
+    verify_active_client_cert,
+};
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::StatusCode,
 };
 use chrono::{Duration as ChronoDuration, Utc};
@@ -52,18 +55,17 @@ pub(crate) async fn enqueue_device_command(
             .await?;
     }
 
-    let seq = next_command_sequence(&state.store, device_id).await?;
     let now = Utc::now();
     let ttl = req.expires_in_secs.unwrap_or(300).clamp(30, 86_400);
     let cmd_id = Uuid::new_v4().to_string();
-    let payload = RemoteCommandPayload {
+    let payload = |sequence| RemoteCommandPayload {
         command_id: cmd_id.clone(),
         device_id,
         kind: req.kind,
-        sequence: seq,
+        sequence,
         issued_at: now,
         expires_at: now + ChronoDuration::seconds(ttl),
-        wipe_target_device: req.wipe_target_device,
+        wipe_target_device: req.wipe_target_device.clone(),
         issued_by_admin_id: Some(session.user.id.to_string()),
     };
 
@@ -71,36 +73,26 @@ pub(crate) async fn enqueue_device_command(
         let guard = state.signing_keys.read().await;
         guard.last().cloned().ok_or(ApiError::Internal)?
     };
-    let signed = sign_remote_command(&active_key, payload)
-        .map_err(|err| ApiError::BadRequest(format!("failed to sign remote command: {err}")))?;
-
-    match &state.store {
-        DeviceStore::Postgres(pool) => {
-            sqlx::query(
-                "INSERT INTO device_commands (command_id, device_id, sequence, envelope, lifecycle, updated_at) VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(&cmd_id)
-            .bind(device_id.as_uuid())
-            .bind(i64::try_from(seq).unwrap_or(i64::MAX))
-            .bind(sqlx::types::Json(&signed))
-            .bind(lifecycle_as_str(signed.lifecycle))
-            .bind(now)
-            .execute(pool)
-            .await
-            .map_err(|err| {
-                tracing::error!(%err, %device_id, "failed to enqueue remote command");
-                ApiError::Internal
-            })?;
-        }
+    let sign = |sequence| {
+        sign_remote_command(&active_key, payload(sequence))
+            .map_err(|err| ApiError::BadRequest(format!("failed to sign remote command: {err}")))
+    };
+    let signed = match &state.store {
+        DeviceStore::Postgres(pool) => enqueue_postgres(pool, device_id, sign).await?,
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
-            guard
-                .commands
-                .entry(device_id)
-                .or_default()
-                .push(signed.clone());
+            let commands = guard.commands.entry(device_id).or_default();
+            let sequence = commands
+                .iter()
+                .map(|c| c.payload.sequence)
+                .max()
+                .unwrap_or_default()
+                + 1;
+            let signed = sign(sequence)?;
+            commands.push(signed.clone());
+            signed
         }
-    }
+    };
 
     let detail = format!("device={device_id} kind={:?} command_id={cmd_id}", req.kind);
     admin_auth::record_admin_audit(
@@ -120,6 +112,49 @@ pub(crate) async fn enqueue_device_command(
     );
 
     Ok((StatusCode::CREATED, Json(signed)))
+}
+
+async fn enqueue_postgres(
+    pool: &sqlx::PgPool,
+    device_id: mdm_core::DeviceId,
+    sign: impl FnOnce(u64) -> Result<SignedRemoteCommand, ApiError>,
+) -> Result<SignedRemoteCommand, ApiError> {
+    let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+    // Serialize sequence assignment and insertion for this device.
+    sqlx::query("SELECT id FROM devices WHERE id = $1 FOR UPDATE")
+        .bind(device_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+    let max: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(sequence) FROM device_commands WHERE device_id = $1")
+            .bind(device_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    let sequence = max
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or(ApiError::Internal)?;
+    let signed = sign(u64::try_from(sequence).map_err(|_| ApiError::Internal)?)?;
+    sqlx::query(
+        "INSERT INTO device_commands (command_id, device_id, sequence, envelope, lifecycle, updated_at) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(&signed.payload.command_id)
+    .bind(device_id.as_uuid())
+    .bind(sequence)
+    .bind(sqlx::types::Json(&signed))
+    .bind(lifecycle_as_str(signed.lifecycle))
+    .bind(signed.updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(%err, %device_id, "failed to enqueue remote command");
+        ApiError::Internal
+    })?;
+    tx.commit().await.map_err(|_| ApiError::Internal)?;
+    Ok(signed)
 }
 
 /// Lists signed remote commands for a device (admin session required).
@@ -169,18 +204,38 @@ pub(crate) async fn list_device_commands(
 pub(crate) async fn report_command_result(
     State(state): State<AppState>,
     Path((id, cmd_id)): Path<(String, String)>,
+    peer: Option<Extension<ConnectInfo<TlsPeer>>>,
     Json(req): Json<CommandExecutionResultRequest>,
 ) -> Result<Json<SignedRemoteCommand>, ApiError> {
     let device_id = parse_device_id(&id)?;
+    let fingerprint = peer
+        .and_then(|Extension(ConnectInfo(peer))| peer.fingerprint)
+        .ok_or_else(|| {
+            ApiError::Unauthorized("command results require a TLS client certificate".to_owned())
+        })?;
+    verify_active_client_cert(&state.store, device_id, &fingerprint).await?;
+    crate::ensure_device_not_revoked(&state.store, device_id).await?;
+    if !matches!(
+        req.lifecycle,
+        CommandLifecycle::Running
+            | CommandLifecycle::Succeeded
+            | CommandLifecycle::Failed
+            | CommandLifecycle::Expired
+    ) {
+        return Err(ApiError::BadRequest(
+            "invalid command result lifecycle".to_owned(),
+        ));
+    }
     let now = Utc::now();
     let updated = match &state.store {
         DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
             let row = sqlx::query(
-                "SELECT envelope FROM device_commands WHERE command_id = $1 AND device_id = $2",
+                "SELECT envelope FROM device_commands WHERE command_id = $1 AND device_id = $2 FOR UPDATE",
             )
             .bind(&cmd_id)
             .bind(device_id.as_uuid())
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
             let Some(row) = row else {
@@ -188,6 +243,9 @@ pub(crate) async fn report_command_result(
             };
             let mut env: sqlx::types::Json<SignedRemoteCommand> =
                 row.try_get("envelope").map_err(|_| ApiError::Internal)?;
+            if is_terminal(env.0.lifecycle) {
+                return Ok(Json(env.0));
+            }
             env.0.lifecycle = req.lifecycle;
             env.0.result_message = req.message;
             env.0.updated_at = now;
@@ -199,9 +257,10 @@ pub(crate) async fn report_command_result(
             .bind(sqlx::types::Json(&env.0))
             .bind(lifecycle_as_str(env.0.lifecycle))
             .bind(now)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
             env.0
         }
         DeviceStore::Memory(mem) => {
@@ -214,6 +273,9 @@ pub(crate) async fn report_command_result(
                 .iter_mut()
                 .find(|c| c.payload.command_id == cmd_id)
                 .ok_or_else(|| ApiError::NotFound(format!("command {cmd_id} not found")))?;
+            if is_terminal(item.lifecycle) {
+                return Ok(Json(item.clone()));
+            }
             item.lifecycle = req.lifecycle;
             item.result_message = req.message;
             item.updated_at = now;
@@ -229,6 +291,13 @@ pub(crate) async fn report_command_result(
     );
 
     Ok(Json(updated))
+}
+
+const fn is_terminal(lifecycle: CommandLifecycle) -> bool {
+    matches!(
+        lifecycle,
+        CommandLifecycle::Succeeded | CommandLifecycle::Failed | CommandLifecycle::Expired
+    )
 }
 
 /// Loads queued/pending non-expired commands for delivery during device `/api/v1/sync`.
@@ -299,31 +368,6 @@ async fn lookup_device_hostname(
                 .get(&device_id)
                 .map(|d| d.record.hostname.clone())
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))
-        }
-    }
-}
-
-async fn next_command_sequence(store: &DeviceStore, device_id: DeviceId) -> Result<u64, ApiError> {
-    match store {
-        DeviceStore::Postgres(pool) => {
-            let max_seq: Option<i64> = sqlx::query_scalar(
-                "SELECT MAX(sequence) FROM device_commands WHERE device_id = $1",
-            )
-            .bind(device_id.as_uuid())
-            .fetch_one(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
-            Ok(max_seq.and_then(|s| u64::try_from(s).ok()).unwrap_or(0) + 1)
-        }
-        DeviceStore::Memory(mem) => {
-            let guard = mem.read().await;
-            let next = guard
-                .commands
-                .get(&device_id)
-                .and_then(|list| list.iter().map(|c| c.payload.sequence).max())
-                .unwrap_or(0)
-                + 1;
-            Ok(next)
         }
     }
 }
@@ -575,6 +619,6 @@ mod tests {
             )
             .await
             .expect("call");
-        assert_eq!(res_resp.status(), StatusCode::OK);
+        assert_eq!(res_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

@@ -21,6 +21,7 @@ pub mod flatpak;
 pub mod guardrails;
 pub mod identity;
 pub mod integrity_provider;
+mod isolation_commands;
 pub mod logging_time_provider;
 pub mod magicdns;
 pub mod mesh;
@@ -198,7 +199,9 @@ pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     http: Client,
     management_ca: Option<Certificate>,
-    protection_event_source: Option<eep_service::ServiceState>,
+    protection: Option<eep_service::ServiceState>,
+    protection_event_sync: bool,
+    isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: Option<PathBuf>,
     secret_store: Option<Arc<dyn DaemonSecretStore>>,
     identity_store: Option<DeviceIdentityStore>,
@@ -359,7 +362,9 @@ impl ServiceState {
             })),
             http,
             management_ca: config.management_ca.clone(),
-            protection_event_source: None,
+            protection: None,
+            protection_event_sync: config.protection_event_sync,
+            isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
             state_path: config.state_path.clone(),
             secret_store,
             identity_store,
@@ -792,9 +797,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
             .map_err(|err| std::io::Error::other(err.to_string()))?
             .with_automatic_isolation(Arc::new(ProtectionIsolation(Arc::clone(&state.inner))));
         protection_state.set_endpoint_id(device_id.as_uuid()).await;
-        if config.protection_event_sync {
-            state.protection_event_source = Some(protection_state.clone());
-        }
+        state.protection = Some(protection_state.clone());
         Some((protection_config, protection_state))
     } else {
         None
@@ -868,7 +871,7 @@ async fn update_unified_isolation(
             "host isolation requires a root Unix peer".to_owned(),
         ));
     }
-    set_protection_isolation(&management.inner, &protection, request.isolated)
+    set_protection_isolation(&management.inner, &protection, request.isolated, None)
         .await
         .map(Json)
 }
@@ -883,7 +886,7 @@ impl eep_service::AutomaticIsolation for ProtectionIsolation {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), eep_service::ServiceError>> + Send + 'a>>
     {
         Box::pin(async move {
-            set_protection_isolation(&self.0, protection, true)
+            set_protection_isolation(&self.0, protection, true, None)
                 .await
                 .map(|_| ())
         })
@@ -894,6 +897,7 @@ async fn set_protection_isolation(
     management: &RwLock<InnerState>,
     protection: &eep_service::ServiceState,
     isolated: bool,
+    expected_api_url: Option<&str>,
 ) -> Result<mdm_core::ProtectionServiceStatus, eep_service::ServiceError> {
     use eep_service::ServiceError;
     let (api_url, existing_pin, verified_peer) = {
@@ -904,6 +908,11 @@ async fn set_protection_isolation(
             guard.last_management_peer,
         )
     };
+    if expected_api_url.is_some() && expected_api_url != api_url.as_deref() {
+        return Err(ServiceError::BadRequest(
+            "management endpoint changed before command execution".to_owned(),
+        ));
+    }
     let pin = if isolated {
         if let Some(existing) = existing_pin {
             Some(existing)
@@ -917,7 +926,7 @@ async fn set_protection_isolation(
     };
 
     let mut guard = management.write().await;
-    if isolated && guard.api_url != api_url {
+    if (isolated || expected_api_url.is_some()) && guard.api_url != api_url {
         return Err(ServiceError::BadRequest(
             "management endpoint changed during isolation setup".to_owned(),
         ));
@@ -1437,7 +1446,10 @@ fn pending_protection_events(
     api_url: &str,
     has_certificate: bool,
 ) -> Option<mdm_core::ProtectionEventPage> {
-    let protection = state.protection_event_source.as_ref()?;
+    let protection = state
+        .protection
+        .as_ref()
+        .filter(|_| state.protection_event_sync)?;
     if !api_url.starts_with("https://") || !has_certificate {
         return None;
     }
@@ -1470,10 +1482,12 @@ async fn apply_successful_sync(
     api_url: &str,
     payload: &SyncRequest,
     last_seq: u64,
-    response: SyncResponse,
+    mut response: SyncResponse,
     verified_peer: Option<SocketAddr>,
+    certificate: Option<&ClientCertBundle>,
 ) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     let ack = response.protection_events_ack;
+    let commands = std::mem::take(&mut response.pending_commands);
     let result = apply_signed_sync_response(
         state,
         api_url,
@@ -1484,13 +1498,21 @@ async fn apply_successful_sync(
     )
     .await?;
     if let (Some(protection), Some(page), Some(ack)) = (
-        &state.protection_event_source,
+        state
+            .protection
+            .as_ref()
+            .filter(|_| state.protection_event_sync),
         &payload.protection_events,
         ack,
     ) && ack == page.next_cursor
         && let Err(err) = protection.acknowledge_event_page(api_url, ack)
     {
         tracing::warn!(%err, "failed to save acknowledged protection cursor");
+    }
+    if let Some(cert) = certificate.filter(|_| api_url.starts_with("https://"))
+        && !commands.is_empty()
+    {
+        isolation_commands::process(state, api_url, payload.device_id, cert, commands).await;
     }
     Ok(result)
 }
@@ -1549,6 +1571,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
                         last_seq,
                         sync_resp,
                         verified_peer,
+                        cert.as_ref(),
                     )
                     .await
                 }

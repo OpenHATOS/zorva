@@ -758,6 +758,74 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
         (.target | startswith("/var/lib/mdm-service/canaries/.eep-canary-")))' >/dev/null
 echo "  Queued protection event delivered once over authenticated sync."
 
+COMMANDS_PATH="/api/v1/devices/$DEVICE_ID/commands"
+queue_isolation_command() {
+    jq -n --arg kind "$1" '{kind: $kind}' |
+        api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+            -H 'Content-Type: application/json' --data-binary @- "$API_URL$COMMANDS_PATH" |
+        jq -er '.payload.command_id'
+}
+wait_for_command() {
+    local lifecycle
+    for _ in $(seq 1 45); do
+        lifecycle="$(admin_get "$COMMANDS_PATH" |
+            jq -r --arg id "$1" '.[] | select(.payload.command_id == $id) | .lifecycle')"
+        case "$lifecycle" in
+            succeeded) return 0 ;;
+            failed|expired) break ;;
+        esac
+        sleep 1
+    done
+    echo "Command $1 did not succeed (lifecycle: $lifecycle)" >&2
+    return 1
+}
+
+# Run the assertions in the guest while the host's SSH traffic is blocked.
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo bash -s' <<'REMOTE_COMMAND_SETUP'
+set -euo pipefail
+cat >/run/zorva-remote-command-test.sh <<'REMOTE_COMMAND_TEST'
+set -euo pipefail
+trap 'curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -H "Content-Type: application/json" --data-binary "{\"isolated\":false}" http://localhost/v1/protect/isolation >/dev/null' EXIT
+
+wait_for_status() {
+    for _ in $(seq 1 45); do
+        curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -X POST http://localhost/v1/sync |
+            jq -e '.remote_synced' >/dev/null
+        if curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/protect/status |
+            jq -e --arg status "$1" '.protection_status == $status' >/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+fixture=http://10.42.0.11:8081/repodata/repomd.xml
+wait_for_status isolated
+if curl -fsS --max-time 3 "$fixture" -o /dev/null; then
+    echo "Remote isolation did not block the fixture endpoint" >&2
+    exit 1
+fi
+wait_for_status protected
+curl -fsS --max-time 3 "$fixture" -o /dev/null
+touch /run/zorva-remote-command-test.passed
+trap - EXIT
+REMOTE_COMMAND_TEST
+systemd-run --unit=zorva-remote-command-test /bin/bash /run/zorva-remote-command-test.sh
+REMOTE_COMMAND_SETUP
+
+ISOLATE_ID="$(queue_isolation_command isolate_host)"
+ANONYMOUS_RESULT="$(api_curl -sS -o /dev/null -w '%{http_code}' \
+    -H 'Content-Type: application/json' --data-binary '{"lifecycle":"succeeded"}' \
+    "$API_URL$COMMANDS_PATH/$ISOLATE_ID/result")"
+[[ "$ANONYMOUS_RESULT" == "401" ]]
+wait_for_command "$ISOLATE_ID"
+wait_for_command "$(queue_isolation_command release_isolation)"
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'for _ in $(seq 1 10); do test ! -f /run/zorva-remote-command-test.passed || exit 0; sleep 1; done
+     sudo journalctl -u zorva-remote-command-test --no-pager; exit 1'
+echo "  Signed administrator commands isolated and released the client over authenticated sync."
+
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-agent

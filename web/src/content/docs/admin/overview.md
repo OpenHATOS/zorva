@@ -155,6 +155,19 @@ addresses until release. HTTPS continues to verify the original hostname.
 Release isolation before changing the management endpoint or if the server
 has moved to new addresses.
 
+### Isolate or release an enrolled device remotely
+
+Use an administrator session to send `POST /api/v1/devices/{id}/commands`
+with `{"kind":"isolate_host"}` to isolate a device, or
+`{"kind":"release_isolation"}` to release it. Check the result with
+`GET /api/v1/devices/{id}/commands`.
+
+The agent verifies the signed command and applies it during authenticated HTTPS
+sync. The server accepts results from the enrolled device certificate. If the
+agent cannot report a saved result and receives the command again, it retries
+the report. A local root operator can also release isolation with the command
+above if the management server is unreachable.
+
 ### Enable automatic isolation with ransomware canaries
 
 Set `ZORVA_PROTECTION_CANARY_DIRS` to existing, writable directories that
