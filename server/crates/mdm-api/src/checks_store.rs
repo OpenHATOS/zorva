@@ -4,8 +4,9 @@ use axum::extract::{Path, State};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use mdm_core::{
     CheckDefinition, CheckHistoryEntry, CheckId, CheckMode, CheckResult, CheckStatus,
-    DeviceChecksResponse, DeviceId, DeviceState, FailingCheckCount, FleetComplianceReport,
-    FleetStateCounts, Severity, compute_device_compliance,
+    ComplianceReportDeviceRow, ComplianceReportInput, DeviceChecksResponse, DeviceId, DeviceState,
+    FailingCheckCount, FleetComplianceReport, FleetStateCounts, Severity,
+    compute_device_compliance,
 };
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -422,6 +423,58 @@ pub(crate) async fn get_device_check_history(
 pub(crate) async fn get_fleet_compliance(
     State(state): State<AppState>,
 ) -> Result<Json<FleetComplianceReport>, ApiError> {
+    let (input, catalog) = build_compliance_report_input(&state).await?;
+    let mut counts = FleetStateCounts::default();
+    let mut failing_counts = BTreeMap::<CheckId, usize>::new();
+    for device in &input.devices {
+        match device.state {
+            DeviceState::Compliant => counts.compliant += 1,
+            DeviceState::AtRisk => counts.at_risk += 1,
+            DeviceState::NonCompliant => counts.non_compliant += 1,
+            DeviceState::Stale => counts.stale += 1,
+        }
+        for result in &device.check_results {
+            if result.mode != CheckMode::Off
+                && result.status == CheckStatus::Fail
+                && !device
+                    .active_exceptions
+                    .iter()
+                    .any(|e| e.check_id == result.check_id)
+            {
+                *failing_counts.entry(result.check_id.clone()).or_default() += 1;
+            }
+        }
+    }
+    let mut top: Vec<_> = failing_counts
+        .into_iter()
+        .map(|(check_id, failing_devices)| {
+            let definition = catalog.get(&check_id);
+            FailingCheckCount {
+                title: definition
+                    .map_or_else(|| check_id.as_str().to_owned(), |def| def.title.clone()),
+                severity: definition.map_or(Severity::Medium, |def| def.severity),
+                check_id,
+                failing_devices,
+            }
+        })
+        .collect();
+    top.sort_by(|a, b| {
+        b.failing_devices
+            .cmp(&a.failing_devices)
+            .then_with(|| a.check_id.cmp(&b.check_id))
+    });
+    top.truncate(5);
+    Ok(Json(FleetComplianceReport {
+        fleet_score: input.fleet_score,
+        total_devices: input.devices.len(),
+        counts_by_state: counts,
+        top_failing_checks: top,
+    }))
+}
+
+pub(crate) async fn build_compliance_report_input(
+    state: &AppState,
+) -> Result<(ComplianceReportInput, BTreeMap<CheckId, CheckDefinition>), ApiError> {
     let now = Utc::now();
     let Json(definitions) = list_check_catalog(State(state.clone())).await?;
     let catalog = definitions
@@ -429,33 +482,37 @@ pub(crate) async fn get_fleet_compliance(
         .map(|def| (def.id.clone(), def))
         .collect();
     let exceptions = crate::exceptions::load_all_exceptions(&state.store).await?;
-    let mut counts = FleetStateCounts::default();
-    let mut total_devices = 0;
-    let mut score_sum = 0_u64;
-    let mut failing_counts = BTreeMap::<CheckId, usize>::new();
-    let mut add_device = |id, last_seen, group_ids: &[String], results: &[CheckResult]| {
-        let excepted_ids =
-            mdm_core::resolve_excepted_checks_for_device(&exceptions, id, group_ids, now)
-                .into_keys()
-                .collect();
-        let (device_state, score) =
-            score_device_results(results, &catalog, &excepted_ids, last_seen, now);
-        match device_state {
-            DeviceState::Compliant => counts.compliant += 1,
-            DeviceState::AtRisk => counts.at_risk += 1,
-            DeviceState::NonCompliant => counts.non_compliant += 1,
-            DeviceState::Stale => counts.stale += 1,
-        }
-        total_devices += 1;
-        score_sum += u64::from(score);
-        for result in results {
-            if result.mode != CheckMode::Off
-                && result.status == CheckStatus::Fail
-                && !excepted_ids.contains(&result.check_id)
-            {
-                *failing_counts.entry(result.check_id.clone()).or_default() += 1;
-            }
-        }
+    let mut devices = Vec::new();
+    let mut add_device = |device: FleetInput| {
+        let id = DeviceId::from_uuid(device.id);
+        let active_exceptions: Vec<_> = exceptions
+            .iter()
+            .filter(|exception| {
+                mdm_core::exception_applies_to_device(exception, id, &device.groups, now)
+            })
+            .cloned()
+            .collect();
+        let excepted_ids = active_exceptions
+            .iter()
+            .map(|e| e.check_id.clone())
+            .collect();
+        let (device_state, score) = score_device_results(
+            &device.results.0,
+            &catalog,
+            &excepted_ids,
+            device.last_seen,
+            now,
+        );
+        devices.push(ComplianceReportDeviceRow {
+            device_id: id,
+            hostname: device.hostname,
+            state: device_state,
+            score,
+            pack_id: device.pack_id.unwrap_or_else(|| "unassigned".to_owned()),
+            pack_version: device.pack_version.unwrap_or_else(|| "0".to_owned()),
+            check_results: device.results.0,
+            active_exceptions,
+        });
     };
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -481,64 +538,67 @@ pub(crate) async fn get_fleet_compliance(
                     .filter(|group| group.device_ids.contains(&id))
                     .map(|group| group.group_id.clone())
                     .collect();
-                add_device(id, rec.record.status.last_seen, &groups, results);
+                let assignment = guard.packs.assignments.get(&id);
+                add_device(FleetInput {
+                    id: id.as_uuid(),
+                    hostname: rec.record.hostname.clone(),
+                    last_seen: rec.record.status.last_seen,
+                    groups,
+                    results: sqlx::types::Json(results.clone()),
+                    pack_id: assignment.map(|a| a.pack_id.clone()),
+                    pack_version: assignment.map(|a| a.pack_version.clone()),
+                });
             }
         }
         DeviceStore::Postgres(pool) => {
-            let rows = postgres_fleet_inputs(pool).await?;
-            for (id, last_seen, groups, results) in rows {
-                add_device(DeviceId::from_uuid(id), last_seen, &groups, &results.0);
-            }
+            postgres_fleet_inputs(pool)
+                .await?
+                .into_iter()
+                .for_each(add_device);
         }
     }
-    let mut top: Vec<_> = failing_counts
-        .into_iter()
-        .map(|(check_id, failing_devices)| {
-            let definition = catalog.get(&check_id);
-            FailingCheckCount {
-                title: definition
-                    .map_or_else(|| check_id.as_str().to_owned(), |def| def.title.clone()),
-                severity: definition.map_or(Severity::Medium, |def| def.severity),
-                check_id,
-                failing_devices,
-            }
-        })
-        .collect();
-    top.sort_by(|a, b| {
-        b.failing_devices
-            .cmp(&a.failing_devices)
-            .then_with(|| a.check_id.cmp(&b.check_id))
-    });
-    top.truncate(5);
-    Ok(Json(FleetComplianceReport {
-        fleet_score: score_sum
-            .checked_div(total_devices as u64)
-            .map_or(100, |score| u8::try_from(score).unwrap_or(100)),
-        total_devices,
-        counts_by_state: counts,
-        top_failing_checks: top,
-    }))
+    devices.sort_by_cached_key(|row| (row.hostname.clone(), row.device_id.as_uuid()));
+    let fleet_score = devices
+        .iter()
+        .map(|device| u64::from(device.score))
+        .sum::<u64>()
+        .checked_div(devices.len() as u64)
+        .map_or(100, |score| u8::try_from(score).unwrap_or(100));
+    Ok((
+        ComplianceReportInput {
+            generated_at: now,
+            fleet_score,
+            devices,
+        },
+        catalog,
+    ))
 }
 
-type FleetInput = (
-    Uuid,
-    DateTime<Utc>,
-    Vec<String>,
-    sqlx::types::Json<Vec<CheckResult>>,
-);
+#[derive(sqlx::FromRow)]
+struct FleetInput {
+    id: Uuid,
+    hostname: String,
+    last_seen: DateTime<Utc>,
+    groups: Vec<String>,
+    results: sqlx::types::Json<Vec<CheckResult>>,
+    pack_id: Option<String>,
+    pack_version: Option<String>,
+}
 
 async fn postgres_fleet_inputs(pool: &sqlx::PgPool) -> Result<Vec<FleetInput>, ApiError> {
     sqlx::query_as::<_, FleetInput>(
-        "SELECT d.id, COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at),
-                    ARRAY(SELECT m.group_id FROM device_group_members m WHERE m.device_id = d.id),
+        "SELECT d.id, d.hostname,
+                    COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at) AS last_seen,
+                    ARRAY(SELECT m.group_id FROM device_group_members m WHERE m.device_id = d.id) AS groups,
                     COALESCE(
                         (SELECT jsonb_agg((to_jsonb(r) - 'enforcement_json') ||
                             jsonb_build_object('enforcement', r.enforcement_json))
                          FROM check_results r WHERE r.device_id = d.id),
                         NULLIF(d.status->'check_results', 'null'::jsonb),
                         '[]'::jsonb
-                    )
-                 FROM devices d",
+                    ) AS results, a.pack_id, a.pack_version
+                 FROM devices d
+                 LEFT JOIN device_assignments a ON a.device_id = d.id",
     )
     .fetch_all(pool)
     .await

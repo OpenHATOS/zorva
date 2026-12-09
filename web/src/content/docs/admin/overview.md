@@ -376,6 +376,12 @@ Use `GET /api/v1/fleet/compliance` for the fleet score, device counts by
 compliance state, and the five checks that fail on the most devices. Active
 check exceptions are excluded from scoring and failure counts until they expire.
 
+With an administrator session, use `GET /api/v1/reports/compliance?format=csv`
+to download device checks, assigned pack versions, and active exception reasons.
+Use `format=pdf` for a one-page fleet summary. The insurance questionnaire at
+`GET /api/v1/reports/questionnaire` uses reported check passes to answer its
+questions.
+
 ## HTTPS for device sync
 
 Set `ZORVA_TLS_CERT_PATH` and `ZORVA_TLS_KEY_PATH` on the server to use its

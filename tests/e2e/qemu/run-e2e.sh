@@ -1245,6 +1245,15 @@ api_curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL/api/v1/fleet/compliance" |
         (.fleet_score >= 0 and .fleet_score <= 100)' >/dev/null
 echo "  The PostgreSQL fleet compliance report included the enrolled devices."
 
+api_curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL/api/v1/reports/compliance?format=csv" \
+    -o "$RUN_DIR/fleet-compliance.csv"
+grep -F "$DEVICE_ID,fedora45-client-vm,essentials," "$RUN_DIR/fleet-compliance.csv" >/dev/null
+api_curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL/api/v1/reports/compliance?format=pdf" \
+    -o "$RUN_DIR/fleet-compliance.pdf"
+grep -aF '%PDF-1.4' "$RUN_DIR/fleet-compliance.pdf" >/dev/null
+grep -aF 'fedora45-client-vm | pack=essentials' "$RUN_DIR/fleet-compliance.pdf" >/dev/null
+echo "  The packaged server exported the enrolled client and its assigned pack in CSV and PDF."
+
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-agent
