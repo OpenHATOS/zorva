@@ -208,6 +208,19 @@ impl LocalServiceClient {
         parse_json_response(self.http.get(url).send().await?).await
     }
 
+    /// Changes DNS bypass protection through the local agent.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent denies the request or cannot apply the change.
+    pub async fn set_dns_bypass_protection(
+        &self,
+        enabled: bool,
+    ) -> Result<eep_core::ServiceStatus, IpcError> {
+        let url = format!("{}/v1/protect/network/dns-bypass", self.base_url);
+        let request = eep_core::DnsBypassProtectionRequest { enabled };
+        parse_json_response(self.http.post(url).json(&request).send().await?).await
+    }
+
     /// Reads the mesh configuration status reported by the local agent.
     ///
     /// # Errors

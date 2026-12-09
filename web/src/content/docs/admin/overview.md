@@ -225,6 +225,12 @@ quarantine it again. Both commands support `--json`.
 
 ### Block DNS bypass
 
+With the protection firewall enabled, use `sudo mdm protect dns-bypass enable`
+to block direct DNS and known encrypted DNS resolvers. Use
+`sudo mdm protect dns-bypass disable` to turn off that restriction.
+The command changes the running agent. The agent uses its configuration
+again after a restart.
+
 With the protection firewall and local DNS filter enabled, set
 `ZORVA_PROTECTION_BLOCK_DNS_BYPASS=true` in the systemd service
 environment and restart the agent. The firewall rejects direct DNS and

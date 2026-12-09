@@ -135,6 +135,12 @@ pub enum ProtectionCommand {
     Isolate,
     /// Release host network isolation.
     Unisolate,
+    /// Reject or allow direct DNS traffic and connections to known encrypted DNS resolvers.
+    DnsBypass {
+        /// DNS bypass action.
+        #[command(subcommand)]
+        action: DnsBypassAction,
+    },
     /// Show recent local protection events.
     Events {
         /// Maximum number of events to return.
@@ -161,6 +167,15 @@ pub enum ProtectionCommand {
         #[command(subcommand)]
         action: RollbackCommand,
     },
+}
+
+/// Local DNS bypass protection actions.
+#[derive(Debug, Subcommand)]
+pub enum DnsBypassAction {
+    /// Enable DNS bypass protection.
+    Enable,
+    /// Disable DNS bypass protection.
+    Disable,
 }
 
 /// Actions for local Btrfs rollback snapshots.
@@ -252,6 +267,18 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     Ok(serde_json::to_string_pretty(&status)?)
                 } else {
                     Ok(format!("Protection: {:?}", status.protection_status))
+                }
+            }
+            ProtectionCommand::DnsBypass { action } => {
+                let status = client
+                    .set_dns_bypass_protection(matches!(action, DnsBypassAction::Enable))
+                    .await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&status)?)
+                } else if status.engine_health.dns_bypass_protection_active {
+                    Ok("DNS bypass protection enabled".to_owned())
+                } else {
+                    Ok("DNS bypass protection disabled".to_owned())
                 }
             }
             ProtectionCommand::Events { limit } => {
