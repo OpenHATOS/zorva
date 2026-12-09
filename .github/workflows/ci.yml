@@ -9,6 +9,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  merge_group:
+  schedule:
+    - cron: '30 6 * * 1'
 
 permissions: {}
 
@@ -79,8 +82,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The Cargo workspaces are added over time. Skip the checks until the
-      # workspace exists, so that this required check still passes.
+
       - name: Check whether the workspace exists
         id: detect
         env:
@@ -89,20 +91,76 @@ jobs:
           if [ -f "$WORKSPACE/Cargo.toml" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
+            echo "::notice::Rust checks skipped because $WORKSPACE/Cargo.toml is absent"
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check formatting
+      - name: Install Linux build dependencies
         if: steps.detect.outputs.present == 'true'
-        working-directory: ${{ matrix.workspace }}
-        run: cargo fmt --check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
 
-      - name: Run clippy
+      - name: Install Cargo check tools
         if: steps.detect.outputs.present == 'true'
-        working-directory: ${{ matrix.workspace }}
-        run: cargo clippy --all-targets --locked -- -D warnings
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: just,cargo-nextest,cargo-deny,cargo-audit,cargo-vet
 
-      - name: Run tests
+      - name: Check the Rust workspace
         if: steps.detect.outputs.present == 'true'
-        working-directory: ${{ matrix.workspace }}
-        run: cargo test --locked
+        run: just rust "${WORKSPACE}"
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+
+      - name: Check the declared minimum Rust version
+        if: steps.detect.outputs.present == 'true'
+        run: just rust-msrv "${WORKSPACE}"
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+
+      - name: Check the Rust supply chain
+        if: steps.detect.outputs.present == 'true'
+        run: just rust-security "${WORKSPACE}"
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+
+      - name: Check the client dependency boundary
+        if: steps.detect.outputs.present == 'true' && matrix.workspace == 'client'
+        run: just license-boundary
+
+  workflow-security:
+    name: Workflow syntax and security
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: just,zizmor
+      - name: Install actionlint
+        run: |
+          GOBIN="$RUNNER_TEMP/actionlint-bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
+      - run: just workflows
+
+  repository-scan:
+    name: Repository vulnerability and secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan repository with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scanners: vuln,secret
+          exit-code: "1"
+          skip-dirs: target,client/target,server/target,web/node_modules
+          version: "v0.77.0"

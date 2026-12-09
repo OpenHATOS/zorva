@@ -58,19 +58,33 @@ npm run dev      # local server at http://localhost:4321/zorva/
 npm run build    # this must pass before you commit
 ```
 
+### Local CI
+
+Install [just](https://github.com/casey/just), actionlint and zizmor.
+Run `just ci` from the repository root. It checks the workflows and
+builds the documentation. You can run these checks separately with
+`just workflows` and `just docs`.
+
 ### Rust workspaces
 
-The `client/` and `server/` folders are two separate Cargo workspaces.
-Build, lint and test each one on its own:
+The Rust checks start when `client/Cargo.toml` or `server/Cargo.toml`
+exists. Use Linux and install Rust through rustup. The root
+`rust-toolchain.toml` pins the development toolchain. Install
+`cargo-nextest`, `cargo-deny`, `cargo-audit` and `cargo-vet`.
 
 ```bash
-cd client
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+just rust client
+just rust-msrv client
+just rust-security client
+just license-boundary
 ```
 
-Do the same steps in `server/`.
+Use `server` in the first three commands for the server workspace. The
+minimum-version check installs and tests with the highest declared
+minimum Rust version among the workspace members. The import must
+include a lockfile, `deny.toml` and `supply-chain/config.toml` for each
+workspace. The dependency check rejects server crates in the client
+dependency graph.
 
 ## Dependency updates
 

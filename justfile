@@ -1,0 +1,42 @@
+# Run local checks for the documentation and any imported Rust workspaces.
+ci: workflows docs
+    @for workspace in client server; do \
+        if [ -f "$workspace/Cargo.toml" ]; then \
+            just rust "$workspace" && just rust-msrv "$workspace" && just rust-security "$workspace" || exit "$?"; \
+        else \
+            echo "Rust checks skipped: $workspace/Cargo.toml is absent"; \
+        fi; \
+    done
+    just license-boundary
+
+workflows:
+    actionlint
+    zizmor --offline .github/workflows
+
+docs:
+    npm --prefix web ci
+    npm --prefix web run build
+
+[working-directory: workspace]
+rust workspace:
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+    cargo nextest run --workspace --locked
+    cargo nextest run --workspace --all-features --locked
+    cargo test --workspace --doc --all-features --locked
+
+[working-directory: workspace]
+rust-msrv workspace:
+    bash ../scripts/check-rust-msrv.sh
+
+[working-directory: workspace]
+rust-security workspace:
+    test -f deny.toml
+    test -f supply-chain/config.toml
+    cargo deny check
+    cargo audit
+    cargo vet --locked
+
+license-boundary:
+    @if [ -f client/Cargo.toml ]; then bash -o pipefail -c 'cargo metadata --manifest-path client/Cargo.toml --locked --all-features --format-version 1 | python3 scripts/check-client-dependencies.py'; fi
