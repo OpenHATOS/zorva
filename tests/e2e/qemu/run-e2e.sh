@@ -284,15 +284,15 @@ wait_for_ssh "fedora45-client-vm" "$CLIENT_SSH_PORT"
 # All keys are unique to the disposable test.
 (
     umask 077
-    openssl req -x509 -newkey ed25519 -noenc -days 2 -subj /CN=Zorva-VM-Root \
+    openssl req -x509 -newkey rsa:2048 -noenc -days 2 -subj /CN=Zorva-VM-Root \
         -addext 'basicConstraints=critical,CA:TRUE' \
         -addext 'keyUsage=critical,keyCertSign,cRLSign' \
         -keyout "$RUN_DIR/https-ca.key" -out "$RUN_DIR/https-ca.pem"
-    openssl req -new -newkey ed25519 -noenc -subj /CN=Zorva-VM-Server \
+    openssl req -new -newkey rsa:2048 -noenc -subj /CN=Zorva-VM-Server \
         -keyout "$RUN_DIR/https-server.key" -out "$RUN_DIR/https-server.csr"
     cat > "$RUN_DIR/https-server.extensions" <<'TLS_EXTENSIONS'
 basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature
+keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
 subjectAltName=IP:127.0.0.1,IP:10.42.0.10
 TLS_EXTENSIONS
@@ -370,6 +370,16 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 [[ "$(api_curl -fsS "$API_URL/readyz")" == "ready" ]]
+
+console_html="$(api_curl -fsS "$API_URL/")"
+grep -F '<title>Zorva</title>' <<<"$console_html" >/dev/null
+console_asset="$(sed -nE 's/.*src="(\/_nuxt\/[^"]+\.js)".*/\1/p' <<<"$console_html" | head -1)"
+[[ -n "$console_asset" ]]
+api_curl -fsS -D "$RUN_DIR/console-headers" "$API_URL$console_asset" -o /dev/null
+grep -Ei '^content-type: (text|application)/javascript' "$RUN_DIR/console-headers" >/dev/null
+api_curl -fsS "$API_URL/login" | grep -F '<title>Zorva</title>' >/dev/null
+[[ "$(api_curl -s -o /dev/null -w '%{http_code}' "$API_URL/api/v1/no-such-route")" == 401 ]]
+echo "  Administrator console and JavaScript served over HTTPS by the packaged API."
 
 TRUSTED_POLICY_KEYS="$(api_curl -fsS "$API_URL/api/v1/policy-keys" | jq -r '[.keys[] | "\(.key_id):\(.public_key_b64)"] | join(",")')"
 [[ -n "$TRUSTED_POLICY_KEYS" ]]
@@ -604,6 +614,8 @@ AFTER_COMPLIANT="$(echo "$AFTER_JSON" | jq -r '.status.compliant')"
 echo "  Post-patch state: security_updates=$AFTER_SEC, compliant=$AFTER_COMPLIANT"
 [[ "$AFTER_SEC" == "0" ]]
 [[ "$AFTER_COMPLIANT" == "true" ]]
+
+api_curl -fsS "$API_URL/devices/$DEVICE_ID" | grep -F '<title>Zorva</title>' >/dev/null
 
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e '[.[] | select(.kind == "file_quarantined" and

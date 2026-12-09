@@ -116,6 +116,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, None) => {}
         _ => return Err("configure both ZORVA_TLS_CERT_PATH and ZORVA_TLS_KEY_PATH".into()),
     }
+    config.console_dir = std::env::var_os("ZORVA_CONSOLE_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     serve(config).await?;
     Ok(())
 }

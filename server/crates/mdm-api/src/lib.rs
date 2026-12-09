@@ -50,6 +50,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -79,6 +80,8 @@ pub struct ApiConfig {
     pub device_ca: Option<Arc<DeviceCa>>,
     /// Server certificate and private key used for HTTPS with device mTLS.
     pub tls_files: Option<TlsFiles>,
+    /// Build output for the optional administrator console.
+    pub console_dir: Option<PathBuf>,
 }
 
 impl Default for ApiConfig {
@@ -91,6 +94,7 @@ impl Default for ApiConfig {
             policy_signing_key: None,
             device_ca: None,
             tls_files: None,
+            console_dir: None,
         }
     }
 }
@@ -704,6 +708,26 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .with_state(state)
 }
 
+fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
+    use tower_http::services::{ServeDir, ServeFile};
+
+    for (route, file) in [
+        ("/", "index.html"),
+        ("/login", "login/index.html"),
+        ("/setup", "setup/index.html"),
+        ("/fleet", "fleet/index.html"),
+        ("/mesh", "mesh/index.html"),
+        ("/devices/{id}", "200.html"),
+    ] {
+        let page = ServeFile::new(directory.join(file));
+        app = app.route_service(route, page.clone());
+        if route != "/" {
+            app = app.route_service(&format!("{route}/"), page);
+        }
+    }
+    app.nest_service("/_nuxt", ServeDir::new(directory.join("_nuxt")))
+}
+
 /// Starts the HTTP server with graceful shutdown on `SIGINT` / `SIGTERM`.
 ///
 /// # Errors
@@ -743,7 +767,10 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
         None
     };
     let _ = ensure_bootstrap_token(&state).await?;
-    let app = build_router(state, &config.cors_origins);
+    let mut app = build_router(state, &config.cors_origins);
+    if let Some(directory) = &config.console_dir {
+        app = with_console(app, directory);
+    }
     tracing::info!(bind_addr = %config.bind_addr, "starting mdm-api");
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     if let Some(tls_config) = tls_config {

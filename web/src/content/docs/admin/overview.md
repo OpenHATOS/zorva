@@ -38,7 +38,7 @@ service and retains device state in `/var/lib/mdm-service`.
 
 ## Build and install the Fedora server RPM
 
-Use the same build tools as for the agent. Build the server from the
+Use the same build tools as for the agent, plus Node.js 24 and npm. Build the server from the
 repository root.
 
 ```sh
@@ -60,7 +60,8 @@ and a role that can run migrations for it. In the root-owned
 | `MDM_API_BIND` | Address and port on which the server accepts device connections. The default is `127.0.0.1:8080`. |
 
 Set the environment file mode to `0600`. Keep the device CA and signing
-seeds stable across restarts. Install the TLS certificate chain at
+seeds stable across restarts. Use a browser-trusted RSA server certificate.
+Install its TLS certificate chain at
 `/etc/zorva/tls-cert.pem` and its private key at `/etc/zorva/tls-key.pem`.
 Keep the private key readable only by root. Systemd passes the credential
 files to the API process.
@@ -69,23 +70,23 @@ Run `sudo systemctl enable --now mdm-api` to start the server. Verify that
 the HTTPS `/readyz` endpoint returns `ready`. Removing the RPM stops the
 API and retains its configuration and PostgreSQL database.
 
-## Serve the administrator console
+## Open the administrator console
 
-Build the console with Node.js 24 from the repository root.
+The Fedora server RPM includes the console. Open the same HTTPS URL that
+you use for the API. Sign in or go to `/setup` for the first administrator.
+On a device page, **Protection events** shows reports already received by
+the server. **Refresh events** fetches the latest reports.
+
+For a source deployment, build the console with Node.js 24 and set
+`ZORVA_CONSOLE_DIR` to the absolute path to the generated directory.
 
 ```sh
 npm --prefix server/console ci
 npm --prefix server/console run generate
 ```
 
-Serve `server/console/.output/public` over HTTPS. Configure the static
-server to use `200.html` for client-side routes such as `/devices/<id>`.
-Route `/api/v1/` and `/healthz` on that origin to the Zorva API. Devices
-connect directly to the configured API endpoint for mutual TLS.
-
-Open the console to sign in or go to `/setup` for the first administrator.
-On a device page, use **Protection events** to see reports already
-received by the server. **Refresh events** fetches the latest reports.
+The generated directory is `server/console/.output/public`. The API serves
+the console and device enrollment on the same HTTPS origin.
 
 ## Verify a Fedora release candidate
 

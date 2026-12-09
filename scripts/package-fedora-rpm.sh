@@ -21,6 +21,18 @@ version="$(cargo metadata --manifest-path "$repo_dir/$workspace/Cargo.toml" \
     --no-deps --locked --format-version 1 |
     jq -er --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')"
 
+console_args=()
+if [[ "$package" == server ]]; then
+    if [[ -z "${ZORVA_CONSOLE_BUILD_DIR:-}" ]]; then
+        NUXT_PUBLIC_API_BASE= npm --prefix "$repo_dir/server/console" ci
+        NUXT_PUBLIC_API_BASE= npm --prefix "$repo_dir/server/console" run generate
+    fi
+    console_dir="$(cd "${ZORVA_CONSOLE_BUILD_DIR:-$repo_dir/server/console/.output/public}" && pwd)"
+    test -f "$console_dir/index.html"
+    test -f "$console_dir/200.html"
+    console_args+=(--define "zorva_console $console_dir")
+fi
+
 # Keep each build's intermediate files separate.
 rpm_tree="$(mktemp -d)"
 trap 'rm -rf -- "$rpm_tree"' EXIT
@@ -30,4 +42,4 @@ rpmbuild -bb "$repo_dir/$workspace/deploy/rpm/zorva-$package.spec" \
     --define 'debug_package %{nil}' \
     --define "zorva_version ${version/-/~}" \
     --define "zorva_workspace $repo_dir/$workspace" \
-    --define "zorva_binaries $release_dir"
+    --define "zorva_binaries $release_dir" "${console_args[@]}"
