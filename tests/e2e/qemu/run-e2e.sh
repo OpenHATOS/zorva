@@ -415,7 +415,7 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
-sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs
+sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld
 rpm -q zorva-agent
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 sudo install -d /var/lib/mdm-service/rollback-vm
@@ -1158,6 +1158,28 @@ REMOTE_MESH_REVOKED
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
     'test -z "$(sudo wg show wg-mdm0 peers)" && sudo systemctl stop zorva-test-mesh-tls mdm-serviced'
 echo "  Two enrolled peers passed private HTTP and verified HTTPS through MagicDNS and removed access and the DNS name after grant revocation."
+
+# Exercise the built-in baselines after the mesh and remediation scenarios.
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'if systemctl is-active --quiet firewalld; then sudo systemctl stop firewalld; fi'
+for pack in essentials recommended strict; do
+    assignment="$(jq -n --arg pack "$pack" '{pack_id:$pack}' |
+        api_curl -fsS -H "@$RUN_DIR/admin.header" -X PUT -H 'Content-Type: application/json' \
+            --data-binary @- "$API_URL/api/v1/devices/$DEVICE_ID/assignment")"
+    expected="$(jq -Ser --arg pack "$pack" 'select(.pack_id == $pack) | .resolved_checks |
+        select(length > 0 and all(.[]; .auto_confirm == false and .confirmed == false)) |
+        sort_by(.check_id)' <<<"$assignment")"
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync' >/dev/null
+    actual="$(ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'mdm status --json' |
+        jq -Ser '.device.spec.checks | sort_by(.check_id)')"
+    [[ "$actual" == "$expected" ]]
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm checks run --json' |
+        jq -e 'any(.results[]; .check_id == "firewall.enabled" and .status == "fail" and
+            (.enforcement.previewed.changes | length > 0))' >/dev/null
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+        '! systemctl is-active --quiet firewalld'
+    echo "  $pack pack arrived over signed sync and previewed firewall enforcement."
+done
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
