@@ -124,6 +124,17 @@ to allow access to each selected directory. The supplied unit hides home
 directories with `ProtectHome=yes`. Restart the agent after changes and
 run `sudo mdm protect status --json` to see the configured watch paths.
 
+### Enforce local IP rules
+
+Install `nftables` and set `ZORVA_PROTECTION_IP_FILTER=true` in the
+agent's systemd drop-in. The agent enforces IP and CIDR block rules for
+outbound connections in its own `inet zorva` table. It can apply these
+rules before enrolment. Check `engine_health.nftables_active` in
+`mdm protect status --json` after restarting the agent.
+
+The agent replaces its table when the rules change and removes it at
+shutdown. Other nftables tables are preserved.
+
 ### Enable execution blocking and startup configuration auditing
 
 Set `ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000` to enable the Linux execution

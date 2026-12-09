@@ -124,6 +124,8 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     if let Ok(interval) = std::env::var("ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS") {
         config.protection_persistence_interval_secs = Some(interval.parse()?);
     }
+    config.protection_ip_filter = std::env::var("ZORVA_PROTECTION_IP_FILTER")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     config.protection_event_sync = std::env::var("ZORVA_SYNC_PROTECTION_EVENTS")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     Ok(())

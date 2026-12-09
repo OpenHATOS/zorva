@@ -95,6 +95,9 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_ENABLE_NFTABLES", default_value_t = false)]
     pub enable_nftables: bool,
 
+    #[arg(skip)]
+    nftables_table: nftables::FirewallTable,
+
     /// Block direct outbound DNS (port 53), `DoT` (port 853), and public `DoH` (port 443) egress
     /// via `nftables` (exempting `eep-service`).
     #[arg(long, env = "EEP_BLOCK_DNS_BYPASS", default_value_t = false)]
@@ -193,6 +196,7 @@ impl ServiceConfig {
             data_dir,
             watch_dirs: Vec::new(),
             enable_nftables: false,
+            nftables_table: nftables::FirewallTable::Zorva,
             block_dns_bypass: false,
             enable_dns_filter: false,
             manage_resolved: false,
@@ -268,7 +272,7 @@ pub struct ServiceState {
     btrfs: Arc<recovery::btrfs::BtrfsManager>,
     store: Store,
     quarantine_dir: PathBuf,
-    nftables_enabled: bool,
+    nftables_table: Option<nftables::FirewallTable>,
     online_feeds_enabled: bool,
     api_client: Option<ApiClient>,
     api_url: Option<String>,
@@ -407,7 +411,7 @@ impl ServiceState {
             btrfs,
             store,
             quarantine_dir,
-            nftables_enabled: config.enable_nftables,
+            nftables_table: config.enable_nftables.then_some(config.nftables_table),
             online_feeds_enabled: config.enable_online_feeds,
             api_client,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
@@ -487,9 +491,9 @@ impl ServiceState {
     }
 
     async fn sync_nftables_inner(&self) -> Result<(), nftables::NftError> {
-        if !self.nftables_enabled {
+        let Some(table) = self.nftables_table else {
             return Ok(());
-        }
+        };
         let _sync_guard = self.nftables_sync_lock.lock().await;
         let (isolated, dns_bypass_enabled) = {
             let guard = self.inner.read().await;
@@ -511,7 +515,7 @@ impl ServiceState {
                 bypass,
             )
         };
-        match nftables::apply_ruleset(&v4, &v6, isolated, dns_bypass.as_ref()).await {
+        match nftables::apply_ruleset(table, &v4, &v6, isolated, dns_bypass.as_ref()).await {
             Ok(()) => {
                 let mut guard = self.inner.write().await;
                 guard.engine_health.nftables_active = true;
@@ -592,7 +596,7 @@ impl ServiceState {
         &self,
         enabled: bool,
     ) -> Result<ServiceStatus, ServiceError> {
-        if enabled && !self.nftables_enabled {
+        if enabled && self.nftables_table.is_none() {
             return Err(ServiceError::BadRequest(
                 "cannot enable DNS bypass protection when nftables is disabled".to_owned(),
             ));
@@ -1219,7 +1223,7 @@ pub struct ProtectionRuntime {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     fanotify: Option<scanner::fanotify::FanotifyHandle>,
     process_monitor: Option<detection::process::ProcessMonitorHandle>,
-    manages_nftables: bool,
+    nftables_table: Option<nftables::FirewallTable>,
     manages_resolved: bool,
 }
 
@@ -1305,7 +1309,7 @@ impl ProtectionRuntime {
             tasks: bg_tasks,
             fanotify: fanotify_handle,
             process_monitor: proc_monitor_handle,
-            manages_nftables: config.enable_nftables,
+            nftables_table: state.nftables_table,
             manages_resolved: config.enable_dns_filter && config.manage_resolved,
         }
     }
@@ -1323,10 +1327,10 @@ impl ProtectionRuntime {
         for handle in self.tasks {
             let _ = handle.await;
         }
-        if self.manages_nftables
-            && let Err(err) = nftables::teardown().await
+        if let Some(table) = self.nftables_table
+            && let Err(err) = nftables::teardown(table).await
         {
-            warn!(error = %err, "failed to tear down nftables table inet eep");
+            warn!(error = %err, ?table, "failed to tear down nftables table");
         }
         if self.manages_resolved {
             dns::teardown_systemd_resolved().await;
@@ -1553,6 +1557,7 @@ mod tests {
             data_dir,
             watch_dirs: Vec::new(),
             enable_nftables: false,
+            nftables_table: nftables::FirewallTable::Eep,
             block_dns_bypass: false,
             enable_dns_filter: false,
             manage_resolved: false,

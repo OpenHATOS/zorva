@@ -1,7 +1,4 @@
-//! Atomic `nftables` IP/CIDR outbound blocker (`table inet eep`).
-//!
-//! Designed to coexist cleanly with Fedora Workstation's `firewalld` by owning an isolated
-//! `inet eep` table that is atomically replaced on policy updates and deleted on shutdown.
+//! Atomically replace the protection rules in the daemon's own nftables table.
 
 use std::fmt::Write as _;
 use std::process::Stdio;
@@ -10,6 +7,25 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+/// Names of the tables owned by the standalone and unified daemons.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum FirewallTable {
+    /// Table of the standalone EEP compatibility daemon.
+    #[default]
+    Eep,
+    /// Table of the unified Zorva daemon.
+    Zorva,
+}
+
+impl FirewallTable {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Eep => "eep",
+            Self::Zorva => "zorva",
+        }
+    }
+}
 
 /// Errors returned while applying or tearing down `nftables` rules.
 #[derive(Debug, Error)]
@@ -83,19 +99,18 @@ fn append_ip_set<T: std::fmt::Display>(
     script.push_str("    }\n\n");
 }
 
-/// Renders an atomic `nftables` ruleset for `table inet eep`.
+/// Renders an atomic replacement for the selected table.
 #[must_use]
 pub fn render_ruleset(
+    table: FirewallTable,
     ipv4: &[Ipv4Net],
     ipv6: &[Ipv6Net],
     isolated: bool,
     dns_bypass: Option<&DnsBypassConfig>,
 ) -> String {
-    let mut script = String::from(
-        "table inet eep\n\
-         delete table inet eep\n\
-         table inet eep {\n",
-    );
+    let table = table.name();
+    let mut script =
+        format!("table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n");
 
     append_ip_set(&mut script, "blocked_ipv4", "ipv4_addr", ipv4);
     append_ip_set(&mut script, "blocked_ipv6", "ipv6_addr", ipv6);
@@ -138,29 +153,31 @@ pub fn render_ruleset(
     script
 }
 
-/// Applies the `table inet eep` ruleset atomically via `nft -f -`.
+/// Applies the selected table atomically via `nft -f -`.
 ///
 /// # Errors
 ///
 /// Returns [`NftError`] if `nft` is missing, lacks `CAP_NET_ADMIN`, or rejects the script.
 pub async fn apply_ruleset(
+    table: FirewallTable,
     ipv4: &[Ipv4Net],
     ipv6: &[Ipv6Net],
     isolated: bool,
     dns_bypass: Option<&DnsBypassConfig>,
 ) -> Result<(), NftError> {
-    let script = render_ruleset(ipv4, ipv6, isolated, dns_bypass);
+    let script = render_ruleset(table, ipv4, ipv6, isolated, dns_bypass);
     run_nft_script(&script).await
 }
 
-/// Removes `table inet eep` cleanly if it exists.
+/// Removes the selected table if it exists.
 ///
 /// # Errors
 ///
 /// Returns [`NftError`] if `nft` cannot be executed.
-pub async fn teardown() -> Result<(), NftError> {
+pub async fn teardown(table: FirewallTable) -> Result<(), NftError> {
     // Declare before delete so teardown is idempotent even if the table does not exist yet.
-    run_nft_script("table inet eep\ndelete table inet eep\n").await
+    let table = table.name();
+    run_nft_script(&format!("table inet {table}\ndelete table inet {table}\n")).await
 }
 
 async fn run_nft_script(script: &str) -> Result<(), NftError> {
@@ -195,9 +212,10 @@ mod tests {
     fn renders_atomic_nftables_script_with_ipv4_and_ipv6_sets() {
         let v4 = vec!["203.0.113.10/32".parse().expect("valid ipv4")];
         let v6 = vec!["2001:db8::1/128".parse().expect("valid ipv6")];
-        let script = render_ruleset(&v4, &v6, false, None);
+        let script = render_ruleset(FirewallTable::Zorva, &v4, &v6, false, None);
 
-        assert!(script.contains("delete table inet eep"));
+        assert!(script.contains("delete table inet zorva"));
+        assert!(!script.contains("inet eep"));
         assert!(script.contains("elements = { 203.0.113.10/32 }"));
         assert!(script.contains("elements = { 2001:db8::1/128 }"));
         assert!(script.contains("ip daddr @blocked_ipv4 counter reject"));
@@ -208,7 +226,7 @@ mod tests {
 
     #[test]
     fn renders_isolation_mode_script() {
-        let script = render_ruleset(&[], &[], true, None);
+        let script = render_ruleset(FirewallTable::Eep, &[], &[], true, None);
         assert!(script.contains("oifname \"lo\" accept"));
         assert!(script.contains("counter reject with icmpx type admin-prohibited"));
     }
@@ -220,7 +238,7 @@ mod tests {
             doh_ipv4: vec!["1.1.1.1/32".parse().expect("valid v4")],
             doh_ipv6: vec!["2606:4700:4700::1111/128".parse().expect("valid v6")],
         };
-        let script = render_ruleset(&[], &[], false, Some(&bypass));
+        let script = render_ruleset(FirewallTable::Eep, &[], &[], false, Some(&bypass));
 
         assert!(script.contains("set blocked_doh_ipv4"));
         assert!(script.contains("set blocked_doh_ipv6"));
@@ -253,7 +271,7 @@ mod tests {
             doh_ipv4: vec!["1.1.1.1/32".parse().expect("valid v4")],
             doh_ipv6: Vec::new(),
         };
-        let script = render_ruleset(&[], &[], true, Some(&bypass));
+        let script = render_ruleset(FirewallTable::Eep, &[], &[], true, Some(&bypass));
         let bypass_pos = script
             .find("meta skuid != 987")
             .expect("dns bypass rule present");

@@ -191,6 +191,7 @@ ethernets:
       macaddress: "52:54:00:42:00:10"
     addresses:
       - 10.42.0.10/24
+      - 10.42.0.11/24
 EOF
 make_seed_iso "$RUN_DIR/server-seed" "$RUN_DIR/server-seed.iso"
 
@@ -342,7 +343,7 @@ Description=Synthetic DNF Test Repo HTTP Server
 After=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 -m http.server 8081 --bind 10.42.0.10 --directory /srv/hatos-test-repo
+ExecStart=/usr/bin/python3 -m http.server 8081 --bind 0.0.0.0 --directory /srv/hatos-test-repo
 Restart=on-failure
 
 [Install]
@@ -393,7 +394,7 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
-sudo dnf5 -y install "/tmp/$2"
+sudo dnf5 -y install "/tmp/$2" nftables
 rpm -q zorva-agent
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
@@ -406,6 +407,7 @@ Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
 Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
+Environment=ZORVA_PROTECTION_IP_FILTER=true
 Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads
 Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
@@ -431,6 +433,7 @@ sudo dnf5 makecache --refresh
 
 sudo systemctl daemon-reload
 sudo install -d /var/lib/mdm-service/downloads
+sudo nft add table inet vm_unrelated
 sudo systemctl enable --now mdm-serviced
 for _ in $(seq 1 30); do
     if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
@@ -451,6 +454,23 @@ LOCAL_ID="$(mdm status --json | jq -er '.device |
     select(.enrollment == "standalone" and .spec.checks[0].check_id == "updates.reboot_pending") | .id')"
 mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
     '.endpoint_id == $id and .api_url == null and .feed_stats.blocked_hashes > 0' >/dev/null
+mdm protect status --json | jq -e '.engine_health.nftables_active' >/dev/null
+sudo nft list table inet zorva >/dev/null
+TEST_REPO=http://10.42.0.11:8081/repodata/repomd.xml
+curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
+RULE_ID="$(sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock \
+    -H 'Content-Type: application/json' --data-binary \
+    '{"kind":"ip","value":"10.42.0.11","action":"block"}' \
+    http://localhost/v1/protect/rules | jq -er '.id')"
+if curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null; then
+    echo "error: unified firewall allowed a blocked address" >&2
+    exit 1
+fi
+sudo nft list table inet zorva | grep -F '10.42.0.11' >/dev/null
+sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -X DELETE \
+    "http://localhost/v1/protect/rules/$RULE_ID" >/dev/null
+curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
+echo "  Unified firewall blocked and restored a fixture connection while standalone."
 if mdm protect scan /etc/os-release >/dev/null 2>&1; then
     echo "error: protection scan accepted an unprivileged Unix peer" >&2
     exit 1
@@ -637,6 +657,11 @@ if rpm -q zorva-agent || systemctl is-active --quiet mdm-serviced; then
     exit 1
 fi
 sudo test -s /var/lib/mdm-service/state.json
+if sudo nft list table inet zorva >/dev/null 2>&1; then
+    echo "error: unified firewall table remains after agent removal" >&2
+    exit 1
+fi
+sudo nft list table inet vm_unrelated >/dev/null
 REMOTE_REMOVE
 echo "  Agent RPM removal stopped the service and preserved device state."
 

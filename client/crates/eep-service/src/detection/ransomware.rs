@@ -490,7 +490,7 @@ async fn record_canary_trip(path: &Path, action: &str, state: &ServiceState) {
         process: None,
     };
     let _ = state.store.insert_event(&sec_event);
-    if state.nftables_enabled {
+    if state.nftables_table.is_some() {
         let _ = state.set_isolation(true).await;
     } else {
         warn!("canary tripped while nftables is disabled; skipping host isolation");
@@ -569,7 +569,7 @@ async fn handle_fs_event(
             process: None,
         };
         let _ = state.store.insert_event(&sec_event);
-        if state.nftables_enabled {
+        if state.nftables_table.is_some() {
             let _ = state.set_isolation(true).await;
         } else {
             warn!("entropy burst detected while nftables is disabled; skipping host isolation");

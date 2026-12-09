@@ -74,6 +74,7 @@ use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::Tra
 
 /// Configuration for the local MDM service.
 #[derive(Debug, Clone)]
+#[expect(clippy::struct_excessive_bools, reason = "Independent opt-in features")]
 pub struct ServiceConfig {
     /// Local TCP fallback address for CLI/GUI IPC (used when `socket_path` is `None`).
     pub bind_addr: SocketAddr,
@@ -103,6 +104,8 @@ pub struct ServiceConfig {
     pub apply_package_remediation: bool,
     /// Private data directory for the embedded endpoint protection engine.
     pub protection_data_dir: Option<PathBuf>,
+    /// Enforce outbound protection IP rules through the unified firewall table.
+    pub protection_ip_filter: bool,
     /// Directories where the embedded engine watches completed downloads.
     pub protection_watch_dirs: Vec<PathBuf>,
     /// Enable the execution guard with this scan timeout in milliseconds.
@@ -134,6 +137,7 @@ impl Default for ServiceConfig {
             reconcile_interval_secs: 0,
             apply_package_remediation: false,
             protection_data_dir: None,
+            protection_ip_filter: false,
             protection_watch_dirs: Vec::new(),
             protection_exec_timeout_ms: None,
             protection_persistence_interval_secs: None,
@@ -733,6 +737,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         prepare_protection_dir(data_dir)?;
         let mut protection_config =
             eep_service::ServiceConfig::embedded(data_dir.clone(), config.hostname.clone());
+        protection_config.enable_nftables = config.protection_ip_filter;
         protection_config.enable_watcher = !config.protection_watch_dirs.is_empty();
         protection_config
             .watch_dirs
