@@ -516,20 +516,23 @@ for endpoint in rules feeds/update; do
     fi
 done
 echo "  Standalone protection data and policy mutations are restricted to root."
-SNAPSHOT_URL=http://localhost/v1/protect/rollback/snapshots
 RECOVERY_FILE=/var/lib/mdm-service/rollback-vm/documents/recovery.txt
 mdm protect status --json | jq -e '.engine_health.btrfs_rollback_available' >/dev/null
 printf 'Original document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
-SNAPSHOT_ID="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
-    --data '{"reason":"Fedora VM release check"}' "$SNAPSHOT_URL" | jq -er '.id')"
-sudo curl -fsS --unix-socket "$SOCKET" "$SNAPSHOT_URL" |
+SNAPSHOT_ID="$(sudo mdm protect rollback create --reason 'Fedora VM release check' --json | jq -er '.id')"
+mdm protect rollback list --json |
     jq -e --arg id "$SNAPSHOT_ID" 'any(.[]; .id == $id)' >/dev/null
 printf 'Modified document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
-jq -n --arg id "$SNAPSHOT_ID" --arg path "$RECOVERY_FILE" '{snapshot_id:$id,target_path:$path}' |
-    sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
-        --data-binary @- http://localhost/v1/protect/rollback/restore >/dev/null
+if mdm protect rollback restore "$SNAPSHOT_ID" "$RECOVERY_FILE" >/dev/null 2>&1; then
+    echo "error: unprivileged user could restore a file from a snapshot" >&2
+    exit 1
+fi
+[[ "$(sudo cat "$RECOVERY_FILE")" == "Modified document" ]]
+sudo mdm protect rollback restore "$SNAPSHOT_ID" "$RECOVERY_FILE" --json |
+    jq -e --arg id "$SNAPSHOT_ID" --arg path "$RECOVERY_FILE" \
+        '.snapshot_id == $id and .restored_path == $path and .bytes_restored > 0' >/dev/null
 [[ "$(sudo cat "$RECOVERY_FILE")" == "Original document" ]]
-echo "  The packaged standalone agent restored a document from a Btrfs snapshot."
+echo "  The packaged standalone CLI created, listed, and restored from a Btrfs snapshot."
 
 if ! mdm protect status --json | jq -e '.engine_health.process_monitor_active' >/dev/null; then
     sudo journalctl -u mdm-serviced --no-pager -n 30

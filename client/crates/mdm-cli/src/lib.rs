@@ -139,6 +139,32 @@ pub enum ProtectionCommand {
         #[command(subcommand)]
         action: QuarantineCommand,
     },
+    /// Manage local Btrfs rollback snapshots.
+    Rollback {
+        /// Snapshot action.
+        #[command(subcommand)]
+        action: RollbackCommand,
+    },
+}
+
+/// Actions for local Btrfs rollback snapshots.
+#[derive(Debug, Subcommand)]
+pub enum RollbackCommand {
+    /// List local snapshots and their IDs.
+    List,
+    /// Create a read-only snapshot of the configured subvolume.
+    Create {
+        /// Reason for the snapshot.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Restore a file from a snapshot, replacing any file at the target path.
+    Restore {
+        /// Snapshot ID.
+        snapshot_id: String,
+        /// Absolute path of the file within the snapshot source subvolume.
+        target_path: String,
+    },
 }
 
 /// Actions for files held in local quarantine.
@@ -236,6 +262,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     }
                 }
             },
+            ProtectionCommand::Rollback { action } => run_rollback(&client, action, cli.json).await,
             ProtectionCommand::Scan { path, quarantine } => {
                 let path = path
                     .canonicalize()
@@ -470,6 +497,58 @@ pub fn format_check_detail(
         let _ = writeln!(out, "How to fix: {}", d.remediation_hint);
     }
     Ok(out)
+}
+
+async fn run_rollback(
+    client: &LocalServiceClient,
+    action: RollbackCommand,
+    json: bool,
+) -> Result<String, CliError> {
+    match action {
+        RollbackCommand::List => {
+            let snapshots = client.protection_snapshots().await?;
+            if json {
+                Ok(serde_json::to_string_pretty(&snapshots)?)
+            } else if snapshots.is_empty() {
+                Ok("No rollback snapshots".to_owned())
+            } else {
+                Ok(snapshots
+                    .iter()
+                    .map(|snapshot| format!("{}  {}", snapshot.id, snapshot.source_subvolume))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+        RollbackCommand::Create { reason } => {
+            let snapshot = client
+                .protection_create_snapshot(&eep_core::CreateSnapshotRequest { reason })
+                .await?;
+            if json {
+                Ok(serde_json::to_string_pretty(&snapshot)?)
+            } else {
+                Ok(format!("Created snapshot {}", snapshot.id))
+            }
+        }
+        RollbackCommand::Restore {
+            snapshot_id,
+            target_path,
+        } => {
+            let restored = client
+                .protection_restore_snapshot(&eep_core::RollbackRestoreRequest {
+                    snapshot_id,
+                    target_path,
+                })
+                .await?;
+            if json {
+                Ok(serde_json::to_string_pretty(&restored)?)
+            } else {
+                Ok(format!(
+                    "Restored {} from {}",
+                    restored.restored_path, restored.snapshot_id
+                ))
+            }
+        }
+    }
 }
 
 fn format_packages_output(inv: &mdm_core::PackageInventory) -> String {

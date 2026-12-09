@@ -231,6 +231,39 @@ impl LocalServiceClient {
         parse_json_response(self.http.post(url).json(request).send().await?).await
     }
 
+    /// Lists local Btrfs rollback snapshots.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the request fails.
+    pub async fn protection_snapshots(&self) -> Result<Vec<eep_core::SnapshotRecord>, IpcError> {
+        let url = format!("{}/v1/protect/rollback/snapshots", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
+    }
+
+    /// Creates a read-only snapshot of the configured rollback subvolume.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the snapshot cannot be created.
+    pub async fn protection_create_snapshot(
+        &self,
+        request: &eep_core::CreateSnapshotRequest,
+    ) -> Result<eep_core::SnapshotRecord, IpcError> {
+        let url = format!("{}/v1/protect/rollback/snapshots", self.base_url);
+        parse_json_response(self.http.post(url).json(request).send().await?).await
+    }
+
+    /// Restores a local file from a Btrfs snapshot.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the file cannot be restored.
+    pub async fn protection_restore_snapshot(
+        &self,
+        request: &eep_core::RollbackRestoreRequest,
+    ) -> Result<eep_core::RollbackRestoreResponse, IpcError> {
+        let url = format!("{}/v1/protect/rollback/restore", self.base_url);
+        parse_json_response(self.http.post(url).json(request).send().await?).await
+    }
+
     /// Enrolls or reconfigures the local service to sync with a remote Web API.
     ///
     /// # Errors

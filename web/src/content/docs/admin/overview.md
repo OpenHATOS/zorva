@@ -251,11 +251,11 @@ Install `btrfs-progs` and restart the agent. If either path is outside
 the agent’s writable state directory, add the necessary systemd path
 access before restarting.
 
-On the agent’s Unix socket, a root process can create a
-snapshot with `POST /v1/protect/rollback/snapshots` and a JSON `reason`.
-Restore a file with `POST /v1/protect/rollback/restore`, a
-`snapshot_id`, and the absolute `target_path` within the source
-subvolume. This works on standalone devices.
+Create a snapshot with `sudo mdm protect rollback create --reason "Before updates"`.
+Use `mdm protect rollback list` to find the snapshot ID.
+Restore a file with `sudo mdm protect rollback restore SNAPSHOT_ID /absolute/path/to/file`.
+Use a file path within the source subvolume. The restore replaces the file at
+that path. These commands also work on standalone devices.
 
 ### Configure relay ticket authentication
 
