@@ -371,7 +371,47 @@ echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/local/bin/mdm enroll --api-url http://10.42.0.10:8080 && sudo /usr/local/bin/mdm sync"
 
-DEVICES_JSON="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices?needs_security_patches=true")"
+# Authenticate against the real owner bootstrap endpoint in the disposable VM.
+API_URL="http://127.0.0.1:${SERVER_API_PORT}"
+BOOTSTRAP_TOKEN="$(ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
+    'sudo journalctl -u mdm-api --no-pager -o cat' |
+    sed -nE 's/.*setup\?token=([a-zA-Z0-9_-]+).*/\1/p' | tail -n 1)"
+[[ -n "$BOOTSTRAP_TOKEN" ]]
+ADMIN_PUBLIC_KEY="$(cut -d ' ' -f 2 "$RUN_DIR/id_ed25519.pub" |
+    base64 --decode | tail -c 32 | base64 --wrap=0)"
+jq -n --arg token "$BOOTSTRAP_TOKEN" --arg key "$ADMIN_PUBLIC_KEY" '{
+    token: $token,
+    email: "vm-admin@example.test",
+    display_name: "VM Test Administrator",
+    credential_id: "vm-admin",
+    public_key_b64: $key
+}' | curl -fsS -o "$RUN_DIR/bootstrap.json" --dump-header "$RUN_DIR/bootstrap.headers" \
+    -H 'Content-Type: application/json' --data-binary @- "$API_URL/api/v1/auth/bootstrap"
+sed -nE 's/^[Ss]et-[Cc]ookie: (mdm_session=[^;]+).*/Cookie: \1/p' \
+    "$RUN_DIR/bootstrap.headers" > "$RUN_DIR/admin.header"
+[[ -s "$RUN_DIR/admin.header" ]]
+unset BOOTSTRAP_TOKEN
+
+admin_get() {
+    curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL$1"
+}
+
+# Assign just the report-only update check for this isolated fixture.
+DEVICE_ID="$(admin_get '/api/v1/devices' | jq -er '.devices[0].id')"
+CSRF_TOKEN="$(jq -er '.csrf_token' "$RUN_DIR/bootstrap.json")"
+jq -n '{checks: [{
+    check_id: "updates.security_pending",
+    mode: "report",
+    params: {max_age_days: 0}
+}]}' | curl -fsS -o /dev/null -X PUT -H "@$RUN_DIR/admin.header" \
+    -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' \
+    --data-binary @- "$API_URL/api/v1/devices/$DEVICE_ID/spec"
+
+# The first sync fetches and evaluates signed policy. The next sends its results.
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'sudo mdm sync && sudo mdm sync'
+
+DEVICES_JSON="$(admin_get "/api/v1/devices?needs_security_patches=true")"
 DEVICE_ID="$(echo "$DEVICES_JSON" | jq -r '.devices[0].id')"
 SEC_COUNT="$(echo "$DEVICES_JSON" | jq -r '.devices[0].status.package_summary.security_updates_count')"
 HIGHEST_SEV="$(echo "$DEVICES_JSON" | jq -r '.devices[0].status.package_summary.highest_severity')"
@@ -380,7 +420,7 @@ COMPLIANT="$(echo "$DEVICES_JSON" | jq -r '.devices[0].status.compliant')"
 echo "  Enrolled device: $DEVICE_ID (security_updates=$SEC_COUNT, severity=$HIGHEST_SEV, compliant=$COMPLIANT)"
 if [[ "$SEC_COUNT" != "1" ]]; then
     echo "--- Diagnostics: GET /api/v1/devices ---"
-    curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices" | jq .
+    admin_get "/api/v1/devices" | jq .
     echo "--- Diagnostics: client dnf5 advisory info --security --available --json ---"
     ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
         "sudo dnf5 advisory info --security --available --json || true"
@@ -394,7 +434,7 @@ fi
 [[ "$HIGHEST_SEV" == "important" ]]
 [[ "$COMPLIANT" == "false" ]]
 
-ADV_JSON="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices/${DEVICE_ID}/packages?security_only=true")"
+ADV_JSON="$(admin_get "/api/v1/devices/${DEVICE_ID}/packages?security_only=true")"
 ADV_ID="$(echo "$ADV_JSON" | jq -r '.security_advisories[0].id')"
 ADV_CVE="$(echo "$ADV_JSON" | jq -r '.security_advisories[0].cves[0]')"
 echo "  Detected advisory: $ADV_ID ($ADV_CVE)"
@@ -403,9 +443,9 @@ echo "  Detected advisory: $ADV_ID ($ADV_CVE)"
 
 echo "  Applying security patch inside Client VM and re-syncing..."
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    "sudo dnf5 upgrade -y --nogpgcheck hatos-test-pkg && mdm sync"
+    "sudo dnf5 upgrade -y --nogpgcheck hatos-test-pkg && sudo mdm sync && sudo mdm sync"
 
-AFTER_JSON="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices/${DEVICE_ID}")"
+AFTER_JSON="$(admin_get "/api/v1/devices/${DEVICE_ID}")"
 AFTER_SEC="$(echo "$AFTER_JSON" | jq -r '.status.package_summary.security_updates_count')"
 AFTER_COMPLIANT="$(echo "$AFTER_JSON" | jq -r '.status.compliant')"
 echo "  Post-patch state: security_updates=$AFTER_SEC, compliant=$AFTER_COMPLIANT"

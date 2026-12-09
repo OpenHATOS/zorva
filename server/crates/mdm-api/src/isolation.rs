@@ -72,18 +72,18 @@ pub(crate) async fn isolate_device(
                 .push(event);
         }
         DeviceStore::Postgres(pool) => {
-            let row = sqlx::query("SELECT spec_json FROM devices WHERE id = $1")
+            let row = sqlx::query("SELECT spec FROM devices WHERE id = $1")
                 .bind(uuid)
                 .fetch_optional(pool)
                 .await
                 .map_err(|_| ApiError::Internal)?
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
             let mut spec: mdm_core::DeviceSpec =
-                serde_json::from_value(row.try_get("spec_json").map_err(|_| ApiError::Internal)?)
+                serde_json::from_value(row.try_get("spec").map_err(|_| ApiError::Internal)?)
                     .map_err(|_| ApiError::Internal)?;
             spec.host_isolation = Some(isolation.clone());
             let spec_json = serde_json::to_value(&spec).map_err(|_| ApiError::Internal)?;
-            sqlx::query("UPDATE devices SET spec_json = $2 WHERE id = $1")
+            sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
                 .bind(uuid)
                 .bind(spec_json)
                 .execute(pool)
@@ -166,18 +166,18 @@ pub(crate) async fn release_isolation(
                 .push(event);
         }
         DeviceStore::Postgres(pool) => {
-            let row = sqlx::query("SELECT spec_json FROM devices WHERE id = $1")
+            let row = sqlx::query("SELECT spec FROM devices WHERE id = $1")
                 .bind(uuid)
                 .fetch_optional(pool)
                 .await
                 .map_err(|_| ApiError::Internal)?
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
             let mut spec: mdm_core::DeviceSpec =
-                serde_json::from_value(row.try_get("spec_json").map_err(|_| ApiError::Internal)?)
+                serde_json::from_value(row.try_get("spec").map_err(|_| ApiError::Internal)?)
                     .map_err(|_| ApiError::Internal)?;
             spec.host_isolation = Some(released.clone());
             let spec_json = serde_json::to_value(&spec).map_err(|_| ApiError::Internal)?;
-            sqlx::query("UPDATE devices SET spec_json = $2 WHERE id = $1")
+            sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
                 .bind(uuid)
                 .bind(spec_json)
                 .execute(pool)

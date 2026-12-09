@@ -522,7 +522,7 @@ pub(crate) async fn update_device_spec(
         }
         DeviceStore::Postgres(pool) => {
             let spec_json = serde_json::to_value(&new_spec).map_err(|_| ApiError::Internal)?;
-            let res = sqlx::query("UPDATE devices SET spec_json = $2 WHERE id = $1")
+            let res = sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
                 .bind(uuid)
                 .bind(spec_json)
                 .execute(pool)
