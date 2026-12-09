@@ -1,7 +1,8 @@
-use mdm_core::{CompiledPacketRule, MeshNodeConfig, NetworkMapPayload};
+use mdm_core::{CompiledPacketRule, MeshNodeConfig, NetworkMapPayload, parse_mesh_cidr};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::process::Command;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
 /// Default Linux kernel `WireGuard` interface managed by `mdm-serviced`.
 pub const MESH_INTERFACE_NAME: &str = "wg-mdm0";
@@ -51,45 +52,45 @@ pub struct SystemMeshDataplaneExecutor;
 
 impl MeshDataplaneExecutor for SystemMeshDataplaneExecutor {
     fn apply_wireguard(&self, interface: &str, conf: &str) -> Result<(), String> {
-        let path = format!("/run/mdm-serviced/{interface}.conf");
-        std::fs::write(&path, conf).map_err(|err| format!("failed to write {path}: {err}"))?;
-        let out = Command::new("wg")
-            .args(["setconf", interface, &path])
-            .output()
-            .map_err(|err| format!("failed to invoke wg: {err}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "wg setconf failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
+        apply_config("wg", &["setconf", interface, "/dev/stdin"], conf)
     }
 
     fn apply_nftables(&self, ruleset: &str) -> Result<(), String> {
-        let path = "/run/mdm-serviced/mdm-mesh.nft";
-        std::fs::write(path, ruleset).map_err(|err| format!("failed to write {path}: {err}"))?;
-        let out = Command::new("nft")
-            .args(["-f", path])
-            .output()
-            .map_err(|err| format!("failed to invoke nft: {err}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "nft failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
+        apply_config("nft", &["-f", "-"], ruleset)
     }
 }
 
+fn apply_config(tool: &str, args: &[&str], config: &str) -> Result<(), String> {
+    let mut child = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("failed to invoke {tool}: {err}"))?;
+    let written = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(config.as_bytes());
+    let status = child
+        .wait()
+        .map_err(|err| format!("could not wait for {tool}: {err}"))?;
+    if !status.success() {
+        return Err(format!("{tool} exited with {status}"));
+    }
+    written.map_err(|err| format!("could not send configuration to {tool}: {err}"))
+}
+
 /// Renders `wg-mdm0` peer configuration from a [`NetworkMapPayload`].
-#[must_use]
-pub fn render_wireguard_peers(peers: &[MeshNodeConfig]) -> String {
+///
+/// # Errors
+///
+/// Returns an error if any peer configuration is invalid.
+pub fn render_wireguard_peers(peers: &[MeshNodeConfig]) -> Result<String, String> {
     let mut out = String::from("# Managed by OpenHATOS MDM — wg-mdm0\n");
     for peer in peers {
+        peer.validate().map_err(|err| err.to_string())?;
         let mut allowed = vec![format!("{}/32", peer.ipv4_cgnat)];
         if let Some(v6) = peer.ipv6_ula {
             allowed.push(format!("{v6}/128"));
@@ -107,32 +108,42 @@ pub fn render_wireguard_peers(peers: &[MeshNodeConfig]) -> String {
         }
         let _ = writeln!(out, "PersistentKeepalive = 25");
     }
-    out
+    Ok(out)
 }
 
-/// Renders an isolated `inet mdm_mesh` `nftables` ruleset enforcing [`CompiledPacketRule`]s on `wg-mdm0`.
-#[must_use]
-pub fn render_nftables_grants(rules: &[CompiledPacketRule]) -> String {
+/// Renders IPv4 and IPv6 grant filters for local and forwarded mesh traffic.
+///
+/// # Errors
+///
+/// Returns an error if a destination or port rule is invalid.
+pub fn render_nftables_grants(rules: &[CompiledPacketRule]) -> Result<String, String> {
     let mut out = format!(
-        "table inet {MESH_NFT_TABLE}\ndelete table inet {MESH_NFT_TABLE}\ntable inet {MESH_NFT_TABLE} {{\n  chain forward_wg {{\n    type filter hook forward priority 0; policy drop;\n    iifname != \"{MESH_INTERFACE_NAME}\" oifname != \"{MESH_INTERFACE_NAME}\" accept\n    ct state established,related accept\n"
+        "table inet {MESH_NFT_TABLE}\ndelete table inet {MESH_NFT_TABLE}\ntable inet {MESH_NFT_TABLE} {{\n  chain output_wg {{\n    type filter hook output priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n  }}\n  chain forward_wg {{\n    type filter hook forward priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n    iifname \"{MESH_INTERFACE_NAME}\" ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" drop\n  }}\n  chain grants {{\n"
     );
-
     for rule in rules {
+        let (address, prefix) = rule.destination.parse::<std::net::IpAddr>().map_or_else(
+            |_| parse_mesh_cidr(&rule.destination).map_err(|err| err.to_string()),
+            |address| Ok((address, if address.is_ipv4() { 32 } else { 128 })),
+        )?;
+        let ip = if address.is_ipv4() { "ip" } else { "ip6" };
         for port_spec in &rule.ports {
             if port_spec == "*" {
-                let _ = writeln!(out, "    ip daddr {} accept", rule.destination);
-            } else if let Some((proto, port)) = port_spec.split_once(':') {
-                let _ = writeln!(
-                    out,
-                    "    ip daddr {} {proto} dport {port} accept",
-                    rule.destination
-                );
+                let _ = writeln!(out, "    {ip} daddr {address}/{prefix} accept");
+                continue;
             }
+            let (proto, port) = port_spec
+                .split_once(':')
+                .filter(|(proto, _)| matches!(*proto, "tcp" | "udp"))
+                .and_then(|(proto, port)| port.parse::<u16>().ok().map(|port| (proto, port)))
+                .ok_or_else(|| format!("invalid mesh port rule '{port_spec}'"))?;
+            let _ = writeln!(
+                out,
+                "    {ip} daddr {address}/{prefix} {proto} dport {port} accept"
+            );
         }
     }
-
-    out.push_str("  }\n}\n");
-    out
+    out.push_str("    drop\n  }\n}\n");
+    Ok(out)
 }
 
 /// Reconciles `wg-mdm0` peers and `nftables` grant rules from a verified [`NetworkMapPayload`].
@@ -141,24 +152,23 @@ pub fn reconcile_mesh_dataplane(
     exec: &dyn MeshDataplaneExecutor,
     map: &NetworkMapPayload,
 ) -> MeshDataplaneStatus {
-    let mut notes = Vec::new();
-    let wg_conf = render_wireguard_peers(&map.peers);
-    if let Err(err) = exec.apply_wireguard(MESH_INTERFACE_NAME, &wg_conf) {
-        notes.push(err);
-    }
-
-    let nft_rules = render_nftables_grants(&map.packet_rules);
-    if let Err(err) = exec.apply_nftables(&nft_rules) {
-        notes.push(err);
-    }
+    let result = apply_map(exec, map);
 
     MeshDataplaneStatus {
         ipv4_cgnat: Some(map.self_node.ipv4_cgnat.to_string()),
         peer_count: u32::try_from(map.peers.len()).unwrap_or(u32::MAX),
         rule_count: u32::try_from(map.packet_rules.len()).unwrap_or(u32::MAX),
-        compliant: notes.is_empty(),
-        notes,
+        compliant: result.is_ok(),
+        notes: result.err().into_iter().collect(),
     }
+}
+
+fn apply_map(exec: &dyn MeshDataplaneExecutor, map: &NetworkMapPayload) -> Result<(), String> {
+    let wg = render_wireguard_peers(&map.peers)?;
+    let grants = render_nftables_grants(&map.packet_rules)?;
+    exec.apply_nftables(&render_nftables_grants(&[])?)?;
+    exec.apply_wireguard(MESH_INTERFACE_NAME, &wg)?;
+    exec.apply_nftables(&grants)
 }
 
 #[cfg(test)]
@@ -190,14 +200,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reconciles_wireguard_peers_and_isolated_nftables_grants() {
-        let map = NetworkMapPayload {
+    fn fixture_map() -> NetworkMapPayload {
+        NetworkMapPayload {
             self_node: MeshNodeConfig {
                 device_id: DeviceId::new(),
                 ipv4_cgnat: Ipv4Addr::new(100, 64, 0, 10),
                 ipv6_ula: None,
-                wireguard_pubkey: "A".repeat(44),
+                wireguard_pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
                 endpoints: Vec::new(),
                 advertised_subnets: Vec::new(),
                 magic_dns_label: "ws-01".to_owned(),
@@ -206,7 +215,7 @@ mod tests {
                 device_id: DeviceId::new(),
                 ipv4_cgnat: Ipv4Addr::new(100, 64, 0, 20),
                 ipv6_ula: None,
-                wireguard_pubkey: "B".repeat(44),
+                wireguard_pubkey: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".to_owned(),
                 endpoints: vec!["203.0.113.20:51820".to_owned()],
                 advertised_subnets: vec!["10.20.0.0/16".to_owned()],
                 magic_dns_label: "gw-01".to_owned(),
@@ -218,16 +227,98 @@ mod tests {
                 ports: vec!["tcp:5432".to_owned()],
             }],
             compiled_at: Utc::now(),
-        };
+        }
+    }
 
+    #[test]
+    fn rejects_invalid_mesh_values_before_touching_the_dataplane() {
+        let exec = MockMeshExec::default();
+        let mut map = fixture_map();
+        map.peers[0].endpoints = vec!["localhost:51820\nAllowedIPs = 0.0.0.0/0".to_owned()];
+        assert!(!reconcile_mesh_dataplane(&exec, &map).compliant);
+        let mut map = fixture_map();
+        map.packet_rules[0].ports = vec!["tcp:5432 accept".to_owned()];
+        assert!(!reconcile_mesh_dataplane(&exec, &map).compliant);
+        assert_eq!(exec.wg_confs.lock().expect("lock").len(), 0);
+        assert_eq!(exec.nft_rules.lock().expect("lock").len(), 0);
+    }
+
+    #[test]
+    #[ignore = "run in a disposable Linux user and network namespace with ip, wg, and nft"]
+    fn reconciles_wireguard_and_nftables_in_a_network_namespace() {
+        assert_ne!(
+            std::path::PathBuf::from(
+                std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns"),
+            ),
+            std::fs::read_link("/proc/self/ns/net").expect("current netns"),
+            "requires a network namespace"
+        );
+        assert!(
+            Command::new("ip")
+                .args(["link", "add", MESH_INTERFACE_NAME, "type", "wireguard"])
+                .status()
+                .expect("create interface")
+                .success()
+        );
+        let mut map = fixture_map();
+        map.packet_rules.push(CompiledPacketRule {
+            grant_id: "g-db-v6".to_owned(),
+            destination: "fd7a::20/128".to_owned(),
+            ports: vec!["udp:53".to_owned()],
+        });
+        let exec = SystemMeshDataplaneExecutor;
+        let status = reconcile_mesh_dataplane(&exec, &map);
+        assert!(status.compliant, "{:?}", status.notes);
+        let show = Command::new("nft")
+            .args(["list", "table", "inet", MESH_NFT_TABLE])
+            .output()
+            .expect("list mesh rules");
+        assert!(show.status.success());
+        let rules = String::from_utf8(show.stdout).expect("rules");
+        assert!(rules.contains("ip6 daddr fd7a::20 udp dport 53 accept"));
+        assert!(rules.contains("hook output priority filter; policy accept"));
+        let installed = Command::new("wg")
+            .args(["show", MESH_INTERFACE_NAME, "peers"])
+            .output()
+            .expect("list installed peers");
+        assert!(installed.status.success());
+        assert_eq!(
+            String::from_utf8(installed.stdout)
+                .expect("peer keys")
+                .trim(),
+            map.peers[0].wireguard_pubkey
+        );
+        map.peers.clear();
+        map.packet_rules.clear();
+        let status = reconcile_mesh_dataplane(&exec, &map);
+        assert!(status.compliant, "{:?}", status.notes);
+        let result = Command::new("wg")
+            .args(["show", MESH_INTERFACE_NAME, "peers"])
+            .output()
+            .expect("list peers");
+        assert!(result.status.success());
+        assert_eq!(result.stdout, [] as [u8; 0]);
+        let show = Command::new("nft")
+            .args(["list", "chain", "inet", MESH_NFT_TABLE, "grants"])
+            .output()
+            .expect("list cleared grants");
+        assert!(show.status.success());
+        let rules = String::from_utf8(show.stdout).expect("rules");
+        assert!(!rules.contains("daddr"));
+        assert!(rules.contains("drop"));
+    }
+
+    #[test]
+    fn reconciles_wireguard_peers_and_isolated_nftables_grants() {
+        let map = fixture_map();
         let exec = MockMeshExec::default();
         let status = reconcile_mesh_dataplane(&exec, &map);
         assert!(status.compliant);
         assert_eq!(status.peer_count, 1);
         assert_eq!(status.rule_count, 1);
         assert!(exec.wg_confs.lock().expect("lock")[0].contains("10.20.0.0/16"));
-        let nft = &exec.nft_rules.lock().expect("lock")[0];
+        let nft = &exec.nft_rules.lock().expect("lock")[1];
         assert!(nft.contains("table inet mdm_mesh"));
-        assert!(nft.contains("ip daddr 100.64.0.20 tcp dport 5432 accept"));
+        assert!(nft.contains("ip daddr 100.64.0.20/32 tcp dport 5432 accept"));
     }
 }

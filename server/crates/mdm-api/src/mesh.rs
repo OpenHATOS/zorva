@@ -407,6 +407,9 @@ pub(crate) async fn approve_mesh_subnets(
     Json(req): Json<ApproveSubnetsRequest>,
 ) -> Result<Json<MeshNodeConfig>, ApiError> {
     let device_id = parse_device_id(&raw_id)?;
+    for subnet in &req.subnets {
+        mdm_core::parse_mesh_cidr(subnet).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    }
     let updated = match &state.store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
@@ -483,6 +486,10 @@ pub(crate) async fn upsert_resource(
         return Err(ApiError::BadRequest(
             "resource_id and name must not be empty".to_owned(),
         ));
+    }
+    if res.kind == PrivateResourceKind::SubnetCidr {
+        mdm_core::parse_mesh_cidr(&res.target)
+            .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     }
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
@@ -769,7 +776,7 @@ mod tests {
                 pool,
                 MeshRegisterRequest {
                     device_id,
-                    wireguard_pubkey: "A".repeat(44),
+                    wireguard_pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
                     endpoints: Vec::new(),
                     advertised_subnets: Vec::new(),
                     magic_dns_label: Some(label),
@@ -984,7 +991,7 @@ mod tests {
         for dev in [ws, db] {
             let reg = MeshRegisterRequest {
                 device_id: dev,
-                wireguard_pubkey: "A".repeat(44),
+                wireguard_pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
                 endpoints: vec!["198.51.100.10:51820".to_owned()],
                 advertised_subnets: vec![],
                 magic_dns_label: None,

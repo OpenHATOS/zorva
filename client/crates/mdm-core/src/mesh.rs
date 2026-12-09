@@ -2,10 +2,11 @@ use crate::{
     CheckId, CheckStatus, DeviceId, DeviceState, DeviceStatus, PolicyBundleError, PolicyKeyRing,
     PolicySigningKey,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use thiserror::Error;
 
 /// Error returned when validating a mesh node, private resource, or access grant.
@@ -20,6 +21,12 @@ pub enum MeshValidationError {
     /// `WireGuard` public key is empty or invalid length.
     #[error("invalid WireGuard public key")]
     InvalidPublicKey,
+    /// A `WireGuard` endpoint is not a socket address or DNS name with a port.
+    #[error("invalid WireGuard endpoint '{0}'")]
+    InvalidEndpoint(String),
+    /// A subnet is not an IPv4 or IPv6 CIDR.
+    #[error("invalid mesh subnet '{0}'")]
+    InvalidSubnet(String),
     /// `MagicDNS` label contains disallowed characters or is empty.
     #[error("invalid MagicDNS label '{0}'")]
     InvalidDnsLabel(String),
@@ -70,12 +77,53 @@ impl MeshNodeConfig {
                 return Err(MeshValidationError::InvalidUlaIpv6(v6.to_string()));
             }
         }
-        if self.wireguard_pubkey.trim().len() < 32 {
+        if !STANDARD
+            .decode(&self.wireguard_pubkey)
+            .is_ok_and(|key| key.len() == 32)
+        {
             return Err(MeshValidationError::InvalidPublicKey);
+        }
+        for endpoint in &self.endpoints {
+            if !valid_endpoint(endpoint) {
+                return Err(MeshValidationError::InvalidEndpoint(endpoint.clone()));
+            }
+        }
+        for subnet in &self.advertised_subnets {
+            parse_mesh_cidr(subnet)?;
         }
         validate_dns_label(&self.magic_dns_label)?;
         Ok(())
     }
+}
+
+fn valid_endpoint(endpoint: &str) -> bool {
+    if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+        return addr.port() != 0;
+    }
+    endpoint.rsplit_once(':').is_some_and(|(host, port)| {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        host.len() <= 253
+            && host
+                .split('.')
+                .all(|label| validate_dns_label(&label.to_ascii_lowercase()).is_ok())
+            && port.parse::<u16>().is_ok_and(|port| port != 0)
+    })
+}
+
+/// Parses a mesh subnet before it is sent to system network tools.
+///
+/// # Errors
+///
+/// Returns an error if the address or prefix length is invalid.
+pub fn parse_mesh_cidr(subnet: &str) -> Result<(IpAddr, u8), MeshValidationError> {
+    let invalid = || MeshValidationError::InvalidSubnet(subnet.to_owned());
+    let (address, prefix) = subnet.split_once('/').ok_or_else(invalid)?;
+    let address: IpAddr = address.parse().map_err(|_| invalid())?;
+    let prefix: u8 = prefix.parse().map_err(|_| invalid())?;
+    if prefix > if address.is_ipv4() { 32 } else { 128 } {
+        return Err(invalid());
+    }
+    Ok((address, prefix))
 }
 
 /// Target kind for a named internal [`PrivateResource`].
@@ -271,7 +319,7 @@ pub struct MeshRegisterRequest {
 pub struct CompiledPacketRule {
     /// Grant ID that authorized this rule.
     pub grant_id: String,
-    /// Allowed destination IPv4 address/CIDR.
+    /// Allowed destination IP address or CIDR.
     pub destination: String,
     /// Allowed `proto:port` rules.
     pub ports: Vec<String>,
@@ -411,7 +459,7 @@ mod tests {
             device_id: DeviceId::new(),
             ipv4_cgnat: Ipv4Addr::new(100, 64, 0, 10),
             ipv6_ula: Some("fd7a::10".parse().expect("v6")),
-            wireguard_pubkey: "A".repeat(44),
+            wireguard_pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
             endpoints: vec!["203.0.113.5:51820".to_owned()],
             advertised_subnets: Vec::new(),
             magic_dns_label: "ws-01".to_owned(),

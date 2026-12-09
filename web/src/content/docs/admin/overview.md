@@ -172,8 +172,10 @@ above if the management server is unreachable.
 
 The mesh registration API requires a client certificate from the enrolled
 device. Use `POST /api/v1/mesh/register` to submit its WireGuard public
-key, endpoints, and optional DNS label. The server assigns overlay addresses
-and keeps them when the device registers again. Each mesh DNS label must be
+key, endpoints, and optional DNS label. Encode the 32-byte public key in
+Base64. For each endpoint, specify an address or DNS name and a port.
+Use CIDR notation for advertised subnets and subnet resources. The
+server assigns overlay addresses and keeps them when the device registers again. Each mesh DNS label must be
 unique. Administrators can list registered nodes with `GET /api/v1/mesh/nodes`.
 
 Name a private node in `/api/v1/mesh/resources` and grant access to it in
