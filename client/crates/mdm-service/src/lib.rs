@@ -102,6 +102,8 @@ pub struct ServiceConfig {
     pub apply_package_remediation: bool,
     /// Private data directory for the embedded endpoint protection engine.
     pub protection_data_dir: Option<PathBuf>,
+    /// Administrator-selected policy for a standalone device.
+    pub local_policy: Option<DeviceSpec>,
 }
 
 impl Default for ServiceConfig {
@@ -121,6 +123,7 @@ impl Default for ServiceConfig {
             reconcile_interval_secs: 0,
             apply_package_remediation: false,
             protection_data_dir: None,
+            local_policy: None,
         }
     }
 }
@@ -161,6 +164,7 @@ pub struct ServiceState {
     collect_packages: bool,
     apply_package_remediation: bool,
     policy_keyring: PolicyKeyRing,
+    local_policy: Option<DeviceSpec>,
     reconciler: Arc<ReconciliationEngine>,
     check_engine: Arc<checks::CheckEngine>,
     provider_cache: Arc<std::sync::RwLock<providers::ProviderInventoryCache>>,
@@ -222,8 +226,14 @@ impl ServiceState {
                 PolicyKeyRing::new()
             });
 
-        let (initial_spec, active_bundle, last_policy_sequence) =
+        let (mut initial_spec, active_bundle, last_policy_sequence) =
             restore_cached_bundle(&policy_keyring, device_id, persisted.as_ref());
+        if api_url.is_none()
+            && active_bundle.is_none()
+            && let Some(policy) = &config.local_policy
+        {
+            initial_spec.clone_from(policy);
+        }
 
         let os_version = fedora_packages::detect_os_version(env!("CARGO_PKG_VERSION"));
         let facts = build_initial_facts(&identity_key, client_cert.as_ref());
@@ -308,6 +318,7 @@ impl ServiceState {
             collect_packages: config.collect_packages,
             apply_package_remediation: config.apply_package_remediation,
             policy_keyring,
+            local_policy: config.local_policy.clone(),
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
             check_engine: Arc::new(check_engine),
             provider_cache,
@@ -1094,7 +1105,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.enrollment_token = None;
         guard.active_bundle = None;
         guard.client_cert = None;
-        guard.device.spec = DeviceSpec::default();
+        guard.device.spec = state.local_policy.clone().unwrap_or_default();
         guard.device.enrollment = EnrollmentState::Revoked;
         guard.device.status.applied_policy_sequence = None;
         guard.device.status.facts.remove("cert_serial");
@@ -1403,6 +1414,23 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn standalone_device_exposes_its_local_policy() {
+        let policy = DeviceSpec {
+            policies: BTreeMap::from([("test.policy".to_owned(), "local".to_owned())]),
+            ..DeviceSpec::default()
+        };
+        let state = ServiceState::new(&ServiceConfig {
+            local_policy: Some(policy.clone()),
+            ..ServiceConfig::default()
+        });
+
+        let Json(status) = get_status(State(state)).await;
+        assert_eq!(status.device.enrollment, EnrollmentState::Standalone);
+        assert_eq!(status.device.spec, policy);
+        assert_eq!(status.device.status.applied_policy_sequence, None);
+    }
 
     #[tokio::test]
     async fn standalone_sync_succeeds_without_remote_api() {

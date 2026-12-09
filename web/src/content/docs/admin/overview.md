@@ -25,3 +25,20 @@ quarantine files. The agent restricts access to that directory.
 
 Device users can see the protection status. Only root can request file scans
 or read detailed protection events on the shared socket.
+
+## Standalone device policy
+
+Set `ZORVA_LOCAL_POLICY_PATH` to the path of a JSON policy file. Use the
+device spec format for the file. Restart the agent to load the policy.
+
+For example, this policy adds a report-only check for security updates.
+
+```json
+{
+  "checks": [
+    {"check_id": "updates.security_pending", "mode": "report"}
+  ]
+}
+```
+
+Run `mdm status --json` to see the policy in `device.spec`.

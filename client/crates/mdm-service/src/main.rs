@@ -79,6 +79,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.protection_data_dir = std::env::var_os("ZORVA_PROTECTION_DATA_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
+    if let Some(path) = std::env::var_os("ZORVA_LOCAL_POLICY_PATH").filter(|path| !path.is_empty())
+    {
+        let path = PathBuf::from(path);
+        let file = std::fs::File::open(&path).map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!("local policy {}: {err}", path.display()),
+            )
+        })?;
+        config.local_policy = Some(
+            serde_json::from_reader(std::io::BufReader::new(file))
+                .map_err(|err| format!("invalid local policy {}: {err}", path.display()))?,
+        );
+    }
     serve(config).await?;
     Ok(())
 }
