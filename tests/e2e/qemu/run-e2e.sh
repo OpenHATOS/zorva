@@ -574,6 +574,9 @@ set_bypass() {
         --data "{\"enabled\":$1}" "$BYPASS_URL"
 }
 set_bypass true | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+sudo nft list set inet zorva blocked_doh_ipv4 | grep -F '1.1.1.1' >/dev/null
+sudo nft list chain inet zorva output | grep -F 'ip daddr @blocked_doh_ipv4 tcp dport 443' >/dev/null
+sudo nft list chain inet zorva output | grep -F 'tcp dport { 53, 853 }' >/dev/null
 if dig +short +tries=1 +time=3 @10.42.0.10 bypass-fixture.zorva.test | grep -Fx '192.0.2.53'; then
     echo "error: direct DNS bypass remained reachable" >&2
     exit 1
@@ -602,6 +605,16 @@ fi
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 system.zorva.test)" == "192.0.2.44" ]]
 dig +tries=1 +time=3 @127.0.0.53 blocked.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
 echo "  System DNS answered and blocked fixture queries through the unified filter."
+[[ "$(dig +short +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test)" == "192.0.2.44" ]]
+URL_RULE="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
+    --data-binary '{"kind":"url","value":"http://url-rule.zorva.test/download","action":"block"}' \
+    http://localhost/v1/protect/rules | jq -er '.id')"
+sudo resolvectl flush-caches
+dig +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
+sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$URL_RULE" >/dev/null
+sudo resolvectl flush-caches
+[[ "$(dig +short +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test)" == "192.0.2.44" ]]
+echo "  A URL rule blocked its host through system DNS until the rule was removed."
 
 if mdm protect scan /etc/os-release >/dev/null 2>&1; then
     echo "error: protection scan accepted an unprivileged Unix peer" >&2
