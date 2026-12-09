@@ -357,8 +357,9 @@ Run `mdm status --json` to see the policy in `device.spec`.
 Use `mdm checks list --json` to see the enforcement state of each check. The agent
 suspends automatic remediation for a check after three consecutive failures
 under the same settings. A confirmed policy with the same settings keeps
-that check suspended. New check settings allow the agent to evaluate
-enforcement again.
+that check suspended. A change to effective check parameters starts a new
+preview when the policy requires confirmation. Opt-in remediation requires
+opt-in for the current settings.
 
 On a managed device, assign a built-in pack through
 `PUT /api/v1/devices/{id}/assignment` with an administrator session.

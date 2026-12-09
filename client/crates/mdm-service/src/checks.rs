@@ -262,10 +262,15 @@ impl CheckEngine {
                 let is_opt_in_only = self.definitions.iter().any(|d| {
                     d.id == check.check_id && d.remediation_kind == RemediationKind::AutomaticOptIn
                 });
-                let settings_key = check
-                    .settings_key
-                    .clone()
-                    .unwrap_or_else(|| "default".to_owned());
+                // A pack version can stay the same when the administrator changes an override.
+                let settings_key = serde_json::json!([
+                    check.settings_key,
+                    check.mode,
+                    check.params,
+                    check.auto_confirm,
+                    check.opt_in_fix,
+                ])
+                .to_string();
 
                 let preview = provider
                     .preview(&check.check_id, &check.params, ctx)
@@ -565,7 +570,7 @@ mod tests {
         let enforce_res = engine
             .evaluate_all(
                 &[ResolvedCheck {
-                    check_id: id,
+                    check_id: id.clone(),
                     mode: CheckMode::Enforce,
                     params: BTreeMap::new(),
                     auto_confirm: false,
@@ -581,6 +586,28 @@ mod tests {
         assert_eq!(enforce_res[0].status, CheckStatus::Pass);
         assert_eq!(enforce_res[0].enforcement, EnforcementOutcome::Fixed);
         assert!(fixed.load(Ordering::SeqCst));
+
+        fixed.store(false, Ordering::SeqCst);
+        let changed = engine
+            .evaluate_all(
+                &[ResolvedCheck {
+                    check_id: id,
+                    mode: CheckMode::Enforce,
+                    params: BTreeMap::from([("fixture".to_owned(), ParamValue::Bool(true))]),
+                    auto_confirm: false,
+                    confirmed: false,
+                    opt_in_fix: false,
+                    settings_key: Some("v1".to_owned()),
+                    excepted_until: None,
+                }],
+                &ctx,
+            )
+            .await;
+        assert!(matches!(
+            changed[0].enforcement,
+            EnforcementOutcome::Previewed { .. }
+        ));
+        assert!(!fixed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

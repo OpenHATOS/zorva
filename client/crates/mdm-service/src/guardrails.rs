@@ -29,8 +29,8 @@ pub struct CheckGuardrailState {
     pub consecutive_failures: u32,
     /// Whether the circuit breaker has suspended enforcement.
     pub suspended: bool,
-    /// Settings key at the time the circuit breaker tripped (used to reset on change).
-    pub suspended_settings_key: Option<String>,
+    /// Settings key for the current failure streak.
+    pub failure_settings_key: Option<String>,
 }
 
 /// Shared enforcement guardrail coordinator (`RFC-0002 § 7.3`).
@@ -58,26 +58,26 @@ impl EnforcementGuardrails {
         let entry = self.states.entry(check_id.to_owned()).or_default();
 
         // Reset circuit breaker if pack/check settings changed since suspension.
-        if entry.suspended
-            && entry
-                .suspended_settings_key
-                .as_deref()
-                .is_some_and(|k| k != settings_key)
+        if entry
+            .failure_settings_key
+            .as_deref()
+            .is_some_and(|k| k != settings_key)
         {
             entry.suspended = false;
             entry.consecutive_failures = 0;
-            entry.suspended_settings_key = None;
+            entry.failure_settings_key = None;
         }
 
         if entry.suspended {
             return GuardrailDecision::Suspended;
         }
 
-        if is_opt_in_only && !entry.opt_in_enabled {
+        let confirmed = entry.confirmed_settings_key.as_deref() == Some(settings_key);
+        if is_opt_in_only && !(confirmed && entry.opt_in_enabled) {
             return GuardrailDecision::RequiresOptIn;
         }
 
-        if !auto_confirm && entry.confirmed_settings_key.as_deref() != Some(settings_key) {
+        if !auto_confirm && !confirmed {
             return GuardrailDecision::Previewed {
                 changes: preview.planned_changes.clone(),
             };
@@ -89,17 +89,16 @@ impl EnforcementGuardrails {
     /// Records explicit admin confirmation for a check at `settings_key`.
     pub fn confirm_enforcement(&mut self, check_id: &str, settings_key: &str, opt_in: bool) {
         let entry = self.states.entry(check_id.to_owned()).or_default();
-        if opt_in {
-            entry.opt_in_enabled = true;
-        }
         // Every reconciliation sees the same confirmed policy until its settings change.
         if entry.confirmed_settings_key.as_deref() == Some(settings_key) {
+            entry.opt_in_enabled |= opt_in;
             return;
         }
+        entry.opt_in_enabled = opt_in;
         entry.confirmed_settings_key = Some(settings_key.to_owned());
         entry.consecutive_failures = 0;
         entry.suspended = false;
-        entry.suspended_settings_key = None;
+        entry.failure_settings_key = None;
     }
 
     /// Records a successful remediation, resetting the failure streak.
@@ -107,7 +106,7 @@ impl EnforcementGuardrails {
         let entry = self.states.entry(check_id.to_owned()).or_default();
         entry.consecutive_failures = 0;
         entry.suspended = false;
-        entry.suspended_settings_key = None;
+        entry.failure_settings_key = None;
     }
 
     /// Records a failed remediation, tripping the circuit breaker after 3 consecutive failures.
@@ -115,10 +114,14 @@ impl EnforcementGuardrails {
     /// Returns `true` if the circuit breaker tripped on this failure.
     pub fn record_failure(&mut self, check_id: &str, settings_key: &str) -> bool {
         let entry = self.states.entry(check_id.to_owned()).or_default();
+        if entry.failure_settings_key.as_deref() != Some(settings_key) {
+            entry.failure_settings_key = Some(settings_key.to_owned());
+            entry.consecutive_failures = 0;
+            entry.suspended = false;
+        }
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         if entry.consecutive_failures >= 3 {
             entry.suspended = true;
-            entry.suspended_settings_key = Some(settings_key.to_owned());
             return true;
         }
         false
@@ -244,6 +247,16 @@ mod tests {
         assert_eq!(
             guardrails.evaluate_gate("ssh.root_login", "pack-v2", false, true, &preview),
             GuardrailDecision::Proceed
+        );
+
+        guardrails.confirm_enforcement("ssh.root_login", "pack-v2", true);
+        assert_eq!(
+            guardrails.evaluate_gate("ssh.root_login", "pack-v2", true, false, &preview),
+            GuardrailDecision::Proceed
+        );
+        assert_eq!(
+            guardrails.evaluate_gate("ssh.root_login", "pack-v3", true, true, &preview),
+            GuardrailDecision::RequiresOptIn
         );
     }
 
