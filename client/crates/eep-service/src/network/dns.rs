@@ -22,6 +22,7 @@ use crate::store::Store;
 
 /// Path of the `systemd-resolved` drop-in managed by `eep-service` on Fedora Workstation.
 pub const RESOLVED_DROPIN_PATH: &str = "/etc/systemd/resolved.conf.d/99-eep.conf";
+const ZORVA_RESOLVED_RUNTIME: &str = "/run/systemd/resolved.conf.d/80-zorva.conf";
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_HEADER_LEN: usize = 12;
@@ -182,6 +183,64 @@ pub async fn teardown_systemd_resolved() {
             .args(["restart", "systemd-resolved"])
             .status()
             .await;
+    }
+}
+
+/// Connects the packaged Zorva stub to the system resolver through its runtime drop-in.
+pub(crate) async fn configure_zorva_resolved() -> std::io::Result<()> {
+    let staging = "/run/systemd/resolved.conf.d/.80-zorva.conf.new";
+    tokio::fs::write(staging, "[Resolve]\nDNS=\nDNS=127.0.0.55\nDomains=~.\n").await?;
+    tokio::fs::rename(staging, ZORVA_RESOLVED_RUNTIME).await?;
+    let result = label_zorva_dropin().await;
+    let result = match result {
+        Ok(()) => reload_resolved().await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        teardown_zorva_resolved().await;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) async fn teardown_zorva_resolved() {
+    match tokio::fs::remove_file(ZORVA_RESOLVED_RUNTIME).await {
+        Ok(()) => {
+            if let Err(error) = reload_resolved().await {
+                warn!(%error, "failed to reload systemd-resolved after removing the Zorva drop-in");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(%error, "failed to remove the Zorva resolver drop-in"),
+    }
+}
+
+async fn label_zorva_dropin() -> std::io::Result<()> {
+    if !Path::new("/sys/fs/selinux/enforce").exists() {
+        return Ok(());
+    }
+    let status = Command::new("restorecon")
+        .arg(ZORVA_RESOLVED_RUNTIME)
+        .status()
+        .await?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "could not set the resolver drop-in SELinux label",
+        ))
+    }
+}
+
+async fn reload_resolved() -> std::io::Result<()> {
+    let status = Command::new("systemctl")
+        .args(["reload", "systemd-resolved.service"])
+        .status()
+        .await?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("systemd-resolved reload failed"))
     }
 }
 

@@ -6,6 +6,7 @@ License:        MIT OR Apache-2.0
 URL:            https://github.com/OpenHATOS/zorva
 BuildRequires:  systemd-rpm-macros
 Requires:       polkit
+Requires:       policycoreutils
 %{?systemd_requires}
 
 %description
@@ -21,9 +22,12 @@ install -D -m 0644 "%{zorva_workspace}/deploy/systemd/mdm-serviced.service" \
 install -D -m 0644 "%{zorva_workspace}/deploy/polkit/org.openhatos.mdm.policy" \
     "%{buildroot}%{_datadir}/polkit-1/actions/org.openhatos.mdm.policy"
 install -D -m 0644 "%{zorva_workspace}/LICENSE-MIT" "%{buildroot}%{_licensedir}/%{name}/LICENSE-MIT"
+install -D -m 0644 "%{zorva_workspace}/deploy/tmpfiles/zorva-resolved.conf" \
+    "%{buildroot}%{_prefix}/lib/tmpfiles.d/zorva-resolved.conf"
 install -D -m 0644 "%{zorva_workspace}/LICENSE-APACHE" "%{buildroot}%{_licensedir}/%{name}/LICENSE-APACHE"
 
 %post
+/usr/bin/systemd-tmpfiles --create %{_prefix}/lib/tmpfiles.d/zorva-resolved.conf || :
 %systemd_post mdm-serviced.service
 
 %preun
@@ -38,4 +42,5 @@ install -D -m 0644 "%{zorva_workspace}/LICENSE-APACHE" "%{buildroot}%{_licensedi
 %{_bindir}/mdm-serviced
 %{_bindir}/mdm
 %{_unitdir}/mdm-serviced.service
+%{_prefix}/lib/tmpfiles.d/zorva-resolved.conf
 %{_datadir}/polkit-1/actions/org.openhatos.mdm.policy

@@ -108,6 +108,8 @@ pub struct ServiceConfig {
     pub protection_ip_filter: bool,
     /// Upstream DNS address, which enables the local protection DNS filter.
     pub protection_dns_upstream: Option<SocketAddr>,
+    /// Route systemd-resolved queries through the local protection DNS filter.
+    pub protection_manage_resolved: bool,
     /// Directories where the embedded engine watches completed downloads.
     pub protection_watch_dirs: Vec<PathBuf>,
     /// Enable the execution guard with this scan timeout in milliseconds.
@@ -141,6 +143,7 @@ impl Default for ServiceConfig {
             protection_data_dir: None,
             protection_ip_filter: false,
             protection_dns_upstream: None,
+            protection_manage_resolved: false,
             protection_watch_dirs: Vec::new(),
             protection_exec_timeout_ms: None,
             protection_persistence_interval_secs: None,
@@ -744,6 +747,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         if let Some(upstream) = config.protection_dns_upstream {
             protection_config.enable_dns_filter = true;
             protection_config.upstream_dns = upstream;
+            protection_config.manage_resolved = config.protection_manage_resolved;
         }
         protection_config.enable_watcher = !config.protection_watch_dirs.is_empty();
         protection_config

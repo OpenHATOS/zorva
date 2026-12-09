@@ -144,9 +144,13 @@ resolver, for example `192.0.2.53:53`. Restart the agent. It listens on
 without enrolment. Check `engine_health.dns_filter_active` in
 `mdm protect status --json`.
 
-Configure applications that use the filter to send their DNS queries to
-`127.0.0.55`. The filter uses UDP. This setting leaves system DNS and
-direct queries to other resolvers under your existing configuration.
+Configure applications to send their DNS queries to `127.0.0.55`, or set
+`ZORVA_PROTECTION_MANAGE_RESOLVED=true` on a packaged Fedora agent. This
+option routes default systemd-resolved queries through the filter. The
+agent reloads systemd-resolved when it starts and removes its runtime
+settings when it stops. Existing link-specific routing domains still
+apply. Use an upstream resolver that sends neither direct nor indirect
+queries back to the Zorva filter.
 
 ### Enable execution blocking and startup configuration auditing
 

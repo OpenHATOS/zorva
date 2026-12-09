@@ -409,6 +409,7 @@ Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
 Environment=ZORVA_PROTECTION_IP_FILTER=true
 Environment=ZORVA_PROTECTION_DNS_UPSTREAM=127.0.0.1:53
+Environment=ZORVA_PROTECTION_MANAGE_RESOLVED=true
 Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads
 Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
@@ -437,6 +438,8 @@ sudo install -d /var/lib/mdm-service/downloads
 sudo systemd-run --unit=zorva-test-dns -- /usr/sbin/dnsmasq --keep-in-foreground \
     --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces \
     --listen-address=127.0.0.1 --address=/zorva.test/192.0.2.44
+sudo install -d /etc/systemd/resolved.conf.d
+printf '[Resolve]\nCache=yes\n' | sudo tee /etc/systemd/resolved.conf.d/40-vm-unrelated.conf >/dev/null
 sudo nft add table inet vm_unrelated
 sudo systemctl enable --now mdm-serviced
 for _ in $(seq 1 30); do
@@ -491,6 +494,15 @@ sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -o /dev/null \
     '{"kind":"fqdn","value":"blocked.zorva.test","action":"block"}' http://localhost/v1/protect/rules
 dig +tries=1 +time=3 @127.0.0.55 blocked.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
 echo "  Local DNS filter forwarded an allowed query and blocked a configured name while standalone."
+if ! sudo test -f /run/systemd/resolved.conf.d/80-zorva.conf ||
+    ! resolvectl dns | grep -F 'Global: 127.0.0.55' >/dev/null; then
+    sudo journalctl -u mdm-serviced -u systemd-resolved --no-pager -n 30
+    exit 1
+fi
+[[ "$(dig +short +tries=1 +time=3 @127.0.0.53 system.zorva.test)" == "192.0.2.44" ]]
+dig +tries=1 +time=3 @127.0.0.53 blocked.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
+echo "  System DNS answered and blocked fixture queries through the unified filter."
+
 if mdm protect scan /etc/os-release >/dev/null 2>&1; then
     echo "error: protection scan accepted an unprivileged Unix peer" >&2
     exit 1
@@ -684,6 +696,11 @@ if sudo nft list table inet zorva >/dev/null 2>&1; then
     exit 1
 fi
 sudo nft list table inet vm_unrelated >/dev/null
+if sudo test -e /run/systemd/resolved.conf.d/80-zorva.conf || resolvectl dns | grep -F '127.0.0.55' >/dev/null; then
+    echo "error: unified resolver setting remains after agent removal" >&2
+    exit 1
+fi
+sudo test -f /etc/systemd/resolved.conf.d/40-vm-unrelated.conf
 if dig +tries=1 +time=1 @127.0.0.55 allowed.zorva.test >/dev/null 2>&1; then
     echo "error: unified DNS filter still responds after agent removal" >&2
     exit 1

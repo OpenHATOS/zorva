@@ -1224,7 +1224,7 @@ pub struct ProtectionRuntime {
     fanotify: Option<scanner::fanotify::FanotifyHandle>,
     process_monitor: Option<detection::process::ProcessMonitorHandle>,
     nftables_table: Option<nftables::FirewallTable>,
-    manages_resolved: bool,
+    resolved_mode: Option<nftables::FirewallTable>,
 }
 
 impl ProtectionRuntime {
@@ -1244,7 +1244,7 @@ impl ProtectionRuntime {
 
         // 3. Start local DNS FQDN filter if enabled.
         let mut bg_tasks = Vec::new();
-        let manages_resolved =
+        let resolved_mode =
             start_dns_filter(config, state, shutdown_rx.clone(), &mut bg_tasks).await;
 
         // 4. Start on-download file watcher if enabled.
@@ -1292,13 +1292,18 @@ impl ProtectionRuntime {
             fanotify: fanotify_handle,
             process_monitor: proc_monitor_handle,
             nftables_table: state.nftables_table,
-            manages_resolved,
+            resolved_mode,
         }
     }
 
     /// Stops the engine tasks and removes system configuration installed at startup.
     pub async fn shutdown(self) {
         // 7. Graceful teardown of background engines and OS hooks.
+        match self.resolved_mode {
+            Some(nftables::FirewallTable::Eep) => dns::teardown_systemd_resolved().await,
+            Some(nftables::FirewallTable::Zorva) => dns::teardown_zorva_resolved().await,
+            None => {}
+        }
         let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.fanotify {
             let _ = tokio::task::spawn_blocking(move || handle.shutdown()).await;
@@ -1314,9 +1319,6 @@ impl ProtectionRuntime {
         {
             warn!(error = %err, ?table, "failed to tear down nftables table");
         }
-        if self.manages_resolved {
-            dns::teardown_systemd_resolved().await;
-        }
     }
 }
 
@@ -1325,16 +1327,16 @@ async fn start_dns_filter(
     state: &ServiceState,
     shutdown_rx: watch::Receiver<bool>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
-) -> bool {
+) -> Option<nftables::FirewallTable> {
     if !config.enable_dns_filter {
-        return false;
+        return None;
     }
     let listen = config.dns_listen;
     let socket = match tokio::net::UdpSocket::bind(listen).await {
         Ok(socket) => socket,
         Err(err) => {
             warn!(error = %err, %listen, "could not bind the DNS filter");
-            return false;
+            return None;
         }
     };
 
@@ -1359,12 +1361,22 @@ async fn start_dns_filter(
             .dns_filter_active = false;
     }));
 
-    if config.manage_resolved
-        && let Err(err) = dns::configure_systemd_resolved(listen).await
-    {
-        warn!(error = %err, "failed to configure systemd-resolved drop-in");
+    if !config.manage_resolved {
+        return None;
     }
-    config.manage_resolved
+    let result = match config.nftables_table {
+        nftables::FirewallTable::Eep => dns::configure_systemd_resolved(listen).await,
+        nftables::FirewallTable::Zorva => dns::configure_zorva_resolved().await,
+    };
+    if let Err(err) = result {
+        warn!(error = %err, "failed to configure systemd-resolved drop-in");
+        // The compatibility daemon still needs to clean up if it wrote its drop-in.
+        return match config.nftables_table {
+            nftables::FirewallTable::Eep => Some(nftables::FirewallTable::Eep),
+            nftables::FirewallTable::Zorva => None,
+        };
+    }
+    Some(config.nftables_table)
 }
 
 fn start_fanotify_guard(
