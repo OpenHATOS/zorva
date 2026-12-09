@@ -1042,23 +1042,27 @@ sync_mesh_peers() {
 }
 sync_mesh_peers
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 sudo bash -s \
-    "$MESH_TARGET" "$MESH_TARGET_ADDR" <<'REMOTE_MESH_TLS'
+    "$MESH_TARGET_ADDR" <<'REMOTE_MESH_TLS'
 set -euo pipefail
 umask 077
 TLS_DIR="$(mktemp -d /run/zorva-mesh-tls.XXXXXX)"
 openssl genpkey -algorithm ED25519 -out "$TLS_DIR/key.pem"
 # The Ed25519 SPKI contains a fixed prefix followed by the 32-byte public key.
 KEY_B64="$(openssl pkey -in "$TLS_DIR/key.pem" -pubout -outform DER | tail -c 32 | base64 -w0)"
-jq -n --arg id "$1" --arg key "$KEY_B64" \
-    '{device_id:$id,fqdn:"mesh-peer.mesh.internal",public_key_b64:$key,ttl_hours:1}' |
-    curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -H 'Content-Type: application/json' \
-        --data-binary @- http://localhost/v1/mesh/certs >"$TLS_DIR/certificate.json"
+if denied="$(runuser -u fedora -- mdm cert issue mesh-peer.mesh.internal \
+    --public-key-b64 "$KEY_B64" --ttl-hours 1 --json 2>&1)"; then
+    echo "error: an unprivileged user could issue a mesh certificate" >&2
+    exit 1
+fi
+[[ "$denied" == *'HTTP 403'* ]]
+mdm cert issue mesh-peer.mesh.internal --public-key-b64 "$KEY_B64" --ttl-hours 1 --json \
+    >"$TLS_DIR/certificate.json"
 jq -er '.cert_pem' "$TLS_DIR/certificate.json" >"$TLS_DIR/cert.pem"
 jq -er '.ca_pem' "$TLS_DIR/certificate.json" >/run/zorva-mesh-ca.pem
 openssl verify -CAfile /run/zorva-mesh-ca.pem -purpose sslserver \
     -verify_hostname mesh-peer.mesh.internal "$TLS_DIR/cert.pem"
 systemd-run --unit=zorva-test-mesh-tls --property=WorkingDirectory=/srv/hatos-test-repo \
-    /usr/bin/openssl s_server -quiet -WWW -accept "$2:8443" \
+    /usr/bin/openssl s_server -quiet -WWW -accept "$1:8443" \
         -cert "$TLS_DIR/cert.pem" -key "$TLS_DIR/key.pem"
 REMOTE_MESH_TLS
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo cat /run/zorva-mesh-ca.pem' >"$RUN_DIR/mesh-ca.pem"
@@ -1163,9 +1167,13 @@ echo "  Two enrolled peers passed private HTTP and verified HTTPS through MagicD
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'if systemctl is-active --quiet firewalld; then sudo systemctl stop firewalld; fi'
 for pack in essentials recommended strict; do
-    assignment="$(jq -n --arg pack "$pack" '{pack_id:$pack}' |
-        api_curl -fsS -H "@$RUN_DIR/admin.header" -X PUT -H 'Content-Type: application/json' \
-            --data-binary @- "$API_URL/api/v1/devices/$DEVICE_ID/assignment")"
+    if ! assignment="$(jq -n --arg pack "$pack" '{pack_id:$pack}' |
+        api_curl --fail-with-body -sS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+            -X PUT -H 'Content-Type: application/json' \
+            --data-binary @- "$API_URL/api/v1/devices/$DEVICE_ID/assignment")"; then
+        printf 'Could not assign %s: %s\n' "$pack" "$assignment" >&2
+        exit 1
+    fi
     expected="$(jq -Ser --arg pack "$pack" 'select(.pack_id == $pack) | .resolved_checks |
         select(length > 0 and all(.[]; .auto_confirm == false and .confirmed == false)) |
         sort_by(.check_id)' <<<"$assignment")"

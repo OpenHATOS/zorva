@@ -189,15 +189,18 @@ PostgreSQL. An enrolled device can fetch its signed map from
 `GET /api/v1/mesh/map/{id}`. When a required check fails, the next map
 omits the peer and rules that depended on that check.
 A mesh node can request a short-lived TLS certificate for its own
-`mesh.internal` hostname. Send the hostname and a Base64-encoded
-Ed25519 service public key to `POST /api/v1/mesh/certs` using the node’s
-enrolled client certificate. A root process on the node can send the same
-JSON to `POST /v1/mesh/certs` over the agent’s Unix socket. The agent
-authenticates to the server with its enrolled identity. Keep the service
-private key on the node.
-The response includes the service certificate and the CA certificate
-that clients must trust. Administrators can list issued certificates with
-`GET /api/v1/mesh/certs`.
+`mesh.internal` hostname. Supply the Base64 encoding of the 32-byte
+Ed25519 service public key. Keep the service private key on the node.
+
+```sh
+sudo mdm cert issue node.mesh.internal --public-key-b64 "$SERVICE_PUBLIC_KEY_B64" --json
+```
+
+The local agent authenticates the request with its enrolled device identity.
+The JSON output contains `cert_pem`, `ca_pem`, and `expires_at`. Without
+`--json`, the command writes the service certificate in PEM format. Use
+`--ttl-hours` to request a validity period from 1 to 168 hours. The default
+is 24 hours. Administrators can list issued certificates with `GET /api/v1/mesh/certs`.
 
 The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for

@@ -92,6 +92,12 @@ pub enum CertAction {
     Issue {
         /// Target FQDN (e.g., `ws-01.mesh.internal`).
         fqdn: String,
+        /// Base64-encoded raw 32-byte Ed25519 service public key.
+        #[arg(long)]
+        public_key_b64: String,
+        /// Certificate validity in hours (default: 24).
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..=168))]
+        ttl_hours: Option<i64>,
     },
     /// Show managed TLS certificate status.
     Status,
@@ -439,12 +445,25 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         },
         Command::Cert { action } => match action {
-            CertAction::Issue { fqdn } => {
-                let status = client.status().await?;
-                Ok(format!(
-                    "Certificate request queued for {fqdn} (device {})",
-                    status.device.id
-                ))
+            CertAction::Issue {
+                fqdn,
+                public_key_b64,
+                ttl_hours,
+            } => {
+                let device_id = client.status().await?.device.id;
+                let certificate = client
+                    .issue_mesh_certificate(&mdm_core::MeshCertRequest {
+                        device_id,
+                        fqdn,
+                        public_key_b64,
+                        ttl_hours,
+                    })
+                    .await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&certificate)?)
+                } else {
+                    Ok(certificate.cert_pem)
+                }
             }
             CertAction::Status => {
                 let status = client.status().await?;

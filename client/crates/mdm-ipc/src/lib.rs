@@ -194,6 +194,18 @@ impl LocalServiceClient {
         parse_json_response(self.http.get(url).send().await?).await
     }
 
+    /// Requests an internal TLS certificate using the local agent's enrolled identity.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent or management server rejects the request.
+    pub async fn issue_mesh_certificate(
+        &self,
+        request: &mdm_core::MeshCertRequest,
+    ) -> Result<mdm_core::MeshCertResponse, IpcError> {
+        let url = format!("{}/v1/mesh/certs", self.base_url);
+        parse_json_response(self.http.post(url).json(request).send().await?).await
+    }
+
     /// Changes host network isolation through the local agent.
     ///
     /// # Errors
