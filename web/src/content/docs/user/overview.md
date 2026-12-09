@@ -14,8 +14,8 @@ These commands apply to development builds that include the local protection eng
 1. Run `mdm status` to see the enrolment status.
 2. Run `mdm protect status` to see the protection status.
 
-These commands work without a server. The development build includes file
-scans on request.
+These commands work without a server. The desktop window also shows the
+protection status. The development build includes file scans on request.
 
 ## Scan a file
 

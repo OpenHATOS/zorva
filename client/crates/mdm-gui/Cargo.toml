@@ -17,5 +17,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+eep-core.workspace = true
 iced.workspace = true
 mdm-ipc.workspace = true

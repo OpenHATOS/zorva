@@ -2017,6 +2017,7 @@ dependencies = [
 name = "mdm-gui"
 version = "0.1.0"
 dependencies = [
+ "eep-core",
  "iced",
  "mdm-ipc",
 ]

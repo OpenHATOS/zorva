@@ -17,6 +17,7 @@ pub struct App {
     api_url_input: String,
     status: Option<LocalServiceStatus>,
     health: Option<LocalChecksResponse>,
+    protection: Option<Result<eep_core::ServiceStatus, String>>,
     banner: String,
     busy: bool,
 }
@@ -28,6 +29,8 @@ pub enum Message {
     RefreshStatus,
     /// Status fetch completed.
     StatusLoaded(Result<Box<LocalServiceStatus>, String>),
+    /// Local endpoint protection status loaded.
+    ProtectionLoaded(Result<Box<eep_core::ServiceStatus>, String>),
     /// Cached device health checks loaded.
     ChecksLoaded(Result<Box<LocalChecksResponse>, String>),
     /// User clicked "Re-run Checks".
@@ -50,12 +53,14 @@ impl App {
             api_url_input: String::new(),
             status: None,
             health: None,
+            protection: None,
             banner: "Connecting to local mdm-serviced...".to_owned(),
             busy: true,
         };
         let task = Task::batch([
             Task::perform(fetch_status(service_url.clone()), Message::StatusLoaded),
-            Task::perform(fetch_checks(service_url), Message::ChecksLoaded),
+            Task::perform(fetch_checks(service_url.clone()), Message::ChecksLoaded),
+            Task::perform(fetch_protection(service_url), Message::ProtectionLoaded),
         ]);
         (app, task)
     }
@@ -81,7 +86,15 @@ impl App {
                         fetch_checks(self.service_url.clone()),
                         Message::ChecksLoaded,
                     ),
+                    Task::perform(
+                        fetch_protection(self.service_url.clone()),
+                        Message::ProtectionLoaded,
+                    ),
                 ])
+            }
+            Message::ProtectionLoaded(status) => {
+                self.protection = Some(status.map(|status| *status));
+                Task::none()
             }
             Message::ChecksLoaded(Ok(health)) => {
                 self.busy = false;
@@ -215,10 +228,23 @@ impl App {
             column![text("Device Health: loading cached checks...")]
         };
 
+        let protection_summary = match &self.protection {
+            Some(Ok(status))
+                if status.engine_health.download_watcher_active
+                    || status.engine_health.fanotify_active =>
+            {
+                format!("Protection: {:?}", status.protection_status)
+            }
+            Some(Ok(_)) => "Protection: on-demand scans".to_owned(),
+            Some(Err(error)) => format!("Protection status unavailable: {error}"),
+            None => "Loading protection status…".to_owned(),
+        };
+
         let content = column![
             text("OpenHATOS MDM").size(24),
             text(&self.banner),
             device_summary,
+            text(protection_summary),
             health_summary,
             controls,
         ]
@@ -265,6 +291,15 @@ async fn enroll_device(
 async fn sync_device(service_url: String) -> Result<SyncOutcome, String> {
     let client = LocalServiceClient::new(service_url).map_err(|e| e.to_string())?;
     client.sync().await.map_err(|e| e.to_string())
+}
+
+async fn fetch_protection(service_url: String) -> Result<Box<eep_core::ServiceStatus>, String> {
+    let client = LocalServiceClient::new(service_url).map_err(|e| e.to_string())?;
+    client
+        .protection_status()
+        .await
+        .map(Box::new)
+        .map_err(|e| e.to_string())
 }
 
 async fn fetch_checks(service_url: String) -> Result<Box<LocalChecksResponse>, String> {
@@ -324,6 +359,7 @@ mod tests {
             api_url_input: String::new(),
             status: None,
             health: None,
+            protection: None,
             banner: String::new(),
             busy: false,
         };
@@ -341,6 +377,7 @@ mod tests {
             api_url_input: String::new(),
             status: None,
             health: None,
+            protection: None,
             banner: String::new(),
             busy: true,
         };

@@ -66,7 +66,7 @@ earlier projects and grows from there.
 ## 🚀 Quick Start
 
 The first part you can run today is the documentation website. You need
-Git and Node.js 22.23 or later.
+Git and Node.js 24.
 
 ```bash
 git clone https://github.com/OpenHATOS/zorva.git

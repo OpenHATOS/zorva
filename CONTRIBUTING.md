@@ -49,7 +49,7 @@ the zone it goes into.
 
 ### Documentation website
 
-You need Node.js 22.23 or later.
+You need Node.js 24.
 
 ```bash
 cd web
