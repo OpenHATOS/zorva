@@ -45,6 +45,10 @@ license-boundary:
 vm-mdm:
     bash tests/e2e/qemu/run-e2e.sh
 
+# Build both Fedora RPMs and export them only after the two-VM test passes.
+fedora-release-candidate output="target/fedora-release-candidate":
+    SKIP_CARGO_BUILD=0 ZORVA_TEST_RPM_DIR= ZORVA_TESTED_RPM_DIR={{quote(output)}} bash tests/e2e/qemu/run-e2e.sh
+
 # Run the inherited endpoint protection scenarios in a Fedora VM.
 vm-eep:
     bash tests/vm/run-fedora-vm-tests.sh

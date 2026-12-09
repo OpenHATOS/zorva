@@ -21,6 +21,7 @@ SERVER_WEB_PORT="${E2E_SERVER_WEB_PORT:-13000}"
 VLAN_PORT="${E2E_VLAN_PORT:-24420}"
 ENROLL_TOKEN="e2e-secret-token"
 
+RELEASE_STAGE=""
 SERVER_PID=""
 CLIENT_PID=""
 
@@ -29,6 +30,7 @@ cleanup() {
     if [[ -n "$CLIENT_PID" ]]; then kill "$CLIENT_PID" 2>/dev/null || true; fi
     if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi
     wait "$CLIENT_PID" "$SERVER_PID" 2>/dev/null || true
+    if [[ -n "$RELEASE_STAGE" ]]; then rm -rf -- "$RELEASE_STAGE"; fi
     if [[ "${KEEP_E2E_ARTIFACTS:-0}" != "1" ]]; then
         rm -rf "$RUN_DIR"
     else
@@ -49,7 +51,11 @@ require_bin ssh-keygen
 require_bin curl
 require_bin openssl
 require_bin jq
-require_bin rpmbuild
+if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" &&
+      ( -e "$ZORVA_TESTED_RPM_DIR" || -L "$ZORVA_TESTED_RPM_DIR" ) ]]; then
+    echo "error: release output already exists: $ZORVA_TESTED_RPM_DIR" >&2
+    exit 1
+fi
 
 if command -v xorriso >/dev/null 2>&1; then
     ISO_TOOL="xorriso"
@@ -109,23 +115,43 @@ resolve_fedora45_image() {
     echo "$target"
 }
 
-if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
-    echo "==> [1/6] Building OpenHATOS MDM binaries (mdm-api, mdm-serviced, mdm)"
-    cargo build --release --locked --target-dir "$TARGET_DIR" \
-        --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api
-    cargo build --release --locked --target-dir "$TARGET_DIR" \
-        --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p mdm-cli
+rpm_dir="$RUN_DIR/rpm"
+if [[ -n "${ZORVA_TEST_RPM_DIR:-}" ]]; then
+    echo "==> [1/6] Using existing Fedora RPMs from $ZORVA_TEST_RPM_DIR"
+    rpm_dir="$(cd -- "$ZORVA_TEST_RPM_DIR" && pwd)"
 else
-    echo "==> [1/6] Using prebuilt OpenHATOS MDM release binaries"
+    require_bin rpmbuild
+    if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+        echo "==> [1/6] Building Zorva binaries (mdm-api, mdm-serviced, mdm)"
+        cargo build --release --locked --target-dir "$TARGET_DIR" \
+            --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api
+        cargo build --release --locked --target-dir "$TARGET_DIR" \
+            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p mdm-cli
+    else
+        echo "==> [1/6] Using prebuilt Zorva release binaries"
+    fi
+
+    echo "  Packaging the Fedora agent and server RPMs"
+    for package in agent server; do
+        bash "$ROOT_DIR/scripts/package-fedora-rpm.sh" "$package" "$TARGET_DIR/release" "$RUN_DIR/rpm"
+    done
+fi
+mapfile -d '' -t AGENT_RPMS < <(find "$rpm_dir" -name 'zorva-agent-*.rpm' -type f -print0)
+mapfile -d '' -t SERVER_RPMS < <(find "$rpm_dir" -name 'zorva-server-*.rpm' -type f -print0)
+if [[ "${#AGENT_RPMS[@]}" != 1 || "${#SERVER_RPMS[@]}" != 1 ]]; then
+    echo "error: expected exactly one Zorva agent RPM and one Zorva server RPM" >&2
+    exit 1
 fi
 
-echo "  Packaging the Fedora agent and server RPMs"
-for package in agent server; do
-    bash "$ROOT_DIR/scripts/package-fedora-rpm.sh" "$package" "$TARGET_DIR/release" "$RUN_DIR/rpm"
-done
-mapfile -t AGENT_RPMS < <(find "$RUN_DIR/rpm" -name 'zorva-agent-*.rpm' -type f)
-mapfile -t SERVER_RPMS < <(find "$RUN_DIR/rpm" -name 'zorva-server-*.rpm' -type f)
-[[ "${#AGENT_RPMS[@]}" == 1 && "${#SERVER_RPMS[@]}" == 1 ]]
+AGENT_RPM="${AGENT_RPMS[0]}"
+SERVER_RPM="${SERVER_RPMS[0]}"
+if [[ -n "${ZORVA_TEST_RPM_DIR:-}" ]]; then
+    # Snapshot the inputs before provisioning so testing and export use the same files.
+    mkdir "$RUN_DIR/rpm"
+    cp -- "$AGENT_RPM" "$SERVER_RPM" "$RUN_DIR/rpm/"
+    AGENT_RPM="$RUN_DIR/rpm/${AGENT_RPM##*/}"
+    SERVER_RPM="$RUN_DIR/rpm/${SERVER_RPM##*/}"
+fi
 
 BASE_IMG="$(resolve_fedora45_image)"
 echo "==> [2/6] Preparing ephemeral CoW overlays and cloud-init ISOs from $BASE_IMG"
@@ -284,12 +310,12 @@ api_curl() {
 
 echo "==> [4/6] Provisioning Server VM (PostgreSQL + mdm-api + synthetic security repo)"
 scp "${SSH_OPTS[@]}" -p -P "$SERVER_SSH_PORT" \
-    "${SERVER_RPMS[0]}" \
+    "$SERVER_RPM" \
     "$RUN_DIR/https-server.pem" "$RUN_DIR/https-server.key" "$RUN_DIR/device-ca.env" \
     "$ROOT_DIR/tests/e2e/qemu/build-test-repo.sh" \
     fedora@127.0.0.1:/tmp/
 
-ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "$ENROLL_TOKEN" "${SERVER_RPMS[0]##*/}" <<'REMOTE_SERVER'
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "$ENROLL_TOKEN" "${SERVER_RPM##*/}" <<'REMOTE_SERVER'
 set -euo pipefail
 ENROLL_TOKEN="$1"
 
@@ -350,11 +376,11 @@ TRUSTED_POLICY_KEYS="$(api_curl -fsS "$API_URL/api/v1/policy-keys" | jq -r '[.ke
 
 echo "==> [5/6] Provisioning Fedora 45 Client VM (mdm-serviced + mdm + vulnerable test pkg)"
 scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
-    "${AGENT_RPMS[0]}" \
+    "$AGENT_RPM" \
     "$RUN_DIR/https-ca.pem" \
     fedora@127.0.0.1:/tmp/
 
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPMS[0]##*/}" <<'REMOTE_CLIENT'
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
 sudo dnf5 -y install "/tmp/$2"
@@ -559,5 +585,24 @@ sudo test -s /etc/zorva/server.env
 sudo -u postgres psql -d mdm -Atc 'SELECT count(*) > 0 FROM protection_events' | grep -qx 't'
 REMOTE_SERVER_REMOVE
 echo "  Server RPM removal stopped the API and preserved the configuration and database."
+
+if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" ]]; then
+    release_parent="$(dirname -- "$ZORVA_TESTED_RPM_DIR")"
+    mkdir -p -- "$release_parent"
+    RELEASE_STAGE="$(mktemp -d "$release_parent/.zorva-tested-XXXXXX")"
+    cp -- "$AGENT_RPM" "$SERVER_RPM" "$RELEASE_STAGE/"
+    (
+        cd "$RELEASE_STAGE"
+        sha256sum -- ./*.rpm > SHA256SUMS
+        sha256sum --check SHA256SUMS
+    )
+    mv -nT -- "$RELEASE_STAGE" "$ZORVA_TESTED_RPM_DIR"
+    if [[ -d "$RELEASE_STAGE" ]]; then
+        echo "error: release output already exists: $ZORVA_TESTED_RPM_DIR" >&2
+        exit 1
+    fi
+    RELEASE_STAGE=""
+    echo "  VM-tested RPMs and SHA-256 checksums saved to $ZORVA_TESTED_RPM_DIR"
+fi
 
 echo "PASS: All Fedora 45 two-VM QEMU functional tests succeeded!"

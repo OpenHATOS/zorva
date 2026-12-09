@@ -69,6 +69,19 @@ Run `sudo systemctl enable --now mdm-api` to start the server. Verify that
 the HTTPS `/readyz` endpoint returns `ready`. Removing the RPM stops the
 API and retains its configuration and PostgreSQL database.
 
+## Verify a Fedora release candidate
+
+On an x86-64 Fedora build host with QEMU, KVM, and the RPM build tools,
+run `just fedora-release-candidate`. The test boots two Fedora guests
+and installs, exercises, and removes both packages. On success it saves
+the tested RPMs and `SHA256SUMS` to `target/fedora-release-candidate`.
+Pass a new output directory as the recipe argument for another build.
+
+To retest an existing pair of RPMs, run
+`ZORVA_TEST_RPM_DIR=/path/to/rpms just vm-mdm`. The directory must contain
+one agent RPM and one server RPM. The harness copies the inputs before
+boot and installs those copies in the guests.
+
 ## Local protection in development builds
 
 The agent exposes management and protection on one Unix socket. The systemd
