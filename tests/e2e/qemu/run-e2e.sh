@@ -49,6 +49,7 @@ require_bin ssh-keygen
 require_bin curl
 require_bin openssl
 require_bin jq
+require_bin rpmbuild
 
 if command -v xorriso >/dev/null 2>&1; then
     ISO_TOOL="xorriso"
@@ -117,6 +118,11 @@ if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
 else
     echo "==> [1/6] Using prebuilt OpenHATOS MDM release binaries"
 fi
+
+echo "  Packaging the Fedora agent RPM"
+bash "$ROOT_DIR/scripts/package-agent-rpm.sh" "$TARGET_DIR/release" "$RUN_DIR/rpm"
+mapfile -t AGENT_RPMS < <(find "$RUN_DIR/rpm" -name 'zorva-agent-*.rpm' -type f)
+[[ "${#AGENT_RPMS[@]}" == 1 ]]
 
 BASE_IMG="$(resolve_fedora45_image)"
 echo "==> [2/6] Preparing ephemeral CoW overlays and cloud-init ISOs from $BASE_IMG"
@@ -353,21 +359,16 @@ TRUSTED_POLICY_KEYS="$(api_curl -fsS "$API_URL/api/v1/policy-keys" | jq -r '[.ke
 
 echo "==> [5/6] Provisioning Fedora 45 Client VM (mdm-serviced + mdm + vulnerable test pkg)"
 scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
-    "$TARGET_DIR/release/mdm-serviced" \
+    "${AGENT_RPMS[0]}" \
     "$RUN_DIR/https-ca.pem" \
-    "$TARGET_DIR/release/mdm" \
-    "$ROOT_DIR/client/deploy/systemd/mdm-serviced.service" \
-    "$ROOT_DIR/client/deploy/polkit/org.openhatos.mdm.policy" \
     fedora@127.0.0.1:/tmp/
 
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" <<'REMOTE_CLIENT'
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPMS[0]##*/}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
-sudo install -m 0755 /tmp/mdm-serviced /usr/local/bin/mdm-serviced
-sudo install -m 0755 /tmp/mdm /usr/local/bin/mdm
+sudo dnf5 -y install "/tmp/$2"
+rpm -q zorva-agent
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
-sudo install -m 0644 /tmp/mdm-serviced.service /etc/systemd/system/mdm-serviced.service
-sudo install -D -m 0644 /tmp/org.openhatos.mdm.policy /usr/share/polkit-1/actions/org.openhatos.mdm.policy
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
 sudo tee /etc/mdm-e2e-local-policy.json >/dev/null <<'POLICY'
 {"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}]}
@@ -454,7 +455,7 @@ REMOTE_PROTECTION
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/local/bin/mdm enroll --api-url https://10.42.0.10:8080 && sudo /usr/local/bin/mdm sync"
+    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/bin/mdm enroll --api-url https://10.42.0.10:8080 && sudo /usr/bin/mdm sync"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'mdm status --json' | jq -e '.device | .enrollment == "enrolled" and
         all(.spec.checks[]; .check_id != "updates.reboot_pending")' >/dev/null
@@ -544,5 +545,16 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
         .target == "/var/lib/mdm-service/downloads/protection-event-fixture.txt" and .process == null)] |
         length == 1' >/dev/null
 echo "  Queued protection event delivered once over authenticated sync."
+
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
+set -euo pipefail
+sudo dnf5 -y remove zorva-agent
+if rpm -q zorva-agent || systemctl is-active --quiet mdm-serviced; then
+    echo "error: agent package or running service remains after removal" >&2
+    exit 1
+fi
+sudo test -s /var/lib/mdm-service/state.json
+REMOTE_REMOVE
+echo "  Agent RPM removal stopped the service and preserved device state."
 
 echo "PASS: All Fedora 45 two-VM QEMU functional tests succeeded!"

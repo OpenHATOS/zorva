@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/mdm-serviced
+ExecStart=/usr/bin/mdm-serviced
 Environment=MDM_SERVICE_SOCKET=/run/mdm-serviced/ipc.sock
 Environment=MDM_STATE_PATH=/var/lib/mdm-service/state.json
 Environment=ZORVA_PROTECTION_DATA_DIR=/var/lib/mdm-service/protection

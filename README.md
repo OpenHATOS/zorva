@@ -107,7 +107,9 @@ protocol and the policy schema, live in `client/` so they stay permissive.
 
 ## 🛠️ Build and install
 
-There are no release packages yet. For now, you build each part from source.
+Build the workspaces from source during development. See the
+[Administrator guide](https://openhatos.github.io/zorva/admin/overview/#build-and-install-the-fedora-agent-rpm)
+to build a local Fedora agent RPM.
 
 <details>
 <summary><b>Documentation website</b></summary>

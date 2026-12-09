@@ -17,6 +17,25 @@ This guide is for persons who install Zorva and manage devices. It will tell you
 - Monitor the compliance of your devices.
 
 
+## Build and install the Fedora agent RPM
+
+Build on Fedora with the project's Rust toolchain, `jq`, `rpm-build`,
+and `systemd-rpm-macros`. Run these commands from the repository root.
+
+```sh
+cargo build --manifest-path client/Cargo.toml --release --locked \
+  --target-dir target -p mdm-service -p mdm-cli
+bash scripts/package-agent-rpm.sh target/release target/rpm
+```
+
+Install the resulting `zorva-agent` RPM on a Fedora device with
+`sudo dnf install /path/to/zorva-agent.rpm`. Start the agent with
+`sudo systemctl enable --now mdm-serviced`. Run `mdm status` to check
+that the agent responds.
+
+To remove the package, run `sudo dnf remove zorva-agent`. Removal stops the
+service and retains device state in `/var/lib/mdm-service`.
+
 ## Local protection in development builds
 
 The agent exposes management and protection on one Unix socket. The systemd
