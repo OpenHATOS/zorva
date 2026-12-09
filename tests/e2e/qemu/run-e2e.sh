@@ -330,9 +330,13 @@ sudo install -m 0755 /tmp/mdm /usr/local/bin/mdm
 sudo install -m 0644 /tmp/mdm-serviced.service /etc/systemd/system/mdm-serviced.service
 sudo install -D -m 0644 /tmp/org.openhatos.mdm.policy /usr/share/polkit-1/actions/org.openhatos.mdm.policy
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
+sudo tee /etc/mdm-e2e-local-policy.json >/dev/null <<'POLICY'
+{"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}]}
+POLICY
 sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null <<EOF
 [Service]
 Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
+Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 EOF
 
 # Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
@@ -370,7 +374,8 @@ REMOTE_CLIENT
 echo "  Checking local protection before enrolment on the shared socket..."
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_PROTECTION'
 set -euo pipefail
-LOCAL_ID="$(mdm status --json | jq -er '.device | select(.enrollment == "standalone") | .id')"
+LOCAL_ID="$(mdm status --json | jq -er '.device |
+    select(.enrollment == "standalone" and .spec.checks[0].check_id == "updates.reboot_pending") | .id')"
 mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
     '.endpoint_id == $id and .api_url == null and .feed_stats.blocked_hashes > 0' >/dev/null
 if mdm protect scan /etc/os-release >/dev/null 2>&1; then
@@ -383,6 +388,9 @@ REMOTE_PROTECTION
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/local/bin/mdm enroll --api-url http://10.42.0.10:8080 && sudo /usr/local/bin/mdm sync"
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'mdm status --json' | jq -e '.device | .enrollment == "enrolled" and
+        all(.spec.checks[]; .check_id != "updates.reboot_pending")' >/dev/null
 
 # Authenticate against the real owner bootstrap endpoint in the disposable VM.
 API_URL="http://127.0.0.1:${SERVER_API_PORT}"
