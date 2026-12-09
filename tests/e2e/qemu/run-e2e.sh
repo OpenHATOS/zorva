@@ -1171,7 +1171,8 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
 for pack in essentials recommended strict; do
     if ! assignment="$(jq -n --arg pack "$pack" '{pack_id:$pack}' |
         api_curl --fail-with-body -sS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
-            -X PUT -H 'Content-Type: application/json' \
+        \
+    -X PUT -H 'Content-Type: application/json' \
             --data-binary @- "$API_URL/api/v1/devices/$DEVICE_ID/assignment")"; then
         printf 'Could not assign %s: %s\n' "$pack" "$assignment" >&2
         exit 1
@@ -1200,13 +1201,43 @@ invalid_status="$(api_curl -sS -o "$RUN_DIR/invalid-pack-assignment.json" -w '%{
     "$API_URL/api/v1/devices/$DEVICE_ID/assignment")"
 [[ "$invalid_status" == 422 ]]
 jq -e '.detail | contains("invalid_test_parameter")' "$RUN_DIR/invalid-pack-assignment.json" >/dev/null
-api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
-    -H 'Content-Type: application/json' --data '{}' \
-    "$API_URL/api/v1/devices/$DEVICE_ID/checks/firewall.enabled/confirm-enforcement" |
-    jq -e '.check_id == "firewall.enabled" and .confirmed' >/dev/null
+confirm_firewall_enforcement() {
+    api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+        -H 'Content-Type: application/json' --data '{}' \
+        "$API_URL/api/v1/devices/$DEVICE_ID/checks/firewall.enabled/confirm-enforcement" |
+        jq -e '.check_id == "firewall.enabled" and .confirmed' >/dev/null
+}
+
+# Force remediation to fail on a real systemd unit, then clear the fault.
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'sudo systemctl mask --runtime firewalld'
+confirm_firewall_enforcement
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync && mdm status --json' |
     sed -n '/^{/,$p' | jq -e '.device.spec.checks | any(.check_id == "firewall.enabled" and .confirmed)' >/dev/null
 echo "  Firewall enforcement confirmation arrived over signed sync."
+
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_BREAKER'
+set -euo pipefail
+for attempt in 1 2 3; do
+    result="$(sudo mdm checks run --json)"
+done
+jq -e 'any(.results[]; .check_id == "firewall.enabled" and .enforcement == "suspended")' <<<"$result"
+sudo systemctl unmask --runtime firewalld
+sudo mdm checks run --json |
+    jq -e 'any(.results[]; .check_id == "firewall.enabled" and .enforcement == "suspended")'
+! systemctl is-active --quiet firewalld
+REMOTE_BREAKER
+
+api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+    -X PUT -H 'Content-Type: application/json' --data '{"pack_id":"essentials"}' \
+    "$API_URL/api/v1/devices/$DEVICE_ID/assignment" >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'sudo mdm sync >&2 && sudo mdm checks run --json' |
+    jq -e 'any(.results[]; .check_id == "firewall.enabled" and .enforcement.previewed)' >/dev/null
+confirm_firewall_enforcement
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'sudo mdm sync && systemctl is-active --quiet firewalld && sudo systemctl stop firewalld'
+echo "  Firewall enforcement stayed suspended until a new pack was previewed and confirmed."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
