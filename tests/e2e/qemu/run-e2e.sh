@@ -499,6 +499,23 @@ mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
 mdm protect status --json | jq -e '.engine_health.nftables_active' >/dev/null
 
 SOCKET=/run/mdm-serviced/ipc.sock
+PROTECTION_DATA=/var/lib/mdm-service/protection
+[[ "$(sudo stat -c '%a %U:%G' "$PROTECTION_DATA")" == '700 root:root' ]]
+if ls "$PROTECTION_DATA" >/dev/null 2>&1; then
+    echo "error: unprivileged user could list the protection data directory" >&2
+    exit 1
+fi
+for endpoint in rules feeds/update; do
+    status="$(curl -sS --unix-socket "$SOCKET" -o /dev/null -w '%{http_code}' \
+        -X POST -H 'Content-Type: application/json' --data-binary \
+        '{"kind":"fqdn","value":"unauthorized.zorva.test","action":"block"}' \
+        "http://localhost/v1/protect/$endpoint")"
+    if [[ "$status" != 403 ]]; then
+        echo "error: unprivileged protection $endpoint returned HTTP $status, expected 403" >&2
+        exit 1
+    fi
+done
+echo "  Standalone protection data and policy mutations are restricted to root."
 SNAPSHOT_URL=http://localhost/v1/protect/rollback/snapshots
 RECOVERY_FILE=/var/lib/mdm-service/rollback-vm/documents/recovery.txt
 mdm protect status --json | jq -e '.engine_health.btrfs_rollback_available' >/dev/null
