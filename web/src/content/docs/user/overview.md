@@ -15,7 +15,9 @@ These commands apply to development builds that include the local protection eng
 2. Run `mdm protect status` to see the protection status.
 
 These commands work without a server. The desktop window also shows the
-protection status. The development build includes file scans on request.
+protection status. When an administrator configures download directories,
+the agent scans files as their downloads complete and quarantines files
+that match a blocking rule.
 
 ## Scan a file
 

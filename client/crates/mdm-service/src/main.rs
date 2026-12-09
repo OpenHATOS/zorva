@@ -79,6 +79,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.protection_data_dir = std::env::var_os("ZORVA_PROTECTION_DATA_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
+    if let Some(paths) = std::env::var_os("ZORVA_PROTECTION_WATCH_DIRS") {
+        config.protection_watch_dirs = std::env::split_paths(&paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if config
+            .protection_watch_dirs
+            .iter()
+            .any(|path| !path.is_absolute())
+        {
+            return Err("ZORVA_PROTECTION_WATCH_DIRS requires absolute paths".into());
+        }
+    }
     if let Some(path) = std::env::var_os("ZORVA_LOCAL_POLICY_PATH").filter(|path| !path.is_empty())
     {
         let path = PathBuf::from(path);

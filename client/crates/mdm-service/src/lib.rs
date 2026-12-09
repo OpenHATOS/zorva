@@ -102,6 +102,8 @@ pub struct ServiceConfig {
     pub apply_package_remediation: bool,
     /// Private data directory for the embedded endpoint protection engine.
     pub protection_data_dir: Option<PathBuf>,
+    /// Directories where the embedded engine watches completed downloads.
+    pub protection_watch_dirs: Vec<PathBuf>,
     /// Administrator-selected policy for a standalone device.
     pub local_policy: Option<DeviceSpec>,
     /// Additional trusted CA certificate for a private HTTPS management server.
@@ -127,6 +129,7 @@ impl Default for ServiceConfig {
             reconcile_interval_secs: 0,
             apply_package_remediation: false,
             protection_data_dir: None,
+            protection_watch_dirs: Vec::new(),
             local_policy: None,
             management_ca: None,
             protection_event_sync: false,
@@ -721,8 +724,12 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
             ));
         }
         prepare_protection_dir(data_dir)?;
-        let protection_config =
+        let mut protection_config =
             eep_service::ServiceConfig::embedded(data_dir.clone(), config.hostname.clone());
+        protection_config.enable_watcher = !config.protection_watch_dirs.is_empty();
+        protection_config
+            .watch_dirs
+            .clone_from(&config.protection_watch_dirs);
         let protection_state = eep_service::ServiceState::from_config(&protection_config)
             .map_err(|err| std::io::Error::other(err.to_string()))?;
         protection_state.set_endpoint_id(device_id.as_uuid()).await;

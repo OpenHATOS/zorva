@@ -378,6 +378,7 @@ Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
 Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
+Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads
 EOF
 
 # Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
@@ -399,6 +400,7 @@ sudo rpm -ivh --nosignature http://10.42.0.10:8081/hatos-test-pkg-1.0.0-1.fc45.n
 sudo dnf5 makecache --refresh
 
 sudo systemctl daemon-reload
+sudo install -d /var/lib/mdm-service/downloads
 sudo systemctl enable --now mdm-serviced
 for _ in $(seq 1 30); do
     if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
@@ -424,15 +426,29 @@ if mdm protect scan /etc/os-release >/dev/null 2>&1; then
     exit 1
 fi
 sudo mdm protect scan /etc/os-release --json | jq -e '.verdict == "clean"' >/dev/null
-# Queue a detection event while standalone, using a harmless hash-rule fixture.
-FIXTURE=/var/lib/mdm-service/protection-event-fixture.txt
-printf '%s\n' 'Zorva QA protection event fixture' | sudo tee "$FIXTURE" >/dev/null
-DIGEST="$(sha256sum "$FIXTURE" | cut -d ' ' -f 1)"
+# Queue a watcher event while standalone using a harmless hash-rule fixture.
+WATCH_DIR=/var/lib/mdm-service/downloads
+FIXTURE="$WATCH_DIR/protection-event-fixture.txt"
+for _ in $(seq 1 20); do
+    if sudo journalctl -u mdm-serviced --no-pager -n 30 |
+        grep -F 'watching directory for downloaded files' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+mdm protect status --json | jq -e '.engine_health.watched_dirs == []' >/dev/null
+sudo mdm protect status --json | jq -e --arg dir "$WATCH_DIR" \
+    '.engine_health.download_watcher_active and (.engine_health.watched_dirs | index($dir) != null)' >/dev/null
+DIGEST="$(printf '%s\n' 'Zorva QA protection event fixture' | sha256sum | cut -d ' ' -f 1)"
 jq -n --arg digest "$DIGEST" '{kind:"sha256", value:$digest, action:"block"}' |
     sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -o /dev/null \
         -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/protect/rules
-sudo mdm protect scan "$FIXTURE" --quarantine --json |
-    jq -e '.verdict == "malicious" and .quarantined_id != null' >/dev/null
+printf '%s\n' 'Zorva QA protection event fixture' | sudo tee "$FIXTURE.part" >/dev/null
+sudo mv "$FIXTURE.part" "$FIXTURE"
+for _ in $(seq 1 20); do
+    [[ -e "$FIXTURE" ]] || break
+    sleep 1
+done
 [[ ! -e "$FIXTURE" ]]
 REMOTE_PROTECTION
 
@@ -525,7 +541,7 @@ echo "  Post-patch state: security_updates=$AFTER_SEC, compliant=$AFTER_COMPLIAN
 
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e '[.[] | select(.kind == "file_quarantined" and
-        .target == "/var/lib/mdm-service/protection-event-fixture.txt" and .process == null)] |
+        .target == "/var/lib/mdm-service/downloads/protection-event-fixture.txt" and .process == null)] |
         length == 1' >/dev/null
 echo "  Queued protection event delivered once over authenticated sync."
 

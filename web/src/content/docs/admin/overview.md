@@ -26,6 +26,20 @@ quarantine files. The agent restricts access to that directory.
 Device users can see the protection status. Only root can request file scans
 or read detailed protection events on the shared socket.
 
+### Watch download directories
+
+Set `ZORVA_PROTECTION_WATCH_DIRS` in the agent's systemd drop-in to enable
+automatic scanning and quarantine in existing download directories. Use
+absolute paths separated by colons on Linux. For example,
+`ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads` watches one
+directory. The watcher works without enrolment.
+
+The agent needs read and write access to these directories. For paths
+outside the service's writable directories, adjust the systemd sandbox
+to allow access to each selected directory. The supplied unit hides home
+directories with `ProtectHome=yes`. Restart the agent after changes and
+run `sudo mdm protect status --json` to see the configured watch paths.
+
 ## Standalone device policy
 
 Set `ZORVA_LOCAL_POLICY_PATH` to the path of a JSON policy file. Use the
