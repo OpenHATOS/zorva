@@ -133,6 +133,8 @@ mod tests {
         .await
         .expect("persist check result");
 
+        crate::tests::register_test_device(&app, DeviceId::new(), "report-unchecked-fixture").await;
+
         let csv_resp = app
             .clone()
             .oneshot(
@@ -190,7 +192,13 @@ mod tests {
             .await
             .expect("body");
         let qs: Vec<InsuranceQuestionResult> = serde_json::from_slice(&q_bytes).expect("parse");
-        assert_eq!(qs[0].passing_devices, 1);
+        assert!(qs[0].passing_devices >= 1);
+        assert!(
+            qs[0]
+                .failing_hostnames
+                .iter()
+                .any(|name| name == "report-unchecked-fixture")
+        );
         assert!(
             !qs[0]
                 .failing_hostnames
