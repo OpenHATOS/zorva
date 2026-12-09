@@ -150,8 +150,10 @@ Use `{"isolated":false}` to release isolation. Use a local console for these
 operations because isolation can disconnect SSH. The desktop app and
 `mdm protect status` show when the host is isolated. The agent keeps loopback,
 the mesh interface, and its current management IP and TCP port available.
-For an enrolled device, the configured management URL must use an IP
-address. Release isolation before changing the management endpoint.
+The agent resolves the management hostname before isolation and uses those
+addresses until release. HTTPS continues to verify the original hostname.
+Release isolation before changing the management endpoint or if the server
+has moved to new addresses.
 
 ### Filter DNS queries
 

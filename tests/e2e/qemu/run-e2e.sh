@@ -295,7 +295,7 @@ wait_for_ssh "fedora45-client-vm" "$CLIENT_SSH_PORT"
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
-subjectAltName=IP:127.0.0.1,IP:10.42.0.10
+subjectAltName=IP:127.0.0.1,IP:10.42.0.10,DNS:management.zorva.test
 TLS_EXTENSIONS
     openssl x509 -req -days 2 -in "$RUN_DIR/https-server.csr" \
         -CA "$RUN_DIR/https-ca.pem" -CAkey "$RUN_DIR/https-ca.key" \
@@ -437,7 +437,7 @@ sudo systemctl daemon-reload
 sudo install -d /var/lib/mdm-service/downloads
 sudo systemd-run --unit=zorva-test-dns -- /usr/sbin/dnsmasq --keep-in-foreground \
     --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces \
-    --listen-address=127.0.0.1 --address=/zorva.test/192.0.2.44
+    --listen-address=127.0.0.1 --address=/zorva.test/192.0.2.44 --address=/management.zorva.test/10.42.0.10
 sudo install -d /etc/systemd/resolved.conf.d
 printf '[Resolve]\nCache=yes\n' | sudo tee /etc/systemd/resolved.conf.d/40-vm-unrelated.conf >/dev/null
 sudo nft add table inet vm_unrelated
@@ -582,7 +582,7 @@ REMOTE_PROTECTION
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/bin/mdm enroll --api-url https://10.42.0.10:8080 && sudo /usr/bin/mdm sync"
+    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/bin/mdm enroll --api-url https://management.zorva.test:8080 && sudo /usr/bin/mdm sync"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'mdm status --json' | jq -e '.device | .enrollment == "enrolled" and
         all(.spec.checks[]; .check_id != "updates.reboot_pending")' >/dev/null
@@ -609,11 +609,23 @@ if curl -fsS --connect-timeout 3 http://10.42.0.10:8081/repodata/repomd.xml -o /
     echo "error: isolated host reached a different port on the management server" >&2
     exit 1
 fi
+DNS_RULE="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
+    --data-binary '{"kind":"fqdn","value":"management.zorva.test","action":"block"}' \
+    http://localhost/v1/protect/rules | jq -er '.id')"
+sudo resolvectl flush-caches
+dig +tries=1 +time=3 @127.0.0.53 management.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
+set_isolation true | jq -e '.protection_status == "isolated"' >/dev/null
+if sudo mdm enroll --api-url https://10.42.0.11:8080; then
+    echo "error: management endpoint changed during isolation" >&2
+    exit 1
+fi
 sudo mdm sync | grep -F 'Synced: true (Enrolled)'
+sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$DNS_RULE" >/dev/null
+sudo resolvectl flush-caches
 set_isolation false | jq -e '.protection_status == "protected"' >/dev/null
 trap - EXIT
 curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null
-echo "  Host isolation kept authenticated management sync available and release restored access."
+echo "  Host isolation kept authenticated hostname-based sync available without DNS."
 REMOTE_ISOLATION
 
 # Authenticate against the real owner bootstrap endpoint in the disposable VM.

@@ -284,7 +284,7 @@ struct InnerState {
     hostname: String,
     os: String,
     protection_status: ProtectionStatus,
-    management_exception: Option<SocketAddr>,
+    management_exceptions: Vec<SocketAddr>,
     engine_health: EngineHealth,
     dns_bypass_protection: bool,
     api_connected: bool,
@@ -396,7 +396,7 @@ impl ServiceState {
                 hostname,
                 os: std::env::consts::OS.to_owned(),
                 protection_status: ProtectionStatus::Protected,
-                management_exception: None,
+                management_exceptions: Vec::new(),
                 engine_health,
                 dns_bypass_protection: config.block_dns_bypass,
                 api_connected: false,
@@ -497,18 +497,20 @@ impl ServiceState {
             return Ok(());
         };
         let _sync_guard = self.nftables_sync_lock.lock().await;
-        let (isolation, dns_bypass_enabled) = {
+        let (isolated, management, dns_bypass_enabled) = {
             let guard = self.inner.read().await;
-            let isolation = match (guard.protection_status, table) {
-                (ProtectionStatus::Isolated, nftables::FirewallTable::Eep) => {
-                    nftables::IsolationMode::Legacy
-                }
-                (ProtectionStatus::Isolated, nftables::FirewallTable::Zorva) => {
-                    nftables::IsolationMode::Restricted(guard.management_exception)
-                }
-                _ => nftables::IsolationMode::Off,
-            };
-            (isolation, guard.dns_bypass_protection)
+            (
+                guard.protection_status == ProtectionStatus::Isolated,
+                guard.management_exceptions.clone(),
+                guard.dns_bypass_protection,
+            )
+        };
+        let isolation = match (isolated, table) {
+            (true, nftables::FirewallTable::Eep) => nftables::IsolationMode::Legacy,
+            (true, nftables::FirewallTable::Zorva) => {
+                nftables::IsolationMode::Restricted(&management)
+            }
+            _ => nftables::IsolationMode::Off,
         };
         self.apply_firewall(table, isolation, dns_bypass_enabled)
             .await
@@ -517,7 +519,7 @@ impl ServiceState {
     async fn apply_firewall(
         &self,
         table: nftables::FirewallTable,
-        isolation: nftables::IsolationMode,
+        isolation: nftables::IsolationMode<'_>,
         dns_bypass_enabled: bool,
     ) -> Result<(), nftables::NftError> {
         let (v4, v6, dns_bypass) = {
@@ -612,7 +614,7 @@ impl ServiceState {
     pub async fn set_unified_isolation(
         &self,
         isolated: bool,
-        management: Option<SocketAddr>,
+        management: &[SocketAddr],
     ) -> Result<ServiceStatus, ServiceError> {
         let Some(table @ nftables::FirewallTable::Zorva) = self.nftables_table else {
             return Err(ServiceError::BadRequest(
@@ -631,7 +633,10 @@ impl ServiceState {
             .map_err(|err| ServiceError::Internal(err.to_string()))?;
         {
             let mut guard = self.inner.write().await;
-            guard.management_exception = management.filter(|_| isolated);
+            guard.management_exceptions.clear();
+            if isolated {
+                guard.management_exceptions.extend_from_slice(management);
+            }
             guard.protection_status = if isolated {
                 ProtectionStatus::Isolated
             } else {

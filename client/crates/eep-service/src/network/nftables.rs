@@ -30,13 +30,13 @@ impl FirewallTable {
 
 /// Host isolation rules for the active table.
 #[derive(Clone, Copy)]
-pub enum IsolationMode {
+pub enum IsolationMode<'a> {
     /// Apply only the configured block rules.
     Off,
     /// Preserve the standalone EEP isolation behavior.
     Legacy,
     /// Permit only local traffic, mesh traffic, and the management endpoint.
-    Restricted(Option<SocketAddr>),
+    Restricted(&'a [SocketAddr]),
 }
 
 /// Errors returned while applying or tearing down `nftables` rules.
@@ -117,7 +117,7 @@ pub fn render_ruleset(
     table: FirewallTable,
     ipv4: &[Ipv4Net],
     ipv6: &[Ipv6Net],
-    isolation: IsolationMode,
+    isolation: IsolationMode<'_>,
     dns_bypass: Option<&DnsBypassConfig>,
 ) -> String {
     let table = table.name();
@@ -159,7 +159,9 @@ pub fn render_ruleset(
             "        ct state established,related accept\n        counter reject with icmpx type admin-prohibited\n",
         ),
         IsolationMode::Restricted(management) => {
-            append_management_rule(&mut script, management, false);
+            for &endpoint in management {
+                append_management_rule(&mut script, endpoint, false);
+            }
             script.push_str(
                 "        oifname \"wg-mdm0\" accept\n\
                  icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept\n\
@@ -170,17 +172,16 @@ pub fn render_ruleset(
                  iifname \"wg-mdm0\" accept\n\
                  icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept\n",
             );
-            append_management_rule(&mut script, management, true);
+            for &endpoint in management {
+                append_management_rule(&mut script, endpoint, true);
+            }
         }
     }
     script.push_str("    }\n}\n");
     script
 }
 
-fn append_management_rule(script: &mut String, management: Option<SocketAddr>, inbound: bool) {
-    let Some(endpoint) = management else {
-        return;
-    };
+fn append_management_rule(script: &mut String, endpoint: SocketAddr, inbound: bool) {
     let ip = endpoint.ip();
     let family = match ip {
         IpAddr::V4(_) => "ip",
@@ -209,7 +210,7 @@ pub async fn apply_ruleset(
     table: FirewallTable,
     ipv4: &[Ipv4Net],
     ipv6: &[Ipv6Net],
-    isolation: IsolationMode,
+    isolation: IsolationMode<'_>,
     dns_bypass: Option<&DnsBypassConfig>,
 ) -> Result<(), NftError> {
     let script = render_ruleset(table, ipv4, ipv6, isolation, dns_bypass);

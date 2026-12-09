@@ -164,6 +164,12 @@ struct PersistedState {
     last_policy_sequence: u64,
 }
 
+#[derive(Debug, Clone)]
+struct ManagementPin {
+    host: String,
+    addresses: Vec<SocketAddr>,
+}
+
 #[derive(Debug)]
 struct InnerState {
     device: DeviceRecord,
@@ -176,6 +182,8 @@ struct InnerState {
     active_bundle: Option<SignedPolicyBundle>,
     last_policy_sequence: u64,
     client_cert: Option<ClientCertBundle>,
+    isolation_active: bool,
+    management_pin: Option<ManagementPin>,
 }
 
 /// Shared state for the local MDM daemon.
@@ -335,6 +343,8 @@ impl ServiceState {
                 active_bundle,
                 last_policy_sequence,
                 client_cert,
+                isolation_active: false,
+                management_pin: None,
             })),
             http,
             management_ca: config.management_ca.clone(),
@@ -840,40 +850,75 @@ async fn update_unified_isolation(
             "host isolation requires a root Unix peer".to_owned(),
         ));
     }
-    let guard = management.inner.read().await;
-    let endpoint = guard
-        .api_url
-        .as_deref()
-        .filter(|_| request.isolated)
-        .map(isolation_management_endpoint)
-        .transpose()?;
-    protection
-        .set_unified_isolation(request.isolated, endpoint)
-        .await
-        .map(Json)
+    let (api_url, existing_pin) = {
+        let guard = management.inner.read().await;
+        (guard.api_url.clone(), guard.management_pin.clone())
+    };
+    let pin = if request.isolated {
+        if let Some(existing) = existing_pin {
+            Some(existing)
+        } else if let Some(url) = &api_url {
+            Some(resolve_management_pin(url).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut guard = management.inner.write().await;
+    if request.isolated && guard.api_url != api_url {
+        return Err(ServiceError::BadRequest(
+            "management endpoint changed during isolation setup".to_owned(),
+        ));
+    }
+    let addresses = pin.as_ref().map_or(&[][..], |pin| pin.addresses.as_slice());
+    let status = protection
+        .set_unified_isolation(request.isolated, addresses)
+        .await?;
+    guard.isolation_active = request.isolated;
+    guard.management_pin = pin;
+    Ok(Json(status))
 }
 
-fn isolation_management_endpoint(raw: &str) -> Result<SocketAddr, eep_service::ServiceError> {
-    let url = reqwest::Url::parse(raw).map_err(|err| {
-        eep_service::ServiceError::BadRequest(format!("invalid management URL: {err}"))
-    })?;
-    let address = url
+async fn resolve_management_pin(raw: &str) -> Result<ManagementPin, eep_service::ServiceError> {
+    use eep_service::ServiceError;
+    let url = reqwest::Url::parse(raw)
+        .map_err(|err| ServiceError::BadRequest(format!("invalid management URL: {err}")))?;
+    let host = url
         .host_str()
-        .and_then(|host| host.trim_matches(['[', ']']).parse().ok())
+        .filter(|_| matches!(url.scheme(), "http" | "https"))
         .ok_or_else(|| {
-            eep_service::ServiceError::BadRequest(
-                "host isolation requires a numeric management server address".to_owned(),
+            ServiceError::BadRequest(
+                "host isolation requires an HTTP or HTTPS management server".to_owned(),
             )
-        })?;
+        })?
+        .trim_matches(['[', ']']);
     let port = url
         .port_or_known_default()
         .filter(|port| *port != 0)
         .ok_or_else(|| {
-            eep_service::ServiceError::BadRequest(
-                "host isolation requires a management server port".to_owned(),
-            )
+            ServiceError::BadRequest("host isolation requires a management server port".to_owned())
         })?;
-    Ok(SocketAddr::new(address, port))
+    let mut addresses = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map_or_else(Vec::new, std::iter::Iterator::collect::<Vec<_>>);
+    addresses.sort_unstable();
+    addresses.dedup();
+    if addresses.is_empty() {
+        return Err(ServiceError::BadRequest(
+            "could not resolve the management server before isolation".to_owned(),
+        ));
+    }
+    Ok(ManagementPin {
+        host: host.to_owned(),
+        addresses,
+    })
 }
 
 fn prepare_protection_dir(path: &Path) -> std::io::Result<()> {
@@ -1090,6 +1135,9 @@ async fn enroll(
 
     let snapshot = {
         let mut guard = state.inner.write().await;
+        if guard.isolation_active {
+            return isolation_configuration_conflict();
+        }
         guard.api_url = Some(trimmed.to_owned());
         if req.enrollment_token.is_some() {
             guard.enrollment_token = req.enrollment_token;
@@ -1105,6 +1153,17 @@ async fn enroll(
     state.persist_current().await;
 
     (StatusCode::OK, Json(snapshot)).into_response()
+}
+
+fn isolation_configuration_conflict() -> axum::response::Response {
+    let status = StatusCode::CONFLICT;
+    let problem = ProblemDetails::new(
+        "https://openhatos.org/problems/host-isolated",
+        "Host isolated",
+        status.as_u16(),
+        "Release host isolation before changing enrollment.",
+    );
+    (status, Json(problem)).into_response()
 }
 
 async fn trigger_sync(
@@ -1149,6 +1208,9 @@ async fn unenroll(
 
     let (device_id, api_url) = {
         let guard = state.inner.read().await;
+        if guard.isolation_active {
+            return isolation_configuration_conflict();
+        }
         (guard.device.id, guard.api_url.clone())
     };
     let Some(api_url) = api_url else {
@@ -1246,43 +1308,52 @@ fn management_http_builder(ca: Option<&Certificate>) -> ClientBuilder {
     }
 }
 
-fn device_http_client(
+async fn device_http_client(
     state: &ServiceState,
     api_url: &str,
     certificate: Option<&ClientCertBundle>,
 ) -> Result<Client, reqwest::Error> {
-    if !api_url.starts_with("https://") {
+    let pin = state.inner.read().await.management_pin.clone();
+    let certificate = certificate.filter(|_| api_url.starts_with("https://"));
+    if certificate.is_none() && pin.is_none() {
         return Ok(state.http.clone());
     }
-    let Some(cert) = certificate else {
-        return Ok(state.http.clone());
-    };
-    let pem = format!("{}\n{}", cert.cert_pem, state.identity_key.pkcs8_pem());
-    management_http_builder(state.management_ca.as_ref())
-        .identity(Identity::from_pem(pem.as_bytes())?)
-        .https_only(true)
-        .build()
+    let mut builder = management_http_builder(state.management_ca.as_ref());
+    if let Some(pin) = pin {
+        builder = builder
+            .no_proxy()
+            .resolve_to_addrs(&pin.host, &pin.addresses);
+    }
+    if let Some(cert) = certificate {
+        let pem = format!("{}\n{}", cert.cert_pem, state.identity_key.pkcs8_pem());
+        builder = builder
+            .identity(Identity::from_pem(pem.as_bytes())?)
+            .https_only(true);
+    }
+    builder.build()
 }
 
-fn sync_request(
+async fn sync_request(
     state: &ServiceState,
     endpoint: &str,
     payload: &SyncRequest,
     cert: Option<&ClientCertBundle>,
     token: Option<&str>,
 ) -> Result<reqwest::RequestBuilder, (StatusCode, ProblemDetails)> {
-    let http = device_http_client(state, endpoint, cert).map_err(|err| {
-        tracing::warn!(%err, "failed to initialize device TLS identity");
-        (
-            StatusCode::BAD_GATEWAY,
-            ProblemDetails::new(
-                "https://openhatos.org/problems/device-tls",
-                "Bad Gateway",
-                StatusCode::BAD_GATEWAY.as_u16(),
-                "Unable to initialize the device TLS identity.",
-            ),
-        )
-    })?;
+    let http = device_http_client(state, endpoint, cert)
+        .await
+        .map_err(|err| {
+            tracing::warn!(%err, "failed to initialize device TLS identity");
+            (
+                StatusCode::BAD_GATEWAY,
+                ProblemDetails::new(
+                    "https://openhatos.org/problems/device-tls",
+                    "Bad Gateway",
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    "Unable to initialize the device TLS identity.",
+                ),
+            )
+        })?;
     let mut request = http.post(endpoint).json(payload);
     if !endpoint.starts_with("https://") {
         if let Some(cert) = cert {
@@ -1390,7 +1461,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     payload.protection_events = pending_protection_events(state, &api_url, cert.is_some());
 
     let endpoint = format!("{api_url}/api/v1/sync");
-    let request = sync_request(state, &endpoint, &payload, cert.as_ref(), token.as_deref())?;
+    let request = sync_request(state, &endpoint, &payload, cert.as_ref(), token.as_deref()).await?;
 
     match request.send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<SyncResponse>().await {
@@ -1480,8 +1551,10 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
         form_factor,
         csr: state.identity_key.sign_csr(device_id),
     };
-    let mut req = state
-        .http
+    let Ok(http) = device_http_client(state, api_url, None).await else {
+        return;
+    };
+    let mut req = http
         .post(format!("{api_url}/api/v1/enroll/csr"))
         .json(&req_body);
     if let Some(tok) = token {
@@ -1496,7 +1569,7 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
 }
 
 async fn renew_client_cert(state: &ServiceState, api_url: &str, cert: &ClientCertBundle) {
-    let http = match device_http_client(state, api_url, Some(cert)) {
+    let http = match device_http_client(state, api_url, Some(cert)).await {
         Ok(http) => http,
         Err(err) => {
             tracing::warn!(%err, "failed to initialize TLS for certificate renewal");
