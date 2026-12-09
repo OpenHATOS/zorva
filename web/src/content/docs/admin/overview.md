@@ -54,3 +54,14 @@ private CA, set `ZORVA_TLS_CA_PATH` to its CA certificate on the device.
 
 The HTTPS listener verifies a device certificate on sync and renewal requests.
 Device enrolment and the administrator console use the same HTTPS address.
+
+## Protection event reports
+
+Set `ZORVA_SYNC_PROTECTION_EVENTS=true` on a managed device to send local
+protection events over authenticated HTTPS sync. Reports include event
+descriptions, rule names, and targets such as file paths. Process command
+lines and lineage stay on the device.
+
+The agent keeps queued events when the connection fails. The server
+acknowledges each stored batch. Administrators can read the recent reports
+from `GET /api/v1/devices/{id}/protection/events`.

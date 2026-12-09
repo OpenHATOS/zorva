@@ -8,7 +8,7 @@ use eep_core::{
     ProcessContext, QuarantineEntry, RuleAction, RuleKind, SecurityEvent,
 };
 use jiff::Timestamp;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -92,6 +92,11 @@ impl Store {
                 process_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC);
+
+            CREATE TABLE IF NOT EXISTS event_sync_cursors (
+                destination TEXT PRIMARY KEY,
+                cursor INTEGER NOT NULL CHECK(cursor >= 0)
+            );
 
             CREATE TABLE IF NOT EXISTS quarantine (
                 id TEXT PRIMARY KEY,
@@ -246,6 +251,35 @@ impl Store {
                 row.get(0)
             })?;
         Ok(u64::try_from(max_rowid).unwrap_or(0))
+    }
+
+    pub(crate) fn event_sync_cursor(&self, destination: &str) -> Result<u64, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let cursor = conn
+            .query_row(
+                "SELECT cursor FROM event_sync_cursors WHERE destination = ?1",
+                [destination],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        u64::try_from(cursor.unwrap_or(0))
+            .map_err(|_| StoreError::CorruptRecord("negative protection cursor".to_owned()))
+    }
+
+    pub(crate) fn acknowledge_events(
+        &self,
+        destination: &str,
+        cursor: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let cursor = i64::try_from(cursor)
+            .map_err(|_| StoreError::CorruptRecord("protection cursor exceeds range".to_owned()))?;
+        conn.execute(
+            "INSERT INTO event_sync_cursors (destination, cursor) VALUES (?1, ?2)
+             ON CONFLICT(destination) DO UPDATE SET cursor = max(cursor, excluded.cursor)",
+            params![destination, cursor],
+        )?;
+        Ok(())
     }
 
     /// Returns security events inserted strictly after `after_seq`, ordered by insertion (`rowid ASC`).

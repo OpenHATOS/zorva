@@ -400,6 +400,14 @@ pub struct DeviceRecord {
     pub status: DeviceStatus,
 }
 
+/// A bounded page of locally recorded endpoint protection events.
+pub use eep_core::EventPage as ProtectionEventPage;
+/// A protection event recorded by the endpoint agent.
+pub use eep_core::SecurityEvent as ProtectionEvent;
+
+/// Maximum number of protection events in one authenticated device sync.
+pub const MAX_SYNC_PROTECTION_EVENTS: usize = 32;
+
 /// Payload sent by a local service to sync state with the remote Web API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncRequest {
@@ -425,6 +433,9 @@ pub struct SyncRequest {
     /// Full `fwupd` hardware firmware inventory, when collected.
     #[serde(default)]
     pub firmware: Option<FirmwareInventory>,
+    /// Queued endpoint protection events for authenticated HTTPS sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_events: Option<ProtectionEventPage>,
 }
 
 /// Response returned by the remote Web API containing the latest desired state.
@@ -442,6 +453,9 @@ pub struct SyncResponse {
     /// Signed remote commands queued for execution by the device agent.
     #[serde(default)]
     pub pending_commands: Vec<SignedRemoteCommand>,
+    /// Cursor acknowledged after the server stores the whole event page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_events_ack: Option<u64>,
 }
 
 /// Classification of agent tamper or unauthorized unenrollment attempts.

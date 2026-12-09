@@ -377,6 +377,7 @@ sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null 
 Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
 Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
+Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
 EOF
 
 # Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
@@ -423,6 +424,16 @@ if mdm protect scan /etc/os-release >/dev/null 2>&1; then
     exit 1
 fi
 sudo mdm protect scan /etc/os-release --json | jq -e '.verdict == "clean"' >/dev/null
+# Queue a detection event while standalone, using a harmless hash-rule fixture.
+FIXTURE=/var/lib/mdm-service/protection-event-fixture.txt
+printf '%s\n' 'Zorva QA protection event fixture' | sudo tee "$FIXTURE" >/dev/null
+DIGEST="$(sha256sum "$FIXTURE" | cut -d ' ' -f 1)"
+jq -n --arg digest "$DIGEST" '{kind:"sha256", value:$digest, action:"block"}' |
+    sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -o /dev/null \
+        -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/protect/rules
+sudo mdm protect scan "$FIXTURE" --quarantine --json |
+    jq -e '.verdict == "malicious" and .quarantined_id != null' >/dev/null
+[[ ! -e "$FIXTURE" ]]
 REMOTE_PROTECTION
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
@@ -511,5 +522,11 @@ AFTER_COMPLIANT="$(echo "$AFTER_JSON" | jq -r '.status.compliant')"
 echo "  Post-patch state: security_updates=$AFTER_SEC, compliant=$AFTER_COMPLIANT"
 [[ "$AFTER_SEC" == "0" ]]
 [[ "$AFTER_COMPLIANT" == "true" ]]
+
+admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
+    jq -e '[.[] | select(.kind == "file_quarantined" and
+        .target == "/var/lib/mdm-service/protection-event-fixture.txt" and .process == null)] |
+        length == 1' >/dev/null
+echo "  Queued protection event delivered once over authenticated sync."
 
 echo "PASS: All Fedora 45 two-VM QEMU functional tests succeeded!"

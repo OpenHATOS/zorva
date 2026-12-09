@@ -454,6 +454,33 @@ impl ServiceState {
         }
     }
 
+    /// Reads one page of unacknowledged events for a management server.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the page or cursor cannot be loaded.
+    pub fn pending_event_page(
+        &self,
+        destination: &str,
+        limit: usize,
+    ) -> Result<EventPage, store::StoreError> {
+        let cursor = self.store.event_sync_cursor(destination)?;
+        self.store.list_events_after(cursor, limit)
+    }
+
+    /// Stores the acknowledged event cursor for a management server.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the cursor cannot be saved.
+    pub fn acknowledge_event_page(
+        &self,
+        destination: &str,
+        cursor: u64,
+    ) -> Result<(), store::StoreError> {
+        self.store.acknowledge_events(destination, cursor)
+    }
+
     /// Synchronizes `nftables` sets with the current [`ThreatIndex`] and isolation state.
     pub async fn sync_nftables(&self) {
         let _ = self.sync_nftables_inner().await;

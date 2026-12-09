@@ -96,6 +96,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = std::env::var_os("ZORVA_TLS_CA_PATH").filter(|path| !path.is_empty()) {
         config.management_ca = Some(reqwest::Certificate::from_pem(&std::fs::read(path)?)?);
     }
+    config.protection_event_sync = std::env::var("ZORVA_SYNC_PROTECTION_EVENTS")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     serve(config).await?;
     Ok(())
 }

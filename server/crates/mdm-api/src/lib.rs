@@ -15,6 +15,7 @@ mod fleet;
 mod isolation;
 pub mod mesh;
 mod packs;
+mod protection_events;
 mod reports;
 mod tls;
 
@@ -140,6 +141,7 @@ struct MemoryStore {
     devices: HashMap<DeviceId, StoredDevice>,
     unenroll_tokens: HashMap<String, StoredUnenrollToken>,
     tamper_events: HashMap<DeviceId, Vec<TamperEvent>>,
+    protection_events: HashMap<DeviceId, Vec<mdm_core::ProtectionEvent>>,
     certificates: HashMap<String, StoredDeviceCert>,
     recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
     recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
@@ -541,6 +543,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         )
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
+        .route(
+            "/api/v1/devices/{id}/protection/events",
+            get(protection_events::list_recent),
+        )
         .route(
             "/api/v1/devices/{id}/assignment",
             axum::routing::put(packs::assign_device_pack),
@@ -1300,6 +1306,7 @@ async fn sync_device(
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
+    let has_tls_identity = peer.is_some();
     let cert_fingerprint = if let Some(Extension(ConnectInfo(peer))) = peer {
         Some(peer.fingerprint.ok_or_else(|| {
             ApiError::Unauthorized("device sync requires a TLS client certificate".to_owned())
@@ -1327,6 +1334,7 @@ async fn sync_device(
     }
 
     ensure_device_not_revoked(&state.store, req.device_id).await?;
+    protection_events::validate_page(req.protection_events.as_ref(), has_tls_identity)?;
 
     let hostname = validate_hostname(&req.hostname)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?
@@ -1378,6 +1386,9 @@ async fn sync_device(
         synced_at,
     )
     .await?;
+
+    let protection_events_ack =
+        protection_events::record_page(&state.store, req.device_id, req.protection_events).await?;
 
     if !check_results.is_empty() {
         checks_store::persist_check_results(&state.store, req.device_id, &check_results, synced_at)
@@ -1431,6 +1442,7 @@ async fn sync_device(
         synced_at,
         signed_bundle: Some(bundle),
         pending_commands,
+        protection_events_ack,
     }))
 }
 
@@ -2469,6 +2481,7 @@ mod tests {
             tamper_events: Vec::new(),
             flatpak: None,
             firmware: None,
+            protection_events: None,
         };
 
         let resp = app
@@ -2542,6 +2555,7 @@ mod tests {
                 tamper_events: Vec::new(),
                 flatpak: None,
                 firmware: None,
+                protection_events: None,
             };
             let resp = app
                 .clone()
@@ -2631,6 +2645,7 @@ mod tests {
             tamper_events: Vec::new(),
             flatpak: None,
             firmware: None,
+            protection_events: None,
         };
         let resp = app
             .oneshot(
@@ -2684,6 +2699,7 @@ mod tests {
             tamper_events: Vec::new(),
             flatpak: None,
             firmware: None,
+            protection_events: None,
         }
     }
 
@@ -2953,8 +2969,13 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercises HTTPS readiness, authenticated event sync, retries and administrator reads"
+    )]
     async fn https_sync_requires_enrolled_tls_identity() {
         let state = AppState::default();
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
         let server_key = mdm_core::DeviceIdentityKey::generate(false).expect("server key");
         let server_public_key =
             verify_device_csr(&server_key.sign_csr(DeviceId::new())).expect("server public key");
@@ -3017,7 +3038,22 @@ mod tests {
             StatusCode::OK
         );
         let sync_url = format!("{base_url}/api/v1/sync");
-        let request = build_test_sync_req(id, "tls-vm");
+        let mut request = build_test_sync_req(id, "tls-vm");
+        request.protection_events = Some(
+            serde_json::from_value(serde_json::json!({
+                "next_cursor": 1,
+                "events": [{
+                    "id": Uuid::new_v4(),
+                    "kind": "file_quarantined",
+                    "severity": "high",
+                    "summary": "Quarantined test fixture",
+                    "target": "/var/lib/zorva/synthetic-test.txt",
+                    "rule_name": null,
+                    "occurred_at": "2026-12-01T00:00:00Z"
+                }]
+            }))
+            .expect("test page"),
+        );
         let response = anonymous
             .post(&sync_url)
             .json(&request)
@@ -3030,15 +3066,30 @@ mod tests {
             .identity(identity)
             .build()
             .expect("device HTTPS client");
-        let response = device
-            .post(sync_url)
-            .json(&request)
+        for _ in 0..2 {
+            let response = device
+                .post(&sync_url)
+                .json(&request)
+                .send()
+                .await
+                .expect("authenticated sync");
+            assert_eq!(response.status(), StatusCode::OK);
+            let response: SyncResponse = response.json().await.expect("read signed response");
+            assert!(response.signed_bundle.is_some());
+            assert_eq!(response.protection_events_ack, Some(1));
+        }
+        let events: Vec<mdm_core::ProtectionEvent> = anonymous
+            .get(format!("{base_url}/api/v1/devices/{id}/protection/events"))
+            .header(header::COOKIE, cookie)
             .send()
             .await
-            .expect("authenticated sync");
-        assert_eq!(response.status(), StatusCode::OK);
-        let response: SyncResponse = response.json().await.expect("read signed response");
-        assert!(response.signed_bundle.is_some());
+            .expect("read events as admin")
+            .error_for_status()
+            .expect("event list status")
+            .json()
+            .await
+            .expect("decode events");
+        assert_eq!(events, request.protection_events.expect("sent page").events);
         server.abort();
     }
 

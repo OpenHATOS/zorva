@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+eep-core.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -288,7 +288,7 @@ pub struct SecurityEvent {
 }
 
 /// Paginated insertion-order slice of security events returned by the local event feed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventPage {
     /// Events ordered oldest-inserted first (`rowid ASC`).
     pub events: Vec<SecurityEvent>,

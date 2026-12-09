@@ -106,6 +106,8 @@ pub struct ServiceConfig {
     pub local_policy: Option<DeviceSpec>,
     /// Additional trusted CA certificate for a private HTTPS management server.
     pub management_ca: Option<Certificate>,
+    /// Send local protection events to the enrolled HTTPS management server.
+    pub protection_event_sync: bool,
 }
 
 impl Default for ServiceConfig {
@@ -127,6 +129,7 @@ impl Default for ServiceConfig {
             protection_data_dir: None,
             local_policy: None,
             management_ca: None,
+            protection_event_sync: false,
         }
     }
 }
@@ -161,6 +164,7 @@ pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     http: Client,
     management_ca: Option<Certificate>,
+    protection_event_source: Option<eep_service::ServiceState>,
     state_path: Option<PathBuf>,
     secret_store: Option<Arc<dyn DaemonSecretStore>>,
     identity_store: Option<DeviceIdentityStore>,
@@ -314,6 +318,7 @@ impl ServiceState {
             })),
             http,
             management_ca: config.management_ca.clone(),
+            protection_event_source: None,
             state_path: config.state_path.clone(),
             secret_store,
             identity_store,
@@ -706,7 +711,28 @@ pub fn build_router(state: ServiceState) -> Router {
 pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     let sync_interval = config.sync_interval_secs;
     let reconcile_interval = config.reconcile_interval_secs;
-    let state = ServiceState::new(&config);
+    let mut state = ServiceState::new(&config);
+    let device_id = state.inner.read().await.device.id;
+    let protection = if let Some(data_dir) = &config.protection_data_dir {
+        if config.socket_path.is_none() || !cfg!(unix) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "embedded protection requires Unix socket IPC",
+            ));
+        }
+        prepare_protection_dir(data_dir)?;
+        let protection_config =
+            eep_service::ServiceConfig::embedded(data_dir.clone(), config.hostname.clone());
+        let protection_state = eep_service::ServiceState::from_config(&protection_config)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        protection_state.set_endpoint_id(device_id.as_uuid()).await;
+        if config.protection_event_sync {
+            state.protection_event_source = Some(protection_state.clone());
+        }
+        Some((protection_config, protection_state))
+    } else {
+        None
+    };
 
     // Collect an initial package snapshot in the background so IPC is immediately responsive.
     let init_state = state.clone();
@@ -739,27 +765,16 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         });
     }
 
-    let device_id = state.inner.read().await.device.id;
     let mut app = build_router(state);
-    let protection = if let Some(data_dir) = &config.protection_data_dir {
-        if config.socket_path.is_none() || !cfg!(unix) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "embedded protection requires Unix socket IPC",
-            ));
-        }
-        prepare_protection_dir(data_dir)?;
-        let protection_config =
-            eep_service::ServiceConfig::embedded(data_dir.clone(), config.hostname.clone());
-        let protection_state = eep_service::ServiceState::from_config(&protection_config)
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
-        protection_state.set_endpoint_id(device_id.as_uuid()).await;
+    let protection = if let Some((protection_config, protection_state)) = protection {
+        let runtime =
+            eep_service::ProtectionRuntime::start(&protection_config, &protection_state).await;
         app = app.nest(
             "/v1/protect",
-            eep_service::embedded_router(protection_state.clone())
+            eep_service::embedded_router(protection_state)
                 .layer(axum::middleware::from_fn(attach_protection_peer)),
         );
-        Some(eep_service::ProtectionRuntime::start(&protection_config, &protection_state).await)
+        Some(runtime)
     } else {
         None
     };
@@ -1193,6 +1208,56 @@ fn sync_request(
     Ok(request)
 }
 
+fn pending_protection_events(
+    state: &ServiceState,
+    api_url: &str,
+    has_certificate: bool,
+) -> Option<mdm_core::ProtectionEventPage> {
+    let protection = state.protection_event_source.as_ref()?;
+    if !api_url.starts_with("https://") || !has_certificate {
+        return None;
+    }
+    match protection.pending_event_page(api_url, mdm_core::MAX_SYNC_PROTECTION_EVENTS) {
+        Ok(mut page) if !page.events.is_empty() => {
+            for event in &mut page.events {
+                // Process arguments and lineage can contain sensitive user data.
+                event.process = None;
+                event.summary = event.summary.chars().take(1024).collect();
+                event.target = event.target.chars().take(1024).collect();
+            }
+            Some(page)
+        }
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(%err, "failed to read pending protection events");
+            None
+        }
+    }
+}
+
+async fn apply_successful_sync(
+    state: &ServiceState,
+    api_url: &str,
+    payload: &SyncRequest,
+    last_seq: u64,
+    response: SyncResponse,
+) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
+    let ack = response.protection_events_ack;
+    let endpoint = format!("{api_url}/api/v1/sync");
+    let result =
+        apply_signed_sync_response(state, &endpoint, payload.device_id, last_seq, response).await?;
+    if let (Some(protection), Some(page), Some(ack)) = (
+        &state.protection_event_source,
+        &payload.protection_events,
+        ack,
+    ) && ack == page.next_cursor
+        && let Err(err) = protection.acknowledge_event_page(api_url, ack)
+    {
+        tracing::warn!(%err, "failed to save acknowledged protection cursor");
+    }
+    Ok(result)
+}
+
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
@@ -1225,7 +1290,8 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
         renew_client_cert(state, &api_url, cert).await;
     }
 
-    let (payload, last_seq, cert) = build_sync_payload(state).await;
+    let (mut payload, last_seq, cert) = build_sync_payload(state).await;
+    payload.protection_events = pending_protection_events(state, &api_url, cert.is_some());
 
     let endpoint = format!("{api_url}/api/v1/sync");
     let request = sync_request(state, &endpoint, &payload, cert.as_ref(), token.as_deref())?;
@@ -1233,8 +1299,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     match request.send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<SyncResponse>().await {
             Ok(sync_resp) => {
-                apply_signed_sync_response(state, &endpoint, payload.device_id, last_seq, sync_resp)
-                    .await
+                apply_successful_sync(state, &api_url, &payload, last_seq, sync_resp).await
             }
             Err(err) => {
                 tracing::error!(%err, "failed to parse sync response from remote API");
@@ -1294,6 +1359,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         tamper_events: guard.device.status.tamper_events.clone(),
         flatpak: guard.flatpak.clone(),
         firmware: guard.firmware.clone(),
+        protection_events: None,
     };
     (
         payload,
@@ -1608,6 +1674,7 @@ mod tests {
             synced_at: Utc::now(),
             signed_bundle: None,
             pending_commands: Vec::new(),
+            protection_events_ack: None,
         }])
         .await;
 
@@ -1704,6 +1771,7 @@ mod tests {
                 synced_at: Utc::now(),
                 signed_bundle: Some(valid_bundle),
                 pending_commands: Vec::new(),
+                protection_events_ack: None,
             },
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
@@ -1711,6 +1779,7 @@ mod tests {
                 synced_at: Utc::now(),
                 signed_bundle: Some(tampered_bundle),
                 pending_commands: Vec::new(),
+                protection_events_ack: None,
             },
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
@@ -1718,6 +1787,7 @@ mod tests {
                 synced_at: Utc::now(),
                 signed_bundle: Some(replayed_bundle),
                 pending_commands: Vec::new(),
+                protection_events_ack: None,
             },
         ])
         .await;
@@ -1814,6 +1884,7 @@ mod tests {
             synced_at: Utc::now(),
             signed_bundle: Some(bundle),
             pending_commands: Vec::new(),
+            protection_events_ack: None,
         }])
         .await;
 
@@ -2113,6 +2184,7 @@ mod tests {
                             synced_at: Utc::now(),
                             signed_bundle: Some(bundle),
                             pending_commands: Vec::new(),
+                            protection_events_ack: None,
                         })
                     },
                 ),
