@@ -168,6 +168,14 @@ agent cannot report a saved result and receives the command again, it retries
 the report. A local root operator can also release isolation with the command
 above if the management server is unreachable.
 
+### Register a mesh node
+
+The mesh registration API requires a client certificate from the enrolled
+device. Use `POST /api/v1/mesh/register` to submit its WireGuard public
+key, endpoints, and optional DNS label. The server assigns overlay addresses
+and keeps them when the device registers again. Each mesh DNS label must be
+unique. Administrators can list registered nodes with `GET /api/v1/mesh/nodes`.
+
 ### Enable automatic isolation with ransomware canaries
 
 Set `ZORVA_PROTECTION_CANARY_DIRS` to existing, writable directories that

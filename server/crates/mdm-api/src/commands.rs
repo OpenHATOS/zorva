@@ -1,6 +1,6 @@
 use crate::{
-    ApiError, AppState, DeviceStore, admin_auth, parse_device_id, tls::TlsPeer,
-    verify_active_client_cert,
+    ApiError, AppState, DeviceStore, admin_auth, parse_device_id, require_device_tls_identity,
+    tls::TlsPeer,
 };
 use axum::{
     Extension, Json,
@@ -208,13 +208,7 @@ pub(crate) async fn report_command_result(
     Json(req): Json<CommandExecutionResultRequest>,
 ) -> Result<Json<SignedRemoteCommand>, ApiError> {
     let device_id = parse_device_id(&id)?;
-    let fingerprint = peer
-        .and_then(|Extension(ConnectInfo(peer))| peer.fingerprint)
-        .ok_or_else(|| {
-            ApiError::Unauthorized("command results require a TLS client certificate".to_owned())
-        })?;
-    verify_active_client_cert(&state.store, device_id, &fingerprint).await?;
-    crate::ensure_device_not_revoked(&state.store, device_id).await?;
+    require_device_tls_identity(&state.store, device_id, peer).await?;
     if !matches!(
         req.lifecycle,
         CommandLifecycle::Running

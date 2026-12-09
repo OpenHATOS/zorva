@@ -1,7 +1,10 @@
-use crate::{ApiError, AppState, DeviceStore, fleet, parse_device_id};
+use crate::{
+    ApiError, AppState, DeviceStore, fleet, parse_device_id, require_device_tls_identity,
+    tls::TlsPeer,
+};
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::StatusCode,
 };
 use chrono::Utc;
@@ -45,8 +48,10 @@ pub(crate) struct ApproveSubnetsRequest {
 /// Returns [`ApiError`] if the device is unknown or validation fails.
 pub(crate) async fn register_mesh_node(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<TlsPeer>>>,
     Json(req): Json<MeshRegisterRequest>,
 ) -> Result<Json<MeshNodeConfig>, ApiError> {
+    require_device_tls_identity(&state.store, req.device_id, peer).await?;
     match &state.store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
@@ -55,38 +60,98 @@ pub(crate) async fn register_mesh_node(
                 .get(&req.device_id)
                 .map(|d| d.record.hostname.clone())
                 .ok_or_else(|| ApiError::NotFound(format!("device {} not found", req.device_id)))?;
-            let slot_idx = u32::try_from(guard.mesh.nodes.len()).unwrap_or(0);
-            let (existing_v4, existing_v6) = guard.mesh.nodes.get(&req.device_id).map_or_else(
-                || allocate_overlay_ips(slot_idx),
-                |n| {
-                    (
-                        n.ipv4_cgnat,
-                        n.ipv6_ula
-                            .unwrap_or_else(|| allocate_overlay_ips(slot_idx).1),
-                    )
-                },
-            );
-            let label = req
-                .magic_dns_label
-                .unwrap_or_else(|| sanitize_dns_label(&hostname));
-            let node = MeshNodeConfig {
-                device_id: req.device_id,
-                ipv4_cgnat: existing_v4,
-                ipv6_ula: Some(existing_v6),
-                wireguard_pubkey: req.wireguard_pubkey,
-                endpoints: req.endpoints,
-                advertised_subnets: req.advertised_subnets,
-                magic_dns_label: label,
-            };
-            node.validate()
-                .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-            guard.mesh.nodes.insert(req.device_id, node.clone());
+            let node = build_mesh_node(req, &hostname, guard.mesh.nodes.values())?;
+            guard.mesh.nodes.insert(node.device_id, node.clone());
             Ok(Json(node))
         }
-        DeviceStore::Postgres(_) => Err(ApiError::NotFound(
-            "mesh postgres backing pending".to_owned(),
-        )),
+        DeviceStore::Postgres(pool) => Ok(Json(register_postgres_node(pool, req).await?)),
     }
+}
+
+fn build_mesh_node<'a>(
+    req: MeshRegisterRequest,
+    hostname: &str,
+    existing: impl Iterator<Item = &'a MeshNodeConfig>,
+) -> Result<MeshNodeConfig, ApiError> {
+    let mut used_v4 = HashSet::new();
+    let mut used_v6 = HashSet::new();
+    let mut previous = None;
+    let label = req
+        .magic_dns_label
+        .unwrap_or_else(|| sanitize_dns_label(hostname));
+    for node in existing {
+        if node.device_id == req.device_id {
+            previous = Some(node);
+            continue;
+        }
+        if node.magic_dns_label == label {
+            return Err(ApiError::BadRequest(
+                "mesh DNS label is already in use".to_owned(),
+            ));
+        }
+        used_v4.insert(node.ipv4_cgnat);
+        used_v6.extend(node.ipv6_ula);
+    }
+    let (ipv4_cgnat, ipv6_ula) = if let Some(node) = previous {
+        (node.ipv4_cgnat, node.ipv6_ula)
+    } else {
+        let (v4, v6) = (0..(1 << 22))
+            .map(allocate_overlay_ips)
+            .find(|(v4, v6)| !used_v4.contains(v4) && !used_v6.contains(v6))
+            .ok_or_else(|| ApiError::BadRequest("mesh address pool is full".to_owned()))?;
+        (v4, Some(v6))
+    };
+    let node = MeshNodeConfig {
+        device_id: req.device_id,
+        ipv4_cgnat,
+        ipv6_ula,
+        wireguard_pubkey: req.wireguard_pubkey,
+        endpoints: req.endpoints,
+        advertised_subnets: req.advertised_subnets,
+        magic_dns_label: label,
+    };
+    node.validate()
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    Ok(node)
+}
+
+async fn register_postgres_node(
+    pool: &sqlx::PgPool,
+    req: MeshRegisterRequest,
+) -> Result<MeshNodeConfig, ApiError> {
+    let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+    // Keep address selection and registration exclusive across server processes.
+    sqlx::query("LOCK TABLE mesh_nodes IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    let hostname: String = sqlx::query_scalar("SELECT hostname FROM devices WHERE id = $1")
+        .bind(req.device_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .ok_or_else(|| ApiError::NotFound(format!("device {} not found", req.device_id)))?;
+    let existing: Vec<sqlx::types::Json<MeshNodeConfig>> =
+        sqlx::query_scalar("SELECT config FROM mesh_nodes")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    let node = build_mesh_node(req, &hostname, existing.iter().map(|item| &item.0))?;
+    sqlx::query(
+        "INSERT INTO mesh_nodes (device_id, ipv4_cgnat, ipv6_ula, wireguard_pubkey, magic_dns_label, config, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now()) ON CONFLICT (device_id) DO UPDATE SET
+         wireguard_pubkey = EXCLUDED.wireguard_pubkey, magic_dns_label = EXCLUDED.magic_dns_label,
+         config = EXCLUDED.config, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(node.device_id.as_uuid())
+    .bind(node.ipv4_cgnat.to_string())
+    .bind(node.ipv6_ula.map(|ip| ip.to_string()))
+    .bind(&node.wireguard_pubkey)
+    .bind(&node.magic_dns_label)
+    .bind(sqlx::types::Json(&node))
+    .execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
+    tx.commit().await.map_err(|_| ApiError::Internal)?;
+    Ok(node)
 }
 
 /// Compiles and Ed25519-signs the device's posture-gated Network Map (`GET /api/v1/mesh/map/{id}`).
@@ -100,9 +165,11 @@ pub(crate) async fn register_mesh_node(
 )]
 pub(crate) async fn get_network_map(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<TlsPeer>>>,
     Path(raw_id): Path<String>,
 ) -> Result<Json<SignedNetworkMap>, ApiError> {
     let device_id = parse_device_id(&raw_id)?;
+    require_device_tls_identity(&state.store, device_id, peer).await?;
     let now = Utc::now();
 
     let payload = match &state.store {
@@ -253,7 +320,14 @@ pub(crate) async fn list_mesh_nodes(
             let guard = mem.read().await;
             Ok(Json(guard.mesh.nodes.values().cloned().collect()))
         }
-        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+        DeviceStore::Postgres(pool) => {
+            let rows: Vec<sqlx::types::Json<MeshNodeConfig>> =
+                sqlx::query_scalar("SELECT config FROM mesh_nodes ORDER BY magic_dns_label")
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
+            Ok(Json(rows.into_iter().map(|row| row.0).collect()))
+        }
     }
 }
 
@@ -436,8 +510,10 @@ pub(crate) async fn delete_grant(
 /// Returns [`ApiError::Forbidden`] if the device is not authorized for `req.fqdn`.
 pub(crate) async fn issue_mesh_cert(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<TlsPeer>>>,
     Json(req): Json<MeshCertRequest>,
 ) -> Result<(StatusCode, Json<MeshCertResponse>), ApiError> {
+    require_device_tls_identity(&state.store, req.device_id, peer).await?;
     let fqdn = req.fqdn.trim().to_ascii_lowercase();
     if fqdn.is_empty() || !fqdn.ends_with(".mesh.internal") {
         return Err(ApiError::BadRequest(
@@ -540,6 +616,119 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    fn tls_peer(id: DeviceId) -> ConnectInfo<TlsPeer> {
+        ConnectInfo(TlsPeer {
+            fingerprint: Some(id.to_string()),
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_mesh_registration_preserves_addresses() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .expect("migrated test database");
+        let app = build_router(state.clone(), &[]);
+        let first = DeviceId::new();
+        let second = DeviceId::new();
+        let first_label = format!("mesh-{first}");
+        let second_label = format!("mesh-{second}");
+        crate::tests::register_test_device(&app, first, &first_label).await;
+        crate::tests::register_test_device(&app, second, &second_label).await;
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL store required");
+        };
+        let register = |device_id, label: String| {
+            register_postgres_node(
+                pool,
+                MeshRegisterRequest {
+                    device_id,
+                    wireguard_pubkey: "A".repeat(44),
+                    endpoints: Vec::new(),
+                    advertised_subnets: Vec::new(),
+                    magic_dns_label: Some(label),
+                },
+            )
+        };
+        let (first_node, second_node) = tokio::try_join!(
+            register(first, first_label.clone()),
+            register(second, second_label),
+        )
+        .expect("concurrent registrations");
+        assert_ne!(first_node.ipv4_cgnat, second_node.ipv4_cgnat);
+        assert_ne!(first_node.ipv6_ula, second_node.ipv6_ula);
+        let renamed = register(first, format!("renamed-{first}"))
+            .await
+            .expect("update");
+        assert_eq!(first_node.ipv4_cgnat, renamed.ipv4_cgnat);
+        assert_eq!(first_node.ipv6_ula, renamed.ipv6_ula);
+
+        let now = Utc::now();
+        let session = AdminSessionInfo {
+            user: mdm_core::AdminUser {
+                id: uuid::Uuid::new_v4(),
+                email: "owner@example.test".to_owned(),
+                display_name: "Owner".to_owned(),
+                role: AdminRole::Owner,
+                created_at: now,
+            },
+            csrf_token: String::new(),
+            expires_at: now + chrono::Duration::minutes(5),
+        };
+        let Json(nodes) = list_mesh_nodes(State(state), Extension(session))
+            .await
+            .expect("registered nodes");
+        assert!(nodes.contains(&renamed));
+        assert!(nodes.contains(&second_node));
+    }
+
+    #[tokio::test]
+    async fn mesh_map_requires_the_target_devices_certificate() {
+        let state = AppState::default();
+        let device_id = DeviceId::new();
+        let other = DeviceId::new();
+        add_certificates(&state, &[other]).await;
+        let app = build_router(state, &[]);
+        let uri = format!("/api/v1/mesh/map/{device_id}");
+        for (peer, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(tls_peer(other)), StatusCode::FORBIDDEN),
+        ] {
+            let mut request = Request::get(&uri).body(Body::empty()).expect("request");
+            if let Some(peer) = peer {
+                request.extensions_mut().insert(peer);
+            }
+            assert_eq!(
+                app.clone()
+                    .oneshot(request)
+                    .await
+                    .expect("response")
+                    .status(),
+                expected
+            );
+        }
+    }
+
+    async fn add_certificates(state: &AppState, devices: &[DeviceId]) {
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("memory store required")
+        };
+        let mut guard = mem.write().await;
+        for &device_id in devices {
+            let fingerprint = device_id.to_string();
+            guard.certificates.insert(
+                fingerprint.clone(),
+                crate::StoredDeviceCert {
+                    device_id,
+                    fingerprint_sha256: fingerprint,
+                    not_after: Utc::now() + chrono::Duration::hours(1),
+                    revoked_at: None,
+                },
+            );
+        }
+    }
+
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -554,6 +743,8 @@ mod tests {
         let db = DeviceId::new();
         crate::tests::register_test_device(&app, ws, "ws-mesh-01").await;
         crate::tests::register_test_device(&app, db, "db-mesh-01").await;
+
+        add_certificates(&state, &[ws, db]).await;
 
         // Register both mesh nodes.
         for dev in [ws, db] {
@@ -570,6 +761,7 @@ mod tests {
                     Request::builder()
                         .method("POST")
                         .uri("/api/v1/mesh/register")
+                        .extension(tls_peer(dev))
                         .header("content-type", "application/json")
                         .body(Body::from(serde_json::to_vec(&reg).expect("ser")))
                         .expect("req"),
@@ -663,6 +855,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(format!("/api/v1/mesh/map/{ws}"))
+                    .extension(tls_peer(ws))
                     .body(Body::empty())
                     .expect("req"),
             )
@@ -700,6 +893,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(format!("/api/v1/mesh/map/{ws}"))
+                    .extension(tls_peer(ws))
                     .body(Body::empty())
                     .expect("req"),
             )

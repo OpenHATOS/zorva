@@ -2226,6 +2226,18 @@ async fn ensure_device_not_revoked(
     Ok(())
 }
 
+async fn require_device_tls_identity(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
+) -> Result<(), ApiError> {
+    let fingerprint = peer
+        .and_then(|Extension(ConnectInfo(peer))| peer.fingerprint)
+        .ok_or_else(|| ApiError::Unauthorized("a TLS client certificate is required".to_owned()))?;
+    verify_active_client_cert(store, device_id, &fingerprint).await?;
+    ensure_device_not_revoked(store, device_id).await
+}
+
 async fn verify_active_client_cert(
     store: &DeviceStore,
     device_id: DeviceId,
