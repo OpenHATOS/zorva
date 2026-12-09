@@ -577,17 +577,20 @@ sudo mdm protect events --limit 1 --json | jq -e 'length == 1' >/dev/null
 sudo nft list table inet zorva >/dev/null
 TEST_REPO=http://10.42.0.11:8081/repodata/repomd.xml
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
-RULE_ID="$(sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock \
-    -H 'Content-Type: application/json' --data-binary \
-    '{"kind":"ip","value":"10.42.0.11","action":"block"}' \
-    http://localhost/v1/protect/rules | jq -er '.id')"
+if mdm protect rules block ip 10.42.0.11; then
+    echo "error: an unprivileged CLI request added a protection rule" >&2
+    exit 1
+fi
+RULE_ID="$(sudo mdm protect rules block ip 10.42.0.11 --reason 'VM fixture' --json |
+    jq -er 'select(.kind == "ip" and .action == "block" and .reason == "VM fixture") | .id')"
+sudo mdm protect rules list --json | jq -e --arg id "$RULE_ID" 'any(.[]; .id == $id)' >/dev/null
 if curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null; then
     echo "error: unified firewall allowed a blocked address" >&2
     exit 1
 fi
 sudo nft list table inet zorva | grep -F '10.42.0.11' >/dev/null
-sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -X DELETE \
-    "http://localhost/v1/protect/rules/$RULE_ID" >/dev/null
+sudo mdm protect rules remove "$RULE_ID" --json | jq -e '.removed' >/dev/null
+sudo mdm protect rules list --json | jq -e --arg id "$RULE_ID" 'all(.[]; .id != $id)' >/dev/null
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
 echo "  Unified firewall blocked and restored a fixture connection while standalone."
 if ! mdm protect status --json | jq -e '.engine_health.dns_filter_active' >/dev/null; then
@@ -636,15 +639,19 @@ fi
 dig +tries=1 +time=3 @127.0.0.53 blocked.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
 echo "  System DNS answered and blocked fixture queries through the unified filter."
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test)" == "192.0.2.44" ]]
-URL_RULE="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
-    --data-binary '{"kind":"url","value":"http://url-rule.zorva.test/download","action":"block"}' \
-    http://localhost/v1/protect/rules | jq -er '.id')"
+URL_RULE="$(sudo mdm protect rules block url http://url-rule.zorva.test/download --json | jq -er '.id')"
 sudo resolvectl flush-caches
 dig +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
-sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$URL_RULE" >/dev/null
+ALLOW_RULE="$(sudo mdm protect rules allow fqdn url-rule.zorva.test --json | jq -er 'select(.action == "allow") | .id')"
 sudo resolvectl flush-caches
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test)" == "192.0.2.44" ]]
-echo "  A URL rule blocked its host through system DNS until the rule was removed."
+sudo mdm protect rules remove "$ALLOW_RULE" >/dev/null
+sudo resolvectl flush-caches
+dig +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
+sudo mdm protect rules remove "$URL_RULE" >/dev/null
+sudo resolvectl flush-caches
+[[ "$(dig +short +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test)" == "192.0.2.44" ]]
+echo "  The packaged CLI applied and removed DNS block and allow rules while standalone."
 
 if mdm protect scan /etc/os-release >/dev/null 2>&1; then
     echo "error: protection scan accepted an unprivileged Unix peer" >&2

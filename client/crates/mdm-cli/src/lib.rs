@@ -2,7 +2,7 @@
 //!
 //! Communicates with the local `mdm-serviced` daemon over IPC.
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use mdm_ipc::{
     DEFAULT_SERVICE_URL, EnrollRequest, LocalServiceClient, Oo7SecretServiceStore, UnenrollRequest,
     UserSecretStore as _,
@@ -141,6 +141,12 @@ pub enum ProtectionCommand {
         #[command(subcommand)]
         action: DnsBypassAction,
     },
+    /// List or change local protection rules.
+    Rules {
+        /// Rule action.
+        #[command(subcommand)]
+        action: ProtectionRuleAction,
+    },
     /// Show recent local protection events.
     Events {
         /// Maximum number of events to return.
@@ -176,6 +182,58 @@ pub enum DnsBypassAction {
     Enable,
     /// Disable DNS bypass protection.
     Disable,
+}
+
+/// Indicator kinds for local rules.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ProtectionRuleKind {
+    /// IP address or CIDR range.
+    Ip,
+    /// Fully qualified domain name.
+    Fqdn,
+    /// URL whose host is matched.
+    Url,
+    /// SHA-256 file digest.
+    Sha256,
+}
+
+impl From<ProtectionRuleKind> for eep_core::RuleKind {
+    fn from(kind: ProtectionRuleKind) -> Self {
+        match kind {
+            ProtectionRuleKind::Ip => Self::Ip,
+            ProtectionRuleKind::Fqdn => Self::Fqdn,
+            ProtectionRuleKind::Url => Self::Url,
+            ProtectionRuleKind::Sha256 => Self::Sha256,
+        }
+    }
+}
+
+/// Fields for a new local rule.
+#[derive(Debug, clap::Args)]
+pub struct ProtectionRuleArgs {
+    /// Indicator kind.
+    kind: ProtectionRuleKind,
+    /// Indicator value.
+    value: String,
+    /// Reason for the rule.
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+/// Local protection rule actions.
+#[derive(Debug, Subcommand)]
+pub enum ProtectionRuleAction {
+    /// List local allow and block rules.
+    List,
+    /// Add a local block rule.
+    Block(ProtectionRuleArgs),
+    /// Add a local allow rule.
+    Allow(ProtectionRuleArgs),
+    /// Remove a local rule by ID.
+    Remove {
+        /// Rule UUID.
+        id: uuid::Uuid,
+    },
 }
 
 /// Actions for local Btrfs rollback snapshots.
@@ -280,6 +338,9 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 } else {
                     Ok("DNS bypass protection disabled".to_owned())
                 }
+            }
+            ProtectionCommand::Rules { action } => {
+                run_protection_rules(&client, action, cli.json).await
             }
             ProtectionCommand::Events { limit } => {
                 let events = client.protection_events(limit).await?;
@@ -615,6 +676,67 @@ fn format_protection_events(events: &[eep_core::SecurityEvent]) -> String {
         }
     }
     output
+}
+
+async fn run_protection_rules(
+    client: &LocalServiceClient,
+    action: ProtectionRuleAction,
+    json: bool,
+) -> Result<String, CliError> {
+    use eep_core::RuleAction;
+
+    let (args, action) = match action {
+        ProtectionRuleAction::Block(args) => (args, RuleAction::Block),
+        ProtectionRuleAction::Allow(args) => (args, RuleAction::Allow),
+        ProtectionRuleAction::List => {
+            let rules = client.protection_rules().await?;
+            return if json {
+                Ok(serde_json::to_string_pretty(&rules)?)
+            } else if rules.is_empty() {
+                Ok("No local protection rules".to_owned())
+            } else {
+                Ok(rules
+                    .iter()
+                    .map(format_protection_rule)
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            };
+        }
+        ProtectionRuleAction::Remove { id } => {
+            client.remove_protection_rule(id).await?;
+            return if json {
+                Ok(serde_json::to_string(
+                    &serde_json::json!({ "id": id, "removed": true }),
+                )?)
+            } else {
+                Ok(format!("Removed local protection rule {id}"))
+            };
+        }
+    };
+    let rule = client
+        .add_protection_rule(&eep_core::CreateRuleRequest {
+            kind: args.kind.into(),
+            value: args.value,
+            reason: args.reason,
+            action,
+        })
+        .await?;
+    if json {
+        Ok(serde_json::to_string_pretty(&rule)?)
+    } else {
+        Ok(format_protection_rule(&rule))
+    }
+}
+
+fn format_protection_rule(rule: &eep_core::PolicyRule) -> String {
+    format!(
+        "{}  {:?}  {:?}  {}  {}",
+        rule.id,
+        rule.action,
+        rule.kind,
+        rule.value,
+        rule.reason.as_deref().unwrap_or_default()
+    )
 }
 
 async fn run_rollback(

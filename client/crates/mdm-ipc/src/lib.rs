@@ -221,6 +221,37 @@ impl LocalServiceClient {
         parse_json_response(self.http.post(url).json(&request).send().await?).await
     }
 
+    /// Lists local protection rules.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent denies the request or cannot list rules.
+    pub async fn protection_rules(&self) -> Result<Vec<eep_core::PolicyRule>, IpcError> {
+        let url = format!("{}/v1/protect/rules", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
+    }
+
+    /// Adds a local protection rule.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent rejects the rule or cannot apply it.
+    pub async fn add_protection_rule(
+        &self,
+        request: &eep_core::CreateRuleRequest,
+    ) -> Result<eep_core::PolicyRule, IpcError> {
+        let url = format!("{}/v1/protect/rules", self.base_url);
+        parse_json_response(self.http.post(url).json(request).send().await?).await
+    }
+
+    /// Removes a local protection rule.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the rule cannot be removed.
+    pub async fn remove_protection_rule(&self, id: uuid::Uuid) -> Result<(), IpcError> {
+        let url = format!("{}/v1/protect/rules/{id}", self.base_url);
+        check_response(self.http.delete(url).send().await?).await?;
+        Ok(())
+    }
+
     /// Reads the mesh configuration status reported by the local agent.
     ///
     /// # Errors
@@ -481,6 +512,10 @@ fn parse_unix_socket_path(endpoint: &str) -> Option<&str> {
 async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
 ) -> Result<T, IpcError> {
+    Ok(check_response(resp).await?.json::<T>().await?)
+}
+
+async fn check_response(resp: reqwest::Response) -> Result<reqwest::Response, IpcError> {
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -489,7 +524,7 @@ async fn parse_json_response<T: for<'de> Deserialize<'de>>(
             body,
         });
     }
-    Ok(resp.json::<T>().await?)
+    Ok(resp)
 }
 
 #[cfg(test)]

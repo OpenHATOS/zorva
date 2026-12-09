@@ -120,6 +120,15 @@ to allow access to each selected directory. The supplied unit hides home
 directories with `ProtectHome=yes`. Restart the agent after changes and
 run `sudo mdm protect status --json` to see the configured watch paths.
 
+### Manage local protection rules
+
+Use `sudo mdm protect rules list` to see the rules and their IDs.
+Use `sudo mdm protect rules block fqdn example.org` to block a domain.
+Use `sudo mdm protect rules allow fqdn example.org` to add an allowlist entry.
+Use `sudo mdm protect rules remove <id>` to remove a rule. The block and allow
+commands accept `ip`, `fqdn`, `url`, or `sha256` as the indicator kind.
+Add `--reason` to record why a rule exists or `--json` for structured output.
+
 ### Enforce local IP rules
 
 Install `nftables` and set `ZORVA_PROTECTION_IP_FILTER=true` in the
