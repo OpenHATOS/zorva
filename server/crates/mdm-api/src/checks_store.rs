@@ -219,9 +219,35 @@ pub(crate) async fn list_check_catalog(
     match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            Ok(Json(guard.checks.catalog.values().cloned().collect()))
+            let mut catalog = guard.checks.catalog.clone();
+            let mut reported: Vec<_> = guard.checks.device_catalogs.iter().collect();
+            reported.sort_unstable_by_key(|(device, _)| device.as_uuid());
+            for (_, definitions) in reported {
+                for (id, definition) in definitions {
+                    catalog
+                        .entry(id.clone())
+                        .or_insert_with(|| definition.clone());
+                }
+            }
+            Ok(Json(catalog.into_values().collect()))
         }
-        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+        DeviceStore::Postgres(pool) => {
+            let definitions: Vec<sqlx::types::Json<CheckDefinition>> = sqlx::query_scalar(
+                "SELECT DISTINCT ON (definition->>'id') definition
+                 FROM device_check_catalogs
+                 CROSS JOIN LATERAL jsonb_array_elements(definitions) AS entries(definition)
+                 ORDER BY definition->>'id', device_id",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            Ok(Json(
+                definitions
+                    .into_iter()
+                    .map(|definition| definition.0)
+                    .collect(),
+            ))
+        }
     }
 }
 
@@ -494,5 +520,67 @@ pub(crate) async fn get_fleet_compliance(
             counts_by_state: FleetStateCounts::default(),
             top_failing_checks: Vec::new(),
         })),
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_check_catalog_lists_one_definition_per_id() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .expect("migrated test database");
+        let app = crate::build_router(state.clone(), &[]);
+        let id = CheckId::parse("fixture.catalog").expect("check ID");
+        let first = DeviceId::new();
+        let second = DeviceId::new();
+        for (device, title) in [
+            (first, "First device check"),
+            (second, "Second device check"),
+        ] {
+            crate::tests::register_test_device(&app, device, "catalog-fixture").await;
+            store_device_catalog(
+                &state.store,
+                device,
+                vec![CheckDefinition {
+                    id: id.clone(),
+                    title: title.to_owned(),
+                    description: "Catalog fixture".to_owned(),
+                    area: "fixture".to_owned(),
+                    severity: Severity::Medium,
+                    default_mode: CheckMode::Report,
+                    remediation_kind: mdm_core::RemediationKind::Manual,
+                    remediation_hint: String::new(),
+                    requires_confirmation: false,
+                    reboot_required: false,
+                    params: Vec::new(),
+                    references: Vec::new(),
+                }],
+            )
+            .await
+            .expect("store catalog");
+        }
+        let Json(catalog) = list_check_catalog(State(state.clone()))
+            .await
+            .expect("list catalog");
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|definition| definition.id == id)
+                .count(),
+            1
+        );
+        let DeviceStore::Postgres(pool) = state.store else {
+            panic!("PostgreSQL store required");
+        };
+        let mut connection = pool.acquire().await.expect("database connection");
+        let catalog = postgres_device_catalog(&mut connection, second)
+            .await
+            .expect("device catalog");
+        assert_eq!(catalog[&id].title, "Second device check");
     }
 }
