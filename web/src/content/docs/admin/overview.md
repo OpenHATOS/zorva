@@ -166,9 +166,11 @@ of suspicious file activity. This requires `ZORVA_PROTECTION_IP_FILTER=true`.
 The protection status shows when the guard is active and when the device
 is isolated. A local root operator can release isolation with the command
 above. On enrolled devices, automatic isolation uses the same management
-address exception as manual isolation. If the configured management name
-cannot resolve and the agent has no active address pin, the agent records
-the detection and logs the isolation error.
+address exception as manual isolation. If the management name cannot
+resolve, the agent can use the last address from a successful authenticated
+HTTPS sync with the same server. This address survives an agent restart.
+If neither DNS nor a saved address is available, the agent records the
+detection and logs the isolation error.
 
 ### Filter DNS queries
 

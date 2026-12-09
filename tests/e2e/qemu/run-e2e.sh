@@ -621,10 +621,18 @@ if sudo mdm enroll --api-url https://10.42.0.11:8080; then
     exit 1
 fi
 sudo mdm sync | grep -F 'Synced: true (Enrolled)'
-sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$DNS_RULE" >/dev/null
-sudo resolvectl flush-caches
 set_isolation false | jq -e '.protection_status == "protected"' >/dev/null
 echo "  Host isolation kept authenticated hostname-based sync available without DNS."
+sudo jq -e '.last_management_peer == "10.42.0.10:8080"' /var/lib/mdm-service/state.json >/dev/null
+sudo systemctl restart mdm-serviced
+for _ in $(seq 1 30); do
+    if mdm protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+sudo resolvectl flush-caches
+dig +tries=1 +time=3 @127.0.0.53 management.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
 mdm protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null
 shopt -s nullglob
 CANARIES=(/var/lib/mdm-service/canaries/.eep-canary-*)
@@ -644,9 +652,11 @@ if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /
 fi
 sudo mdm sync | grep -F 'Synced: true (Enrolled)'
 set_isolation false | jq -e '.protection_status == "protected"' >/dev/null
+sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$DNS_RULE" >/dev/null
+sudo resolvectl flush-caches
 trap - EXIT
 curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null
-echo "  The ransomware guard isolated the host and preserved authenticated sync."
+echo "  The guard isolated the host and synced using its saved management address after restart."
 REMOTE_ISOLATION
 
 # Authenticate against the real owner bootstrap endpoint in the disposable VM.

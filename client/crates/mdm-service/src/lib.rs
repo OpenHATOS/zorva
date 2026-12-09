@@ -165,6 +165,8 @@ struct PersistedState {
     active_bundle: Option<SignedPolicyBundle>,
     #[serde(default)]
     last_policy_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_management_peer: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +189,7 @@ struct InnerState {
     client_cert: Option<ClientCertBundle>,
     isolation_active: bool,
     management_pin: Option<ManagementPin>,
+    last_management_peer: Option<SocketAddr>,
 }
 
 /// Shared state for the local MDM daemon.
@@ -245,6 +248,10 @@ impl ServiceState {
             .clone()
             .or_else(|| persisted.as_ref().and_then(|p| p.api_url.clone()))
             .map(|u| u.trim_end_matches('/').to_owned());
+        let last_management_peer = persisted
+            .as_ref()
+            .filter(|saved| saved.api_url == api_url)
+            .and_then(|saved| saved.last_management_peer);
         let enrollment_token = config.enrollment_token.clone().or_else(|| {
             secret_store
                 .as_ref()
@@ -348,6 +355,7 @@ impl ServiceState {
                 client_cert,
                 isolation_active: false,
                 management_pin: None,
+                last_management_peer,
             })),
             http,
             management_ca: config.management_ca.clone(),
@@ -590,6 +598,7 @@ impl ServiceState {
                     api_url: guard.api_url.clone(),
                     active_bundle: guard.active_bundle.clone(),
                     last_policy_sequence: guard.last_policy_sequence,
+                    last_management_peer: guard.last_management_peer,
                 },
                 guard.enrollment_token.clone(),
             )
@@ -680,6 +689,7 @@ fn persist_initial_state(
         api_url,
         active_bundle: None,
         last_policy_sequence: 0,
+        last_management_peer: None,
     };
     if !path.exists()
         && let Err(err) = save_persisted_state(path, &snapshot)
@@ -886,15 +896,19 @@ async fn set_protection_isolation(
     isolated: bool,
 ) -> Result<mdm_core::ProtectionServiceStatus, eep_service::ServiceError> {
     use eep_service::ServiceError;
-    let (api_url, existing_pin) = {
+    let (api_url, existing_pin, verified_peer) = {
         let guard = management.read().await;
-        (guard.api_url.clone(), guard.management_pin.clone())
+        (
+            guard.api_url.clone(),
+            guard.management_pin.clone(),
+            guard.last_management_peer,
+        )
     };
     let pin = if isolated {
         if let Some(existing) = existing_pin {
             Some(existing)
         } else if let Some(url) = &api_url {
-            Some(resolve_management_pin(url).await?)
+            Some(resolve_management_pin(url, verified_peer).await?)
         } else {
             None
         }
@@ -917,7 +931,10 @@ async fn set_protection_isolation(
     Ok(status)
 }
 
-async fn resolve_management_pin(raw: &str) -> Result<ManagementPin, eep_service::ServiceError> {
+async fn resolve_management_pin(
+    raw: &str,
+    verified_peer: Option<SocketAddr>,
+) -> Result<ManagementPin, eep_service::ServiceError> {
     use eep_service::ServiceError;
     let url = reqwest::Url::parse(raw)
         .map_err(|err| ServiceError::BadRequest(format!("invalid management URL: {err}")))?;
@@ -947,9 +964,15 @@ async fn resolve_management_pin(raw: &str) -> Result<ManagementPin, eep_service:
     addresses.sort_unstable();
     addresses.dedup();
     if addresses.is_empty() {
-        return Err(ServiceError::BadRequest(
-            "could not resolve the management server before isolation".to_owned(),
-        ));
+        let Some(peer) =
+            verified_peer.filter(|peer| peer.port() == port && url.scheme() == "https")
+        else {
+            return Err(ServiceError::BadRequest(
+                "could not resolve the management server before isolation".to_owned(),
+            ));
+        };
+        tracing::info!(%peer, "using the last verified management address during isolation");
+        addresses.push(peer);
     }
     Ok(ManagementPin {
         host: host.to_owned(),
@@ -1174,6 +1197,9 @@ async fn enroll(
         if guard.isolation_active {
             return isolation_configuration_conflict();
         }
+        if guard.api_url.as_deref() != Some(trimmed) {
+            guard.last_management_peer = None;
+        }
         guard.api_url = Some(trimmed.to_owned());
         if req.enrollment_token.is_some() {
             guard.enrollment_token = req.enrollment_token;
@@ -1308,6 +1334,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
     {
         let mut guard = state.inner.write().await;
         guard.api_url = None;
+        guard.last_management_peer = None;
         guard.enrollment_token = None;
         guard.active_bundle = None;
         guard.client_cert = None;
@@ -1444,11 +1471,18 @@ async fn apply_successful_sync(
     payload: &SyncRequest,
     last_seq: u64,
     response: SyncResponse,
+    verified_peer: Option<SocketAddr>,
 ) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     let ack = response.protection_events_ack;
-    let endpoint = format!("{api_url}/api/v1/sync");
-    let result =
-        apply_signed_sync_response(state, &endpoint, payload.device_id, last_seq, response).await?;
+    let result = apply_signed_sync_response(
+        state,
+        api_url,
+        payload.device_id,
+        last_seq,
+        response,
+        verified_peer,
+    )
+    .await?;
     if let (Some(protection), Some(page), Some(ack)) = (
         &state.protection_event_source,
         &payload.protection_events,
@@ -1500,23 +1534,38 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     let request = sync_request(state, &endpoint, &payload, cert.as_ref(), token.as_deref()).await?;
 
     match request.send().await {
-        Ok(resp) if resp.status().is_success() => match resp.json::<SyncResponse>().await {
-            Ok(sync_resp) => {
-                apply_successful_sync(state, &api_url, &payload, last_seq, sync_resp).await
+        Ok(resp) if resp.status().is_success() => {
+            let verified_peer = resp.remote_addr().filter(|peer| {
+                cert.is_some()
+                    && api_url.starts_with("https://")
+                    && resp.url().port_or_known_default() == Some(peer.port())
+            });
+            match resp.json::<SyncResponse>().await {
+                Ok(sync_resp) => {
+                    apply_successful_sync(
+                        state,
+                        &api_url,
+                        &payload,
+                        last_seq,
+                        sync_resp,
+                        verified_peer,
+                    )
+                    .await
+                }
+                Err(err) => {
+                    tracing::error!(%err, "failed to parse sync response from remote API");
+                    Err((
+                        StatusCode::BAD_GATEWAY,
+                        ProblemDetails::new(
+                            "https://openhatos.org/problems/upstream-invalid-response",
+                            "Bad Gateway",
+                            StatusCode::BAD_GATEWAY.as_u16(),
+                            "Remote MDM API returned an unreadable sync response.",
+                        ),
+                    ))
+                }
             }
-            Err(err) => {
-                tracing::error!(%err, "failed to parse sync response from remote API");
-                Err((
-                    StatusCode::BAD_GATEWAY,
-                    ProblemDetails::new(
-                        "https://openhatos.org/problems/upstream-invalid-response",
-                        "Bad Gateway",
-                        StatusCode::BAD_GATEWAY.as_u16(),
-                        "Remote MDM API returned an unreadable sync response.",
-                    ),
-                ))
-            }
-        },
+        }
         Ok(resp) => {
             let status = resp.status().as_u16();
             if status == StatusCode::FORBIDDEN.as_u16() {
@@ -1651,11 +1700,13 @@ async fn save_client_cert_state(
 
 async fn apply_signed_sync_response(
     state: &ServiceState,
-    endpoint: &str,
+    api_url: &str,
     device_id: DeviceId,
     last_seq: u64,
     sync_resp: SyncResponse,
+    verified_peer: Option<SocketAddr>,
 ) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
+    let endpoint = format!("{api_url}/api/v1/sync");
     let Some(bundle) = sync_resp.signed_bundle else {
         tracing::warn!(%endpoint, "remote MDM API returned unsigned sync response");
         state
@@ -1709,6 +1760,9 @@ async fn apply_signed_sync_response(
         guard.active_bundle = Some(bundle);
         guard.last_policy_sequence = verified.sequence;
         guard.last_sync = Some(sync_resp.synced_at);
+        if verified_peer.is_some() && guard.api_url.as_deref() == Some(api_url) {
+            guard.last_management_peer = verified_peer;
+        }
     }
     state.persist_current().await;
     let _ = state.reconcile_now().await;
