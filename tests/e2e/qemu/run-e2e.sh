@@ -338,7 +338,7 @@ ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "$ENROLL_TOK
 set -euo pipefail
 ENROLL_TOKEN="$1"
 
-sudo dnf5 install -y "/tmp/$2" postgresql-server rpm-build createrepo_c python3
+sudo dnf5 install -y "/tmp/$2" postgresql-server rpm-build createrepo_c python3 dnsmasq
 rpm -q zorva-server
 sudo install -m 0600 /tmp/https-server.pem /etc/zorva/tls-cert.pem
 sudo install -m 0600 /tmp/https-server.key /etc/zorva/tls-key.pem
@@ -379,6 +379,9 @@ EOF
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now hatos-test-repo mdm-api
+sudo systemd-run --unit=zorva-bypass-fixture-dns /usr/sbin/dnsmasq \
+    --keep-in-foreground --bind-interfaces --no-resolv --listen-address=10.42.0.10 \
+    --address=/bypass-fixture.zorva.test/192.0.2.53
 REMOTE_SERVER
 
 # Verify server health and PostgreSQL readiness via forwarded port
@@ -561,6 +564,24 @@ if ! mdm protect status --json | jq -e '.engine_health.dns_filter_active' >/dev/
     sudo journalctl -u mdm-serviced --no-pager -n 20
     exit 1
 fi
+BYPASS_URL=http://localhost/v1/protect/network/dns-bypass
+[[ "$(dig +short +tries=1 +time=3 @10.42.0.10 bypass-fixture.zorva.test)" == "192.0.2.53" ]]
+BYPASS_FORBIDDEN="$(curl -sS --unix-socket "$SOCKET" -o /dev/null -w '%{http_code}' \
+    -H 'Content-Type: application/json' --data '{"enabled":true}' "$BYPASS_URL")"
+[[ "$BYPASS_FORBIDDEN" == 403 ]]
+set_bypass() {
+    sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
+        --data "{\"enabled\":$1}" "$BYPASS_URL"
+}
+set_bypass true | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+if dig +short +tries=1 +time=3 @10.42.0.10 bypass-fixture.zorva.test | grep -Fx '192.0.2.53'; then
+    echo "error: direct DNS bypass remained reachable" >&2
+    exit 1
+fi
+[[ "$(dig +short +tries=1 +time=3 @127.0.0.55 allowed.zorva.test)" == "192.0.2.44" ]]
+set_bypass false | jq -e '.engine_health.dns_bypass_protection_active == false' >/dev/null
+[[ "$(dig +short +tries=1 +time=3 @10.42.0.10 bypass-fixture.zorva.test)" == "192.0.2.53" ]]
+echo "  The unified DNS filter remained reachable while the firewall rejected direct DNS."
 upstream_answer="$(dig +short +tries=1 +time=3 @127.0.0.1 blocked.zorva.test)"
 allowed_answer="$(dig +short +tries=1 +time=3 @127.0.0.55 allowed.zorva.test)"
 if [[ "$upstream_answer" != "192.0.2.44" || "$allowed_answer" != "192.0.2.44" ]]; then

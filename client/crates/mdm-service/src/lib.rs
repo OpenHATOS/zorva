@@ -125,6 +125,8 @@ pub struct ServiceConfig {
     pub protection_snapshot_paths: Option<(PathBuf, PathBuf)>,
     /// Observe local execution and process lineage through Linux tracefs.
     pub protection_process_monitor: bool,
+    /// Reject direct DNS and known encrypted DNS bypass traffic.
+    pub protection_block_dns_bypass: bool,
     /// Administrator-selected policy for a standalone device.
     pub local_policy: Option<DeviceSpec>,
     /// Additional trusted CA certificate for a private HTTPS management server.
@@ -163,6 +165,7 @@ impl Default for ServiceConfig {
             protection_canary_dirs: Vec::new(),
             protection_snapshot_paths: None,
             protection_process_monitor: false,
+            protection_block_dns_bypass: false,
             local_policy: None,
             management_ca: None,
             protection_event_sync: false,
@@ -785,6 +788,7 @@ fn embedded_protection_config(
     let mut protection =
         eep_service::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
     protection.enable_process_monitor = config.protection_process_monitor;
+    protection.block_dns_bypass = config.protection_block_dns_bypass;
     if let Some((source, directory)) = &config.protection_snapshot_paths {
         protection.snapshot_source.clone_from(source);
         protection.snapshot_directory = Some(directory.clone());

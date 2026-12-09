@@ -218,6 +218,19 @@ The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for
 the destination to start a connection to the source.
 
+### Block DNS bypass
+
+With the protection firewall and local DNS filter enabled, set
+`ZORVA_PROTECTION_BLOCK_DNS_BYPASS=true` in the systemd service
+environment and restart the agent. The firewall rejects direct DNS and
+DNS over TLS from non-root processes. It also blocks connections to
+known DNS-over-HTTPS endpoints. Applications can still use the local
+resolver.
+
+A root process can change the setting for the current service run
+with `POST /v1/protect/network/dns-bypass` and a JSON `enabled` value
+on the agent’s Unix socket.
+
 ### Enable local process monitoring
 
 Set `ZORVA_PROTECTION_PROCESS_MONITOR=true` in the agent’s systemd service

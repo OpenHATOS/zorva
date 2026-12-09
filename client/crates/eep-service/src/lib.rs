@@ -767,13 +767,14 @@ pub fn build_router(state: ServiceState) -> Router {
     )
 }
 
-/// Protection operations that do not require control of host networking.
+/// Protection operations hosted by the unified agent.
 ///
 /// Status is visible to device users. Access to filesystem operations and detailed
 /// events requires a root Unix peer supplied by the host daemon.
 pub fn embedded_router(state: ServiceState) -> Router {
     with_protection_limits(
         protection_routes()
+            .route("/network/dns-bypass", post(post_dns_bypass))
             .route_layer(middleware::from_fn(require_embedded_root))
             .route("/status", get(get_embedded_status))
             .with_state(state),
