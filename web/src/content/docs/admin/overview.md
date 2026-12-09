@@ -201,7 +201,10 @@ omits the peer and rules that depended on that check.
 A mesh node can request a short-lived TLS certificate for its own
 `mesh.internal` hostname. Send the hostname and a Base64-encoded
 Ed25519 service public key to `POST /api/v1/mesh/certs` using the node’s
-enrolled client certificate. Keep the service private key on the node.
+enrolled client certificate. A root process on the node can send the same
+JSON to `POST /v1/mesh/certs` over the agent’s Unix socket. The agent
+authenticates to the server with its enrolled identity. Keep the service
+private key on the node.
 The response includes the service certificate and the CA certificate
 that clients must trust. Administrators can list issued certificates with
 `GET /api/v1/mesh/certs`.

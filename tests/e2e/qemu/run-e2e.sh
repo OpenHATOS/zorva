@@ -880,21 +880,52 @@ mesh_admin() {
 }
 jq -n --arg target "$MESH_TARGET" '{resource_id:"vm-http",name:"Private fixture",kind:"node",target:$target}' |
     mesh_admin resources --data-binary @-
-jq -n '{grant_id:"vm-http",name:"Private HTTP",destination_resources:["vm-http"],
-    ports:["tcp:8081"],posture:{require_checks:["updates.security_pending"]}}' |
+jq -n '{grant_id:"vm-http",name:"Private web service",destination_resources:["vm-http"],
+    ports:["tcp:8081","tcp:8443"],posture:{require_checks:["updates.security_pending"]}}' |
     mesh_admin grants --data-binary @-
 sync_mesh_peers() {
     ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'
     ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'
 }
 sync_mesh_peers
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 sudo bash -s \
+    "$MESH_TARGET" "$MESH_TARGET_ADDR" <<'REMOTE_MESH_TLS'
+set -euo pipefail
+umask 077
+TLS_DIR="$(mktemp -d /run/zorva-mesh-tls.XXXXXX)"
+openssl genpkey -algorithm ED25519 -out "$TLS_DIR/key.pem"
+# The Ed25519 SPKI contains a fixed prefix followed by the 32-byte public key.
+KEY_B64="$(openssl pkey -in "$TLS_DIR/key.pem" -pubout -outform DER | tail -c 32 | base64 -w0)"
+jq -n --arg id "$1" --arg key "$KEY_B64" \
+    '{device_id:$id,fqdn:"mesh-peer.mesh.internal",public_key_b64:$key,ttl_hours:1}' |
+    curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -H 'Content-Type: application/json' \
+        --data-binary @- http://localhost/v1/mesh/certs >"$TLS_DIR/certificate.json"
+jq -er '.cert_pem' "$TLS_DIR/certificate.json" >"$TLS_DIR/cert.pem"
+jq -er '.ca_pem' "$TLS_DIR/certificate.json" >/run/zorva-mesh-ca.pem
+openssl verify -CAfile /run/zorva-mesh-ca.pem -purpose sslserver \
+    -verify_hostname mesh-peer.mesh.internal "$TLS_DIR/cert.pem"
+systemd-run --unit=zorva-test-mesh-tls --property=WorkingDirectory=/srv/hatos-test-repo \
+    /usr/bin/openssl s_server -quiet -WWW -accept "$2:8443" \
+        -cert "$TLS_DIR/cert.pem" -key "$TLS_DIR/key.pem"
+REMOTE_MESH_TLS
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo cat /run/zorva-mesh-ca.pem' >"$RUN_DIR/mesh-ca.pem"
+scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" "$RUN_DIR/mesh-ca.pem" fedora@127.0.0.1:/tmp/e2e-mesh-ca.pem
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_TARGET_ADDR" <<'REMOTE_MESH_TRAFFIC'
 set -euo pipefail
 ip route get "$1" | grep -F 'dev wg-mdm0'
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 mesh-peer.mesh.internal A)" == "$1" ]]
 curl -fsS --retry 3 --retry-all-errors --max-time 4 http://mesh-peer.mesh.internal:8081/repodata/repomd.xml -o /dev/null
+curl -fsS --cacert /tmp/e2e-mesh-ca.pem --retry 3 --retry-all-errors --max-time 4 \
+    https://mesh-peer.mesh.internal:8443/repodata/repomd.xml -o /dev/null
+if curl -fsS --cacert /tmp/e2e-mesh-ca.pem --resolve "wrong.mesh.internal:8443:$1" \
+    --max-time 4 https://wrong.mesh.internal:8443/repodata/repomd.xml -o /dev/null; then
+    echo "Private TLS unexpectedly accepted a name absent from the certificate" >&2
+    exit 1
+else
+    [[ "$?" == "60" ]]
+fi
 if curl -ksS --max-time 2 "https://$1:8080/healthz" -o /dev/null; then
-    echo "The HTTP-only grant allowed traffic to an additional port" >&2
+    echo "The private web grant allowed traffic to an additional port" >&2
     exit 1
 fi
 REMOTE_MESH_TRAFFIC
@@ -911,8 +942,8 @@ if curl -fsS --max-time 2 "http://$1:8081/repodata/repomd.xml" -o /dev/null; the
 fi
 REMOTE_MESH_REVOKED
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
-    'test -z "$(sudo wg show wg-mdm0 peers)" && sudo systemctl stop mdm-serviced'
-echo "  Two enrolled peers passed private HTTP traffic through MagicDNS and removed access and the DNS name after grant revocation."
+    'test -z "$(sudo wg show wg-mdm0 peers)" && sudo systemctl stop zorva-test-mesh-tls mdm-serviced'
+echo "  Two enrolled peers passed private HTTP and verified HTTPS through MagicDNS and removed access and the DNS name after grant revocation."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail

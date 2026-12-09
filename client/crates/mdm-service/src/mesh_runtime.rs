@@ -4,6 +4,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::auth::PeerConnectInfo;
+use axum::{
+    Extension, Json,
+    extract::{ConnectInfo, State},
+    http::StatusCode,
+};
+use mdm_core::{EnrollmentState, MeshCertRequest, MeshCertResponse};
+
 use mdm_core::{
     ClientCertBundle, DeviceId, MeshRegisterRequest, NetworkMapPayload, SignedNetworkMap,
 };
@@ -64,6 +72,55 @@ pub(super) async fn status(state: &ServiceState) -> MeshDataplaneStatus {
         Some(mesh) => mesh.lock().await.status.clone(),
         None => MeshDataplaneStatus::default(),
     }
+}
+
+pub(super) async fn issue_certificate(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+    Json(request): Json<MeshCertRequest>,
+) -> Result<(StatusCode, Json<MeshCertResponse>), StatusCode> {
+    if peer
+        .and_then(|Extension(ConnectInfo(info))| info.peer)
+        .is_none_or(|peer| peer.uid != 0)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if state.mesh.is_none() {
+        return Err(StatusCode::CONFLICT);
+    }
+    let (url, cert) = {
+        let guard = state.inner.read().await;
+        if guard.device.enrollment != EnrollmentState::Enrolled
+            || guard.device.id != request.device_id
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let url = guard
+            .api_url
+            .as_ref()
+            .filter(|url| url.starts_with("https://"))
+            .ok_or(StatusCode::CONFLICT)?;
+        let cert = guard.client_cert.as_ref().ok_or(StatusCode::CONFLICT)?;
+        (url.clone(), cert.clone())
+    };
+    let response = device_http_client(&state, &url, Some(&cert))
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .post(format!("{url}/api/v1/mesh/certs"))
+        .json(&request)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let status = response.status();
+    if status != StatusCode::CREATED {
+        return Err(if status.is_client_error() {
+            status
+        } else {
+            StatusCode::BAD_GATEWAY
+        });
+    }
+    let certificate = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok((StatusCode::CREATED, Json(certificate)))
 }
 
 pub(super) async fn refresh(
@@ -352,5 +409,23 @@ fn run(command: &mut Command) -> Result<Vec<u8>, String> {
             command.get_program().to_string_lossy(),
             String::from_utf8_lossy(&output.stderr).trim()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn certificate_issuance_requires_root_unix_credentials() {
+        let state = ServiceState::new(&crate::ServiceConfig::default());
+        let request = MeshCertRequest {
+            device_id: state.inner.read().await.device.id,
+            fqdn: "peer.mesh.internal".to_owned(),
+            public_key_b64: String::new(),
+            ttl_hours: None,
+        };
+        let result = issue_certificate(State(state), None, Json(request)).await;
+        assert!(matches!(result, Err(StatusCode::FORBIDDEN)));
     }
 }

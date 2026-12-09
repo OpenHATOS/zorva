@@ -747,6 +747,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/status", get(get_status))
         .route("/v1/mesh/status", get(get_mesh_status))
+        .route("/v1/mesh/certs", post(mesh_runtime::issue_certificate))
         .route("/v1/packages", get(get_packages))
         .route("/v1/flatpaks", get(get_flatpaks))
         .route("/v1/firmware", get(get_firmware))
