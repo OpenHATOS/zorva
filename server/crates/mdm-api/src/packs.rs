@@ -723,3 +723,88 @@ fn confirm_spec_check(
     check.opt_in_fix |= opt_in_fix;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_pack_assignment_and_confirmation() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .expect("migrated test database");
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "pack-fixture").await;
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL store required");
+        };
+        let now = Utc::now();
+        let session = AdminSessionInfo {
+            user: mdm_core::AdminUser {
+                id: Uuid::new_v4(),
+                email: "packs@example.test".to_owned(),
+                display_name: "Pack test owner".to_owned(),
+                role: mdm_core::AdminRole::Owner,
+                created_at: now,
+            },
+            csrf_token: String::new(),
+            expires_at: now + chrono::Duration::minutes(5),
+        };
+
+        for pack_id in ["essentials", "recommended", "strict"] {
+            let Json(assignment) = assign_device_pack(
+                State(state.clone()),
+                Extension(session.clone()),
+                Path(device.to_string()),
+                Json(DeviceAssignmentRequest {
+                    pack_id: pack_id.to_owned(),
+                    overrides: Vec::new(),
+                    maintenance_window_utc: Some("02:00-04:00".to_owned()),
+                }),
+            )
+            .await
+            .expect("assign built-in pack");
+            assert_eq!(assignment.pack_id, pack_id);
+            let mut tx = pool.begin().await.expect("read transaction");
+            let spec = lock_device_spec(&mut tx, device)
+                .await
+                .expect("device spec");
+            assert_eq!(spec.checks, assignment.resolved_checks);
+            assert_eq!(
+                spec.policies["patches.maintenance_window_utc"],
+                "02:00-04:00"
+            );
+            let stored: String =
+                sqlx::query_scalar("SELECT pack_id FROM device_assignments WHERE device_id = $1")
+                    .bind(device.as_uuid())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("saved pack assignment");
+            assert_eq!(stored, pack_id);
+            tx.commit().await.expect("release device lock");
+        }
+
+        let check = "firewall.enabled";
+        let Json(confirmed) = confirm_enforcement(
+            State(state.clone()),
+            Extension(session),
+            Path((device.to_string(), check.to_owned())),
+            Json(ConfirmEnforcementRequest::default()),
+        )
+        .await
+        .expect("confirm enforcement");
+        assert!(confirmed.confirmed);
+        let mut tx = pool.begin().await.expect("read transaction");
+        let spec = lock_device_spec(&mut tx, device)
+            .await
+            .expect("confirmed spec");
+        assert!(
+            spec.checks
+                .iter()
+                .any(|entry| entry.check_id.as_str() == check && entry.confirmed)
+        );
+    }
+}
