@@ -1,24 +1,22 @@
 [package]
-name = "mdm-cli"
-description = "Command-line interface for OpenHATOS MDM communicating with the local service"
+name = "mdm-core"
+description = "Shared domain models, declarative device state, and error types for OpenHATOS MDM"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 repository.workspace = true
 authors.workspace = true
-
-[[bin]]
-name = "mdm"
-path = "src/main.rs"
 
 [lints]
 workspace = true
 
 [dependencies]
-clap.workspace = true
-mdm-core.workspace = true
-mdm-ipc.workspace = true
+base64.workspace = true
+chrono.workspace = true
+ring.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+uuid.workspace = true

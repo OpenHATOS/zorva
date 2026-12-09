@@ -1,15 +1,16 @@
 [package]
-name = "mdm-service"
-description = "Local OpenHATOS MDM device daemon serving CLI/GUI IPC and syncing with the Web API"
+name = "mdm-api"
+description = "HTTP Web API server for OpenHATOS MDM deployed to Kubernetes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "mdm-serviced"
+name = "mdm-api"
 path = "src/main.rs"
 
 [lints]
@@ -19,13 +20,19 @@ workspace = true
 axum.workspace = true
 chrono.workspace = true
 mdm-core.workspace = true
-mdm-ipc.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio-rustls.workspace = true

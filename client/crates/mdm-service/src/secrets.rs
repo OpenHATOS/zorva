@@ -96,7 +96,7 @@ impl DaemonSecretStore for SystemdCredsSecretStore {
 
 fn try_systemd_creds_encrypt(secret: &str, dest: &Path) -> std::io::Result<bool> {
     let mut child = match Command::new("systemd-creds")
-        .args(["encrypt", "--name", CRED_NAME, "-"])
+        .args(["--no-ask-password", "encrypt", "--name", CRED_NAME, "-"])
         .arg(dest)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -118,7 +118,7 @@ fn try_systemd_creds_encrypt(secret: &str, dest: &Path) -> std::io::Result<bool>
 
 fn try_systemd_creds_decrypt(src: &Path) -> std::io::Result<String> {
     let output = Command::new("systemd-creds")
-        .args(["decrypt", "--name", CRED_NAME])
+        .args(["--no-ask-password", "decrypt", "--name", CRED_NAME])
         .arg(src)
         .output()?;
     if !output.status.success() {

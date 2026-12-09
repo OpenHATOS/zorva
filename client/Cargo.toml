@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mdm-core",
+    "crates/mdm-ipc",
+    "crates/mdm-service",
+    "crates/mdm-cli",
+    "crates/mdm-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+# Publish the unified crates after the import and VM verification.
+publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OpenHATOS/zorva"
+authors = ["OpenHATOS Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[workspace.dependencies]
+# Internal workspace crates
+mdm-core = { version = "0.1.0", path = "crates/mdm-core" }
+mdm-ipc = { version = "0.1.0", path = "crates/mdm-ipc" }
+
+# Async & HTTP
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "cors", "limit", "timeout", "trace"] }
+
+# Serialization & Types
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+# Cryptography & Encoding
+base64 = "0.23"
+ring = "0.17"
+
+# CLI & GUI
+clap = { version = "4", features = ["derive", "env"] }
+iced = { version = "0.13", features = ["tokio"] }
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+strip = "symbols"

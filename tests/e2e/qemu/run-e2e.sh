@@ -10,6 +10,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 CACHE_DIR="${QEMU_CACHE_DIR:-$ROOT_DIR/target/qemu-cache}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
+mkdir -p "$ROOT_DIR/target"
 RUN_DIR="$(mktemp -d "$ROOT_DIR/target/qemu-e2e-XXXXXX")"
 
 SERVER_SSH_PORT="${E2E_SERVER_SSH_PORT:-22221}"
@@ -107,8 +109,10 @@ resolve_fedora45_image() {
 
 if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
     echo "==> [1/6] Building OpenHATOS MDM binaries (mdm-api, mdm-serviced, mdm)"
-    cargo build --release --locked --manifest-path "$ROOT_DIR/Cargo.toml" \
-        -p mdm-api -p mdm-service -p mdm-cli
+    cargo build --release --locked --target-dir "$TARGET_DIR" \
+        --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api
+    cargo build --release --locked --target-dir "$TARGET_DIR" \
+        --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p mdm-cli
 else
     echo "==> [1/6] Using prebuilt OpenHATOS MDM release binaries"
 fi
@@ -242,7 +246,7 @@ wait_for_ssh "fedora45-client-vm" "$CLIENT_SSH_PORT"
 
 echo "==> [4/6] Provisioning Server VM (PostgreSQL + mdm-api + synthetic security repo)"
 scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" \
-    "$ROOT_DIR/target/release/mdm-api" \
+    "$TARGET_DIR/release/mdm-api" \
     "$ROOT_DIR/tests/e2e/qemu/build-test-repo.sh" \
     fedora@127.0.0.1:/tmp/
 
@@ -312,10 +316,10 @@ TRUSTED_POLICY_KEYS="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/pol
 
 echo "==> [5/6] Provisioning Fedora 45 Client VM (mdm-serviced + mdm + vulnerable test pkg)"
 scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
-    "$ROOT_DIR/target/release/mdm-serviced" \
-    "$ROOT_DIR/target/release/mdm" \
-    "$ROOT_DIR/deploy/systemd/mdm-serviced.service" \
-    "$ROOT_DIR/deploy/polkit/org.openhatos.mdm.policy" \
+    "$TARGET_DIR/release/mdm-serviced" \
+    "$TARGET_DIR/release/mdm" \
+    "$ROOT_DIR/client/deploy/systemd/mdm-serviced.service" \
+    "$ROOT_DIR/client/deploy/polkit/org.openhatos.mdm.policy" \
     fedora@127.0.0.1:/tmp/
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" <<'REMOTE_CLIENT'

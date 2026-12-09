@@ -86,6 +86,13 @@ include a lockfile, `deny.toml` and `supply-chain/config.toml` for each
 workspace. The dependency check rejects server crates in the client
 dependency graph.
 
+### Device management VM test
+
+Run `just vm-mdm` on Linux with QEMU/KVM, OpenSSH, curl, jq, and either
+xorriso or genisoimage. The harness builds the binaries from the two
+workspaces and uses disposable Fedora Cloud VM overlays. Set
+`FEDORA_BASE_IMAGE` to use a local Fedora 45 Cloud Base QCOW2 image.
+
 ## Dependency updates
 
 Renovate (see `renovate.json`) opens pull requests for npm, Cargo and

@@ -40,3 +40,7 @@ rust-security workspace:
 
 license-boundary:
     @if [ -f client/Cargo.toml ]; then bash -o pipefail -c 'cargo metadata --manifest-path client/Cargo.toml --locked --all-features --format-version 1 | python3 scripts/check-client-dependencies.py'; fi
+
+# Run the inherited device management scenario in two Fedora VMs.
+vm-mdm:
+    bash tests/e2e/qemu/run-e2e.sh
