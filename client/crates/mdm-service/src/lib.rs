@@ -899,12 +899,28 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         None
     };
 
+    let mesh_owns_teardown =
+        shutdown_state.mesh.is_some() && (protection.is_none() || !config.protection_ip_filter);
     let result = serve_ipc(config, app).await;
-    mesh_runtime::clear(&shutdown_state, true).await;
+    shutdown_runtime(&shutdown_state, protection, mesh_owns_teardown).await;
+    result
+}
+
+async fn shutdown_runtime(
+    state: &ServiceState,
+    protection: Option<eep_service::ProtectionRuntime>,
+    mesh_owns_teardown: bool,
+) {
+    mesh_runtime::clear(state, true).await;
     if let Some(runtime) = protection {
         runtime.shutdown().await;
     }
-    result
+    if mesh_owns_teardown {
+        use eep_service::network::nftables::{FirewallTable, teardown};
+        if let Err(error) = teardown(FirewallTable::Zorva).await {
+            tracing::warn!(%error, "failed to tear down mesh firewall table");
+        }
+    }
 }
 
 async fn update_unified_isolation(

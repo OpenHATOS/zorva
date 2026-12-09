@@ -17,8 +17,8 @@ use mdm_core::{
 };
 
 use crate::mesh::{
-    MESH_INTERFACE_NAME, MESH_NFT_TABLE, MeshDataplaneStatus, SystemMeshDataplaneExecutor,
-    reconcile_mesh_dataplane,
+    MESH_INTERFACE_NAME, MeshDataplaneExecutor, MeshDataplaneStatus, SystemMeshDataplaneExecutor,
+    clear_mesh_chains, reconcile_mesh_dataplane,
 };
 use crate::{ServiceState, device_http_client};
 
@@ -432,7 +432,7 @@ fn remove_owned_interface() -> Result<(), String> {
     match interface_alias() {
         Ok(alias) if alias.trim() == OWNER => {
             ip(&["link", "delete", "dev", MESH_INTERFACE_NAME])?;
-            run(Command::new("nft").args(["destroy", "table", "inet", MESH_NFT_TABLE]))?;
+            SystemMeshDataplaneExecutor.apply_nftables(&clear_mesh_chains())?;
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

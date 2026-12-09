@@ -124,7 +124,8 @@ run `sudo mdm protect status --json` to see the configured watch paths.
 
 Install `nftables` and set `ZORVA_PROTECTION_IP_FILTER=true` in the
 agent's systemd drop-in. The agent enforces IP and CIDR block rules for
-outbound connections in its own `inet zorva` table. It can apply these
+outbound connections in the agent’s `inet zorva` table. This table also holds
+the mesh access rules when the mesh is active. The agent can apply these
 rules before enrolment. Check `engine_health.nftables_active` in
 `mdm protect status --json` after restarting the agent.
 

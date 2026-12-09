@@ -20,7 +20,9 @@ pub enum FirewallTable {
 }
 
 impl FirewallTable {
-    const fn name(self) -> &'static str {
+    /// Name of the daemon-owned nftables table.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Eep => "eep",
             Self::Zorva => "zorva",
@@ -111,7 +113,7 @@ fn append_ip_set<T: std::fmt::Display>(
     script.push_str("    }\n\n");
 }
 
-/// Renders an atomic replacement for the selected table.
+/// Renders an atomic replacement of the protection rules in the selected table.
 #[must_use]
 pub fn render_ruleset(
     table: FirewallTable,
@@ -120,9 +122,27 @@ pub fn render_ruleset(
     isolation: IsolationMode<'_>,
     dns_bypass: Option<&DnsBypassConfig>,
 ) -> String {
-    let table = table.name();
-    let mut script =
-        format!("table inet {table}\ndelete table inet {table}\ntable inet {table} {{\n");
+    let name = table.name();
+    let mut script = format!("table inet {name}\n");
+    match table {
+        FirewallTable::Eep => {
+            let _ = writeln!(script, "delete table inet {name}");
+        }
+        FirewallTable::Zorva => {
+            for chain in ["input", "output"] {
+                let _ = writeln!(script, "destroy chain inet {name} {chain}");
+            }
+            for set in [
+                "blocked_ipv4",
+                "blocked_ipv6",
+                "blocked_doh_ipv4",
+                "blocked_doh_ipv6",
+            ] {
+                let _ = writeln!(script, "destroy set inet {name} {set}");
+            }
+        }
+    }
+    let _ = writeln!(script, "table inet {name} {{");
 
     append_ip_set(&mut script, "blocked_ipv4", "ipv4_addr", ipv4);
     append_ip_set(&mut script, "blocked_ipv6", "ipv6_addr", ipv6);
@@ -262,13 +282,15 @@ mod tests {
         let v6 = vec!["2001:db8::1/128".parse().expect("valid ipv6")];
         let script = render_ruleset(FirewallTable::Zorva, &v4, &v6, IsolationMode::Off, None);
 
-        assert!(script.contains("delete table inet zorva"));
+        assert!(script.contains("destroy chain inet zorva output"));
+        assert!(script.contains("destroy set inet zorva blocked_ipv4"));
+        assert!(!script.contains("delete table inet zorva"));
         assert!(!script.contains("inet eep"));
         assert!(script.contains("elements = { 203.0.113.10/32 }"));
         assert!(script.contains("elements = { 2001:db8::1/128 }"));
         assert!(script.contains("ip daddr @blocked_ipv4 counter reject"));
         assert!(script.contains("ip6 daddr @blocked_ipv6 counter reject"));
-        assert!(!script.contains("blocked_doh_ipv4"));
+        assert!(!script.contains("set blocked_doh_ipv4 {"));
         assert!(!script.contains("meta skuid"));
     }
 

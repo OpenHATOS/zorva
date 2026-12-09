@@ -8,8 +8,17 @@ use std::process::{Command, Stdio};
 
 /// Default Linux kernel `WireGuard` interface managed by `mdm-serviced`.
 pub const MESH_INTERFACE_NAME: &str = "wg-mdm0";
-/// Dedicated `nftables` table name (isolated from `firewalld` tables).
-pub const MESH_NFT_TABLE: &str = "mdm_mesh";
+/// Zorva's shared `nftables` table, separate from `firewalld` tables.
+pub const MESH_NFT_TABLE: &str = eep_service::network::nftables::FirewallTable::Zorva.name();
+
+pub(crate) fn clear_mesh_chains() -> String {
+    let mut script = format!("table inet {MESH_NFT_TABLE}\ndestroy table inet mdm_mesh\n");
+    // Remove the hooks before the chains they reference.
+    for chain in ["output_wg", "input_wg", "forward_wg", "grants", "ingress"] {
+        let _ = writeln!(script, "destroy chain inet {MESH_NFT_TABLE} {chain}");
+    }
+    script
+}
 
 /// Observed `WireGuard` + `nftables` mesh data-plane status.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,8 +131,10 @@ pub fn render_nftables_grants(
     rules: &[CompiledPacketRule],
     ingress: &[MeshIngressRule],
 ) -> Result<String, String> {
-    let mut out = format!(
-        "table inet {MESH_NFT_TABLE}\ndelete table inet {MESH_NFT_TABLE}\ntable inet {MESH_NFT_TABLE} {{\n  chain output_wg {{\n    type filter hook output priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" ct direction reply ct state established,related accept\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n  }}\n  chain input_wg {{\n    type filter hook input priority 0; policy accept;\n    iifname \"{MESH_INTERFACE_NAME}\" ct direction reply ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" jump ingress\n  }}\n  chain forward_wg {{\n    type filter hook forward priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n    iifname \"{MESH_INTERFACE_NAME}\" ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" drop\n  }}\n  chain grants {{\n"
+    let mut out = clear_mesh_chains();
+    let _ = write!(
+        out,
+        "table inet {MESH_NFT_TABLE} {{\n  chain output_wg {{\n    type filter hook output priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" ct direction reply ct state established,related accept\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n  }}\n  chain input_wg {{\n    type filter hook input priority 0; policy accept;\n    iifname \"{MESH_INTERFACE_NAME}\" ct direction reply ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" jump ingress\n  }}\n  chain forward_wg {{\n    type filter hook forward priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n    iifname \"{MESH_INTERFACE_NAME}\" ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" drop\n  }}\n  chain grants {{\n"
     );
     for rule in rules {
         let (address, prefix) = rule.destination.parse::<std::net::IpAddr>().map_or_else(
@@ -267,6 +278,8 @@ mod tests {
     #[test]
     #[ignore = "run in a disposable Linux user and network namespace with ip, wg, and nft"]
     fn reconciles_wireguard_and_nftables_in_a_network_namespace() {
+        use eep_service::network::nftables::{FirewallTable, IsolationMode, render_ruleset};
+
         assert_ne!(
             std::path::PathBuf::from(
                 std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns"),
@@ -290,6 +303,16 @@ mod tests {
         let key_path = std::path::PathBuf::from(
             std::env::var_os("ZORVA_TEST_MESH_KEY_PATH").expect("test key path"),
         );
+        let protection_rules = render_ruleset(
+            FirewallTable::Zorva,
+            &["192.0.2.42/32".parse().expect("fixture IP address")],
+            &[],
+            IsolationMode::Off,
+            None,
+        );
+        SystemMeshDataplaneExecutor
+            .apply_nftables(&protection_rules)
+            .expect("apply protection rules before mesh starts");
         let status =
             crate::mesh_runtime::configure(&key_path, 51820, &map).expect("configure mesh");
         assert!(status.compliant, "{:?}", status.notes);
@@ -305,6 +328,7 @@ mod tests {
             .expect("list mesh rules");
         assert!(show.status.success());
         let rules = String::from_utf8(show.stdout).expect("rules");
+        assert!(rules.contains("192.0.2.42"));
         assert!(rules.contains("ip6 daddr fd7a::20 udp dport 53 accept"));
         assert!(rules.contains("hook output priority filter; policy accept"));
         let installed = Command::new("wg")
@@ -336,6 +360,18 @@ mod tests {
         let rules = String::from_utf8(show.stdout).expect("rules");
         assert!(!rules.contains("daddr"));
         assert!(rules.contains("drop"));
+
+        SystemMeshDataplaneExecutor
+            .apply_nftables(&protection_rules)
+            .expect("replace protection rules while mesh is active");
+        assert!(
+            Command::new("nft")
+                .args(["list", "chain", "inet", MESH_NFT_TABLE, "output_wg"])
+                .output()
+                .expect("list preserved mesh chain")
+                .status
+                .success()
+        );
     }
 
     #[test]
@@ -348,7 +384,8 @@ mod tests {
         assert_eq!(status.rule_count, 1);
         assert!(exec.wg_confs.lock().expect("lock")[0].contains("10.20.0.0/16"));
         let nft = &exec.nft_rules.lock().expect("lock")[1];
-        assert!(nft.contains("table inet mdm_mesh"));
+        assert!(nft.contains("table inet zorva"));
+        assert!(!nft.contains("destroy table inet zorva"));
         assert!(nft.contains("ip daddr 100.64.0.20/32 tcp dport 5432 accept"));
     }
 }

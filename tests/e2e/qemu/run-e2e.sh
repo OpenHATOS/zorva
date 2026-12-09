@@ -1066,6 +1066,20 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" "$RUN_DIR/mesh-ca.pem" fedora@127.0.0
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_TARGET_ADDR" <<'REMOTE_MESH_TRAFFIC'
 set -euo pipefail
 ip route get "$1" | grep -F 'dev wg-mdm0'
+sudo nft list chain inet zorva output_wg >/dev/null
+if sudo nft list table inet mdm_mesh >/dev/null 2>&1; then
+    echo "error: mesh still uses its legacy firewall table" >&2
+    exit 1
+fi
+SOCKET=/run/mdm-serviced/ipc.sock
+RULES_URL=http://localhost/v1/protect/rules
+RULE_ID="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
+    --data '{"kind":"ip","value":"192.0.2.42","action":"block"}' "$RULES_URL" | jq -er '.id')"
+sudo nft list chain inet zorva output_wg >/dev/null
+sudo mdm sync >/dev/null
+sudo nft list set inet zorva blocked_ipv4 | grep -F '192.0.2.42' >/dev/null
+sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "$RULES_URL/$RULE_ID" >/dev/null
+echo "  Protection and mesh updates preserved each other's firewall rules."
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 mesh-peer.mesh.internal A)" == "$1" ]]
 curl -fsS --retry 3 --retry-all-errors --max-time 4 http://mesh-peer.mesh.internal:8081/repodata/repomd.xml -o /dev/null
 curl -fsS --cacert /tmp/e2e-mesh-ca.pem --retry 3 --retry-all-errors --max-time 4 \
