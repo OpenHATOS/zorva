@@ -168,6 +168,18 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
             return Err("ZORVA_PROTECTION_CANARY_DIRS requires absolute paths, protection data, and the unified IP filter".into());
         }
     }
+    config.protection_snapshot_paths = match (
+        std::env::var_os("ZORVA_PROTECTION_SNAPSHOT_SOURCE").map(PathBuf::from),
+        std::env::var_os("ZORVA_PROTECTION_SNAPSHOT_DIRECTORY").map(PathBuf::from),
+    ) {
+        (None, None) => None,
+        (Some(source), Some(directory))
+            if source.is_absolute() && directory.is_absolute() && config.protection_data_dir.is_some() =>
+        {
+            Some((source, directory))
+        }
+        _ => return Err("Btrfs rollback requires absolute source and snapshot directory paths and enabled endpoint protection".into()),
+    };
     config.protection_event_sync = std::env::var("ZORVA_SYNC_PROTECTION_EVENTS")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     Ok(())

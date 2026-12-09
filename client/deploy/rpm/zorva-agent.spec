@@ -10,6 +10,7 @@ Requires:       policycoreutils
 Recommends:     wireguard-tools
 Recommends:     iproute
 Recommends:     nftables
+Recommends:     btrfs-progs
 %{?systemd_requires}
 
 %description

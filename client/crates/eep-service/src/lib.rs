@@ -159,6 +159,10 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_SNAPSHOT_SOURCE", default_value = "/home")]
     pub snapshot_source: PathBuf,
 
+    /// Optional directory for snapshots on the source filesystem.
+    #[arg(long, env = "EEP_SNAPSHOT_DIRECTORY")]
+    pub snapshot_directory: Option<PathBuf>,
+
     /// Maximum number of retained Btrfs rollback snapshots.
     #[arg(long, env = "EEP_MAX_SNAPSHOTS", default_value_t = 24)]
     pub max_snapshots: usize,
@@ -212,6 +216,7 @@ impl ServiceConfig {
             persistence_interval_secs: 60,
             canary_dirs: Vec::new(),
             snapshot_source: PathBuf::from("/home"),
+            snapshot_directory: None,
             max_snapshots: 24,
             enable_online_feeds: false,
             feed_public_key: None,
@@ -416,7 +421,10 @@ impl ServiceState {
 
         let btrfs = Arc::new(recovery::btrfs::BtrfsManager::new(
             config.snapshot_source.clone(),
-            config.data_dir.join("snapshots"),
+            config
+                .snapshot_directory
+                .clone()
+                .unwrap_or_else(|| config.data_dir.join("snapshots")),
             recovery::btrfs::RetentionPolicy {
                 max_snapshots: config.max_snapshots,
                 ..recovery::btrfs::RetentionPolicy::default()
@@ -1714,6 +1722,7 @@ mod tests {
             persistence_interval_secs: 60,
             canary_dirs: Vec::new(),
             snapshot_source: PathBuf::from("/tmp"),
+            snapshot_directory: None,
             max_snapshots: 24,
             enable_online_feeds: false,
             feed_public_key: None,

@@ -412,9 +412,14 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
-sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools
+sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs
 rpm -q zorva-agent
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
+sudo install -d /var/lib/mdm-service/rollback-vm
+sudo truncate -s 512M /var/lib/mdm-service/rollback-vm.img
+sudo mkfs.btrfs -q /var/lib/mdm-service/rollback-vm.img
+sudo mount -o loop /var/lib/mdm-service/rollback-vm.img /var/lib/mdm-service/rollback-vm
+sudo btrfs subvolume create /var/lib/mdm-service/rollback-vm/documents
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
 sudo tee /etc/mdm-e2e-local-policy.json >/dev/null <<'POLICY'
 {"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}]}
@@ -433,6 +438,8 @@ Environment=ZORVA_PROTECTION_MANAGE_RESOLVED=true
 Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads
 Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
+Environment=ZORVA_PROTECTION_SNAPSHOT_SOURCE=/var/lib/mdm-service/rollback-vm/documents
+Environment=ZORVA_PROTECTION_SNAPSHOT_DIRECTORY=/var/lib/mdm-service/rollback-vm/snapshots
 EOF
 
 # Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
@@ -482,6 +489,22 @@ LOCAL_ID="$(mdm status --json | jq -er '.device |
 mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
     '.endpoint_id == $id and .api_url == null and .feed_stats.blocked_hashes > 0' >/dev/null
 mdm protect status --json | jq -e '.engine_health.nftables_active' >/dev/null
+
+SOCKET=/run/mdm-serviced/ipc.sock
+SNAPSHOT_URL=http://localhost/v1/protect/rollback/snapshots
+RECOVERY_FILE=/var/lib/mdm-service/rollback-vm/documents/recovery.txt
+mdm protect status --json | jq -e '.engine_health.btrfs_rollback_available' >/dev/null
+printf 'Original document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
+SNAPSHOT_ID="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
+    --data '{"reason":"Fedora VM release check"}' "$SNAPSHOT_URL" | jq -er '.id')"
+sudo curl -fsS --unix-socket "$SOCKET" "$SNAPSHOT_URL" |
+    jq -e --arg id "$SNAPSHOT_ID" 'any(.[]; .id == $id)' >/dev/null
+printf 'Modified document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
+jq -n --arg id "$SNAPSHOT_ID" --arg path "$RECOVERY_FILE" '{snapshot_id:$id,target_path:$path}' |
+    sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
+        --data-binary @- http://localhost/v1/protect/rollback/restore >/dev/null
+[[ "$(sudo cat "$RECOVERY_FILE")" == "Original document" ]]
+echo "  The packaged standalone agent restored a document from a Btrfs snapshot."
 sudo nft list table inet zorva >/dev/null
 TEST_REPO=http://10.42.0.11:8081/repodata/repomd.xml
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null

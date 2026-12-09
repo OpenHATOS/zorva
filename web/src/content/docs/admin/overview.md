@@ -218,6 +218,21 @@ The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for
 the destination to start a connection to the source.
 
+### Enable Btrfs rollback
+
+Set `ZORVA_PROTECTION_SNAPSHOT_SOURCE` to the absolute path of the
+subvolume to protect. Set `ZORVA_PROTECTION_SNAPSHOT_DIRECTORY` to an
+absolute directory on the same Btrfs filesystem, outside that subvolume.
+Install `btrfs-progs` and restart the agent. If either path is outside
+the agent’s writable state directory, add the necessary systemd path
+access before restarting.
+
+On the agent’s Unix socket, a root process can create a
+snapshot with `POST /v1/protect/rollback/snapshots` and a JSON `reason`.
+Restore a file with `POST /v1/protect/rollback/restore`, a
+`snapshot_id`, and the absolute `target_path` within the source
+subvolume. This works on standalone devices.
+
 ### Configure relay ticket authentication
 
 The Fedora `zorva-server` RPM includes the optional `mdm-relay.service`.

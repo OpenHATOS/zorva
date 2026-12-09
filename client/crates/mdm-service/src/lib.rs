@@ -121,6 +121,8 @@ pub struct ServiceConfig {
     pub protection_persistence_interval_secs: Option<NonZeroU64>,
     /// Directories where the ransomware guard places decoys and observes changes.
     pub protection_canary_dirs: Vec<PathBuf>,
+    /// Optional Btrfs source subvolume and directory for its rollback snapshots.
+    pub protection_snapshot_paths: Option<(PathBuf, PathBuf)>,
     /// Administrator-selected policy for a standalone device.
     pub local_policy: Option<DeviceSpec>,
     /// Additional trusted CA certificate for a private HTTPS management server.
@@ -157,6 +159,7 @@ impl Default for ServiceConfig {
             protection_exec_timeout_ms: None,
             protection_persistence_interval_secs: None,
             protection_canary_dirs: Vec::new(),
+            protection_snapshot_paths: None,
             local_policy: None,
             management_ca: None,
             protection_event_sync: false,
@@ -772,6 +775,19 @@ pub fn build_router(state: ServiceState) -> Router {
         .with_state(state)
 }
 
+fn embedded_protection_config(
+    config: &ServiceConfig,
+    data_dir: &Path,
+) -> eep_service::ServiceConfig {
+    let mut protection =
+        eep_service::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
+    if let Some((source, directory)) = &config.protection_snapshot_paths {
+        protection.snapshot_source.clone_from(source);
+        protection.snapshot_directory = Some(directory.clone());
+    }
+    protection
+}
+
 /// Runs the local IPC HTTP server (and optional background sync loop) until shutdown.
 ///
 /// # Errors
@@ -791,8 +807,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
             ));
         }
         prepare_protection_dir(data_dir)?;
-        let mut protection_config =
-            eep_service::ServiceConfig::embedded(data_dir.clone(), config.hostname.clone());
+        let mut protection_config = embedded_protection_config(&config, data_dir);
         protection_config.enable_nftables = config.protection_ip_filter;
         if let Some(upstream) = config.protection_dns_upstream {
             protection_config.enable_dns_filter = true;
