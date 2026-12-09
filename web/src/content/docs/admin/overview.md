@@ -372,6 +372,10 @@ Use `GET /api/v1/checks` to see the check definitions reported by the fleet.
 After the device syncs, review the enforcement preview.
 Confirm a check with `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`.
 
+Use `GET /api/v1/fleet/compliance` for the fleet score, device counts by
+compliance state, and the five checks that fail on the most devices. Active
+check exceptions are excluded from scoring and failure counts until they expire.
+
 ## HTTPS for device sync
 
 Set `ZORVA_TLS_CERT_PATH` and `ZORVA_TLS_KEY_PATH` on the server to use its

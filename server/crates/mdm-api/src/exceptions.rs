@@ -205,7 +205,9 @@ pub(crate) async fn list_expiring_exceptions(
         .collect())
 }
 
-async fn load_all_exceptions(store: &DeviceStore) -> Result<Vec<CheckException>, ApiError> {
+pub(crate) async fn load_all_exceptions(
+    store: &DeviceStore,
+) -> Result<Vec<CheckException>, ApiError> {
     match store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(

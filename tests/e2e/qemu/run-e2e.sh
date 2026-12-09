@@ -1239,6 +1239,12 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'sudo mdm sync && systemctl is-active --quiet firewalld && sudo systemctl stop firewalld'
 echo "  Firewall enforcement stayed suspended until a new pack was previewed and confirmed."
 
+api_curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL/api/v1/fleet/compliance" |
+    jq -e '.total_devices >= 2 and
+        ((.counts_by_state | values | add) == .total_devices) and
+        (.fleet_score >= 0 and .fleet_score <= 100)' >/dev/null
+echo "  The PostgreSQL fleet compliance report included the enrolled devices."
+
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-agent

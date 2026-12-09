@@ -305,7 +305,7 @@ pub(crate) async fn get_device_checks(
             }))
         }
         DeviceStore::Postgres(pool) => {
-            let dev_row = sqlx::query("SELECT last_seen FROM devices WHERE id = $1")
+            let dev_row = sqlx::query("SELECT COALESCE((status->>'last_seen')::timestamptz, updated_at) AS last_seen FROM devices WHERE id = $1")
                 .bind(uuid)
                 .fetch_optional(pool)
                 .await
@@ -423,109 +423,213 @@ pub(crate) async fn get_fleet_compliance(
     State(state): State<AppState>,
 ) -> Result<Json<FleetComplianceReport>, ApiError> {
     let now = Utc::now();
+    let Json(definitions) = list_check_catalog(State(state.clone())).await?;
+    let catalog = definitions
+        .into_iter()
+        .map(|def| (def.id.clone(), def))
+        .collect();
+    let exceptions = crate::exceptions::load_all_exceptions(&state.store).await?;
+    let mut counts = FleetStateCounts::default();
+    let mut total_devices = 0;
+    let mut score_sum = 0_u64;
+    let mut failing_counts = BTreeMap::<CheckId, usize>::new();
+    let mut add_device = |id, last_seen, group_ids: &[String], results: &[CheckResult]| {
+        let excepted_ids =
+            mdm_core::resolve_excepted_checks_for_device(&exceptions, id, group_ids, now)
+                .into_keys()
+                .collect();
+        let (device_state, score) =
+            score_device_results(results, &catalog, &excepted_ids, last_seen, now);
+        match device_state {
+            DeviceState::Compliant => counts.compliant += 1,
+            DeviceState::AtRisk => counts.at_risk += 1,
+            DeviceState::NonCompliant => counts.non_compliant += 1,
+            DeviceState::Stale => counts.stale += 1,
+        }
+        total_devices += 1;
+        score_sum += u64::from(score);
+        for result in results {
+            if result.mode != CheckMode::Off
+                && result.status == CheckStatus::Fail
+                && !excepted_ids.contains(&result.check_id)
+            {
+                *failing_counts.entry(result.check_id.clone()).or_default() += 1;
+            }
+        }
+    };
     match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            let mut counts = FleetStateCounts::default();
-            let mut score_sum: u64 = 0;
-            let mut failing_counts: HashMap<CheckId, usize> = HashMap::new();
-
             for rec in guard.devices.values() {
-                let latest: Vec<CheckResult> = guard
+                let id = rec.record.id;
+                let latest: Vec<_> = guard
                     .checks
                     .latest
                     .iter()
-                    .filter(|((did, _), _)| *did == rec.record.id)
-                    .map(|(_, r)| r.clone())
+                    .filter(|((device, _), _)| *device == id)
+                    .map(|(_, result)| result.clone())
                     .collect();
-                let effective = if latest.is_empty() {
+                let results = if latest.is_empty() {
                     &rec.record.status.check_results
                 } else {
                     &latest
                 };
-                let all_exceptions: Vec<mdm_core::CheckException> =
-                    guard.exceptions.exceptions.values().cloned().collect();
-                let group_ids: Vec<String> = guard
+                let groups: Vec<_> = guard
                     .fleet
                     .groups
                     .values()
-                    .filter(|g| g.device_ids.contains(&rec.record.id))
-                    .map(|g| g.group_id.clone())
+                    .filter(|group| group.device_ids.contains(&id))
+                    .map(|group| group.group_id.clone())
                     .collect();
-                let excepted_ids: BTreeSet<CheckId> = mdm_core::resolve_excepted_checks_for_device(
-                    &all_exceptions,
-                    rec.record.id,
-                    &group_ids,
-                    now,
-                )
-                .into_keys()
-                .collect();
-                let (dev_state, score) = score_device_results(
-                    effective,
-                    &guard.checks.catalog,
-                    &excepted_ids,
-                    rec.record.status.last_seen,
-                    now,
-                );
-                match dev_state {
-                    DeviceState::Compliant => counts.compliant += 1,
-                    DeviceState::AtRisk => counts.at_risk += 1,
-                    DeviceState::NonCompliant => counts.non_compliant += 1,
-                    DeviceState::Stale => counts.stale += 1,
-                }
-                score_sum = score_sum.saturating_add(u64::from(score));
-
-                for r in effective {
-                    if r.mode != CheckMode::Off && r.status == CheckStatus::Fail {
-                        *failing_counts.entry(r.check_id.clone()).or_insert(0) += 1;
-                    }
-                }
+                add_device(id, rec.record.status.last_seen, &groups, results);
             }
-
-            let total_devices = guard.devices.len();
-            let fleet_score = score_sum
-                .checked_div(total_devices as u64)
-                .map_or(100, |v| u8::try_from(v).unwrap_or(100));
-
-            let mut top: Vec<FailingCheckCount> = failing_counts
-                .into_iter()
-                .map(|(check_id, failing_devices)| {
-                    let def = guard.checks.catalog.get(&check_id);
-                    FailingCheckCount {
-                        title: def
-                            .map_or_else(|| check_id.as_str().to_owned(), |d| d.title.clone()),
-                        severity: def.map_or(Severity::Medium, |d| d.severity),
-                        check_id,
-                        failing_devices,
-                    }
-                })
-                .collect();
-            top.sort_by(|a, b| {
-                b.failing_devices
-                    .cmp(&a.failing_devices)
-                    .then_with(|| a.check_id.cmp(&b.check_id))
-            });
-            top.truncate(5);
-
-            Ok(Json(FleetComplianceReport {
-                fleet_score,
-                total_devices,
-                counts_by_state: counts,
-                top_failing_checks: top,
-            }))
         }
-        DeviceStore::Postgres(_) => Ok(Json(FleetComplianceReport {
-            fleet_score: 100,
-            total_devices: 0,
-            counts_by_state: FleetStateCounts::default(),
-            top_failing_checks: Vec::new(),
-        })),
+        DeviceStore::Postgres(pool) => {
+            let rows = postgres_fleet_inputs(pool).await?;
+            for (id, last_seen, groups, results) in rows {
+                add_device(DeviceId::from_uuid(id), last_seen, &groups, &results.0);
+            }
+        }
     }
+    let mut top: Vec<_> = failing_counts
+        .into_iter()
+        .map(|(check_id, failing_devices)| {
+            let definition = catalog.get(&check_id);
+            FailingCheckCount {
+                title: definition
+                    .map_or_else(|| check_id.as_str().to_owned(), |def| def.title.clone()),
+                severity: definition.map_or(Severity::Medium, |def| def.severity),
+                check_id,
+                failing_devices,
+            }
+        })
+        .collect();
+    top.sort_by(|a, b| {
+        b.failing_devices
+            .cmp(&a.failing_devices)
+            .then_with(|| a.check_id.cmp(&b.check_id))
+    });
+    top.truncate(5);
+    Ok(Json(FleetComplianceReport {
+        fleet_score: score_sum
+            .checked_div(total_devices as u64)
+            .map_or(100, |score| u8::try_from(score).unwrap_or(100)),
+        total_devices,
+        counts_by_state: counts,
+        top_failing_checks: top,
+    }))
+}
+
+type FleetInput = (
+    Uuid,
+    DateTime<Utc>,
+    Vec<String>,
+    sqlx::types::Json<Vec<CheckResult>>,
+);
+
+async fn postgres_fleet_inputs(pool: &sqlx::PgPool) -> Result<Vec<FleetInput>, ApiError> {
+    sqlx::query_as::<_, FleetInput>(
+        "SELECT d.id, COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at),
+                    ARRAY(SELECT m.group_id FROM device_group_members m WHERE m.device_id = d.id),
+                    COALESCE(
+                        (SELECT jsonb_agg((to_jsonb(r) - 'enforcement_json') ||
+                            jsonb_build_object('enforcement', r.enforcement_json))
+                         FROM check_results r WHERE r.device_id = d.id),
+                        NULLIF(d.status->'check_results', 'null'::jsonb),
+                        '[]'::jsonb
+                    )
+                 FROM devices d",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|err| {
+        tracing::warn!(%err, "failed to load fleet compliance inputs");
+        ApiError::Internal
+    })
 }
 
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_fleet_compliance_respects_group_exception_expiry() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .expect("migrated test database");
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("Postgres store")
+        };
+        let app = crate::build_router(state.clone(), &[]);
+        let first = DeviceId::new();
+        let second = DeviceId::new();
+        let group = Uuid::new_v4().to_string();
+        let id = CheckId::parse("fixture.fleet_compliance").expect("check ID");
+        let now = Utc::now();
+        for device in [first, second] {
+            crate::tests::register_test_device(&app, device, "fleet-fixture").await;
+            persist_check_results(
+                &state.store,
+                device,
+                &[CheckResult {
+                    check_id: id.clone(),
+                    status: CheckStatus::Fail,
+                    mode: CheckMode::Report,
+                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    summary: "Fleet fixture".to_owned(),
+                    details: None,
+                    remediation_hint: None,
+                    evaluated_at: now,
+                    duration_ms: 0,
+                }],
+                now,
+            )
+            .await
+            .expect("store result");
+        }
+        sqlx::query("INSERT INTO device_groups (group_id, name, spec, created_at) VALUES ($1, $1, '{}', now())")
+            .bind(&group).execute(pool).await.expect("group");
+        sqlx::query("INSERT INTO device_group_members (group_id, device_id) VALUES ($1, $2)")
+            .bind(&group)
+            .bind(first.as_uuid())
+            .execute(pool)
+            .await
+            .expect("member");
+        sqlx::query("INSERT INTO check_exceptions VALUES ($1, $2, 'group', $1, 'fixture', 'fixture', now(), now() + interval '1 hour')")
+            .bind(&group).bind(id.as_str()).execute(pool).await.expect("exception");
+        let Json(report) = get_fleet_compliance(State(state.clone()))
+            .await
+            .expect("fleet report");
+        assert!(report.total_devices >= 2);
+        assert_eq!(
+            report
+                .top_failing_checks
+                .iter()
+                .find(|check| check.check_id == id)
+                .expect("failing check")
+                .failing_devices,
+            1
+        );
+        sqlx::query("UPDATE check_exceptions SET expires_at = now() WHERE exception_id = $1")
+            .bind(&group)
+            .execute(pool)
+            .await
+            .expect("expire exception");
+        let Json(report) = get_fleet_compliance(State(state.clone()))
+            .await
+            .expect("fleet report");
+        assert_eq!(
+            report
+                .top_failing_checks
+                .iter()
+                .find(|check| check.check_id == id)
+                .expect("failing check")
+                .failing_devices,
+            2
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
