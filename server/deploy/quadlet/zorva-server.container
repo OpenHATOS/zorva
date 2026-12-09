@@ -1,0 +1,24 @@
+[Unit]
+Description=Zorva management server and console
+Requires=zorva-postgres.service
+After=zorva-postgres.service
+
+[Container]
+Image=localhost/zorva-server:local
+Network=zorva.network
+EnvironmentFile=%h/.config/zorva/server.env
+Environment=ZORVA_TLS_CERT_PATH=/run/zorva-tls/tls-cert.pem
+Environment=ZORVA_TLS_KEY_PATH=/run/zorva-tls/tls-key.pem
+Volume=%h/.config/zorva/tls:/run/zorva-tls:ro,Z
+PublishPort=127.0.0.1:8080:8080
+HealthCmd=curl --insecure --fail --silent https://127.0.0.1:8080/readyz
+HealthInterval=5s
+HealthTimeout=3s
+HealthRetries=12
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

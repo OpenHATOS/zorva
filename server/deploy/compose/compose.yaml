@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mdm
+      POSTGRES_USER: mdm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, mdm, -d, mdm]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  server:
+    image: ${ZORVA_SERVER_IMAGE:-localhost/zorva-server:local}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://mdm:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/mdm
+      MDM_CA_KEY: ${MDM_CA_KEY:?set MDM_CA_KEY}
+      MDM_POLICY_SIGNING_KEY: ${MDM_POLICY_SIGNING_KEY:?set MDM_POLICY_SIGNING_KEY}
+      MDM_ESCROW_MASTER_KEY: ${MDM_ESCROW_MASTER_KEY:?set MDM_ESCROW_MASTER_KEY}
+      ZORVA_TLS_CERT_PATH: /run/zorva-tls/tls-cert.pem
+      ZORVA_TLS_KEY_PATH: /run/zorva-tls/tls-key.pem
+    volumes:
+      - "${ZORVA_TLS_DIR:?set ZORVA_TLS_DIR}:/run/zorva-tls:ro,Z"
+    ports:
+      - "${ZORVA_LISTEN_ADDR:-127.0.0.1}:${ZORVA_HOST_PORT:-8080}:8080"
+    healthcheck:
+      test: [CMD, curl, --insecure, --fail, --silent, https://127.0.0.1:8080/readyz]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  postgres-data:

@@ -1,0 +1,25 @@
+FROM docker.io/library/node:24-bookworm-slim AS console
+WORKDIR /src/server/console
+COPY server/console/ ./
+RUN npm ci && npm run generate
+
+FROM docker.io/library/rust:1-slim-bookworm AS binaries
+WORKDIR /src
+COPY client/Cargo.toml client/Cargo.lock client/
+COPY client/crates/ client/crates/
+COPY server/Cargo.toml server/Cargo.lock server/
+COPY server/crates/ server/crates/
+RUN cargo build --manifest-path server/Cargo.toml --locked --release --bin mdm-api --bin mdm-relay
+
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=binaries /src/server/target/release/mdm-api /usr/local/bin/mdm-api
+COPY --from=binaries /src/server/target/release/mdm-relay /usr/local/bin/mdm-relay
+COPY --from=console /src/server/console/.output/public /usr/share/zorva/console
+ENV MDM_API_BIND=0.0.0.0:8080 \
+    MDM_RELAY_LISTEN=0.0.0.0:3478 \
+    ZORVA_CONSOLE_DIR=/usr/share/zorva/console
+USER 65532:65532
+EXPOSE 8080 3478
+CMD ["/usr/local/bin/mdm-api"]

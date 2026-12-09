@@ -61,9 +61,70 @@ Run `sudo systemctl enable --now mdm-api` to start the server. Verify that
 the HTTPS `/readyz` endpoint returns `ready`. Removing the RPM stops the
 API and retains its configuration and PostgreSQL database.
 
+## Run the server with Compose or Quadlet
+
+Build the management server and console image from the repository root.
+
+```sh
+podman build -f server/Containerfile -t localhost/zorva-server:local .
+```
+
+Both deployments keep PostgreSQL on a private container network. The API
+serves the console over the same HTTPS endpoint as device sync.
+
+### Compose
+
+Set these values in a file named `zorva-compose.env` with mode `0600`.
+
+| Setting | Value |
+| --- | --- |
+| `POSTGRES_PASSWORD` | A password generated with `openssl rand -hex 32` |
+| `MDM_CA_KEY` | A seed generated with `openssl rand -base64 32` |
+| `MDM_POLICY_SIGNING_KEY` | A key identifier, a colon, and a separate seed generated with `openssl rand -base64 32` |
+| `MDM_ESCROW_MASTER_KEY` | A separate key generated with `openssl rand -hex 32` |
+| `ZORVA_TLS_DIR` | Absolute path to a dedicated directory with `tls-cert.pem` and `tls-key.pem` |
+| `ZORVA_LISTEN_ADDR` | Host address reachable by enrolled devices. The default is `127.0.0.1`. |
+| `ZORVA_HOST_PORT` | Host HTTPS port. The default is `8080`. |
+
+Use a certificate chain trusted by the devices and the administrator's
+browser. The API runs as container user `65532:65532`. Give that user access
+to the TLS directory and keep the private key readable only by that user.
+For rootless Podman, give the dedicated directory and its TLS files the
+mapped owner with `podman unshare chown -R 65532:65532 /absolute/tls-directory`.
+
+```sh
+podman-compose --env-file zorva-compose.env -f server/deploy/compose/compose.yaml up -d
+```
+
+Open the HTTPS address in a browser. Verify that `/readyz` returns `ready`.
+The named PostgreSQL volume retains device data across container restarts.
+
+### Rootless Podman Quadlet
+
+Copy the files from `server/deploy/quadlet/` to
+`~/.config/containers/systemd/`. Create the following paths under
+`~/.config/zorva/`.
+
+- `postgres.env` with `POSTGRES_PASSWORD`.
+- `server.env` with the three `MDM_*` keys from the Compose table and
+  `DATABASE_URL=postgres://mdm:PASSWORD@postgres:5432/mdm`.
+- `tls/` with the same TLS files and permissions as above.
+
+Restrict both environment files to mode `0600`. For access from other
+devices, set `PublishPort` in `zorva-server.container` to a reachable host
+address. Then reload the user systemd units and start the server.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start zorva-server.service
+```
+
+Keep the environment files and TLS credentials across upgrades. The
+container stores its database in the `systemd-zorva-postgres` volume.
+
 ## Open the administrator console
 
-The Fedora server RPM includes the console. Open the same HTTPS URL that
+The Fedora server RPM and the server container image include the console. Open the same HTTPS URL that
 you use for the API. Sign in or go to `/setup` for the first administrator.
 On a device page, **Protection events** shows reports already received by
 the server. **Refresh events** fetches the latest reports.
