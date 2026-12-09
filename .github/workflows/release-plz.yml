@@ -36,9 +36,22 @@ jobs:
           persist-credentials: false
           ref: main
 
+      - name: Check for publishable crates
+        id: packages
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          if [[ ! -f "$WORKSPACE/Cargo.toml" ]]; then
+            echo "publishable=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          publishable="$(cargo metadata --locked --no-deps --format-version 1 \
+            --manifest-path "$WORKSPACE/Cargo.toml" | jq 'any(.packages[]; .publish != [])')"
+          echo "publishable=$publishable" >> "$GITHUB_OUTPUT"
+
       - name: Create a release app token
         id: release-app
-        if: hashFiles(format('{0}/Cargo.toml', matrix.workspace)) != ''
+        if: steps.packages.outputs.publishable == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
@@ -116,20 +129,33 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check for publishable crates
+        id: packages
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          if [[ ! -f "$WORKSPACE/Cargo.toml" ]]; then
+            echo "publishable=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          publishable="$(cargo metadata --locked --no-deps --format-version 1 \
+            --manifest-path "$WORKSPACE/Cargo.toml" | jq 'any(.packages[]; .publish != [])')"
+          echo "publishable=$publishable" >> "$GITHUB_OUTPUT"
+
       - name: Install Linux build dependencies
-        if: hashFiles(format('{0}/Cargo.toml', matrix.workspace)) != ''
+        if: steps.packages.outputs.publishable == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
 
       - name: Install release-plz
-        if: hashFiles(format('{0}/Cargo.toml', matrix.workspace)) != ''
+        if: steps.packages.outputs.publishable == 'true'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: release-plz@0.5.0
 
       - name: Publish after the release PR merges
-        if: hashFiles(format('{0}/Cargo.toml', matrix.workspace)) != ''
+        if: steps.packages.outputs.publishable == 'true'
         env:
           GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WORKSPACE: ${{ matrix.workspace }}
