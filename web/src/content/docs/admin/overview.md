@@ -176,6 +176,12 @@ key, endpoints, and optional DNS label. The server assigns overlay addresses
 and keeps them when the device registers again. Each mesh DNS label must be
 unique. Administrators can list registered nodes with `GET /api/v1/mesh/nodes`.
 
+Name a private node in `/api/v1/mesh/resources` and grant access to it in
+`/api/v1/mesh/grants`. The self-hosted server stores these settings in
+PostgreSQL. An enrolled device can fetch its signed map from
+`GET /api/v1/mesh/map/{id}`. When a required check fails, the next map
+omits the peer and rules that depended on that check.
+
 ### Enable automatic isolation with ransomware canaries
 
 Set `ZORVA_PROTECTION_CANARY_DIRS` to existing, writable directories that

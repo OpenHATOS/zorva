@@ -159,10 +159,6 @@ async fn register_postgres_node(
 /// # Errors
 ///
 /// Returns [`ApiError`] if the node is not registered or signing fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Evaluates RFC-0002 check predicates, active exceptions, group membership, and DNS/packet rules"
-)]
 pub(crate) async fn get_network_map(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<TlsPeer>>>,
@@ -175,10 +171,6 @@ pub(crate) async fn get_network_map(
     let payload = match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            let self_node =
-                guard.mesh.nodes.get(&device_id).cloned().ok_or_else(|| {
-                    ApiError::NotFound(format!("mesh node {device_id} not found"))
-                })?;
             let dev_rec = guard
                 .devices
                 .get(&device_id)
@@ -218,87 +210,18 @@ pub(crate) async fn get_network_map(
                     .into_keys()
                     .collect();
 
-            let mut allowed_peer_ids = HashSet::new();
-            let mut packet_rules = Vec::new();
-            let mut dns_records = vec![DnsRecord {
-                fqdn: format!("{}.mesh.internal", self_node.magic_dns_label),
-                ipv4: self_node.ipv4_cgnat,
-                ipv6: self_node.ipv6_ula,
-            }];
-
-            for grant in guard.mesh.grants.values() {
-                if grant.expires_at.is_some_and(|exp| exp <= now) {
-                    continue;
-                }
-                let group_match = grant.source_groups.is_empty()
-                    || grant
-                        .source_groups
-                        .iter()
-                        .any(|sg| group_names.contains(sg) || group_ids.contains(sg));
-                if !group_match {
-                    continue;
-                }
-                if !grant.posture.matches_at(&dev_status, &excepted_ids, now) {
-                    continue;
-                }
-
-                for res_id in &grant.destination_resources {
-                    if let Some(res) = guard.mesh.resources.get(res_id) {
-                        if res.kind == PrivateResourceKind::Node
-                            && let Ok(peer_uuid) = uuid::Uuid::parse_str(&res.target)
-                        {
-                            let peer_id = DeviceId::from_uuid(peer_uuid);
-                            if let Some(peer_node) = guard.mesh.nodes.get(&peer_id) {
-                                allowed_peer_ids.insert(peer_id);
-                                packet_rules.push(CompiledPacketRule {
-                                    grant_id: grant.grant_id.clone(),
-                                    destination: format!("{}/32", peer_node.ipv4_cgnat),
-                                    ports: grant.ports.clone(),
-                                });
-                                if let Some(ref alias) = res.dns_alias {
-                                    dns_records.push(DnsRecord {
-                                        fqdn: alias.clone(),
-                                        ipv4: peer_node.ipv4_cgnat,
-                                        ipv6: peer_node.ipv6_ula,
-                                    });
-                                }
-                            }
-                        } else if res.kind == PrivateResourceKind::SubnetCidr {
-                            packet_rules.push(CompiledPacketRule {
-                                grant_id: grant.grant_id.clone(),
-                                destination: res.target.clone(),
-                                ports: grant.ports.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-
-            let mut peers: Vec<MeshNodeConfig> = allowed_peer_ids
-                .into_iter()
-                .filter_map(|pid| guard.mesh.nodes.get(&pid).cloned())
-                .collect();
-            peers.sort_by_key(|p| p.device_id.as_uuid());
-            for p in &peers {
-                dns_records.push(DnsRecord {
-                    fqdn: format!("{}.mesh.internal", p.magic_dns_label),
-                    ipv4: p.ipv4_cgnat,
-                    ipv6: p.ipv6_ula,
-                });
-            }
-
-            NetworkMapPayload {
-                self_node,
-                peers,
-                dns_records,
-                packet_rules,
-                compiled_at: now,
-            }
+            let source_groups = group_ids.into_iter().chain(group_names).collect();
+            compile_network_map(
+                &guard.mesh,
+                device_id,
+                &dev_status,
+                &source_groups,
+                &excepted_ids,
+                now,
+            )?
         }
-        DeviceStore::Postgres(_) => {
-            return Err(ApiError::NotFound(
-                "mesh postgres backing pending".to_owned(),
-            ));
+        DeviceStore::Postgres(pool) => {
+            compile_postgres_network_map(&state.store, pool, device_id, now).await?
         }
     };
 
@@ -308,6 +231,151 @@ pub(crate) async fn get_network_map(
     };
     let signed = sign_network_map(&active_key, payload).map_err(|_| ApiError::Internal)?;
     Ok(Json(signed))
+}
+
+fn compile_network_map(
+    mesh: &MemoryMeshState,
+    device_id: DeviceId,
+    dev_status: &mdm_core::DeviceStatus,
+    group_names: &HashSet<String>,
+    excepted_ids: &BTreeSet<CheckId>,
+    now: chrono::DateTime<Utc>,
+) -> Result<NetworkMapPayload, ApiError> {
+    let self_node = mesh
+        .nodes
+        .get(&device_id)
+        .cloned()
+        .ok_or_else(|| ApiError::NotFound(format!("mesh node {device_id} not found")))?;
+    let mut allowed_peer_ids = HashSet::new();
+    let mut packet_rules = Vec::new();
+    let mut dns_records = vec![DnsRecord {
+        fqdn: format!("{}.mesh.internal", self_node.magic_dns_label),
+        ipv4: self_node.ipv4_cgnat,
+        ipv6: self_node.ipv6_ula,
+    }];
+
+    for grant in mesh.grants.values() {
+        if grant.expires_at.is_some_and(|exp| exp <= now) {
+            continue;
+        }
+        let group_match = grant.source_groups.is_empty()
+            || grant
+                .source_groups
+                .iter()
+                .any(|sg| group_names.contains(sg));
+        if !group_match {
+            continue;
+        }
+        if !grant.posture.matches_at(dev_status, excepted_ids, now) {
+            continue;
+        }
+
+        for res_id in &grant.destination_resources {
+            if let Some(res) = mesh.resources.get(res_id) {
+                if res.kind == PrivateResourceKind::Node
+                    && let Ok(peer_uuid) = uuid::Uuid::parse_str(&res.target)
+                {
+                    let peer_id = DeviceId::from_uuid(peer_uuid);
+                    if let Some(peer_node) = mesh.nodes.get(&peer_id) {
+                        allowed_peer_ids.insert(peer_id);
+                        packet_rules.push(CompiledPacketRule {
+                            grant_id: grant.grant_id.clone(),
+                            destination: format!("{}/32", peer_node.ipv4_cgnat),
+                            ports: grant.ports.clone(),
+                        });
+                        if let Some(ref alias) = res.dns_alias {
+                            dns_records.push(DnsRecord {
+                                fqdn: alias.clone(),
+                                ipv4: peer_node.ipv4_cgnat,
+                                ipv6: peer_node.ipv6_ula,
+                            });
+                        }
+                    }
+                } else if res.kind == PrivateResourceKind::SubnetCidr {
+                    packet_rules.push(CompiledPacketRule {
+                        grant_id: grant.grant_id.clone(),
+                        destination: res.target.clone(),
+                        ports: grant.ports.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut peers: Vec<MeshNodeConfig> = allowed_peer_ids
+        .into_iter()
+        .filter_map(|pid| mesh.nodes.get(&pid).cloned())
+        .map(|mut peer| {
+            peer.advertised_subnets = mesh
+                .approved_subnets
+                .get(&peer.device_id)
+                .cloned()
+                .unwrap_or_default();
+            peer
+        })
+        .collect();
+    peers.sort_by_key(|p| p.device_id.as_uuid());
+    for p in &peers {
+        dns_records.push(DnsRecord {
+            fqdn: format!("{}.mesh.internal", p.magic_dns_label),
+            ipv4: p.ipv4_cgnat,
+            ipv6: p.ipv6_ula,
+        });
+    }
+
+    Ok(NetworkMapPayload {
+        self_node,
+        peers,
+        dns_records,
+        packet_rules,
+        compiled_at: now,
+    })
+}
+
+async fn compile_postgres_network_map(
+    store: &DeviceStore,
+    pool: &sqlx::PgPool,
+    device_id: DeviceId,
+    now: chrono::DateTime<Utc>,
+) -> Result<NetworkMapPayload, ApiError> {
+    let status: sqlx::types::Json<mdm_core::DeviceStatus> =
+        sqlx::query_scalar("SELECT status FROM devices WHERE id = $1")
+            .bind(device_id.as_uuid())
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+    let groups = fleet::list_groups_for_device(store, device_id).await?;
+    let excepted = crate::exceptions::active_excepted_map_for_device(store, device_id, now)
+        .await?
+        .into_keys()
+        .collect();
+    let source_groups = groups
+        .into_iter()
+        .flat_map(|group| [group.group_id, group.name].into_iter().chain(group.tags))
+        .collect();
+    let nodes: Vec<sqlx::types::Json<MeshNodeConfig>> = sqlx::query_scalar(
+        "SELECT m.config FROM mesh_nodes m JOIN devices d ON d.id = m.device_id WHERE d.enrollment = $1",
+    ).bind(crate::serialize_enum(&mdm_core::EnrollmentState::Enrolled)?)
+        .fetch_all(pool).await.map_err(|_| ApiError::Internal)?;
+    let mesh = MemoryMeshState {
+        nodes: nodes
+            .into_iter()
+            .map(|node| (node.device_id, node.0))
+            .collect(),
+        resources: postgres_resources(pool)
+            .await?
+            .into_iter()
+            .map(|resource| (resource.resource_id.clone(), resource))
+            .collect(),
+        grants: postgres_grants(pool)
+            .await?
+            .into_iter()
+            .map(|grant| (grant.grant_id.clone(), grant))
+            .collect(),
+        ..MemoryMeshState::default()
+    };
+    compile_network_map(&mesh, device_id, &status.0, &source_groups, &excepted, now)
 }
 
 /// Lists all registered mesh nodes (admin-only).
@@ -373,6 +441,24 @@ pub(crate) async fn approve_mesh_subnets(
     Ok(Json(updated))
 }
 
+async fn postgres_resources(pool: &sqlx::PgPool) -> Result<Vec<PrivateResource>, ApiError> {
+    let rows: Vec<sqlx::types::Json<PrivateResource>> =
+        sqlx::query_scalar("SELECT to_jsonb(r) FROM private_resources r ORDER BY resource_id")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    Ok(rows.into_iter().map(|row| row.0).collect())
+}
+
+async fn postgres_grants(pool: &sqlx::PgPool) -> Result<Vec<AccessGrant>, ApiError> {
+    let rows: Vec<sqlx::types::Json<AccessGrant>> =
+        sqlx::query_scalar("SELECT definition FROM access_grants ORDER BY grant_id")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    Ok(rows.into_iter().map(|row| row.0).collect())
+}
+
 /// Lists private resources (admin-only).
 pub(crate) async fn list_resources(
     State(state): State<AppState>,
@@ -383,7 +469,7 @@ pub(crate) async fn list_resources(
             let guard = mem.read().await;
             Ok(Json(guard.mesh.resources.values().cloned().collect()))
         }
-        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+        DeviceStore::Postgres(pool) => Ok(Json(postgres_resources(pool).await?)),
     }
 }
 
@@ -404,6 +490,17 @@ pub(crate) async fn upsert_resource(
             .mesh
             .resources
             .insert(res.resource_id.clone(), res.clone());
+    } else if let DeviceStore::Postgres(pool) = &state.store {
+        let kind = match res.kind {
+            PrivateResourceKind::Node => "node",
+            PrivateResourceKind::SubnetCidr => "subnet_cidr",
+            PrivateResourceKind::DnsAlias => "dns_alias",
+        };
+        sqlx::query("INSERT INTO private_resources (resource_id, name, kind, target, dns_alias)
+            VALUES ($1, $2, $3, $4, $5) ON CONFLICT (resource_id) DO UPDATE SET
+            name = EXCLUDED.name, kind = EXCLUDED.kind, target = EXCLUDED.target, dns_alias = EXCLUDED.dns_alias")
+            .bind(&res.resource_id).bind(&res.name).bind(kind).bind(&res.target).bind(&res.dns_alias)
+            .execute(pool).await.map_err(|_| ApiError::Internal)?;
     }
     fleet::record_fleet_audit(
         &state.store,
@@ -425,6 +522,15 @@ pub(crate) async fn delete_resource(
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
         if guard.mesh.resources.remove(&id).is_none() {
+            return Err(ApiError::NotFound(format!("resource {id} not found")));
+        }
+    } else if let DeviceStore::Postgres(pool) = &state.store {
+        let deleted = sqlx::query("DELETE FROM private_resources WHERE resource_id = $1")
+            .bind(&id)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        if deleted.rows_affected() == 0 {
             return Err(ApiError::NotFound(format!("resource {id} not found")));
         }
     }
@@ -449,7 +555,7 @@ pub(crate) async fn list_grants(
             let guard = mem.read().await;
             Ok(Json(guard.mesh.grants.values().cloned().collect()))
         }
-        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+        DeviceStore::Postgres(pool) => Ok(Json(postgres_grants(pool).await?)),
     }
 }
 
@@ -468,6 +574,12 @@ pub(crate) async fn upsert_grant(
             .mesh
             .grants
             .insert(grant.grant_id.clone(), grant.clone());
+    } else if let DeviceStore::Postgres(pool) = &state.store {
+        sqlx::query("INSERT INTO access_grants (grant_id, name, definition, expires_at)
+            VALUES ($1, $2, $3, $4) ON CONFLICT (grant_id) DO UPDATE SET
+            name = EXCLUDED.name, definition = EXCLUDED.definition, expires_at = EXCLUDED.expires_at")
+            .bind(&grant.grant_id).bind(&grant.name).bind(sqlx::types::Json(&grant)).bind(grant.expires_at)
+            .execute(pool).await.map_err(|_| ApiError::Internal)?;
     }
     fleet::record_fleet_audit(
         &state.store,
@@ -489,6 +601,15 @@ pub(crate) async fn delete_grant(
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
         if guard.mesh.grants.remove(&id).is_none() {
+            return Err(ApiError::NotFound(format!("grant {id} not found")));
+        }
+    } else if let DeviceStore::Postgres(pool) = &state.store {
+        let deleted = sqlx::query("DELETE FROM access_grants WHERE grant_id = $1")
+            .bind(&id)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        if deleted.rows_affected() == 0 {
             return Err(ApiError::NotFound(format!("grant {id} not found")));
         }
     }
@@ -624,7 +745,11 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
-    async fn postgres_mesh_registration_preserves_addresses() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs registrations, administration, and posture sync on one database"
+    )]
+    async fn postgres_mesh_registration_and_posture_gated_access() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
         let state = AppState::connect_postgres(&url, None, None, None)
             .await
@@ -676,11 +801,120 @@ mod tests {
             csrf_token: String::new(),
             expires_at: now + chrono::Duration::minutes(5),
         };
-        let Json(nodes) = list_mesh_nodes(State(state), Extension(session))
+        let Json(nodes) = list_mesh_nodes(State(state.clone()), Extension(session.clone()))
             .await
             .expect("registered nodes");
         assert!(nodes.contains(&renamed));
         assert!(nodes.contains(&second_node));
+
+        let check_id = CheckId::parse("disk.root_encrypted").expect("check id");
+        let resource = PrivateResource {
+            resource_id: second.to_string(),
+            name: "Database".to_owned(),
+            kind: PrivateResourceKind::Node,
+            target: second.to_string(),
+            dns_alias: Some("database.mesh.internal".to_owned()),
+        };
+        let grant = AccessGrant {
+            grant_id: first.to_string(),
+            name: "Database access".to_owned(),
+            source_groups: Vec::new(),
+            destination_resources: vec![resource.resource_id.clone()],
+            ports: vec!["tcp:5432".to_owned()],
+            posture: PosturePredicate {
+                require_checks: vec![check_id],
+                ..PosturePredicate::default()
+            },
+            expires_at: None,
+        };
+        let (_, Json(saved_resource)) = upsert_resource(
+            State(state.clone()),
+            Extension(session.clone()),
+            Json(resource.clone()),
+        )
+        .await
+        .expect("store resource");
+        assert_eq!(saved_resource, resource);
+        let (_, Json(saved_grant)) = upsert_grant(
+            State(state.clone()),
+            Extension(session.clone()),
+            Json(grant.clone()),
+        )
+        .await
+        .expect("store grant");
+        assert_eq!(saved_grant, grant);
+        assert!(
+            postgres_resources(pool)
+                .await
+                .expect("list resources")
+                .contains(&resource)
+        );
+        assert!(
+            postgres_grants(pool)
+                .await
+                .expect("list grants")
+                .contains(&grant)
+        );
+
+        assert_eq!(
+            compile_postgres_network_map(&state.store, pool, first, now)
+                .await
+                .expect("map without posture results")
+                .peers,
+            []
+        );
+        for status in [CheckStatus::Pass, CheckStatus::Fail] {
+            let mut sync = crate::tests::build_test_sync_req(first, &first_label);
+            sync.status.check_results = vec![CheckResult {
+                check_id: grant.posture.require_checks[0].clone(),
+                status,
+                mode: CheckMode::Report,
+                enforcement: EnforcementOutcome::NotAttempted,
+                summary: "Disk encryption status".to_owned(),
+                details: None,
+                remediation_hint: None,
+                evaluated_at: now,
+                duration_ms: 0,
+            }];
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/api/v1/sync")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&sync).expect("serialize sync"),
+                        ))
+                        .expect("sync request"),
+                )
+                .await
+                .expect("sync response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let map = compile_postgres_network_map(&state.store, pool, first, now)
+                .await
+                .expect("map after posture update");
+            assert_eq!(
+                map.peers.contains(&second_node),
+                status == CheckStatus::Pass
+            );
+            assert_eq!(
+                map.packet_rules.len(),
+                usize::from(status == CheckStatus::Pass)
+            );
+        }
+        delete_grant(
+            State(state.clone()),
+            Extension(session.clone()),
+            Path(grant.grant_id),
+        )
+        .await
+        .expect("delete grant");
+        delete_resource(
+            State(state.clone()),
+            Extension(session),
+            Path(resource.resource_id),
+        )
+        .await
+        .expect("delete resource");
     }
 
     #[tokio::test]

@@ -786,7 +786,7 @@ pub(crate) async fn list_audit_sinks(
     Ok(Json(list))
 }
 
-async fn list_groups_for_device(
+pub(crate) async fn list_groups_for_device(
     store: &DeviceStore,
     device_id: DeviceId,
 ) -> Result<Vec<DeviceGroup>, ApiError> {
