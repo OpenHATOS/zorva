@@ -400,6 +400,8 @@ pub struct DeviceRecord {
     pub status: DeviceStatus,
 }
 
+/// The category of a local protection event.
+pub use eep_core::EventKind as ProtectionEventKind;
 /// A bounded page of locally recorded endpoint protection events.
 pub use eep_core::EventPage as ProtectionEventPage;
 /// A protection event recorded by the endpoint agent.

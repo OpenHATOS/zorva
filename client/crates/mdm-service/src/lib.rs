@@ -63,6 +63,7 @@ use secrets::{DaemonSecretStore, SystemdCredsSecretStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -104,6 +105,10 @@ pub struct ServiceConfig {
     pub protection_data_dir: Option<PathBuf>,
     /// Directories where the embedded engine watches completed downloads.
     pub protection_watch_dirs: Vec<PathBuf>,
+    /// Enable the execution guard with this scan timeout in milliseconds.
+    pub protection_exec_timeout_ms: Option<NonZeroU64>,
+    /// Enable periodic persistence auditing with this interval in seconds.
+    pub protection_persistence_interval_secs: Option<NonZeroU64>,
     /// Administrator-selected policy for a standalone device.
     pub local_policy: Option<DeviceSpec>,
     /// Additional trusted CA certificate for a private HTTPS management server.
@@ -130,6 +135,8 @@ impl Default for ServiceConfig {
             apply_package_remediation: false,
             protection_data_dir: None,
             protection_watch_dirs: Vec::new(),
+            protection_exec_timeout_ms: None,
+            protection_persistence_interval_secs: None,
             local_policy: None,
             management_ca: None,
             protection_event_sync: false,
@@ -730,6 +737,14 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         protection_config
             .watch_dirs
             .clone_from(&config.protection_watch_dirs);
+        if let Some(timeout) = config.protection_exec_timeout_ms {
+            protection_config.enable_fanotify = true;
+            protection_config.fanotify_timeout_ms = timeout.get();
+        }
+        if let Some(interval) = config.protection_persistence_interval_secs {
+            protection_config.enable_persistence_auditor = true;
+            protection_config.persistence_interval_secs = interval.get();
+        }
         let protection_state = eep_service::ServiceState::from_config(&protection_config)
             .map_err(|err| std::io::Error::other(err.to_string()))?;
         protection_state.set_endpoint_id(device_id.as_uuid()).await;
@@ -1229,7 +1244,13 @@ fn pending_protection_events(
             for event in &mut page.events {
                 // Process arguments and lineage can contain sensitive user data.
                 event.process = None;
-                event.summary = event.summary.chars().take(1024).collect();
+                if event.kind == mdm_core::ProtectionEventKind::PersistenceChanged {
+                    // The local summary can contain a line from the audited file.
+                    "Linux startup or scheduled configuration changed"
+                        .clone_into(&mut event.summary);
+                } else {
+                    event.summary = event.summary.chars().take(1024).collect();
+                }
                 event.target = event.target.chars().take(1024).collect();
             }
             Some(page)

@@ -76,21 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.apply_package_remediation = flag == "1" || flag.eq_ignore_ascii_case("true");
     }
 
-    config.protection_data_dir = std::env::var_os("ZORVA_PROTECTION_DATA_DIR")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
-    if let Some(paths) = std::env::var_os("ZORVA_PROTECTION_WATCH_DIRS") {
-        config.protection_watch_dirs = std::env::split_paths(&paths)
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect();
-        if config
-            .protection_watch_dirs
-            .iter()
-            .any(|path| !path.is_absolute())
-        {
-            return Err("ZORVA_PROTECTION_WATCH_DIRS requires absolute paths".into());
-        }
-    }
+    configure_protection(&mut config)?;
     if let Some(path) = std::env::var_os("ZORVA_LOCAL_POLICY_PATH").filter(|path| !path.is_empty())
     {
         let path = PathBuf::from(path);
@@ -108,8 +94,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = std::env::var_os("ZORVA_TLS_CA_PATH").filter(|path| !path.is_empty()) {
         config.management_ca = Some(reqwest::Certificate::from_pem(&std::fs::read(path)?)?);
     }
+    serve(config).await?;
+    Ok(())
+}
+
+fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::error::Error>> {
+    config.protection_data_dir = std::env::var_os("ZORVA_PROTECTION_DATA_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    if let Some(paths) = std::env::var_os("ZORVA_PROTECTION_WATCH_DIRS") {
+        config.protection_watch_dirs = std::env::split_paths(&paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if config
+            .protection_watch_dirs
+            .iter()
+            .any(|path| !path.is_absolute())
+        {
+            return Err("ZORVA_PROTECTION_WATCH_DIRS requires absolute paths".into());
+        }
+    }
+    if let Ok(timeout) = std::env::var("ZORVA_PROTECTION_EXEC_TIMEOUT_MS") {
+        let timeout = timeout.parse::<std::num::NonZeroU64>()?;
+        if timeout.get() < 50 || config.protection_watch_dirs.is_empty() {
+            return Err("ZORVA_PROTECTION_EXEC_TIMEOUT_MS requires at least 50 ms and explicit watch directories".into());
+        }
+        config.protection_exec_timeout_ms = Some(timeout);
+    }
+    if let Ok(interval) = std::env::var("ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS") {
+        config.protection_persistence_interval_secs = Some(interval.parse()?);
+    }
     config.protection_event_sync = std::env::var("ZORVA_SYNC_PROTECTION_EVENTS")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    serve(config).await?;
     Ok(())
 }

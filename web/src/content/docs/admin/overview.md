@@ -105,6 +105,27 @@ to allow access to each selected directory. The supplied unit hides home
 directories with `ProtectHome=yes`. Restart the agent after changes and
 run `sudo mdm protect status --json` to see the configured watch paths.
 
+### Enable execution blocking and startup configuration auditing
+
+Set `ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000` to enable the Linux execution
+guard in the configured download directories. The guard blocks files
+that match a blocking rule. It allows execution if a scan times out or
+fails. It needs a Linux kernel with fanotify permission events and the
+permission to use them.
+
+Set `ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=60` to audit changes to
+startup and scheduled configuration. The first successful scan records the
+baseline. Reports from later scans describe added or modified configuration
+files. The packaged unit hides home directories with `ProtectHome=yes`, so
+the auditor checks system-wide files with the default unit.
+
+Both features work before enrolment. Restart the agent after configuration
+and use `mdm protect status --json` to check which engines are active.
+Read local event details as root through `GET /v1/protect/events` on the
+agent socket. When reporting is enabled, the server receives the affected
+path and a general description of a startup configuration change. The
+audited file content stays on the device.
+
 ## Standalone device policy
 
 Set `ZORVA_LOCAL_POLICY_PATH` to the path of a JSON policy file. Use the

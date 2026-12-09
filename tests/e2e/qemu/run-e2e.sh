@@ -397,6 +397,8 @@ Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
 Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads
+Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
+Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
 EOF
 
 # Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
@@ -468,6 +470,52 @@ for _ in $(seq 1 20); do
     sleep 1
 done
 [[ ! -e "$FIXTURE" ]]
+protection_get() {
+    sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock "http://localhost/v1/protect/$1"
+}
+mdm protect status --json | jq -e '
+    .engine_health.fanotify_active and .engine_health.persistence_auditor_active' >/dev/null
+
+# The download watcher is nonrecursive. Exercise the execution guard separately.
+sudo mkdir -p "$WATCH_DIR/exec-test"
+EXEC_FIXTURE="$WATCH_DIR/exec-test/exec-fixture.sh"
+printf '#!/bin/sh\nexit 0\n' | sudo tee "$EXEC_FIXTURE" >/dev/null
+sudo chmod 0755 "$EXEC_FIXTURE"
+sudo "$EXEC_FIXTURE"
+DIGEST="$(sha256sum "$EXEC_FIXTURE" | cut -d ' ' -f 1)"
+jq -n --arg digest "$DIGEST" '{kind:"sha256", value:$digest, action:"block"}' |
+    sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -o /dev/null \
+        -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/protect/rules
+if sudo "$EXEC_FIXTURE"; then
+    echo "error: execution guard allowed the blocked fixture" >&2
+    exit 1
+fi
+protection_get events | jq -e --arg file "$EXEC_FIXTURE" '
+    any(.[]; .kind == "execution_blocked" and .target == $file)' >/dev/null
+echo "  Execution guard blocked the fixture while standalone."
+
+for _ in $(seq 1 20); do
+    if protection_get persistence | jq -e 'length > 0' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+protection_get persistence | jq -e 'length > 0' >/dev/null
+sudo mkdir -p /etc/xdg/autostart
+printf '[Desktop Entry]\nType=Application\nHidden=true\nExec=/usr/bin/true zorva-audit-fixture\n' |
+    sudo tee /etc/xdg/autostart/zorva-audit-fixture.desktop >/dev/null
+found_audit=false
+for _ in $(seq 1 20); do
+    if protection_get events | jq -e 'any(.[]; .kind == "persistence_changed" and
+        .target == "/etc/xdg/autostart/zorva-audit-fixture.desktop" and
+        (.summary | contains("Exec=/usr/bin/true zorva-audit-fixture")))' >/dev/null; then
+        found_audit=true
+        break
+    fi
+    sleep 1
+done
+[[ "$found_audit" == true ]]
+echo "  Startup configuration audit recorded the local change while standalone."
 REMOTE_PROTECTION
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
@@ -561,6 +609,12 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e '[.[] | select(.kind == "file_quarantined" and
         .target == "/var/lib/mdm-service/downloads/protection-event-fixture.txt" and .process == null)] |
         length == 1' >/dev/null
+admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
+    jq -e 'any(.[]; .kind == "execution_blocked" and
+        .target == "/var/lib/mdm-service/downloads/exec-test/exec-fixture.sh") and
+        any(.[]; .kind == "persistence_changed" and
+        .target == "/etc/xdg/autostart/zorva-audit-fixture.desktop" and
+        .summary == "Linux startup or scheduled configuration changed")' >/dev/null
 echo "  Queued protection event delivered once over authenticated sync."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'

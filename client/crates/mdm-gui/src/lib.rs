@@ -235,6 +235,9 @@ impl App {
             {
                 format!("Protection: {:?}", status.protection_status)
             }
+            Some(Ok(status)) if status.engine_health.persistence_auditor_active => {
+                "Protection: startup configuration auditing and on-demand scans".to_owned()
+            }
             Some(Ok(_)) => "Protection: on-demand scans".to_owned(),
             Some(Err(error)) => format!("Protection status unavailable: {error}"),
             None => "Loading protection status…".to_owned(),
