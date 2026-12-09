@@ -104,6 +104,20 @@ jobs:
       fail-fast: false
       matrix:
         workspace: [client, server]
+    services:
+      postgres:
+        image: ${{ matrix.workspace == 'server' && 'postgres:18-alpine@sha256:63bdc97d67b5133bf0e5ebd500bec6d046fa851dc81340d838f0347e616107e8' || '' }}
+        env:
+          POSTGRES_USER: zorva_test
+          POSTGRES_DB: zorva_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1::5432/tcp
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U zorva_test -d zorva_test"
+          --health-interval=2s
+          --health-timeout=3s
+          --health-retries=30
     permissions:
       contents: read
     steps:
@@ -148,6 +162,12 @@ jobs:
         run: just rust-msrv "${WORKSPACE}"
         env:
           WORKSPACE: ${{ matrix.workspace }}
+
+      - name: Check mesh registration and posture on PostgreSQL
+        if: steps.detect.outputs.present == 'true' && matrix.workspace == 'server'
+        run: cargo test --manifest-path server/Cargo.toml --locked -p mdm-api postgres_mesh_registration_and_posture_gated_access -- --ignored
+        env:
+          ZORVA_TEST_DATABASE_URL: postgres://zorva_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/zorva_test
 
       - name: Check the Rust supply chain
         if: steps.detect.outputs.present == 'true'
