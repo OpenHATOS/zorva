@@ -46,6 +46,33 @@ jobs:
         working-directory: web
         run: npm run build
 
+  console:
+    name: Administrator console
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: server/console
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: server/console/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate the console
+        run: npm run generate
+
   # docs.yml runs this same build for deployment, but only on pushes to
   # main. This job runs it on every pull request, so an update to the
   # Pages build action fails the check before a merge.

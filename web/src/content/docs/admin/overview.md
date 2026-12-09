@@ -69,6 +69,24 @@ Run `sudo systemctl enable --now mdm-api` to start the server. Verify that
 the HTTPS `/readyz` endpoint returns `ready`. Removing the RPM stops the
 API and retains its configuration and PostgreSQL database.
 
+## Serve the administrator console
+
+Build the console with Node.js 24 from the repository root.
+
+```sh
+npm --prefix server/console ci
+npm --prefix server/console run generate
+```
+
+Serve `server/console/.output/public` over HTTPS. Configure the static
+server to use `200.html` for client-side routes such as `/devices/<id>`.
+Route `/api/v1/` and `/healthz` on that origin to the Zorva API. Devices
+connect directly to the configured API endpoint for mutual TLS.
+
+Open the console to sign in or go to `/setup` for the first administrator.
+On a device page, use **Protection events** to see reports already
+received by the server. **Refresh events** fetches the latest reports.
+
 ## Verify a Fedora release candidate
 
 On an x86-64 Fedora build host with QEMU, KVM, and the RPM build tools,
