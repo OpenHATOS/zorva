@@ -24,10 +24,10 @@ little or no software cost. The client tools also work on their own, offline
 and without a server.
 
 > [!NOTE]
-> Zorva is in early development and has no release yet. Code from two
-> earlier OpenHATOS projects moves into this repository first. Read
-> [RFC-0001](https://github.com/OpenHATOS/zorva/wiki/RFC-0001-Unify-MDM-and-EEP-into-Zorva)
-> for the plan.
+> Zorva is in early development. See [GitHub Releases](https://github.com/OpenHATOS/zorva/releases)
+> for Fedora packages and checksums. See the
+> [migration RFC](https://github.com/OpenHATOS/zorva/wiki/RFC-0001-Unify-MDM-and-EEP-into-Zorva)
+> for progress on the MDM and EEP integration.
 
 ## 📋 Table of Contents
 

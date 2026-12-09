@@ -186,11 +186,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Scan repository with Trivy
+      - name: Scan active workspaces for dependency vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
-          scanners: vuln,secret
+          scanners: vuln
+          exit-code: "1"
+          # Frozen source manifests under import/ are not inputs to Zorva builds.
+          skip-dirs: import,target,client/target,server/target,web/node_modules
+          version: "v0.77.0"
+      - name: Scan repository for secrets
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scanners: secret
           exit-code: "1"
           skip-dirs: target,client/target,server/target,web/node_modules
           version: "v0.77.0"
