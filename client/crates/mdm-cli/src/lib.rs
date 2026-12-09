@@ -106,7 +106,7 @@ pub enum CertAction {
 /// Subcommands under `mdm net`.
 #[derive(Debug, Subcommand)]
 pub enum NetAction {
-    /// Show overlay interface (`wg-mdm0`) and peer connectivity status.
+    /// Show the overlay address and the applied mesh rules and peers.
     Status,
 }
 
@@ -437,11 +437,21 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
         },
         Command::Net { action } => match action {
             NetAction::Status => {
-                let status = client.status().await?;
-                Ok(format!(
-                    "Mesh interface: wg-mdm0\nDevice ID: {}\nEnrollment: {:?}",
-                    status.device.id, status.device.enrollment
-                ))
+                let status = client.mesh_status().await?;
+                if cli.json {
+                    return Ok(serde_json::to_string_pretty(&status)?);
+                }
+                let mut output = format!(
+                    "Mesh address: {}\nConfigured peers: {}\nGrant rules: {}\nReconciled: {}",
+                    status.ipv4_cgnat.as_deref().unwrap_or("(none)"),
+                    status.peer_count,
+                    status.rule_count,
+                    if status.compliant { "yes" } else { "no" },
+                );
+                for note in status.notes {
+                    let _ = write!(output, "\n{note}");
+                }
+                Ok(output)
             }
         },
         Command::Cert { action } => match action {

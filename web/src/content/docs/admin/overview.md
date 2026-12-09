@@ -165,7 +165,9 @@ service environment to the device’s reachable UDP address and port,
 such as `192.0.2.20:51820`. Restart the service. On a successful HTTPS
 sync, the agent registers its public key, verifies the signed map, and
 configures `wg-mdm0`. The private key remains in the agent’s state directory.
-Read local mesh status at `GET /v1/mesh/status` on the agent’s Unix socket.
+Use `mdm net status` to see the local mesh address, configured peers, and
+grant rules. Add `--json` for structured output. The status reports applied
+configuration. Test a private service to verify its connectivity.
 
 When the protection DNS filter is enabled, it answers `mesh.internal`
 names from the applied mesh map at the same local DNS address. The

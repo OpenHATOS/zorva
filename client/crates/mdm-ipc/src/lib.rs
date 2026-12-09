@@ -194,6 +194,15 @@ impl LocalServiceClient {
         parse_json_response(self.http.get(url).send().await?).await
     }
 
+    /// Reads the mesh configuration status reported by the local agent.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the local agent cannot answer the request.
+    pub async fn mesh_status(&self) -> Result<mdm_core::MeshDataplaneStatus, IpcError> {
+        let url = format!("{}/v1/mesh/status", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
+    }
+
     /// Requests an internal TLS certificate using the local agent's enrolled identity.
     ///
     /// # Errors

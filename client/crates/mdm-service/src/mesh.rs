@@ -1,7 +1,6 @@
 use mdm_core::{
     CompiledPacketRule, MeshIngressRule, MeshNodeConfig, NetworkMapPayload, parse_mesh_cidr,
 };
-use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -20,25 +19,7 @@ pub(crate) fn clear_mesh_chains() -> String {
     script
 }
 
-/// Observed `WireGuard` + `nftables` mesh data-plane status.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshDataplaneStatus {
-    /// Active overlay IPv4 address.
-    #[serde(default)]
-    pub ipv4_cgnat: Option<String>,
-    /// Number of configured peer tunnels.
-    #[serde(default)]
-    pub peer_count: u32,
-    /// Number of active `nftables` grant rules.
-    #[serde(default)]
-    pub rule_count: u32,
-    /// Whether `wg-mdm0` and `nftables` grant rules are reconciled cleanly.
-    #[serde(default)]
-    pub compliant: bool,
-    /// Diagnostic messages.
-    #[serde(default)]
-    pub notes: Vec<String>,
-}
+pub use mdm_core::MeshDataplaneStatus;
 
 /// Trait abstracting `WireGuard` (`wg-mdm0`) and `nftables` grant rule application.
 pub trait MeshDataplaneExecutor: Send + Sync {

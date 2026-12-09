@@ -416,6 +416,26 @@ pub fn verify_network_map(
     keyring.verify_raw(&map.key_id, &bytes, &map.signature_b64)
 }
 
+/// Observed `WireGuard` + `nftables` mesh data-plane status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshDataplaneStatus {
+    /// Active overlay IPv4 address.
+    #[serde(default)]
+    pub ipv4_cgnat: Option<String>,
+    /// Number of configured peer tunnels.
+    #[serde(default)]
+    pub peer_count: u32,
+    /// Number of active `nftables` grant rules.
+    #[serde(default)]
+    pub rule_count: u32,
+    /// Whether `wg-mdm0` and `nftables` grant rules are reconciled cleanly.
+    #[serde(default)]
+    pub compliant: bool,
+    /// Diagnostic messages.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
 /// Request to issue a short-lived internal TLS leaf certificate for a `MagicDNS` FQDN.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeshCertRequest {
