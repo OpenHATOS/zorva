@@ -194,6 +194,24 @@ impl LocalServiceClient {
         parse_json_response(self.http.get(url).send().await?).await
     }
 
+    /// Changes host network isolation through the local agent.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent denies the request or cannot apply the change.
+    pub async fn set_protection_isolation(
+        &self,
+        isolated: bool,
+    ) -> Result<mdm_core::ProtectionServiceStatus, IpcError> {
+        let url = format!("{}/v1/protect/isolation", self.base_url);
+        let response = self
+            .http
+            .post(url)
+            .json(&mdm_core::ProtectionIsolationRequest { isolated })
+            .send()
+            .await?;
+        parse_json_response(response).await
+    }
+
     /// Fetches recent local endpoint protection events.
     ///
     /// # Errors

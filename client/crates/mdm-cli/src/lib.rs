@@ -125,6 +125,10 @@ pub enum ChecksAction {
 pub enum ProtectionCommand {
     /// Show local protection status.
     Status,
+    /// Enable host network isolation. Use a local console.
+    Isolate,
+    /// Release host network isolation.
+    Unisolate,
     /// Show recent local protection events.
     Events {
         /// Maximum number of events to return.
@@ -228,6 +232,16 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
         Command::Protect { action } => match action {
             ProtectionCommand::Status => {
                 let status = client.protection_status().await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&status)?)
+                } else {
+                    Ok(format!("Protection: {:?}", status.protection_status))
+                }
+            }
+            action @ (ProtectionCommand::Isolate | ProtectionCommand::Unisolate) => {
+                let status = client
+                    .set_protection_isolation(matches!(action, ProtectionCommand::Isolate))
+                    .await?;
                 if cli.json {
                     Ok(serde_json::to_string_pretty(&status)?)
                 } else {

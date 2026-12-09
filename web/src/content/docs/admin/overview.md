@@ -133,16 +133,9 @@ shutdown. Other nftables tables are preserved.
 
 ### Isolate a device locally
 
-The local root operator can activate or release isolation through the
-agent's Unix socket. Enable `ZORVA_PROTECTION_IP_FILTER=true` first.
-
-```sh
-sudo curl --unix-socket /run/mdm-serviced/ipc.sock \
-  --header 'Content-Type: application/json' \
-  --data '{"isolated":true}' http://localhost/v1/protect/isolation
-```
-
-Use `{"isolated":false}` to release isolation. Use a local console for these
+Enable `ZORVA_PROTECTION_IP_FILTER=true` first. Use
+`sudo mdm protect isolate` to isolate the device. Use
+`sudo mdm protect unisolate` to release isolation. Use a local console for these
 operations because isolation can disconnect SSH. The desktop app and
 `mdm protect status` show when the host is isolated. The agent keeps loopback,
 the mesh interface, and its current management IP and TCP port available.

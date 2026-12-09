@@ -744,17 +744,14 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_ISOLATION'
 set -euo pipefail
 SOCKET=/run/mdm-serviced/ipc.sock
-ISOLATION_URL=http://localhost/v1/protect/isolation
-set_isolation() {
-    sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
-        --data-binary "{\"isolated\":$1}" "$ISOLATION_URL"
-}
-status="$(curl -sS --unix-socket "$SOCKET" -o /dev/null -w '%{http_code}' \
-    -H 'Content-Type: application/json' --data-binary '{"isolated":true}' "$ISOLATION_URL")"
-[[ "$status" == 403 ]]
+if denied="$(mdm protect isolate --json 2>&1)"; then
+    echo "error: unprivileged user could isolate the host" >&2
+    exit 1
+fi
+[[ "$denied" == *'HTTP 403'* ]]
 # The live SSH session resumes after local release. Always try to release on failure.
-trap 'set_isolation false >/dev/null' EXIT
-set_isolation true | jq -e '.protection_status == "isolated"' >/dev/null
+trap 'sudo mdm protect unisolate >/dev/null' EXIT
+sudo mdm protect isolate --json | jq -e '.protection_status == "isolated"' >/dev/null
 if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null; then
     echo "error: isolated host reached a non-management endpoint" >&2
     exit 1
@@ -768,13 +765,13 @@ DNS_RULE="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application
     http://localhost/v1/protect/rules | jq -er '.id')"
 sudo resolvectl flush-caches
 dig +tries=1 +time=3 @127.0.0.53 management.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
-set_isolation true | jq -e '.protection_status == "isolated"' >/dev/null
+sudo mdm protect isolate --json | jq -e '.protection_status == "isolated"' >/dev/null
 if sudo mdm enroll --api-url https://10.42.0.11:8080; then
     echo "error: management endpoint changed during isolation" >&2
     exit 1
 fi
 sudo mdm sync | grep -F 'Synced: true (Enrolled)'
-set_isolation false | jq -e '.protection_status == "protected"' >/dev/null
+sudo mdm protect unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
 echo "  Host isolation kept authenticated hostname-based sync available without DNS."
 sudo jq -e '.last_management_peer == "10.42.0.10:8080"' /var/lib/mdm-service/state.json >/dev/null
 sudo systemctl restart mdm-serviced
@@ -804,7 +801,7 @@ if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /
     exit 1
 fi
 sudo mdm sync | grep -F 'Synced: true (Enrolled)'
-set_isolation false | jq -e '.protection_status == "protected"' >/dev/null
+sudo mdm protect unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
 sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$DNS_RULE" >/dev/null
 sudo resolvectl flush-caches
 trap - EXIT
