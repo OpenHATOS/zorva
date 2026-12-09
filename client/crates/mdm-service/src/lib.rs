@@ -25,6 +25,7 @@ mod isolation_commands;
 pub mod logging_time_provider;
 pub mod magicdns;
 pub mod mesh;
+mod mesh_relay;
 mod mesh_runtime;
 pub mod network_provider;
 pub mod package_remediation;
@@ -128,6 +129,8 @@ pub struct ServiceConfig {
     pub protection_event_sync: bool,
     /// Advertised UDP endpoint. Enables the mesh when configured.
     pub mesh_endpoint: Option<SocketAddr>,
+    /// HTTPS origin for deployments that send mesh traffic through a relay.
+    pub mesh_relay_url: Option<reqwest::Url>,
 }
 
 impl Default for ServiceConfig {
@@ -158,6 +161,7 @@ impl Default for ServiceConfig {
             management_ca: None,
             protection_event_sync: false,
             mesh_endpoint: None,
+            mesh_relay_url: None,
         }
     }
 }
@@ -374,7 +378,9 @@ impl ServiceState {
                 .zip(config.state_path.as_deref())
                 .map(|(endpoint, path)| {
                     Arc::new(tokio::sync::Mutex::new(mesh_runtime::MeshRuntime::new(
-                        endpoint, path,
+                        endpoint,
+                        path,
+                        config.mesh_relay_url.clone(),
                     )))
                 }),
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),

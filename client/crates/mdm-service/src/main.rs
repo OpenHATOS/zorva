@@ -99,6 +99,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         config.mesh_endpoint = Some(endpoint.trim().parse()?);
     }
+    if let Ok(url) = std::env::var("ZORVA_MESH_RELAY_URL") {
+        config.mesh_relay_url = Some(url.parse()?);
+    }
     serve(config).await?;
     Ok(())
 }

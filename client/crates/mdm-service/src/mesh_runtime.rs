@@ -27,6 +27,8 @@ const OWNER: &str = "zorva-managed-mesh";
 #[derive(Debug)]
 pub(super) struct MeshRuntime {
     endpoint: SocketAddr,
+    relay_url: Option<reqwest::Url>,
+    relay: Option<crate::mesh_relay::MeshRelay>,
     key: PathBuf,
     stopped: bool,
     status: MeshDataplaneStatus,
@@ -34,9 +36,15 @@ pub(super) struct MeshRuntime {
 }
 
 impl MeshRuntime {
-    pub(super) fn new(endpoint: SocketAddr, state_path: &Path) -> Self {
+    pub(super) fn new(
+        endpoint: SocketAddr,
+        state_path: &Path,
+        relay_url: Option<reqwest::Url>,
+    ) -> Self {
         Self {
             endpoint,
+            relay_url,
+            relay: None,
             key: state_path.with_extension("mesh.key"),
             stopped: false,
             status: MeshDataplaneStatus::default(),
@@ -52,6 +60,20 @@ pub(super) fn validate_config(config: &crate::ServiceConfig) -> std::io::Result<
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "mesh requires an explicit UDP address and port and a persistent state path",
+        ));
+    }
+    if config.mesh_relay_url.as_ref().is_some_and(|url| {
+        config.mesh_endpoint.is_none()
+            || url.scheme() != "https"
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.query().is_some()
+    }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mesh relay mode requires an HTTPS base URL and a mesh endpoint",
         ));
     }
     Ok(())
@@ -189,6 +211,28 @@ async fn sync(
         .validate()
         .map_err(|err| err.to_string())?;
 
+    let bridge = if let Some(origin) = &mesh.relay_url {
+        let relay = crate::management_http_builder(state.management_ca.as_ref())
+            .https_only(true)
+            .build()
+            .map_err(|err| err.to_string())?;
+        mesh.relay = None;
+        Some(
+            crate::mesh_relay::MeshRelay::start(
+                relay,
+                origin,
+                http,
+                format!("{endpoint}/relay-ticket/{device}"),
+                public_key,
+                mesh.endpoint.port(),
+                &mut map.payload.peers,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     let current = state.inner.read().await;
     if current.api_url.as_deref() != Some(url)
         || current.device.id != device
@@ -207,6 +251,7 @@ async fn sync(
     match applied {
         Ok(status) => {
             mesh.status = status;
+            mesh.relay = bridge;
             mesh.dns.replace(&records);
         }
         Err(err) => {
@@ -221,6 +266,7 @@ pub(super) async fn clear(state: &ServiceState, stop: bool) {
     let Some(mesh) = &state.mesh else { return };
     let mut mesh = mesh.lock().await;
     mesh.stopped |= stop;
+    mesh.relay = None;
     mesh.dns.replace(&[]);
     match tokio::task::spawn_blocking(remove_owned_interface).await {
         Ok(Ok(())) => mesh.status = MeshDataplaneStatus::default(),

@@ -222,6 +222,13 @@ clients. Enrolled devices can request a short-lived ticket for their
 registered WireGuard key with `POST /api/v1/mesh/relay-ticket/{id}`.
 The relay checks the ticket on registration, send, and receive.
 
+For peers that cannot exchange UDP directly, set
+`ZORVA_MESH_RELAY_URL` to the relay’s HTTPS base URL on both devices,
+then restart the agents. This setting routes their mesh traffic
+through the relay. The agents renew their own tickets through the
+management API. The relay forwards WireGuard ciphertext, and traffic
+still follows the signed mesh grants.
+
 ### Enable automatic isolation with ransomware canaries
 
 Set `ZORVA_PROTECTION_CANARY_DIRS` to existing, writable directories that

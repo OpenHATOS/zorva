@@ -153,6 +153,11 @@ if [[ -n "${ZORVA_TEST_RPM_DIR:-}" ]]; then
     SERVER_RPM="$RUN_DIR/rpm/${SERVER_RPM##*/}"
 fi
 
+if [[ "${ZORVA_TEST_RELAY:-0}" == 1 ]]; then
+    cargo build --release --locked --target-dir "$TARGET_DIR" \
+        --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-relay
+fi
+
 BASE_IMG="$(resolve_fedora45_image)"
 echo "==> [2/6] Preparing ephemeral CoW overlays and cloud-init ISOs from $BASE_IMG"
 
@@ -929,6 +934,49 @@ if curl -ksS --max-time 2 "https://$1:8080/healthz" -o /dev/null; then
     exit 1
 fi
 REMOTE_MESH_TRAFFIC
+if [[ "${ZORVA_TEST_RELAY:-0}" == 1 ]]; then
+    scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$TARGET_DIR/release/mdm-relay" \
+        "$ROOT_DIR/tests/e2e/qemu/relay-tls-proxy.py" fedora@127.0.0.1:/tmp/
+    ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 sudo bash -s <<'REMOTE_RELAY'
+set -euo pipefail
+umask 077
+printf 'ZORVA_RELAY_TICKET_KEY=%s\n' "$(openssl rand -base64 32)" >>/etc/zorva/server.env
+systemctl restart mdm-api
+install -m 0755 /tmp/mdm-relay /usr/local/bin/mdm-relay
+systemd-run --unit=zorva-test-relay --property=EnvironmentFile=/etc/zorva/server.env /usr/local/bin/mdm-relay
+systemd-run --unit=zorva-test-relay-tls /usr/bin/python3 /tmp/relay-tls-proxy.py
+for _ in $(seq 1 20); do
+    if curl -fsS --max-time 1 http://127.0.0.1:3478/healthz >/dev/null; then break; fi
+    sleep 1
+done
+REMOTE_RELAY
+    for port in "$SERVER_SSH_PORT" "$CLIENT_SSH_PORT"; do
+        ssh "${SSH_OPTS[@]}" -p "$port" fedora@127.0.0.1 sudo bash -s <<'REMOTE_RELAY_AGENT'
+set -euo pipefail
+cat >/etc/systemd/system/mdm-serviced.service.d/relay.conf <<'RELAY_CONFIG'
+[Service]
+Environment=ZORVA_MESH_RELAY_URL=https://management.zorva.test:9443
+RELAY_CONFIG
+nft add table inet zorva_test_no_direct
+nft 'add chain inet zorva_test_no_direct output { type filter hook output priority -10; policy accept; }'
+nft add rule inet zorva_test_no_direct output ip daddr 10.42.0.0/24 udp dport 51820 drop
+systemctl daemon-reload
+systemctl restart mdm-serviced
+for _ in $(seq 1 20); do
+    if [[ -S /run/mdm-serviced/ipc.sock ]]; then break; fi
+    sleep 1
+done
+REMOTE_RELAY_AGENT
+    done
+    sync_mesh_peers
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_RELAY_TRAFFIC'
+set -euo pipefail
+sudo wg show wg-mdm0 endpoints | grep -E '127\.0\.0\.1:[0-9]+'
+curl -fsS --cacert /tmp/e2e-mesh-ca.pem --retry 3 --retry-all-errors --max-time 8 \
+    https://mesh-peer.mesh.internal:8443/repodata/repomd.xml -o /dev/null
+REMOTE_RELAY_TRAFFIC
+    echo "  Verified private HTTPS through the authenticated relay with direct WireGuard UDP blocked."
+fi
 mesh_admin grants/vm-http -X DELETE
 sync_mesh_peers
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_TARGET_ADDR" <<'REMOTE_MESH_REVOKED'
