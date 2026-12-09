@@ -325,6 +325,15 @@ pub struct CompiledPacketRule {
     pub ports: Vec<String>,
 }
 
+/// Port grant for traffic initiated by an authorized mesh peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshIngressRule {
+    /// Overlay address of the initiating device.
+    pub source: IpAddr,
+    /// Allowed destination ports, in the same format as outbound grants.
+    pub ports: Vec<String>,
+}
+
 /// Canonical per-device Network Map payload compiled by `mdm-api`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkMapPayload {
@@ -336,6 +345,9 @@ pub struct NetworkMapPayload {
     pub dns_records: Vec<DnsRecord>,
     /// Compiled packet filter rules.
     pub packet_rules: Vec<CompiledPacketRule>,
+    /// Grants permitting peers to initiate traffic to this device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingress_rules: Vec<MeshIngressRule>,
     /// Timestamp when the map was compiled.
     pub compiled_at: DateTime<Utc>,
 }

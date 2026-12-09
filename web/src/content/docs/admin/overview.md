@@ -191,6 +191,9 @@ Name a private node in `/api/v1/mesh/resources` and grant access to it in
 PostgreSQL. An enrolled device can fetch its signed map from
 `GET /api/v1/mesh/map/{id}`. When a required check fails, the next map
 omits the peer and rules that depended on that check.
+The destination node receives the peer and input rules for that grant.
+It can reply to an allowed connection. A separate grant is required for
+the destination to start a connection to the source.
 
 ### Enable automatic isolation with ransomware canaries
 

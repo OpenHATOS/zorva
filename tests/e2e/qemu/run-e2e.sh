@@ -842,6 +842,75 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
      sudo journalctl -u zorva-remote-command-test --no-pager; exit 1'
 echo "  Signed administrator commands isolated and released the client over authenticated sync."
 
+# The server guest also runs an enrolled agent to serve the private HTTP fixture.
+scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$AGENT_RPM" "$RUN_DIR/https-ca.pem" fedora@127.0.0.1:/tmp/
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
+    "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" "$ENROLL_TOKEN" <<'REMOTE_MESH_PEER'
+set -euo pipefail
+sudo dnf5 -y install "/tmp/$2" wireguard-tools nftables
+sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
+echo '10.42.0.10 management.zorva.test' | sudo tee -a /etc/hosts >/dev/null
+sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
+sudo tee /etc/systemd/system/mdm-serviced.service.d/mesh.conf >/dev/null <<EOF
+[Service]
+Environment=MDM_HOSTNAME=mesh-peer
+Environment=MDM_POLICY_TRUSTED_KEYS=$1
+Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
+Environment=ZORVA_MESH_ENDPOINT=10.42.0.10:51820
+Environment=MDM_COLLECT_PACKAGES=false
+EOF
+sudo systemctl daemon-reload
+sudo systemctl start mdm-serviced
+for _ in $(seq 1 20); do
+    if [[ -S /run/mdm-serviced/ipc.sock ]]; then break; fi
+    sleep 1
+done
+sudo MDM_ENROLLMENT_TOKEN="$3" mdm enroll --api-url https://management.zorva.test:8080
+sudo mdm sync
+REMOTE_MESH_PEER
+
+NODES="$(admin_get '/api/v1/mesh/nodes')"
+MESH_TARGET="$(jq -er '.[] | select(.magic_dns_label == "mesh-peer").device_id' <<<"$NODES")"
+MESH_TARGET_ADDR="$(jq -er '.[] | select(.magic_dns_label == "mesh-peer").ipv4_cgnat' <<<"$NODES")"
+mesh_admin() {
+    local route="$1"
+    shift
+    api_curl -fsS -o /dev/null -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+        -H 'Content-Type: application/json' "$@" "$API_URL/api/v1/mesh/$route"
+}
+jq -n --arg target "$MESH_TARGET" '{resource_id:"vm-http",name:"Private fixture",kind:"node",target:$target}' |
+    mesh_admin resources --data-binary @-
+jq -n '{grant_id:"vm-http",name:"Private HTTP",destination_resources:["vm-http"],
+    ports:["tcp:8081"],posture:{require_checks:["updates.security_pending"]}}' |
+    mesh_admin grants --data-binary @-
+sync_mesh_peers() {
+    ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'
+}
+sync_mesh_peers
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_TARGET_ADDR" <<'REMOTE_MESH_TRAFFIC'
+set -euo pipefail
+ip route get "$1" | grep -F 'dev wg-mdm0'
+curl -fsS --retry 3 --retry-all-errors --max-time 4 "http://$1:8081/repodata/repomd.xml" -o /dev/null
+if curl -ksS --max-time 2 "https://$1:8080/healthz" -o /dev/null; then
+    echo "The HTTP-only grant allowed traffic to an additional port" >&2
+    exit 1
+fi
+REMOTE_MESH_TRAFFIC
+mesh_admin grants/vm-http -X DELETE
+sync_mesh_peers
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_TARGET_ADDR" <<'REMOTE_MESH_REVOKED'
+set -euo pipefail
+[[ -z "$(sudo wg show wg-mdm0 peers)" ]]
+if curl -fsS --max-time 2 "http://$1:8081/repodata/repomd.xml" -o /dev/null; then
+    echo "The revoked grant still allowed HTTP traffic" >&2
+    exit 1
+fi
+REMOTE_MESH_REVOKED
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
+    'test -z "$(sudo wg show wg-mdm0 peers)" && sudo systemctl stop mdm-serviced'
+echo "  Two enrolled peers passed private HTTP traffic and removed access after grant revocation."
+
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-agent

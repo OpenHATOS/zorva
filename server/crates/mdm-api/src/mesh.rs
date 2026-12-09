@@ -171,54 +171,35 @@ pub(crate) async fn get_network_map(
     let payload = match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            let dev_rec = guard
-                .devices
-                .get(&device_id)
-                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
-
-            let mut dev_status = dev_rec.record.status.clone();
-            let latest_results: Vec<mdm_core::CheckResult> = guard
-                .checks
-                .latest
-                .iter()
-                .filter(|((did, _), _)| *did == device_id)
-                .map(|(_, r)| r.clone())
-                .collect();
-            if !latest_results.is_empty() {
-                dev_status.check_results = latest_results;
+            let (status, groups, excepted) = memory_posture(&guard, device_id, now)?;
+            let mut payload =
+                compile_network_map(&guard.mesh, device_id, &status, &groups, &excepted, now)?;
+            let inbound = inbound_grants(&guard.mesh, device_id, now);
+            for node in guard
+                .mesh
+                .nodes
+                .values()
+                .filter(|node| node.device_id != device_id)
+            {
+                if inbound.is_empty()
+                    || !guard.devices.get(&node.device_id).is_some_and(|device| {
+                        device.record.enrollment == mdm_core::EnrollmentState::Enrolled
+                    })
+                {
+                    continue;
+                }
+                let (status, groups, excepted) = memory_posture(&guard, node.device_id, now)?;
+                add_ingress(
+                    &mut payload,
+                    node,
+                    &inbound,
+                    &status,
+                    &groups,
+                    &excepted,
+                    now,
+                );
             }
-
-            let all_exceptions: Vec<mdm_core::CheckException> =
-                guard.exceptions.exceptions.values().cloned().collect();
-            let group_ids: Vec<String> = guard
-                .fleet
-                .groups
-                .values()
-                .filter(|g| g.device_ids.contains(&device_id))
-                .map(|g| g.group_id.clone())
-                .collect();
-            let group_names: Vec<String> = guard
-                .fleet
-                .groups
-                .values()
-                .filter(|g| g.device_ids.contains(&device_id))
-                .flat_map(|g| std::iter::once(g.name.clone()).chain(g.tags.iter().cloned()))
-                .collect();
-
-            let excepted_ids: BTreeSet<CheckId> =
-                resolve_excepted_checks_for_device(&all_exceptions, device_id, &group_ids, now)
-                    .into_keys()
-                    .collect();
-
-            let source_groups = group_ids.into_iter().chain(group_names).collect();
-            compile_network_map(
-                &guard.mesh,
-                device_id,
-                &dev_status,
-                &source_groups,
-                &excepted_ids,
-                now,
-            )?
+            payload
         }
         DeviceStore::Postgres(pool) => {
             compile_postgres_network_map(&state.store, pool, device_id, now).await?
@@ -231,6 +212,128 @@ pub(crate) async fn get_network_map(
     };
     let signed = sign_network_map(&active_key, payload).map_err(|_| ApiError::Internal)?;
     Ok(Json(signed))
+}
+
+type Posture = (mdm_core::DeviceStatus, HashSet<String>, BTreeSet<CheckId>);
+
+fn memory_posture(
+    guard: &crate::MemoryStore,
+    device_id: DeviceId,
+    now: chrono::DateTime<Utc>,
+) -> Result<Posture, ApiError> {
+    let dev_rec = guard
+        .devices
+        .get(&device_id)
+        .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+
+    let mut dev_status = dev_rec.record.status.clone();
+    let latest_results: Vec<mdm_core::CheckResult> = guard
+        .checks
+        .latest
+        .iter()
+        .filter(|((did, _), _)| *did == device_id)
+        .map(|(_, r)| r.clone())
+        .collect();
+    if !latest_results.is_empty() {
+        dev_status.check_results = latest_results;
+    }
+
+    let all_exceptions: Vec<mdm_core::CheckException> =
+        guard.exceptions.exceptions.values().cloned().collect();
+    let group_ids: Vec<String> = guard
+        .fleet
+        .groups
+        .values()
+        .filter(|g| g.device_ids.contains(&device_id))
+        .map(|g| g.group_id.clone())
+        .collect();
+    let group_names: Vec<String> = guard
+        .fleet
+        .groups
+        .values()
+        .filter(|g| g.device_ids.contains(&device_id))
+        .flat_map(|g| std::iter::once(g.name.clone()).chain(g.tags.iter().cloned()))
+        .collect();
+
+    let excepted_ids: BTreeSet<CheckId> =
+        resolve_excepted_checks_for_device(&all_exceptions, device_id, &group_ids, now)
+            .into_keys()
+            .collect();
+
+    let source_groups = group_ids.into_iter().chain(group_names).collect();
+    Ok((dev_status, source_groups, excepted_ids))
+}
+
+fn inbound_grants(
+    mesh: &MemoryMeshState,
+    device: DeviceId,
+    now: chrono::DateTime<Utc>,
+) -> Vec<&AccessGrant> {
+    let target = device.to_string();
+    mesh.grants
+        .values()
+        .filter(|grant| {
+            grant.expires_at.is_none_or(|expires| expires > now)
+                && grant.destination_resources.iter().any(|id| {
+                    mesh.resources.get(id).is_some_and(|resource| {
+                        resource.kind == PrivateResourceKind::Node && resource.target == target
+                    })
+                })
+        })
+        .collect()
+}
+
+fn add_ingress(
+    payload: &mut NetworkMapPayload,
+    peer: &MeshNodeConfig,
+    inbound: &[&AccessGrant],
+    status: &mdm_core::DeviceStatus,
+    groups: &HashSet<String>,
+    excepted: &BTreeSet<CheckId>,
+    now: chrono::DateTime<Utc>,
+) {
+    let mut ports = BTreeSet::new();
+    for grant in inbound {
+        if grant_applies(grant, status, groups, excepted, now) {
+            ports.extend(grant.ports.iter().cloned());
+        }
+    }
+    if ports.is_empty() {
+        return;
+    }
+    for source in
+        std::iter::once(peer.ipv4_cgnat.into()).chain(peer.ipv6_ula.map(std::net::IpAddr::from))
+    {
+        payload.ingress_rules.push(mdm_core::MeshIngressRule {
+            source,
+            ports: ports.iter().cloned().collect(),
+        });
+    }
+    if !payload
+        .peers
+        .iter()
+        .any(|node| node.device_id == peer.device_id)
+    {
+        let mut peer = peer.clone();
+        peer.advertised_subnets.clear();
+        payload.peers.push(peer);
+    }
+}
+
+fn grant_applies(
+    grant: &AccessGrant,
+    status: &mdm_core::DeviceStatus,
+    groups: &HashSet<String>,
+    excepted: &BTreeSet<CheckId>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    grant.expires_at.is_none_or(|expires| expires > now)
+        && (grant.source_groups.is_empty()
+            || grant
+                .source_groups
+                .iter()
+                .any(|group| groups.contains(group)))
+        && grant.posture.matches_at(status, excepted, now)
 }
 
 fn compile_network_map(
@@ -255,18 +358,7 @@ fn compile_network_map(
     }];
 
     for grant in mesh.grants.values() {
-        if grant.expires_at.is_some_and(|exp| exp <= now) {
-            continue;
-        }
-        let group_match = grant.source_groups.is_empty()
-            || grant
-                .source_groups
-                .iter()
-                .any(|sg| group_names.contains(sg));
-        if !group_match {
-            continue;
-        }
-        if !grant.posture.matches_at(dev_status, excepted_ids, now) {
+        if !grant_applies(grant, dev_status, group_names, excepted_ids, now) {
             continue;
         }
 
@@ -276,13 +368,22 @@ fn compile_network_map(
                     && let Ok(peer_uuid) = uuid::Uuid::parse_str(&res.target)
                 {
                     let peer_id = DeviceId::from_uuid(peer_uuid);
-                    if let Some(peer_node) = mesh.nodes.get(&peer_id) {
+                    if peer_id != device_id
+                        && let Some(peer_node) = mesh.nodes.get(&peer_id)
+                    {
                         allowed_peer_ids.insert(peer_id);
                         packet_rules.push(CompiledPacketRule {
                             grant_id: grant.grant_id.clone(),
                             destination: format!("{}/32", peer_node.ipv4_cgnat),
                             ports: grant.ports.clone(),
                         });
+                        if let Some(ipv6) = peer_node.ipv6_ula {
+                            packet_rules.push(CompiledPacketRule {
+                                grant_id: grant.grant_id.clone(),
+                                destination: format!("{ipv6}/128"),
+                                ports: grant.ports.clone(),
+                            });
+                        }
                         if let Some(ref alias) = res.dns_alias {
                             dns_records.push(DnsRecord {
                                 fqdn: alias.clone(),
@@ -328,6 +429,7 @@ fn compile_network_map(
         peers,
         dns_records,
         packet_rules,
+        ingress_rules: Vec::new(),
         compiled_at: now,
     })
 }
@@ -338,22 +440,7 @@ async fn compile_postgres_network_map(
     device_id: DeviceId,
     now: chrono::DateTime<Utc>,
 ) -> Result<NetworkMapPayload, ApiError> {
-    let status: sqlx::types::Json<mdm_core::DeviceStatus> =
-        sqlx::query_scalar("SELECT status FROM devices WHERE id = $1")
-            .bind(device_id.as_uuid())
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?
-            .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
-    let groups = fleet::list_groups_for_device(store, device_id).await?;
-    let excepted = crate::exceptions::active_excepted_map_for_device(store, device_id, now)
-        .await?
-        .into_keys()
-        .collect();
-    let source_groups = groups
-        .into_iter()
-        .flat_map(|group| [group.group_id, group.name].into_iter().chain(group.tags))
-        .collect();
+    let (status, source_groups, excepted) = postgres_posture(store, pool, device_id, now).await?;
     let nodes: Vec<sqlx::types::Json<MeshNodeConfig>> = sqlx::query_scalar(
         "SELECT m.config FROM mesh_nodes m JOIN devices d ON d.id = m.device_id WHERE d.enrollment = $1",
     ).bind(crate::serialize_enum(&mdm_core::EnrollmentState::Enrolled)?)
@@ -375,7 +462,54 @@ async fn compile_postgres_network_map(
             .collect(),
         ..MemoryMeshState::default()
     };
-    compile_network_map(&mesh, device_id, &status.0, &source_groups, &excepted, now)
+    let mut payload =
+        compile_network_map(&mesh, device_id, &status, &source_groups, &excepted, now)?;
+    let inbound = inbound_grants(&mesh, device_id, now);
+    if !inbound.is_empty() {
+        for node in mesh
+            .nodes
+            .values()
+            .filter(|node| node.device_id != device_id)
+        {
+            let (status, groups, excepted) =
+                postgres_posture(store, pool, node.device_id, now).await?;
+            add_ingress(
+                &mut payload,
+                node,
+                &inbound,
+                &status,
+                &groups,
+                &excepted,
+                now,
+            );
+        }
+    }
+    Ok(payload)
+}
+
+async fn postgres_posture(
+    store: &DeviceStore,
+    pool: &sqlx::PgPool,
+    device_id: DeviceId,
+    now: chrono::DateTime<Utc>,
+) -> Result<Posture, ApiError> {
+    let status: sqlx::types::Json<mdm_core::DeviceStatus> =
+        sqlx::query_scalar("SELECT status FROM devices WHERE id = $1")
+            .bind(device_id.as_uuid())
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+    let groups = fleet::list_groups_for_device(store, device_id).await?;
+    let excepted = crate::exceptions::active_excepted_map_for_device(store, device_id, now)
+        .await?
+        .into_keys()
+        .collect();
+    let source_groups = groups
+        .into_iter()
+        .flat_map(|group| [group.group_id, group.name].into_iter().chain(group.tags))
+        .collect();
+    Ok((status.0, source_groups, excepted))
 }
 
 /// Lists all registered mesh nodes (admin-only).
@@ -905,8 +1039,20 @@ mod tests {
             );
             assert_eq!(
                 map.packet_rules.len(),
-                usize::from(status == CheckStatus::Pass)
+                2 * usize::from(status == CheckStatus::Pass)
             );
+            let receiving = compile_postgres_network_map(&state.store, pool, second, now)
+                .await
+                .expect("receiver map after source posture update");
+            assert_eq!(
+                receiving.peers.contains(&renamed),
+                status == CheckStatus::Pass
+            );
+            assert_eq!(
+                receiving.ingress_rules.len(),
+                2 * usize::from(status == CheckStatus::Pass)
+            );
+            assert_eq!(receiving.packet_rules, []);
         }
         delete_grant(
             State(state.clone()),
@@ -1110,7 +1256,7 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(signed.payload.peers.len(), 1);
-        assert_eq!(signed.payload.packet_rules.len(), 1);
+        assert_eq!(signed.payload.packet_rules.len(), 2);
 
         let keys: Vec<_> = state
             .signing_keys

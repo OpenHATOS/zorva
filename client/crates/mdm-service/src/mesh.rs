@@ -1,4 +1,6 @@
-use mdm_core::{CompiledPacketRule, MeshNodeConfig, NetworkMapPayload, parse_mesh_cidr};
+use mdm_core::{
+    CompiledPacketRule, MeshIngressRule, MeshNodeConfig, NetworkMapPayload, parse_mesh_cidr,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -116,9 +118,12 @@ pub fn render_wireguard_peers(peers: &[MeshNodeConfig]) -> Result<String, String
 /// # Errors
 ///
 /// Returns an error if a destination or port rule is invalid.
-pub fn render_nftables_grants(rules: &[CompiledPacketRule]) -> Result<String, String> {
+pub fn render_nftables_grants(
+    rules: &[CompiledPacketRule],
+    ingress: &[MeshIngressRule],
+) -> Result<String, String> {
     let mut out = format!(
-        "table inet {MESH_NFT_TABLE}\ndelete table inet {MESH_NFT_TABLE}\ntable inet {MESH_NFT_TABLE} {{\n  chain output_wg {{\n    type filter hook output priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n  }}\n  chain forward_wg {{\n    type filter hook forward priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n    iifname \"{MESH_INTERFACE_NAME}\" ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" drop\n  }}\n  chain grants {{\n"
+        "table inet {MESH_NFT_TABLE}\ndelete table inet {MESH_NFT_TABLE}\ntable inet {MESH_NFT_TABLE} {{\n  chain output_wg {{\n    type filter hook output priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" ct direction reply ct state established,related accept\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n  }}\n  chain input_wg {{\n    type filter hook input priority 0; policy accept;\n    iifname \"{MESH_INTERFACE_NAME}\" ct direction reply ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" jump ingress\n  }}\n  chain forward_wg {{\n    type filter hook forward priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n    iifname \"{MESH_INTERFACE_NAME}\" ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" drop\n  }}\n  chain grants {{\n"
     );
     for rule in rules {
         let (address, prefix) = rule.destination.parse::<std::net::IpAddr>().map_or_else(
@@ -126,24 +131,39 @@ pub fn render_nftables_grants(rules: &[CompiledPacketRule]) -> Result<String, St
             |address| Ok((address, if address.is_ipv4() { 32 } else { 128 })),
         )?;
         let ip = if address.is_ipv4() { "ip" } else { "ip6" };
-        for port_spec in &rule.ports {
-            if port_spec == "*" {
-                let _ = writeln!(out, "    {ip} daddr {address}/{prefix} accept");
-                continue;
-            }
-            let (proto, port) = port_spec
-                .split_once(':')
-                .filter(|(proto, _)| matches!(*proto, "tcp" | "udp"))
-                .and_then(|(proto, port)| port.parse::<u16>().ok().map(|port| (proto, port)))
-                .ok_or_else(|| format!("invalid mesh port rule '{port_spec}'"))?;
-            let _ = writeln!(
-                out,
-                "    {ip} daddr {address}/{prefix} {proto} dport {port} accept"
-            );
-        }
+        render_ports(
+            &mut out,
+            &format!("{ip} daddr {address}/{prefix}"),
+            &rule.ports,
+        )?;
+    }
+    out.push_str("    drop\n  }\n  chain ingress {\n");
+    for rule in ingress {
+        let ip = if rule.source.is_ipv4() { "ip" } else { "ip6" };
+        render_ports(
+            &mut out,
+            &format!("{ip} saddr {}", rule.source),
+            &rule.ports,
+        )?;
     }
     out.push_str("    drop\n  }\n}\n");
     Ok(out)
+}
+
+fn render_ports(out: &mut String, match_addr: &str, ports: &[String]) -> Result<(), String> {
+    for port_spec in ports {
+        if port_spec == "*" {
+            let _ = writeln!(out, "    {match_addr} accept");
+            continue;
+        }
+        let (proto, port) = port_spec
+            .split_once(':')
+            .filter(|(proto, _)| matches!(*proto, "tcp" | "udp"))
+            .and_then(|(proto, port)| port.parse::<u16>().ok().map(|port| (proto, port)))
+            .ok_or_else(|| format!("invalid mesh port rule '{port_spec}'"))?;
+        let _ = writeln!(out, "    {match_addr} {proto} dport {port} accept");
+    }
+    Ok(())
 }
 
 /// Reconciles `wg-mdm0` peers and `nftables` grant rules from a verified [`NetworkMapPayload`].
@@ -165,8 +185,8 @@ pub fn reconcile_mesh_dataplane(
 
 fn apply_map(exec: &dyn MeshDataplaneExecutor, map: &NetworkMapPayload) -> Result<(), String> {
     let wg = render_wireguard_peers(&map.peers)?;
-    let grants = render_nftables_grants(&map.packet_rules)?;
-    exec.apply_nftables(&render_nftables_grants(&[])?)?;
+    let grants = render_nftables_grants(&map.packet_rules, &map.ingress_rules)?;
+    exec.apply_nftables(&render_nftables_grants(&[], &[])?)?;
     exec.apply_wireguard(MESH_INTERFACE_NAME, &wg)?;
     exec.apply_nftables(&grants)
 }
@@ -221,6 +241,7 @@ mod tests {
                 magic_dns_label: "gw-01".to_owned(),
             }],
             dns_records: Vec::new(),
+            ingress_rules: Vec::new(),
             packet_rules: vec![CompiledPacketRule {
                 grant_id: "g-db".to_owned(),
                 destination: "100.64.0.20".to_owned(),
