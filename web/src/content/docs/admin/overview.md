@@ -5,17 +5,8 @@ sidebar:
   order: 1
 ---
 
-:::note
-This page is a placeholder. Write the administrator guide when the server is available.
-:::
-
-This guide is for persons who install Zorva and manage devices. It will tell you how to:
-
-- Install the server on your own computer, or use a hosted server.
-- Enrol devices.
-- Select a security baseline and set policy.
-- Monitor the compliance of your devices.
-
+The agent applies local policy and provides endpoint protection on Fedora. Install
+the server to enrol devices and view their status in the administrator console.
 
 ## Build and install the Fedora agent RPM
 
@@ -363,8 +354,20 @@ Set `ZORVA_TLS_CERT_PATH` and `ZORVA_TLS_KEY_PATH` on the server to use its
 HTTPS certificate and private key. Set `MDM_CA_KEY` to the device certificate
 authority key. Keep that key across server restarts.
 
-Enrol devices with the server's HTTPS URL. For a server certificate from a
-private CA, set `ZORVA_TLS_CA_PATH` to its CA certificate on the device.
+To enrol a Fedora device with the packaged agent:
+
+1. For a server certificate from a private CA, copy the CA certificate to the device.
+2. In a systemd drop-in for `mdm-serviced`, set `ZORVA_TLS_CA_PATH` to that certificate path if applicable.
+3. Get the public policy keys from the trusted HTTPS endpoint `/api/v1/policy-keys`.
+4. In the same drop-in, set `MDM_POLICY_TRUSTED_KEYS` to the comma-separated `key_id:public_key_b64` pairs.
+5. Reload systemd with `sudo systemctl daemon-reload`.
+6. Restart the agent with `sudo systemctl restart mdm-serviced`.
+7. Run `sudo mdm enroll --api-url https://zorva.example.org:8080` with your server URL.
+8. Run `sudo mdm sync`.
+9. Use `mdm status` to make sure that the device shows `Enrolled`.
+
+If the server requires an enrolment token, supply it to the enrol command
+through the `MDM_ENROLLMENT_TOKEN` environment variable.
 
 The HTTPS listener verifies a device certificate on sync and renewal requests.
 Device enrolment and the administrator console use the same HTTPS address.
