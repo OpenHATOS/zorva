@@ -124,6 +124,18 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     if let Ok(interval) = std::env::var("ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS") {
         config.protection_persistence_interval_secs = Some(interval.parse()?);
     }
+    if let Ok(address) = std::env::var("ZORVA_PROTECTION_DNS_UPSTREAM") {
+        let upstream = address.parse::<SocketAddr>()?;
+        if upstream == SocketAddr::from(([127, 0, 0, 55], 53))
+            || upstream.port() == 0
+            || upstream.ip().is_unspecified()
+        {
+            return Err(
+                "ZORVA_PROTECTION_DNS_UPSTREAM must identify a separate DNS resolver".into(),
+            );
+        }
+        config.protection_dns_upstream = Some(upstream);
+    }
     config.protection_ip_filter = std::env::var("ZORVA_PROTECTION_IP_FILTER")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     config.protection_event_sync = std::env::var("ZORVA_SYNC_PROTECTION_EVENTS")

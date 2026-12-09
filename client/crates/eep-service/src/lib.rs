@@ -1244,26 +1244,8 @@ impl ProtectionRuntime {
 
         // 3. Start local DNS FQDN filter if enabled.
         let mut bg_tasks = Vec::new();
-        if config.enable_dns_filter {
-            let dns_state = state.clone();
-            let listen = config.dns_listen;
-            let upstream = config.upstream_dns;
-            let rx = shutdown_rx.clone();
-            if config.manage_resolved
-                && let Err(err) = dns::configure_systemd_resolved(listen).await
-            {
-                warn!(error = %err, "failed to configure systemd-resolved drop-in");
-            }
-            state.inner.write().await.engine_health.dns_filter_active = true;
-            bg_tasks.push(tokio::spawn(async move {
-                if let Err(err) =
-                    dns::run_dns_filter(listen, upstream, dns_state.threats, dns_state.store, rx)
-                        .await
-                {
-                    warn!(error = %err, "DNS filter stopped with error");
-                }
-            }));
-        }
+        let manages_resolved =
+            start_dns_filter(config, state, shutdown_rx.clone(), &mut bg_tasks).await;
 
         // 4. Start on-download file watcher if enabled.
         if config.enable_watcher {
@@ -1310,7 +1292,7 @@ impl ProtectionRuntime {
             fanotify: fanotify_handle,
             process_monitor: proc_monitor_handle,
             nftables_table: state.nftables_table,
-            manages_resolved: config.enable_dns_filter && config.manage_resolved,
+            manages_resolved,
         }
     }
 
@@ -1336,6 +1318,53 @@ impl ProtectionRuntime {
             dns::teardown_systemd_resolved().await;
         }
     }
+}
+
+async fn start_dns_filter(
+    config: &ServiceConfig,
+    state: &ServiceState,
+    shutdown_rx: watch::Receiver<bool>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> bool {
+    if !config.enable_dns_filter {
+        return false;
+    }
+    let listen = config.dns_listen;
+    let socket = match tokio::net::UdpSocket::bind(listen).await {
+        Ok(socket) => socket,
+        Err(err) => {
+            warn!(error = %err, %listen, "could not bind the DNS filter");
+            return false;
+        }
+    };
+
+    let dns_state = state.clone();
+    let upstream = config.upstream_dns;
+    state.inner.write().await.engine_health.dns_filter_active = true;
+    info!(%listen, %upstream, "local DNS filter listening");
+    tasks.push(tokio::spawn(async move {
+        dns::serve_dns_filter(
+            socket,
+            upstream,
+            Arc::clone(&dns_state.threats),
+            dns_state.store.clone(),
+            shutdown_rx,
+        )
+        .await;
+        dns_state
+            .inner
+            .write()
+            .await
+            .engine_health
+            .dns_filter_active = false;
+    }));
+
+    if config.manage_resolved
+        && let Err(err) = dns::configure_systemd_resolved(listen).await
+    {
+        warn!(error = %err, "failed to configure systemd-resolved drop-in");
+    }
+    config.manage_resolved
 }
 
 fn start_fanotify_guard(

@@ -394,7 +394,7 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
-sudo dnf5 -y install "/tmp/$2" nftables
+sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils
 rpm -q zorva-agent
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
@@ -408,6 +408,7 @@ Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
 Environment=ZORVA_PROTECTION_IP_FILTER=true
+Environment=ZORVA_PROTECTION_DNS_UPSTREAM=127.0.0.1:53
 Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads
 Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
@@ -433,6 +434,9 @@ sudo dnf5 makecache --refresh
 
 sudo systemctl daemon-reload
 sudo install -d /var/lib/mdm-service/downloads
+sudo systemd-run --unit=zorva-test-dns -- /usr/sbin/dnsmasq --keep-in-foreground \
+    --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces \
+    --listen-address=127.0.0.1 --address=/zorva.test/192.0.2.44
 sudo nft add table inet vm_unrelated
 sudo systemctl enable --now mdm-serviced
 for _ in $(seq 1 30); do
@@ -471,6 +475,22 @@ sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -X DELETE \
     "http://localhost/v1/protect/rules/$RULE_ID" >/dev/null
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
 echo "  Unified firewall blocked and restored a fixture connection while standalone."
+if ! mdm protect status --json | jq -e '.engine_health.dns_filter_active' >/dev/null; then
+    sudo journalctl -u mdm-serviced --no-pager -n 20
+    exit 1
+fi
+upstream_answer="$(dig +short +tries=1 +time=3 @127.0.0.1 blocked.zorva.test)"
+allowed_answer="$(dig +short +tries=1 +time=3 @127.0.0.55 allowed.zorva.test)"
+if [[ "$upstream_answer" != "192.0.2.44" || "$allowed_answer" != "192.0.2.44" ]]; then
+    printf 'Unexpected DNS answers from upstream [%s] or filter [%s]\n' "$upstream_answer" "$allowed_answer"
+    sudo journalctl -u zorva-test-dns --no-pager -n 20
+    exit 1
+fi
+sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -o /dev/null \
+    -H 'Content-Type: application/json' --data-binary \
+    '{"kind":"fqdn","value":"blocked.zorva.test","action":"block"}' http://localhost/v1/protect/rules
+dig +tries=1 +time=3 @127.0.0.55 blocked.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
+echo "  Local DNS filter forwarded an allowed query and blocked a configured name while standalone."
 if mdm protect scan /etc/os-release >/dev/null 2>&1; then
     echo "error: protection scan accepted an unprivileged Unix peer" >&2
     exit 1
@@ -647,6 +667,8 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
         any(.[]; .kind == "persistence_changed" and
         .target == "/etc/xdg/autostart/zorva-audit-fixture.desktop" and
         .summary == "Linux startup or scheduled configuration changed")' >/dev/null
+admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
+    jq -e 'any(.[]; .kind == "network_fqdn_blocked" and .target == "blocked.zorva.test")' >/dev/null
 echo "  Queued protection event delivered once over authenticated sync."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
@@ -662,6 +684,10 @@ if sudo nft list table inet zorva >/dev/null 2>&1; then
     exit 1
 fi
 sudo nft list table inet vm_unrelated >/dev/null
+if dig +tries=1 +time=1 @127.0.0.55 allowed.zorva.test >/dev/null 2>&1; then
+    echo "error: unified DNS filter still responds after agent removal" >&2
+    exit 1
+fi
 REMOTE_REMOVE
 echo "  Agent RPM removal stopped the service and preserved device state."
 

@@ -13,6 +13,7 @@ use jiff::Timestamp;
 use tokio::net::UdpSocket;
 use tokio::process::Command;
 use tokio::sync::{RwLock, watch};
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -24,6 +25,7 @@ pub const RESOLVED_DROPIN_PATH: &str = "/etc/systemd/resolved.conf.d/99-eep.conf
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_HEADER_LEN: usize = 12;
+const MAX_IN_FLIGHT_QUERIES: usize = 64;
 
 /// Parsed first question of an RFC 1035 DNS query packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,8 +51,8 @@ pub fn parse_dns_query(packet: &[u8]) -> Option<ParsedDnsQuery> {
     let flags = u16::from_be_bytes([packet[2], packet[3]]);
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
 
-    // QR bit (0x8000) must be 0 (query) and QDCOUNT must be >= 1.
-    if (flags & 0x8000) != 0 || qdcount == 0 {
+    // Accept standard queries with exactly one question.
+    if (flags & 0xF800) != 0 || qdcount != 1 {
         return None;
     }
 
@@ -212,7 +214,7 @@ pub async fn run_dns_filter(
     Ok(())
 }
 
-async fn serve_dns_filter(
+pub(crate) async fn serve_dns_filter(
     socket: UdpSocket,
     upstream: SocketAddr,
     threats: Arc<RwLock<ThreatIndex>>,
@@ -220,6 +222,7 @@ async fn serve_dns_filter(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let socket = Arc::new(socket);
+    let mut queries = JoinSet::new();
     let mut buf = [0u8; 4096];
     loop {
         let (len, peer) = tokio::select! {
@@ -229,7 +232,8 @@ async fn serve_dns_filter(
                 }
                 continue;
             }
-            recv = socket.recv_from(&mut buf) => {
+            _ = queries.join_next(), if !queries.is_empty() => continue,
+            recv = socket.recv_from(&mut buf), if queries.len() < MAX_IN_FLIGHT_QUERIES => {
                 match recv {
                     Ok(pair) => pair,
                     Err(err) => {
@@ -245,7 +249,7 @@ async fn serve_dns_filter(
         let threats_clone = Arc::clone(&threats);
         let store_clone = store.clone();
 
-        tokio::spawn(async move {
+        queries.spawn(async move {
             handle_dns_packet(
                 &socket_clone,
                 peer,
@@ -267,30 +271,31 @@ async fn handle_dns_packet(
     threats: &Arc<RwLock<ThreatIndex>>,
     store: &Store,
 ) {
-    if let Some(parsed) = parse_dns_query(packet) {
-        let matched = {
-            let guard = threats.read().await;
-            guard.match_blocked_fqdn(&parsed.qname)
-        };
+    let Some(parsed) = parse_dns_query(packet) else {
+        return;
+    };
+    let matched = {
+        let guard = threats.read().await;
+        guard.match_blocked_fqdn(&parsed.qname)
+    };
 
-        if let Some(source) = matched {
-            debug!(fqdn = %parsed.qname, source = %source, "sinkholing blocked DNS query");
-            if let Some(reply) = build_nxdomain_reply(packet, &parsed) {
-                let _ = socket.send_to(&reply, peer).await;
-            }
-            let event = SecurityEvent {
-                id: Uuid::new_v4(),
-                kind: EventKind::NetworkFqdnBlocked,
-                severity: AlertSeverity::High,
-                summary: format!("Blocked DNS query for malicious domain `{}`", parsed.qname),
-                target: parsed.qname,
-                rule_name: Some(source),
-                occurred_at: Timestamp::now(),
-                process: None,
-            };
-            let _ = store.insert_event(&event);
-            return;
+    if let Some(source) = matched {
+        debug!(fqdn = %parsed.qname, source = %source, "sinkholing blocked DNS query");
+        if let Some(reply) = build_nxdomain_reply(packet, &parsed) {
+            let _ = socket.send_to(&reply, peer).await;
         }
+        let event = SecurityEvent {
+            id: Uuid::new_v4(),
+            kind: EventKind::NetworkFqdnBlocked,
+            severity: AlertSeverity::High,
+            summary: format!("Blocked DNS query for malicious domain `{}`", parsed.qname),
+            target: parsed.qname,
+            rule_name: Some(source),
+            occurred_at: Timestamp::now(),
+            process: None,
+        };
+        let _ = store.insert_event(&event);
+        return;
     }
 
     // Forward allowed query to upstream DNS resolver.
@@ -302,12 +307,14 @@ async fn handle_dns_packet(
     let Ok(fwd) = UdpSocket::bind(bind_addr).await else {
         return;
     };
-    if fwd.send_to(packet, upstream).await.is_err() {
+    if fwd.connect(upstream).await.is_err() || fwd.send(packet).await.is_err() {
         return;
     }
     let mut resp_buf = [0u8; 4096];
-    if let Ok(Ok((n, _))) =
-        tokio::time::timeout(UPSTREAM_TIMEOUT, fwd.recv_from(&mut resp_buf)).await
+    if let Ok(Ok(n)) = tokio::time::timeout(UPSTREAM_TIMEOUT, fwd.recv(&mut resp_buf)).await
+        && n >= DNS_HEADER_LEN
+        && resp_buf[..2] == parsed.id.to_be_bytes()
+        && resp_buf[2] & 0x80 != 0
     {
         let _ = socket.send_to(&resp_buf[..n], peer).await;
     }

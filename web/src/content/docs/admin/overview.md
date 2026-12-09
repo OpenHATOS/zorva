@@ -135,6 +135,19 @@ rules before enrolment. Check `engine_health.nftables_active` in
 The agent replaces its table when the rules change and removes it at
 shutdown. Other nftables tables are preserved.
 
+### Filter DNS queries
+
+Set `ZORVA_PROTECTION_DNS_UPSTREAM` to the address and UDP port of your
+resolver, for example `192.0.2.53:53`. Restart the agent. It listens on
+`127.0.0.55:53`, forwards permitted queries to that resolver, and returns
+`NXDOMAIN` for names matched by local rules or threat feeds. This works
+without enrolment. Check `engine_health.dns_filter_active` in
+`mdm protect status --json`.
+
+Configure applications that use the filter to send their DNS queries to
+`127.0.0.55`. The filter uses UDP. This setting leaves system DNS and
+direct queries to other resolvers under your existing configuration.
+
 ### Enable execution blocking and startup configuration auditing
 
 Set `ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000` to enable the Linux execution
