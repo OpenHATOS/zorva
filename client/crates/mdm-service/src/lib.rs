@@ -763,6 +763,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/status", get(get_status))
         .route("/v1/mesh/status", get(get_mesh_status))
         .route("/v1/mesh/certs", post(mesh_runtime::issue_certificate))
+        .route("/v1/cert/status", get(get_device_certificate_status))
         .route("/v1/packages", get(get_packages))
         .route("/v1/flatpaks", get(get_flatpaks))
         .route("/v1/firmware", get(get_firmware))
@@ -1130,6 +1131,24 @@ async fn health() -> &'static str {
 
 async fn get_mesh_status(State(state): State<ServiceState>) -> Json<mesh::MeshDataplaneStatus> {
     Json(mesh_runtime::status(&state).await)
+}
+
+async fn get_device_certificate_status(
+    State(state): State<ServiceState>,
+) -> Json<Option<mdm_ipc::DeviceCertificateStatus>> {
+    let guard = state.inner.read().await;
+    let now = Utc::now();
+    Json(
+        guard
+            .client_cert
+            .as_ref()
+            .map(|certificate| mdm_ipc::DeviceCertificateStatus {
+                serial_hex: certificate.serial_hex.clone(),
+                expires_at: certificate.not_after,
+                within_validity_period: certificate.not_before <= now
+                    && now < certificate.not_after,
+            }),
+    )
 }
 
 async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatus> {

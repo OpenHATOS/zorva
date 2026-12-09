@@ -494,6 +494,7 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_PR
 set -euo pipefail
 LOCAL_ID="$(mdm status --json | jq -er '.device |
     select(.enrollment == "standalone" and .spec.checks[0].check_id == "updates.reboot_pending") | .id')"
+mdm cert status --json | jq -e '. == null' >/dev/null
 mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
     '.endpoint_id == $id and .api_url == null and .feed_stats.blocked_hashes > 0' >/dev/null
 mdm protect status --json | jq -e '.engine_health.nftables_active' >/dev/null
@@ -836,7 +837,8 @@ admin_get() {
 MESH_ADDRESS="$(admin_get '/api/v1/mesh/nodes' | jq -er '.[0].ipv4_cgnat')"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_ADDRESS" <<'REMOTE_MESH'
 set -euo pipefail
-MESH_STATUS="$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/mesh/status)"
+MESH_STATUS="$(mdm net status --json)"
+mdm cert status --json | jq -e '.within_validity_period and (.serial_hex | length > 0)' >/dev/null
 if ! jq -e --arg address "$1" '.compliant and .ipv4_cgnat == $address' <<<"$MESH_STATUS" >/dev/null; then
     echo "$MESH_STATUS" >&2
     exit 1
@@ -1188,6 +1190,13 @@ for pack in essentials recommended strict; do
         '! systemctl is-active --quiet firewalld'
     echo "  $pack pack arrived over signed sync and previewed firewall enforcement."
 done
+api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+    -H 'Content-Type: application/json' --data '{}' \
+    "$API_URL/api/v1/devices/$DEVICE_ID/checks/firewall.enabled/confirm-enforcement" |
+    jq -e '.check_id == "firewall.enabled" and .confirmed' >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync && mdm status --json' |
+    sed -n '/^{/,$p' | jq -e '.device.spec.checks | any(.check_id == "firewall.enabled" and .confirmed)' >/dev/null
+echo "  Firewall enforcement confirmation arrived over signed sync."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail

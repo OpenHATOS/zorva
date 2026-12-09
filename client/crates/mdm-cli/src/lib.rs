@@ -99,7 +99,7 @@ pub enum CertAction {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..=168))]
         ttl_hours: Option<i64>,
     },
-    /// Show managed TLS certificate status.
+    /// Show the local device certificate and its expiration time.
     Status,
 }
 
@@ -476,11 +476,23 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 }
             }
             CertAction::Status => {
-                let status = client.status().await?;
-                Ok(format!(
-                    "Managed CA trust active for device {}",
-                    status.device.id
-                ))
+                let status = client.device_certificate_status().await?;
+                if cli.json {
+                    return Ok(serde_json::to_string_pretty(&status)?);
+                }
+                Ok(match status {
+                    Some(certificate) => format!(
+                        "Device certificate: {}\nExpires: {}\nWithin validity period: {}",
+                        certificate.serial_hex,
+                        certificate.expires_at,
+                        if certificate.within_validity_period {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                    ),
+                    None => "No device certificate installed".to_owned(),
+                })
             }
         },
     }

@@ -46,6 +46,17 @@ pub struct LocalServiceStatus {
     pub last_sync: Option<DateTime<Utc>>,
 }
 
+/// Public metadata for the device certificate held by the local agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCertificateStatus {
+    /// Hex-encoded X.509 certificate serial number.
+    pub serial_hex: String,
+    /// UTC time when the device certificate expires.
+    pub expires_at: DateTime<Utc>,
+    /// Whether the current time falls within the certificate's validity period.
+    pub within_validity_period: bool,
+}
+
 /// Request sent by CLI or GUI to configure or update the remote Web API endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollRequest {
@@ -200,6 +211,17 @@ impl LocalServiceClient {
     /// Returns an IPC error if the local agent cannot answer the request.
     pub async fn mesh_status(&self) -> Result<mdm_core::MeshDataplaneStatus, IpcError> {
         let url = format!("{}/v1/mesh/status", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
+    }
+
+    /// Reads public metadata for the local device certificate, if installed.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the local agent cannot answer the request.
+    pub async fn device_certificate_status(
+        &self,
+    ) -> Result<Option<DeviceCertificateStatus>, IpcError> {
+        let url = format!("{}/v1/cert/status", self.base_url);
         parse_json_response(self.http.get(url).send().await?).await
     }
 

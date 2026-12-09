@@ -199,6 +199,7 @@ sudo mdm cert issue node.mesh.internal --public-key-b64 "$SERVICE_PUBLIC_KEY_B64
 ```
 
 The local agent authenticates the request with its enrolled device identity.
+Use `mdm cert status` to see the local device certificate serial and expiry.
 The JSON output contains `cert_pem`, `ca_pem`, and `expires_at`. Without
 `--json`, the command writes the service certificate in PEM format. Use
 `--ttl-hours` to request a validity period from 1 to 168 hours. The default
@@ -358,6 +359,12 @@ suspends automatic remediation for a check after three consecutive failures
 under the same settings. A confirmed policy with the same settings keeps
 that check suspended. New check settings allow the agent to evaluate
 enforcement again.
+
+On a managed device, assign a built-in pack through
+`PUT /api/v1/devices/{id}/assignment` with an administrator session.
+Use `essentials`, `recommended`, or `strict` as the `pack_id`.
+After the device syncs, review the enforcement preview.
+Confirm a check with `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`.
 
 ## HTTPS for device sync
 
