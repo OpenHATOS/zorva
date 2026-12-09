@@ -204,16 +204,27 @@ pub async fn run_dns_filter(
     upstream: SocketAddr,
     threats: Arc<RwLock<ThreatIndex>>,
     store: Store,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let socket = Arc::new(UdpSocket::bind(listen_addr).await?);
-    info!(listen = %listen_addr, upstream = %upstream, "local DNS filter listening");
+    let socket = UdpSocket::bind(listen_addr).await?;
+    info!(listen = %socket.local_addr()?, upstream = %upstream, "local DNS filter listening");
+    serve_dns_filter(socket, upstream, threats, store, shutdown_rx).await;
+    Ok(())
+}
 
+async fn serve_dns_filter(
+    socket: UdpSocket,
+    upstream: SocketAddr,
+    threats: Arc<RwLock<ThreatIndex>>,
+    store: Store,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let socket = Arc::new(socket);
     let mut buf = [0u8; 4096];
     loop {
         let (len, peer) = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
                 continue;
@@ -246,8 +257,6 @@ pub async fn run_dns_filter(
             .await;
         });
     }
-
-    Ok(())
 }
 
 async fn handle_dns_packet(
@@ -345,22 +354,13 @@ mod tests {
 
         let listener = UdpSocket::bind("127.0.0.1:0").await.expect("bind test dns");
         let listen_addr = listener.local_addr().expect("local addr");
-        drop(listener);
-
-        let store_bg = store.clone();
-        let threats_bg = Arc::clone(&threats);
-        let server = tokio::spawn(async move {
-            let _ = run_dns_filter(
-                listen_addr,
-                "127.0.0.1:5353".parse().expect("dummy upstream"),
-                threats_bg,
-                store_bg,
-                rx,
-            )
-            .await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let server = tokio::spawn(serve_dns_filter(
+            listener,
+            "127.0.0.1:5353".parse().expect("dummy upstream"),
+            threats,
+            store.clone(),
+            rx,
+        ));
 
         let wire = encode_test_query(0x1234, "malware.eep.example");
         let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");

@@ -6,6 +6,9 @@ members = [
     "crates/mdm-service",
     "crates/mdm-cli",
     "crates/mdm-gui",
+    "crates/eep-core",
+    "crates/eep-client",
+    "crates/eep-service",
 ]
 
 [workspace.package]
@@ -38,7 +41,7 @@ mdm-ipc = { version = "0.1.0", path = "crates/mdm-ipc" }
 # Async & HTTP
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net", "fs", "io-util", "process"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["compression-gzip", "cors", "limit", "timeout", "trace"] }
 
@@ -60,6 +63,21 @@ iced = { version = "0.13", features = ["tokio"] }
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Endpoint protection dependencies
+ed25519-dalek = "3.0"
+eep-client = { version = "0.1.0", path = "crates/eep-client" }
+eep-core = { version = "0.1.0", path = "crates/eep-core" }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+ipnet = { version = "2.11", features = ["serde"] }
+jiff = { version = "1.0", features = ["serde"] }
+nix = { version = "0.32", default-features = false, features = ["fanotify", "poll"] }
+notify = { version = "9.0", default-features = false, features = ["macos_kqueue"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+sha2 = "0.11"
+tempfile = "3.15"
+url = { version = "2.5", features = ["serde"] }
 
 [profile.release]
 overflow-checks = true
