@@ -8,6 +8,7 @@ use mdm_ipc::{
     UserSecretStore as _,
 };
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 /// Command-line interface for managing a device via the local `OpenHATOS` MDM service.
 #[derive(Debug, Parser)]
@@ -31,6 +32,12 @@ pub struct Cli {
 pub enum Command {
     /// Display local device, enrollment, and security patch status.
     Status,
+    /// Inspect local protection or scan a file.
+    Protect {
+        /// Protection action.
+        #[command(subcommand)]
+        action: ProtectionCommand,
+    },
     /// Display installed packages, available updates, and unapplied security advisories.
     Packages {
         /// Show only unapplied security advisories and security-related updates.
@@ -113,6 +120,21 @@ pub enum ChecksAction {
     Catalog,
 }
 
+/// Local endpoint protection actions on the agent socket.
+#[derive(Debug, Subcommand)]
+pub enum ProtectionCommand {
+    /// Show local protection status.
+    Status,
+    /// Scan a file as the local administrator.
+    Scan {
+        /// File to scan.
+        path: PathBuf,
+        /// Quarantine the file if the engine detects a threat.
+        #[arg(long)]
+        quarantine: bool,
+    },
+}
+
 /// Errors produced by CLI execution.
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
@@ -150,6 +172,40 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(format_status_output(&status))
             }
         }
+        Command::Protect { action } => match action {
+            ProtectionCommand::Status => {
+                let status = client.protection_status().await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&status)?)
+                } else {
+                    Ok(format!("Protection: {:?}", status.protection_status))
+                }
+            }
+            ProtectionCommand::Scan { path, quarantine } => {
+                let path = path
+                    .canonicalize()
+                    .map_err(|err| CliError::InvalidArgs(format!("{}: {err}", path.display())))?;
+                let path = path.into_os_string().into_string().map_err(|_| {
+                    CliError::InvalidArgs("scan path must be valid UTF-8".to_owned())
+                })?;
+                let report = client
+                    .protection_scan(&eep_core::ScanRequest {
+                        path,
+                        quarantine_if_malicious: quarantine,
+                    })
+                    .await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&report)?)
+                } else if let Some(id) = report.quarantined_id {
+                    Ok(format!(
+                        "{:?}: {} (quarantine {id})",
+                        report.verdict, report.path
+                    ))
+                } else {
+                    Ok(format!("{:?}: {}", report.verdict, report.path))
+                }
+            }
+        },
         Command::Packages { security_only } => {
             let inv = client.packages(security_only).await?;
             if cli.json {

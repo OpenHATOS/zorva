@@ -184,6 +184,29 @@ impl LocalServiceClient {
         parse_json_response(resp).await
     }
 
+    /// Fetches local endpoint protection status over the agent socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IPC error if the protection module is unavailable.
+    pub async fn protection_status(&self) -> Result<eep_core::ServiceStatus, IpcError> {
+        let url = format!("{}/v1/protect/status", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
+    }
+
+    /// Scans a local file through the agent's protection module.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IPC error if the scan fails or the agent denies the request.
+    pub async fn protection_scan(
+        &self,
+        request: &eep_core::ScanRequest,
+    ) -> Result<eep_core::ScanReport, IpcError> {
+        let url = format!("{}/v1/protect/scan", self.base_url);
+        parse_json_response(self.http.post(url).json(request).send().await?).await
+    }
+
     /// Enrolls or reconfigures the local service to sync with a remote Web API.
     ///
     /// # Errors

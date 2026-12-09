@@ -76,6 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.apply_package_remediation = flag == "1" || flag.eq_ignore_ascii_case("true");
     }
 
+    config.protection_data_dir = std::env::var_os("ZORVA_PROTECTION_DATA_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     serve(config).await?;
     Ok(())
 }

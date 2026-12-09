@@ -15,3 +15,13 @@ This guide is for persons who install Zorva and manage devices. It will tell you
 - Enrol devices.
 - Select a security baseline and set policy.
 - Monitor the compliance of your devices.
+
+
+## Local protection in development builds
+
+The agent exposes management and protection on one Unix socket. The systemd
+unit sets `ZORVA_PROTECTION_DATA_DIR` to store the protection database and
+quarantine files. The agent restricts access to that directory.
+
+Device users can see the protection status. Only root can request file scans
+or read detailed protection events on the shared socket.

@@ -13,6 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+eep-core.workspace = true
 chrono.workspace = true
 mdm-core.workspace = true
 reqwest.workspace = true

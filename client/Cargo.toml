@@ -70,6 +70,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ed25519-dalek = "3.0"
 eep-client = { version = "0.1.0", path = "crates/eep-client" }
 eep-core = { version = "0.1.0", path = "crates/eep-core" }
+eep-service = { version = "0.1.0", path = "crates/eep-service" }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 ipnet = { version = "2.11", features = ["serde"] }

@@ -1992,6 +1992,7 @@ name = "mdm-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "eep-core",
  "mdm-core",
  "mdm-ipc",
  "serde_json",
@@ -2025,6 +2026,7 @@ name = "mdm-ipc"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "eep-core",
  "mdm-core",
  "reqwest 0.12.28",
  "serde",
@@ -2037,6 +2039,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
+ "eep-service",
  "mdm-core",
  "mdm-ipc",
  "reqwest 0.12.28",

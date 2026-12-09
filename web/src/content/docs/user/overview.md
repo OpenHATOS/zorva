@@ -6,11 +6,20 @@ sidebar:
 ---
 
 :::note
-This page is a placeholder. Write the user guide when the client is available.
+These commands apply to development builds that include the local protection engine.
 :::
 
-This guide is for persons who use a device that Zorva manages. It will tell you how to:
+## Check your device
 
-- See that Zorva manages your device.
-- See the policy that applies to your device.
-- Use the client tools on one device without a server.
+1. Run `mdm status` to see the enrolment status.
+2. Run `mdm protect status` to see the protection status.
+
+These commands work without a server. The development build includes file
+scans on request.
+
+## Scan a file
+
+Run `sudo mdm protect scan /path/to/file` to scan a file. Read the result in
+the terminal.
+
+To quarantine the file if the scan finds a threat, add `--quarantine`.

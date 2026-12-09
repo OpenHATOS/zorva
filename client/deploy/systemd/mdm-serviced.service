@@ -8,6 +8,7 @@ Type=simple
 ExecStart=/usr/local/bin/mdm-serviced
 Environment=MDM_SERVICE_SOCKET=/run/mdm-serviced/ipc.sock
 Environment=MDM_STATE_PATH=/var/lib/mdm-service/state.json
+Environment=ZORVA_PROTECTION_DATA_DIR=/var/lib/mdm-service/protection
 Environment=MDM_SYNC_INTERVAL_SECS=300
 Environment=RUST_LOG=info
 RuntimeDirectory=mdm-serviced

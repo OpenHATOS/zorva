@@ -367,6 +367,19 @@ if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/
 fi
 REMOTE_CLIENT
 
+echo "  Checking local protection before enrolment on the shared socket..."
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_PROTECTION'
+set -euo pipefail
+LOCAL_ID="$(mdm status --json | jq -er '.device | select(.enrollment == "standalone") | .id')"
+mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
+    '.endpoint_id == $id and .api_url == null and .feed_stats.blocked_hashes > 0' >/dev/null
+if mdm protect scan /etc/os-release >/dev/null 2>&1; then
+    echo "error: protection scan accepted an unprivileged Unix peer" >&2
+    exit 1
+fi
+sudo mdm protect scan /etc/os-release --json | jq -e '.verdict == "clean"' >/dev/null
+REMOTE_PROTECTION
+
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/local/bin/mdm enroll --api-url http://10.42.0.10:8080 && sudo /usr/local/bin/mdm sync"

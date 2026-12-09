@@ -21,8 +21,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use axum::extract::Request;
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -179,6 +181,43 @@ pub struct ServiceConfig {
     pub hostname: Option<String>,
 }
 
+impl ServiceConfig {
+    /// Local-only settings for a protection engine embedded in another daemon.
+    #[must_use]
+    pub fn embedded(data_dir: PathBuf, hostname: String) -> Self {
+        Self {
+            socket: PathBuf::from(DEFAULT_LOCAL_SOCKET_PATH),
+            socket_mode: 0o660,
+            enforce_polkit: true,
+            listen: None,
+            data_dir,
+            watch_dirs: Vec::new(),
+            enable_nftables: false,
+            block_dns_bypass: false,
+            enable_dns_filter: false,
+            manage_resolved: false,
+            dns_listen: SocketAddr::from(([127, 0, 0, 55], 53)),
+            upstream_dns: SocketAddr::from(([1, 1, 1, 1], 53)),
+            enable_watcher: false,
+            enable_fanotify: false,
+            fanotify_fail_closed: false,
+            fanotify_timeout_ms: 2000,
+            enable_process_monitor: false,
+            enable_ransomware_guard: false,
+            enable_persistence_auditor: false,
+            persistence_interval_secs: 60,
+            canary_dirs: Vec::new(),
+            snapshot_source: PathBuf::from("/home"),
+            max_snapshots: 24,
+            enable_online_feeds: false,
+            feed_public_key: None,
+            api_url: None,
+            sync_interval_secs: 30,
+            hostname: Some(hostname),
+        }
+    }
+}
+
 /// Structured RFC 9457 error response returned by `eep-service`.
 #[derive(Debug)]
 pub enum ServiceError {
@@ -263,6 +302,11 @@ impl ServiceState {
         let quarantine_dir = config.data_dir.join("quarantine");
         let store = Store::open(&db_path)?;
         Self::build(config, store, quarantine_dir, api_client)
+    }
+
+    /// Assigns the host daemon's device identity to the embedded engine.
+    pub async fn set_endpoint_id(&self, id: Uuid) {
+        self.inner.write().await.endpoint_id = id;
     }
 
     /// Creates an in-memory state backed by an ephemeral SQLite store (for unit tests).
@@ -572,39 +616,89 @@ const fn default_event_limit() -> usize {
 
 /// Builds the Axum router for the local service daemon.
 pub fn build_router(state: ServiceState) -> Router {
-    let middleware = ServiceBuilder::new()
-        .layer(TraceLayer::new_for_http())
-        .layer(RequestBodyLimitLayer::new(1024 * 1024))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(60),
-        ));
+    with_protection_limits(
+        Router::new().route("/healthz", get(healthz)).nest(
+            "/api/v1",
+            protection_routes()
+                .route("/status", get(get_status))
+                .route("/sync", post(post_sync))
+                .route("/isolation", post(post_isolation))
+                .route("/network/dns-bypass", post(post_dns_bypass))
+                .with_state(state),
+        ),
+    )
+}
 
+/// Protection operations that do not require control of host networking.
+///
+/// Status is visible to device users. Access to filesystem operations and detailed
+/// events requires a root Unix peer supplied by the host daemon.
+pub fn embedded_router(state: ServiceState) -> Router {
+    with_protection_limits(
+        protection_routes()
+            .route_layer(middleware::from_fn(require_embedded_root))
+            .route("/status", get(get_embedded_status))
+            .with_state(state),
+    )
+}
+
+async fn get_embedded_status(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerCreds>>>,
+) -> Json<ServiceStatus> {
+    let mut status = state.status().await;
+    if peer.is_none_or(|Extension(peer)| peer.0.uid != 0) {
+        status.active_alerts.clear();
+        status.engine_health.watched_dirs.clear();
+    }
+    Json(status)
+}
+
+async fn require_embedded_root(request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<ConnectInfo<PeerCreds>>()
+        .is_none_or(|peer| peer.0.uid != 0)
+    {
+        return ServiceError::Forbidden(
+            "protection operation requires a root Unix peer".to_owned(),
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+
+fn with_protection_limits(router: Router) -> Router {
+    router.layer(
+        ServiceBuilder::new()
+            .layer(TraceLayer::new_for_http())
+            .layer(RequestBodyLimitLayer::new(1024 * 1024))
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                Duration::from_secs(60),
+            )),
+    )
+}
+
+fn protection_routes() -> Router<ServiceState> {
     Router::new()
-        .route("/healthz", get(healthz))
-        .route("/api/v1/status", get(get_status))
-        .route("/api/v1/sync", post(post_sync))
-        .route("/api/v1/isolation", post(post_isolation))
-        .route("/api/v1/network/dns-bypass", post(post_dns_bypass))
-        .route("/api/v1/events", get(get_events))
-        .route("/api/v1/events/feed", get(get_events_feed))
-        .route("/api/v1/processes", get(get_processes))
-        .route("/api/v1/quarantine", get(get_quarantine))
-        .route("/api/v1/quarantine/{id}/restore", post(post_restore))
-        .route("/api/v1/quarantine/{id}", delete(delete_quarantine))
-        .route("/api/v1/scan", post(post_scan))
-        .route("/api/v1/rules", get(get_rules).post(post_rule))
-        .route("/api/v1/rules/{id}", delete(delete_rule))
-        .route("/api/v1/feeds/update", post(post_feeds_update))
-        .route("/api/v1/feeds/bundle", post(post_feed_bundle))
+        .route("/events", get(get_events))
+        .route("/events/feed", get(get_events_feed))
+        .route("/processes", get(get_processes))
+        .route("/quarantine", get(get_quarantine))
+        .route("/quarantine/{id}/restore", post(post_restore))
+        .route("/quarantine/{id}", delete(delete_quarantine))
+        .route("/scan", post(post_scan))
+        .route("/rules", get(get_rules).post(post_rule))
+        .route("/rules/{id}", delete(delete_rule))
+        .route("/feeds/update", post(post_feeds_update))
+        .route("/feeds/bundle", post(post_feed_bundle))
         .route(
-            "/api/v1/rollback/snapshots",
+            "/rollback/snapshots",
             get(get_snapshots).post(post_snapshot),
         )
-        .route("/api/v1/rollback/restore", post(post_rollback_restore))
-        .route("/api/v1/persistence", get(get_persistence))
-        .with_state(state)
-        .layer(middleware)
+        .route("/rollback/restore", post(post_rollback_restore))
+        .route("/persistence", get(get_persistence))
 }
 
 async fn healthz() -> &'static str {
@@ -1066,79 +1160,19 @@ async fn shutdown_signal() {
 /// Returns an error if initialization or binding the control socket fails.
 pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>> {
     let state = ServiceState::from_config(&config)?;
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    // 1. Optional online feed refresh on startup.
-    if config.enable_online_feeds {
-        let _ = state.threats.write().await.refresh_online_feeds().await;
+    let runtime = ProtectionRuntime::start(&config, &state).await;
+    let result = serve_control_api(&config, state).await;
+    runtime.shutdown().await;
+    result?;
+    if config.listen.is_none() && config.socket.exists() {
+        let _ = std::fs::remove_file(&config.socket);
     }
+    Ok(())
+}
 
-    // 2. Apply nftables IP/CIDR ruleset if enabled.
-    if config.enable_nftables {
-        state.sync_nftables().await;
-    }
-
-    // 3. Start local DNS FQDN filter if enabled.
-    let mut bg_tasks = Vec::new();
-    if config.enable_dns_filter {
-        let dns_state = state.clone();
-        let listen = config.dns_listen;
-        let upstream = config.upstream_dns;
-        let rx = shutdown_rx.clone();
-        if config.manage_resolved
-            && let Err(err) = dns::configure_systemd_resolved(listen).await
-        {
-            warn!(error = %err, "failed to configure systemd-resolved drop-in");
-        }
-        state.inner.write().await.engine_health.dns_filter_active = true;
-        bg_tasks.push(tokio::spawn(async move {
-            if let Err(err) =
-                dns::run_dns_filter(listen, upstream, dns_state.threats, dns_state.store, rx).await
-            {
-                warn!(error = %err, "DNS filter stopped with error");
-            }
-        }));
-    }
-
-    // 4. Start on-download file watcher if enabled.
-    if config.enable_watcher {
-        let dirs = if config.watch_dirs.is_empty() {
-            discover_download_dirs()
-        } else {
-            config.watch_dirs.clone()
-        };
-        let watched_labels: Vec<String> = dirs.iter().map(|p| p.display().to_string()).collect();
-        {
-            let mut guard = state.inner.write().await;
-            guard.engine_health.download_watcher_active = !dirs.is_empty();
-            guard.engine_health.watched_dirs = watched_labels;
-        }
-        if !dirs.is_empty() {
-            let q_dir = state.quarantine_dir.clone();
-            let threats = Arc::clone(&state.threats);
-            let yara = Arc::clone(&state.yara_rules);
-            let store = state.store.clone();
-            let rx = shutdown_rx.clone();
-            bg_tasks.push(tokio::spawn(async move {
-                if let Err(err) = run_download_watcher(dirs, q_dir, threats, yara, store, rx).await
-                {
-                    warn!(error = %err, "download watcher stopped with error");
-                }
-            }));
-        }
-    }
-
-    // 4b-d. Start runtime behavioral detection engines if enabled.
-    let fanotify_handle = start_fanotify_guard(&config, &state);
-    let proc_monitor_handle = start_process_monitor(&config, &state).await;
-    start_ransomware_guard(&config, &state, &shutdown_rx, &mut bg_tasks).await;
-    start_persistence_auditor(&config, &state, &shutdown_rx, &mut bg_tasks).await;
-
-    // 5. Optional upstream API heartbeat loop (omitted in local-only mode).
-    start_upstream_sync_loop(&config, &state, &mut bg_tasks);
-
+async fn serve_control_api(config: &ServiceConfig, state: ServiceState) -> std::io::Result<()> {
     // 6. Serve control API over Unix domain socket (default) or optional TCP loopback.
-    let app = build_router(state.clone());
+    let app = build_router(state);
     if let Some(listen_addr) = config.listen {
         let listener = tokio::net::TcpListener::bind(listen_addr).await?;
         info!(listen = %listen_addr, "eep-service listening on TCP");
@@ -1149,30 +1183,128 @@ pub async fn run(config: ServiceConfig) -> Result<(), Box<dyn std::error::Error>
         serve_unix_socket(&config.socket, config.socket_mode, app).await?;
     }
 
-    // 7. Graceful teardown of background engines and OS hooks.
-    if let Some(handle) = fanotify_handle {
-        handle.shutdown();
-    }
-    if let Some(handle) = proc_monitor_handle {
-        handle.shutdown();
-    }
-    let _ = shutdown_tx.send(true);
-    for handle in bg_tasks {
-        let _ = handle.await;
-    }
-    if config.enable_nftables
-        && let Err(err) = nftables::teardown().await
-    {
-        warn!(error = %err, "failed to tear down nftables table inet eep");
-    }
-    if config.enable_dns_filter && config.manage_resolved {
-        dns::teardown_systemd_resolved().await;
-    }
-    if config.listen.is_none() && config.socket.exists() {
-        let _ = std::fs::remove_file(&config.socket);
+    Ok(())
+}
+
+/// Background protection engines owned by the host daemon.
+pub struct ProtectionRuntime {
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    fanotify: Option<scanner::fanotify::FanotifyHandle>,
+    process_monitor: Option<detection::process::ProcessMonitorHandle>,
+    manages_nftables: bool,
+    manages_resolved: bool,
+}
+
+impl ProtectionRuntime {
+    /// Starts the configured protection engines without binding an IPC socket.
+    pub async fn start(config: &ServiceConfig, state: &ServiceState) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // 1. Optional online feed refresh on startup.
+        if config.enable_online_feeds {
+            let _ = state.threats.write().await.refresh_online_feeds().await;
+        }
+
+        // 2. Apply nftables IP/CIDR ruleset if enabled.
+        if config.enable_nftables {
+            state.sync_nftables().await;
+        }
+
+        // 3. Start local DNS FQDN filter if enabled.
+        let mut bg_tasks = Vec::new();
+        if config.enable_dns_filter {
+            let dns_state = state.clone();
+            let listen = config.dns_listen;
+            let upstream = config.upstream_dns;
+            let rx = shutdown_rx.clone();
+            if config.manage_resolved
+                && let Err(err) = dns::configure_systemd_resolved(listen).await
+            {
+                warn!(error = %err, "failed to configure systemd-resolved drop-in");
+            }
+            state.inner.write().await.engine_health.dns_filter_active = true;
+            bg_tasks.push(tokio::spawn(async move {
+                if let Err(err) =
+                    dns::run_dns_filter(listen, upstream, dns_state.threats, dns_state.store, rx)
+                        .await
+                {
+                    warn!(error = %err, "DNS filter stopped with error");
+                }
+            }));
+        }
+
+        // 4. Start on-download file watcher if enabled.
+        if config.enable_watcher {
+            let dirs = if config.watch_dirs.is_empty() {
+                discover_download_dirs()
+            } else {
+                config.watch_dirs.clone()
+            };
+            let watched_labels: Vec<String> =
+                dirs.iter().map(|p| p.display().to_string()).collect();
+            {
+                let mut guard = state.inner.write().await;
+                guard.engine_health.download_watcher_active = !dirs.is_empty();
+                guard.engine_health.watched_dirs = watched_labels;
+            }
+            if !dirs.is_empty() {
+                let q_dir = state.quarantine_dir.clone();
+                let threats = Arc::clone(&state.threats);
+                let yara = Arc::clone(&state.yara_rules);
+                let store = state.store.clone();
+                let rx = shutdown_rx.clone();
+                bg_tasks.push(tokio::spawn(async move {
+                    if let Err(err) =
+                        run_download_watcher(dirs, q_dir, threats, yara, store, rx).await
+                    {
+                        warn!(error = %err, "download watcher stopped with error");
+                    }
+                }));
+            }
+        }
+
+        // 4b-d. Start runtime behavioral detection engines if enabled.
+        let fanotify_handle = start_fanotify_guard(config, state);
+        let proc_monitor_handle = start_process_monitor(config, state).await;
+        start_ransomware_guard(config, state, &shutdown_rx, &mut bg_tasks).await;
+        start_persistence_auditor(config, state, &shutdown_rx, &mut bg_tasks).await;
+
+        // 5. Optional upstream API heartbeat loop (omitted in local-only mode).
+        start_upstream_sync_loop(config, state, shutdown_rx, &mut bg_tasks);
+
+        Self {
+            shutdown_tx,
+            tasks: bg_tasks,
+            fanotify: fanotify_handle,
+            process_monitor: proc_monitor_handle,
+            manages_nftables: config.enable_nftables,
+            manages_resolved: config.enable_dns_filter && config.manage_resolved,
+        }
     }
 
-    Ok(())
+    /// Stops the engine tasks and removes system configuration installed at startup.
+    pub async fn shutdown(self) {
+        // 7. Graceful teardown of background engines and OS hooks.
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.fanotify {
+            let _ = tokio::task::spawn_blocking(move || handle.shutdown()).await;
+        }
+        if let Some(handle) = self.process_monitor {
+            handle.shutdown();
+        }
+        for handle in self.tasks {
+            let _ = handle.await;
+        }
+        if self.manages_nftables
+            && let Err(err) = nftables::teardown().await
+        {
+            warn!(error = %err, "failed to tear down nftables table inet eep");
+        }
+        if self.manages_resolved {
+            dns::teardown_systemd_resolved().await;
+        }
+    }
 }
 
 fn start_fanotify_guard(
@@ -1242,6 +1374,7 @@ async fn start_process_monitor(
 fn start_upstream_sync_loop(
     config: &ServiceConfig,
     state: &ServiceState,
+    mut shutdown: watch::Receiver<bool>,
     bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) {
     if state.api_client.is_some() {
@@ -1250,8 +1383,15 @@ fn start_upstream_sync_loop(
         bg_tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
-                ticker.tick().await;
-                let _ = sync_state.sync_once().await;
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = ticker.tick() => {
+                        tokio::select! {
+                            _ = shutdown.changed() => break,
+                            _ = sync_state.sync_once() => {}
+                        }
+                    }
+                }
             }
         }));
     } else {

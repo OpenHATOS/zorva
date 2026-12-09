@@ -100,6 +100,8 @@ pub struct ServiceConfig {
     pub reconcile_interval_secs: u64,
     /// Whether to execute declarative `dnf5` package/patch mutations during reconciliation.
     pub apply_package_remediation: bool,
+    /// Private data directory for the embedded endpoint protection engine.
+    pub protection_data_dir: Option<PathBuf>,
 }
 
 impl Default for ServiceConfig {
@@ -118,6 +120,7 @@ impl Default for ServiceConfig {
             trusted_policy_keys: Vec::new(),
             reconcile_interval_secs: 0,
             apply_package_remediation: false,
+            protection_data_dir: None,
         }
     }
 }
@@ -687,7 +690,6 @@ pub fn build_router(state: ServiceState) -> Router {
 ///
 /// Returns an [`std::io::Error`] if binding or serving fails.
 pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
-    let bind_addr = config.bind_addr;
     let sync_interval = config.sync_interval_secs;
     let reconcile_interval = config.reconcile_interval_secs;
     let state = ServiceState::new(&config);
@@ -723,7 +725,76 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         });
     }
 
-    let app = build_router(state);
+    let device_id = state.inner.read().await.device.id;
+    let mut app = build_router(state);
+    let protection = if let Some(data_dir) = &config.protection_data_dir {
+        if config.socket_path.is_none() || !cfg!(unix) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "embedded protection requires Unix socket IPC",
+            ));
+        }
+        prepare_protection_dir(data_dir)?;
+        let protection_config =
+            eep_service::ServiceConfig::embedded(data_dir.clone(), config.hostname.clone());
+        let protection_state = eep_service::ServiceState::from_config(&protection_config)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        protection_state.set_endpoint_id(device_id.as_uuid()).await;
+        app = app.nest(
+            "/v1/protect",
+            eep_service::embedded_router(protection_state.clone())
+                .layer(axum::middleware::from_fn(attach_protection_peer)),
+        );
+        Some(eep_service::ProtectionRuntime::start(&protection_config, &protection_state).await)
+    } else {
+        None
+    };
+
+    let result = serve_ipc(config, app).await;
+    if let Some(runtime) = protection {
+        runtime.shutdown().await;
+    }
+    result
+}
+
+fn prepare_protection_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+async fn attach_protection_peer(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::extract::ConnectInfo;
+
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<PeerConnectInfo>>()
+        .and_then(|info| info.0.peer);
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(eep_service::auth::PeerCreds {
+                uid: peer.uid,
+                gid: peer.gid,
+                pid: peer.pid,
+            }));
+    }
+    next.run(request).await
+}
+
+async fn serve_ipc(config: ServiceConfig, app: Router) -> std::io::Result<()> {
+    let bind_addr = config.bind_addr;
     #[cfg(unix)]
     if let Some(socket_path) = config.socket_path {
         if let Some(parent) = socket_path.parent() {
