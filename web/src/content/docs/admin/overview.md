@@ -170,6 +170,14 @@ above if the management server is unreachable.
 
 ### Register a mesh node
 
+To enable the agent’s mesh, set `ZORVA_MESH_ENDPOINT` in the systemd
+service environment to the device’s reachable UDP address and port,
+such as `192.0.2.20:51820`. Restart the service. On a successful HTTPS
+sync, the agent registers its public key, verifies the signed map, and
+configures `wg-mdm0`. The private key remains in the agent’s state directory.
+Read local mesh status at `GET /v1/mesh/status` on the agent’s Unix socket.
+
+
 The mesh registration API requires a client certificate from the enrolled
 device. Use `POST /api/v1/mesh/register` to submit its WireGuard public
 key, endpoints, and optional DNS label. Encode the 32-byte public key in

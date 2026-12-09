@@ -7,6 +7,9 @@ URL:            https://github.com/OpenHATOS/zorva
 BuildRequires:  systemd-rpm-macros
 Requires:       polkit
 Requires:       policycoreutils
+Recommends:     wireguard-tools
+Recommends:     iproute
+Recommends:     nftables
 %{?systemd_requires}
 
 %description

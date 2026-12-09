@@ -25,6 +25,7 @@ mod isolation_commands;
 pub mod logging_time_provider;
 pub mod magicdns;
 pub mod mesh;
+mod mesh_runtime;
 pub mod network_provider;
 pub mod package_remediation;
 pub mod posture_provider;
@@ -125,6 +126,8 @@ pub struct ServiceConfig {
     pub management_ca: Option<Certificate>,
     /// Send local protection events to the enrolled HTTPS management server.
     pub protection_event_sync: bool,
+    /// Advertised UDP endpoint. Enables the mesh when configured.
+    pub mesh_endpoint: Option<SocketAddr>,
 }
 
 impl Default for ServiceConfig {
@@ -154,6 +157,7 @@ impl Default for ServiceConfig {
             local_policy: None,
             management_ca: None,
             protection_event_sync: false,
+            mesh_endpoint: None,
         }
     }
 }
@@ -201,6 +205,7 @@ pub struct ServiceState {
     management_ca: Option<Certificate>,
     protection: Option<eep_service::ServiceState>,
     protection_event_sync: bool,
+    mesh: Option<Arc<tokio::sync::Mutex<mesh_runtime::MeshRuntime>>>,
     isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: Option<PathBuf>,
     secret_store: Option<Arc<dyn DaemonSecretStore>>,
@@ -364,6 +369,14 @@ impl ServiceState {
             management_ca: config.management_ca.clone(),
             protection: None,
             protection_event_sync: config.protection_event_sync,
+            mesh: config
+                .mesh_endpoint
+                .zip(config.state_path.as_deref())
+                .map(|(endpoint, path)| {
+                    Arc::new(tokio::sync::Mutex::new(mesh_runtime::MeshRuntime::new(
+                        endpoint, path,
+                    )))
+                }),
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
             state_path: config.state_path.clone(),
             secret_store,
@@ -733,6 +746,7 @@ pub fn build_router(state: ServiceState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/status", get(get_status))
+        .route("/v1/mesh/status", get(get_mesh_status))
         .route("/v1/packages", get(get_packages))
         .route("/v1/flatpaks", get(get_flatpaks))
         .route("/v1/firmware", get(get_firmware))
@@ -757,6 +771,7 @@ pub fn build_router(state: ServiceState) -> Router {
 ///
 /// Returns an [`std::io::Error`] if binding or serving fails.
 pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
+    mesh_runtime::validate_config(&config)?;
     let sync_interval = config.sync_interval_secs;
     let reconcile_interval = config.reconcile_interval_secs;
     let mut state = ServiceState::new(&config);
@@ -835,6 +850,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     }
 
     let management_state = state.clone();
+    let shutdown_state = state.clone();
     let mut app = build_router(state);
     let protection = if let Some((protection_config, protection_state)) = protection {
         let runtime =
@@ -853,6 +869,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     };
 
     let result = serve_ipc(config, app).await;
+    mesh_runtime::clear(&shutdown_state, true).await;
     if let Some(runtime) = protection {
         runtime.shutdown().await;
     }
@@ -1064,6 +1081,10 @@ async fn health() -> &'static str {
     "ok"
 }
 
+async fn get_mesh_status(State(state): State<ServiceState>) -> Json<mesh::MeshDataplaneStatus> {
+    Json(mesh_runtime::status(&state).await)
+}
+
 async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatus> {
     let guard = state.inner.read().await;
     Json(LocalServiceStatus {
@@ -1201,12 +1222,13 @@ async fn enroll(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!(problem))).into_response();
     }
 
-    let snapshot = {
+    let (snapshot, endpoint_changed) = {
         let mut guard = state.inner.write().await;
         if guard.isolation_active {
             return isolation_configuration_conflict();
         }
-        if guard.api_url.as_deref() != Some(trimmed) {
+        let endpoint_changed = guard.api_url.as_deref() != Some(trimmed);
+        if endpoint_changed {
             guard.last_management_peer = None;
         }
         guard.api_url = Some(trimmed.to_owned());
@@ -1215,12 +1237,18 @@ async fn enroll(
         }
         guard.device.enrollment = EnrollmentState::Pending;
 
-        LocalServiceStatus {
-            device: guard.device.clone(),
-            api_url: guard.api_url.clone(),
-            last_sync: guard.last_sync,
-        }
+        (
+            LocalServiceStatus {
+                device: guard.device.clone(),
+                api_url: guard.api_url.clone(),
+                last_sync: guard.last_sync,
+            },
+            endpoint_changed,
+        )
     };
+    if endpoint_changed {
+        mesh_runtime::clear(&state, false).await;
+    }
     state.persist_current().await;
 
     (StatusCode::OK, Json(snapshot)).into_response()
@@ -1352,6 +1380,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.device.status.applied_policy_sequence = None;
         guard.device.status.facts.remove("cert_serial");
     }
+    mesh_runtime::clear(state, false).await;
     if let Some(ref id_store) = state.identity_store {
         let _ = id_store.store_cert(None);
     }
@@ -1509,10 +1538,11 @@ async fn apply_successful_sync(
     {
         tracing::warn!(%err, "failed to save acknowledged protection cursor");
     }
-    if let Some(cert) = certificate.filter(|_| api_url.starts_with("https://"))
-        && !commands.is_empty()
-    {
-        isolation_commands::process(state, api_url, payload.device_id, cert, commands).await;
+    if let Some(cert) = certificate.filter(|_| api_url.starts_with("https://")) {
+        if !commands.is_empty() {
+            isolation_commands::process(state, api_url, payload.device_id, cert, commands).await;
+        }
+        mesh_runtime::refresh(state, api_url, payload.device_id, cert).await;
     }
     Ok(result)
 }
@@ -1592,8 +1622,8 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
         Ok(resp) => {
             let status = resp.status().as_u16();
             if status == StatusCode::FORBIDDEN.as_u16() {
-                let mut guard = state.inner.write().await;
-                guard.device.enrollment = EnrollmentState::Revoked;
+                state.inner.write().await.device.enrollment = EnrollmentState::Revoked;
+                mesh_runtime::clear(state, false).await;
             }
             tracing::warn!(status, %endpoint, "remote MDM API rejected sync");
             Err((

@@ -94,6 +94,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = std::env::var_os("ZORVA_TLS_CA_PATH").filter(|path| !path.is_empty()) {
         config.management_ca = Some(reqwest::Certificate::from_pem(&std::fs::read(path)?)?);
     }
+    if let Ok(endpoint) = std::env::var("ZORVA_MESH_ENDPOINT")
+        && !endpoint.trim().is_empty()
+    {
+        config.mesh_endpoint = Some(endpoint.trim().parse()?);
+    }
     serve(config).await?;
     Ok(())
 }

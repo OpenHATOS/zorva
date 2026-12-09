@@ -394,7 +394,7 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
-sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils
+sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools
 rpm -q zorva-agent
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
@@ -406,6 +406,7 @@ sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null 
 Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
 Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
+Environment=ZORVA_MESH_ENDPOINT=10.42.0.20:51820
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
 Environment=ZORVA_PROTECTION_IP_FILTER=true
 Environment=ZORVA_PROTECTION_CANARY_DIRS=/var/lib/mdm-service/canaries
@@ -682,6 +683,21 @@ unset BOOTSTRAP_TOKEN
 admin_get() {
     api_curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL$1"
 }
+
+MESH_ADDRESS="$(admin_get '/api/v1/mesh/nodes' | jq -er '.[0].ipv4_cgnat')"
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_ADDRESS" <<'REMOTE_MESH'
+set -euo pipefail
+MESH_STATUS="$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/mesh/status)"
+if ! jq -e --arg address "$1" '.compliant and .ipv4_cgnat == $address' <<<"$MESH_STATUS" >/dev/null; then
+    echo "$MESH_STATUS" >&2
+    exit 1
+fi
+ip -j -4 address show dev wg-mdm0 |
+    jq -e --arg address "$1" 'any(.[].addr_info[]; .local == $address)' >/dev/null
+[[ "$(sudo wg show wg-mdm0 listen-port)" == "51820" ]]
+[[ "$(sudo stat -c '%a' /var/lib/mdm-service/state.mesh.key)" == "600" ]]
+echo "  The packaged agent registered and applied its signed mesh map over authenticated sync."
+REMOTE_MESH
 
 # Assign just the report-only update check for this isolated fixture.
 DEVICE_ID="$(admin_get '/api/v1/devices' | jq -er '.devices[0].id')"

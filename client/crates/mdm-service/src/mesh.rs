@@ -266,9 +266,18 @@ mod tests {
             destination: "fd7a::20/128".to_owned(),
             ports: vec!["udp:53".to_owned()],
         });
-        let exec = SystemMeshDataplaneExecutor;
-        let status = reconcile_mesh_dataplane(&exec, &map);
+        let key_path = std::path::PathBuf::from(
+            std::env::var_os("ZORVA_TEST_MESH_KEY_PATH").expect("test key path"),
+        );
+        let status =
+            crate::mesh_runtime::configure(&key_path, 51820, &map).expect("configure mesh");
         assert!(status.compliant, "{:?}", status.notes);
+        let port = Command::new("wg")
+            .args(["show", MESH_INTERFACE_NAME, "listen-port"])
+            .output()
+            .expect("listen port");
+        assert!(port.status.success());
+        assert_eq!(port.stdout, b"51820\n");
         let show = Command::new("nft")
             .args(["list", "table", "inet", MESH_NFT_TABLE])
             .output()
@@ -290,7 +299,7 @@ mod tests {
         );
         map.peers.clear();
         map.packet_rules.clear();
-        let status = reconcile_mesh_dataplane(&exec, &map);
+        let status = crate::mesh_runtime::configure(&key_path, 51820, &map).expect("clear peers");
         assert!(status.compliant, "{:?}", status.notes);
         let result = Command::new("wg")
             .args(["show", MESH_INTERFACE_NAME, "peers"])
