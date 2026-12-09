@@ -2,8 +2,24 @@ use chrono::{DateTime, Utc};
 use mdm_core::{open_recovery_key, seal_recovery_key};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
+
+/// Parses a 32-byte master key from a hexadecimal string.
+#[must_use]
+pub fn parse_master_key(raw: &str) -> Option<[u8; 32]> {
+    let bytes = raw.trim().as_bytes();
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() || pairs.len() != 32 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut key = [0_u8; 32];
+    for (byte, pair) in key.iter_mut().zip(pairs) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
 
 /// Versioned encrypted snapshot of `mdm-api` keys, config, and optional PostgreSQL dump.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,7 +28,7 @@ pub struct BackupBundle {
     pub format_version: u32,
     /// Creation timestamp (UTC).
     pub created_at: DateTime<Utc>,
-    /// Selected environment secrets/keys (`MDM_POLICY_SIGNING_KEY`, `MDM_CA_KEY`, `MDM_ESCROW_MASTER_KEY`).
+    /// Selected environment secrets/keys (`MDM_POLICY_SIGNING_KEY`, `MDM_CA_KEY`, `MDM_ESCROW_MASTER_KEY`, `ZORVA_RELAY_TICKET_KEY`).
     pub keys: BTreeMap<String, String>,
     /// Optional plain SQL dump from `pg_dump`.
     #[serde(default)]
@@ -55,6 +71,7 @@ pub fn run_backup(
         "MDM_POLICY_SIGNING_KEY",
         "MDM_CA_KEY",
         "MDM_ESCROW_MASTER_KEY",
+        "ZORVA_RELAY_TICKET_KEY",
     ] {
         if let Ok(val) = std::env::var(var)
             && !val.trim().is_empty()
@@ -66,8 +83,13 @@ pub fn run_backup(
     let database_sql = if let Some(url) = database_url {
         let out = Command::new("pg_dump")
             .arg("--clean")
-            .arg("--if-exists")
-            .arg(url)
+            .args([
+                "--if-exists",
+                "--no-owner",
+                "--no-privileges",
+                "--dbname",
+                url,
+            ])
             .output()
             .map_err(|e| format!("failed to execute pg_dump: {e}"))?;
         if !out.status.success() {
@@ -93,8 +115,7 @@ pub fn run_backup(
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("create backup dir: {e}"))?;
     }
-    std::fs::write(output_path, sealed).map_err(|e| format!("write backup file: {e}"))?;
-    Ok(())
+    write_private_file(output_path, sealed.as_bytes())
 }
 
 /// Executes `mdm-api restore` reading an encrypted bundle from `input_path`.
@@ -107,31 +128,84 @@ pub fn run_restore(
     database_url: Option<&str>,
     master_key: &[u8; 32],
 ) -> Result<BackupBundle, String> {
-    let sealed =
-        std::fs::read_to_string(input_path).map_err(|e| format!("read backup file: {e}"))?;
-    let bundle = open_backup_bundle(master_key, &sealed)?;
+    let bundle = read_bundle(input_path, master_key)?;
+    let Some(sql) = bundle.database_sql.as_deref() else {
+        return Ok(bundle);
+    };
+    let url = database_url.ok_or("a destination database URL is required for this backup")?;
+    let mut child = Command::new("psql")
+        .args([
+            "--no-psqlrc",
+            "--quiet",
+            "--set=ON_ERROR_STOP=on",
+            "--single-transaction",
+            "--file=-",
+            "--dbname",
+            url,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn psql: {e}"))?;
 
-    if let (Some(sql), Some(url)) = (bundle.database_sql.as_deref(), database_url) {
-        let mut child = Command::new("psql")
-            .arg(url)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to spawn psql: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write as _;
+    let write_result = child
+        .stdin
+        .take()
+        .ok_or("psql stdin is unavailable")
+        .and_then(|mut stdin| {
             stdin
                 .write_all(sql.as_bytes())
-                .map_err(|e| format!("write SQL to psql: {e}"))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| format!("wait for psql restore: {e}"))?;
-        if !status.success() {
-            return Err("psql restore exited with non-zero status".to_owned());
-        }
+                .map_err(|_| "failed to send SQL to psql")
+        });
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait for psql restore: {e}"))?;
+    if !status.success() {
+        return Err("psql restore failed".to_owned());
     }
-
+    write_result?;
     Ok(bundle)
+}
+
+/// Writes recovered server keys as a private JSON file without changing the database.
+///
+/// # Errors
+/// Returns an error on invalid input, a wrong key, or failure to create the output file.
+pub fn restore_keys(
+    input_path: &Path,
+    output_path: &Path,
+    master_key: &[u8; 32],
+) -> Result<(), String> {
+    let bundle = read_bundle(input_path, master_key)?;
+    let json =
+        serde_json::to_vec_pretty(&bundle.keys).map_err(|e| format!("serialize keys: {e}"))?;
+    write_private_file(output_path, &json)
+}
+
+fn read_bundle(path: &Path, master_key: &[u8; 32]) -> Result<BackupBundle, String> {
+    let sealed = std::fs::read_to_string(path).map_err(|e| format!("read backup file: {e}"))?;
+    let bundle = open_backup_bundle(master_key, &sealed)?;
+    if bundle.format_version != 1 {
+        return Err(format!(
+            "unsupported backup format {}",
+            bundle.format_version
+        ));
+    }
+    Ok(bundle)
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("create output file: {e}"))?;
+    file.write_all(contents)
+        .map_err(|e| format!("write output file: {e}"))
 }
 
 #[cfg(test)]
@@ -158,11 +232,17 @@ mod tests {
         let other_key = generate_escrow_master_key();
         assert!(open_backup_bundle(&other_key, &sealed).is_err());
 
-        // File write + restore without DB URL succeeds cleanly.
+        // Extract keys without a database and require a destination for a SQL restore.
         let path = std::env::temp_dir().join(format!("mdm-backup-{}.enc", uuid::Uuid::new_v4()));
         std::fs::write(&path, &sealed).expect("write");
-        let loaded = run_restore(&path, None, &key).expect("restore");
-        assert_eq!(loaded, bundle);
+        assert!(run_restore(&path, None, &key).is_err());
+        let keys_path = path.with_extension("keys.json");
+        restore_keys(&path, &keys_path, &key).expect("extract keys");
+        let keys: BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&keys_path).expect("keys file")).expect("keys");
+        assert_eq!(keys, bundle.keys);
+        assert!(restore_keys(&path, &keys_path, &key).is_err());
+        let _ = std::fs::remove_file(&keys_path);
         let _ = std::fs::remove_file(&path);
     }
 }

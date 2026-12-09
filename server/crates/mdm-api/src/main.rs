@@ -1,64 +1,99 @@
 //! Entry point for `mdm-api`.
 
 use mdm_api::{ApiConfig, TlsFiles, backup, serve};
-use mdm_core::{DeviceCa, PolicySigningKey, generate_escrow_master_key};
+use mdm_core::{DeviceCa, PolicySigningKey};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
-fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
-}
-
-fn load_backup_key() -> [u8; 32] {
-    if let Ok(raw) = std::env::var("MDM_ESCROW_MASTER_KEY") {
-        let trimmed = raw.trim();
-        if trimmed.len() == 64 {
-            let mut key = [0_u8; 32];
-            let mut valid = true;
-            for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-                if let Ok(s) = std::str::from_utf8(chunk)
-                    && let Ok(byte) = u8::from_str_radix(s, 16)
-                {
-                    key[idx] = byte;
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-            if valid {
-                return key;
-            }
+fn parse_options<'a>(
+    args: &'a [String],
+    allowed: &[&str],
+) -> Result<BTreeMap<&'a str, &'a str>, &'static str> {
+    let (pairs, rest) = args.as_chunks::<2>();
+    if !rest.is_empty() {
+        return Err("each option requires a value");
+    }
+    let mut options = BTreeMap::new();
+    for [flag, value] in pairs {
+        if !allowed.contains(&flag.as_str()) || value.trim().is_empty() || value.starts_with("--") {
+            return Err("unknown option or invalid option value");
+        }
+        if options.insert(flag.as_str(), value.as_str()).is_some() {
+            return Err("duplicate option");
         }
     }
-    generate_escrow_master_key()
+    Ok(options)
+}
+
+fn load_backup_key() -> Result<[u8; 32], &'static str> {
+    std::env::var("MDM_ESCROW_MASTER_KEY")
+        .ok()
+        .and_then(|raw| backup::parse_master_key(&raw))
+        .ok_or("MDM_ESCROW_MASTER_KEY must be set to a 32-byte hexadecimal key")
+}
+
+fn run_backup_command(sub: &str, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if sub == "backup" {
+        let options = parse_options(args, &["--output", "--database-url"])?;
+        let out = options
+            .get("--output")
+            .ok_or("usage: mdm-api backup --output <path> [--database-url <url>]")?;
+        let db_url = options
+            .get("--database-url")
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var("DATABASE_URL")
+                    .ok()
+                    .filter(|url| !url.trim().is_empty())
+            });
+        let key = load_backup_key()?;
+        backup::run_backup(&PathBuf::from(out), db_url.as_deref(), &key)?;
+        println!("backup written successfully");
+        return Ok(());
+    }
+    if sub == "restore" {
+        let options = parse_options(args, &["--input", "--database-url", "--keys-output"])?;
+        let input = options.get("--input").ok_or(
+            "usage: mdm-api restore --input <path> [--database-url <url> | --keys-output <path>]",
+        )?;
+        let key = load_backup_key()?;
+        if let Some(output) = options.get("--keys-output") {
+            if options.contains_key("--database-url") {
+                return Err(
+                    "use --database-url and --keys-output in separate restore commands".into(),
+                );
+            }
+            backup::restore_keys(&PathBuf::from(input), &PathBuf::from(output), &key)?;
+            println!("recovered keys written successfully");
+        } else {
+            let db_url = options
+                .get("--database-url")
+                .map(ToString::to_string)
+                .or_else(|| {
+                    std::env::var("DATABASE_URL")
+                        .ok()
+                        .filter(|url| !url.trim().is_empty())
+                });
+            let bundle = backup::run_restore(&PathBuf::from(input), db_url.as_deref(), &key)?;
+            if bundle.database_sql.is_some() {
+                println!("database restored successfully");
+            } else {
+                println!("no database in backup; use --keys-output to recover keys");
+            }
+        }
+        return Ok(());
+    }
+    Err("unknown command (expected backup or restore)".into())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(sub) = args.get(1).map(String::as_str) {
-        if sub == "backup" {
-            let out = parse_flag_value(&args, "--output")
-                .ok_or("usage: mdm-api backup --output <path> [--database-url <url>]")?;
-            let db_url = parse_flag_value(&args, "--database-url")
-                .or_else(|| std::env::var("DATABASE_URL").ok());
-            let key = load_backup_key();
-            backup::run_backup(&PathBuf::from(out), db_url.as_deref(), &key)?;
-            println!("backup written successfully");
-            return Ok(());
-        }
-        if sub == "restore" {
-            let input = parse_flag_value(&args, "--input")
-                .ok_or("usage: mdm-api restore --input <path> [--database-url <url>]")?;
-            let db_url = parse_flag_value(&args, "--database-url")
-                .or_else(|| std::env::var("DATABASE_URL").ok());
-            let key = load_backup_key();
-            let bundle = backup::run_restore(&PathBuf::from(input), db_url.as_deref(), &key)?;
-            println!("restored {} key(s) from backup", bundle.keys.len());
-            return Ok(());
-        }
+    if let Some((sub, args)) = args.get(1..).and_then(|rest| rest.split_first()) {
+        return run_backup_command(sub, args);
     }
 
     tracing_subscriber::fmt()

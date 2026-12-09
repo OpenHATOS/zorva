@@ -375,6 +375,7 @@ MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN}
 MDM_CORS_ORIGINS=http://127.0.0.1:13000,http://localhost:3000
 RUST_LOG=info
 MDM_POLICY_SIGNING_KEY=e2e-policy:$(openssl rand -base64 32)
+MDM_ESCROW_MASTER_KEY=$(openssl rand -hex 32)
 EOF
 
 sudo systemctl daemon-reload
@@ -1282,6 +1283,38 @@ api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" -X PUT 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync >&2 && mdm status --json' |
     jq -e '.device.spec.checks | length == 1 and .[0].check_id == "firewall.enabled" and .[0].mode == "report"' >/dev/null
 echo "  A custom pack was copied, validated, updated, and delivered over signed sync."
+
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 sudo bash -s <<'REMOTE_BACKUP'
+set -euo pipefail
+work="$(mktemp -d)"
+trap 'rm -f "$work/zorva.enc" "$work/keys.json"; rmdir "$work"' EXIT
+set -a
+source /etc/zorva/server.env
+set +a
+if env -u MDM_ESCROW_MASTER_KEY mdm-api backup --output "$work/zorva.enc"; then
+    echo "error: server backup accepted a missing encryption key" >&2
+    exit 1
+fi
+mdm-api backup --output "$work/zorva.enc"
+[[ "$(stat -c %a "$work/zorva.enc")" == 600 ]]
+mdm-api restore --input "$work/zorva.enc" --keys-output "$work/keys.json"
+[[ "$(stat -c %a "$work/keys.json")" == 600 ]]
+jq -e '.MDM_CA_KEY == env.MDM_CA_KEY and .MDM_POLICY_SIGNING_KEY == env.MDM_POLICY_SIGNING_KEY' \
+    "$work/keys.json" >/dev/null
+sudo -u postgres createdb zorva_restore
+restore_url="${DATABASE_URL%/*}/zorva_restore"
+if mdm-api restore --input "$work/zorva.enc" --database-url "$restore_url"; then
+    echo "error: restore reported success despite PostgreSQL permission errors" >&2
+    exit 1
+fi
+sudo -u postgres psql -d zorva_restore -Atc "SELECT to_regclass('public.devices') IS NULL" | grep -qx t
+sudo -u postgres psql -c 'ALTER DATABASE zorva_restore OWNER TO mdm'
+mdm-api restore --input "$work/zorva.enc" --database-url "$restore_url"
+sudo -u postgres psql -d zorva_restore -Atc \
+    "SELECT EXISTS (SELECT FROM device_assignments WHERE pack_id = 'vm-custom') AND EXISTS (SELECT FROM protection_events)" |
+    grep -qx t
+REMOTE_BACKUP
+echo "  The packaged server recovered its keys, device assignment, and protection events from an encrypted backup."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail

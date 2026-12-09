@@ -1077,27 +1077,10 @@ async fn get_device_firmware(
 }
 
 fn load_escrow_master_key() -> [u8; 32] {
-    if let Ok(raw) = std::env::var("MDM_ESCROW_MASTER_KEY") {
-        let trimmed = raw.trim();
-        if trimmed.len() == 64 {
-            let mut key = [0_u8; 32];
-            let mut valid = true;
-            for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-                if let Ok(s) = std::str::from_utf8(chunk)
-                    && let Ok(byte) = u8::from_str_radix(s, 16)
-                {
-                    key[idx] = byte;
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-            if valid {
-                return key;
-            }
-        }
-    }
-    generate_escrow_master_key()
+    std::env::var("MDM_ESCROW_MASTER_KEY")
+        .ok()
+        .and_then(|raw| backup::parse_master_key(&raw))
+        .unwrap_or_else(generate_escrow_master_key)
 }
 
 fn backend_as_str(backend: EncryptionBackend) -> &'static str {

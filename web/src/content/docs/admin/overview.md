@@ -140,6 +140,33 @@ npm --prefix server/console run generate
 The generated directory is `server/console/.output/public`. The API serves
 the console and device enrollment on the same HTTPS origin.
 
+## Back up and restore the server
+
+On the Fedora server, install the PostgreSQL client tools for the database
+version in use. Run the backup command with the server environment loaded,
+including `DATABASE_URL` and `MDM_ESCROW_MASTER_KEY`. Set the master key to
+32 bytes in hexadecimal, for example the output of `openssl rand -hex 32`.
+Keep the same key across restarts and store a copy separately from the
+encrypted backup.
+
+```sh
+mdm-api backup --output /secure/path/zorva.enc
+```
+
+To restore, first create an empty destination database owned by the restore
+role. Set `DATABASE_URL` to the destination and load the original master key.
+The SQL in a backup can replace objects in the destination database.
+
+```sh
+mdm-api restore --input /secure/path/zorva.enc
+mdm-api restore --input /secure/path/zorva.enc --keys-output /secure/path/zorva-keys.json
+```
+
+The second command extracts server keys to a separate private file. Use
+those values to configure the recovered server. Keep the TLS certificate,
+its private key, and the rest of the server configuration in a separate
+backup. Keep the recovered key file private.
+
 ## Verify a Fedora release candidate
 
 On an x86-64 Fedora build host with QEMU, KVM, and the RPM build tools,
