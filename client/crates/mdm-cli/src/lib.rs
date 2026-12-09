@@ -133,6 +133,27 @@ pub enum ProtectionCommand {
         #[arg(long)]
         quarantine: bool,
     },
+    /// Inspect quarantined files or restore a file.
+    Quarantine {
+        /// Quarantine action.
+        #[command(subcommand)]
+        action: QuarantineCommand,
+    },
+}
+
+/// Actions for files held in local quarantine.
+#[derive(Debug, Subcommand)]
+pub enum QuarantineCommand {
+    /// List quarantined files and their IDs.
+    List,
+    /// Restore a quarantined file to its original path.
+    Restore {
+        /// Quarantine entry ID.
+        id: uuid::Uuid,
+        /// Allow this exact file hash so the watcher does not quarantine it again.
+        #[arg(long)]
+        allowlist_hash: bool,
+    },
 }
 
 /// Errors produced by CLI execution.
@@ -181,6 +202,40 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     Ok(format!("Protection: {:?}", status.protection_status))
                 }
             }
+            ProtectionCommand::Quarantine { action } => match action {
+                QuarantineCommand::List => {
+                    let entries = client.protection_quarantine().await?;
+                    if cli.json {
+                        Ok(serde_json::to_string_pretty(&entries)?)
+                    } else if entries.is_empty() {
+                        Ok("No quarantined files".to_owned())
+                    } else {
+                        Ok(entries
+                            .iter()
+                            .map(|entry| {
+                                format!(
+                                    "{}  {}  {}",
+                                    entry.id, entry.original_path, entry.rule_name
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"))
+                    }
+                }
+                QuarantineCommand::Restore { id, allowlist_hash } => {
+                    let entry = client
+                        .protection_restore_quarantine(
+                            id,
+                            &eep_core::RestoreRequest { allowlist_hash },
+                        )
+                        .await?;
+                    if cli.json {
+                        Ok(serde_json::to_string_pretty(&entry)?)
+                    } else {
+                        Ok(format!("Restored {} to {}", entry.id, entry.original_path))
+                    }
+                }
+            },
             ProtectionCommand::Scan { path, quarantine } => {
                 let path = path
                     .canonicalize()

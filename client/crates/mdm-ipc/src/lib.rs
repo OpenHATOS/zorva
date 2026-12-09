@@ -207,6 +207,30 @@ impl LocalServiceClient {
         parse_json_response(self.http.post(url).json(request).send().await?).await
     }
 
+    /// Lists files held by the local protection agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IPC error if the agent denies access or the request fails.
+    pub async fn protection_quarantine(&self) -> Result<Vec<eep_core::QuarantineEntry>, IpcError> {
+        let url = format!("{}/v1/protect/quarantine", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
+    }
+
+    /// Restores a quarantined file to its original path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IPC error if the entry cannot be restored.
+    pub async fn protection_restore_quarantine(
+        &self,
+        id: uuid::Uuid,
+        request: &eep_core::RestoreRequest,
+    ) -> Result<eep_core::QuarantineEntry, IpcError> {
+        let url = format!("{}/v1/protect/quarantine/{id}/restore", self.base_url);
+        parse_json_response(self.http.post(url).json(request).send().await?).await
+    }
+
     /// Enrolls or reconfigures the local service to sync with a remote Web API.
     ///
     /// # Errors

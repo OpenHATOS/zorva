@@ -218,6 +218,14 @@ The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for
 the destination to start a connection to the source.
 
+### Inspect and restore quarantined files
+
+Run `sudo mdm protect quarantine list` to see quarantined files and their
+IDs. Use `sudo mdm protect quarantine restore ID` to return a file to its
+original path. Add `--allowlist-hash` only after confirming the file is safe.
+This option allows that exact file hash so the download watcher does not
+quarantine it again. Both commands support `--json`.
+
 ### Block DNS bypass
 
 With the protection firewall and local DNS filter enabled, set

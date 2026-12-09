@@ -632,6 +632,18 @@ for _ in $(seq 1 20); do
     sleep 1
 done
 [[ ! -e "$FIXTURE" ]]
+if mdm protect quarantine list >/dev/null 2>&1; then
+    echo "error: quarantine list accepted an unprivileged Unix peer" >&2
+    exit 1
+fi
+QUARANTINE_ID="$(sudo mdm protect quarantine list --json |
+    jq -er --arg path "$FIXTURE" '.[] | select(.original_path == $path) | .id')"
+sudo mdm protect quarantine restore "$QUARANTINE_ID" --allowlist-hash --json |
+    jq -e --arg id "$QUARANTINE_ID" '.id == $id' >/dev/null
+[[ "$(sudo cat "$FIXTURE")" == "Zorva QA protection event fixture" ]]
+sudo mdm protect quarantine list --json |
+    jq -e --arg id "$QUARANTINE_ID" 'all(.[]; .id != $id)' >/dev/null
+echo "  The packaged standalone CLI listed and restored a quarantined file."
 protection_get() {
     sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock "http://localhost/v1/protect/$1"
 }
