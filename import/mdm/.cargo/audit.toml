@@ -1,0 +1,8 @@
+# cargo-audit configuration.
+# Both advisories below appear only in unused optional sqlx-macros backends (mysql/sqlite)
+# present in Cargo.lock; mdm-api enables only the `postgres` backend (confirmed by `cargo deny check`).
+[advisories]
+ignore = [
+    "RUSTSEC-2023-0071", # rsa via unused sqlx-mysql backend
+    "RUSTSEC-2026-0459", # libsqlite3-sys via unused sqlx-sqlite backend
+]

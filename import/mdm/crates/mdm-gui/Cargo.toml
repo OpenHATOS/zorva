@@ -1,0 +1,20 @@
+[package]
+name = "mdm-gui"
+description = "Desktop GUI for OpenHATOS MDM communicating with the local service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mdm-gui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+iced.workspace = true
+mdm-ipc.workspace = true

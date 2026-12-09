@@ -1,0 +1,9 @@
+# Security-sensitive configuration, CI/CD, supply chain, and deployment assets
+/.github/workflows/ @kerryhatcher
+/deny.toml @kerryhatcher
+/supply-chain/ @kerryhatcher
+/SECURITY.md @kerryhatcher
+/Dockerfile @kerryhatcher
+/deploy/ @kerryhatcher
+/bessemer.toml @kerryhatcher
+/release-plz.toml @kerryhatcher

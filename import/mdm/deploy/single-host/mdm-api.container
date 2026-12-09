@@ -1,0 +1,24 @@
+[Unit]
+Description=OpenHATOS MDM Control Plane API
+After=mdm-postgres.service
+Requires=mdm-postgres.service
+
+[Container]
+Image=ghcr.io/openhatos/mdm-api:latest
+ContainerName=mdm-api
+AutoUpdate=registry
+Network=mdm.network
+PublishPort=127.0.0.1:8080:8080
+Environment=MDM_API_BIND=0.0.0.0:8080
+EnvironmentFile=/etc/openhatos-mdm/mdm-api.env
+Volume=mdm-keys.volume:/var/lib/mdm-api:Z
+HealthCmd=curl -fsS http://127.0.0.1:8080/readyz || exit 1
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

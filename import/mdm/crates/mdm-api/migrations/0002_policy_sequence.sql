@@ -1,0 +1,2 @@
+ALTER TABLE devices
+    ADD COLUMN IF NOT EXISTS policy_sequence BIGINT NOT NULL DEFAULT 0;

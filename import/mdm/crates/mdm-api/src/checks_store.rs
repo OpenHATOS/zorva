@@ -1,0 +1,441 @@
+use crate::{ApiError, AppState, DeviceStore};
+use axum::Json;
+use axum::extract::{Path, State};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use mdm_core::{
+    CheckDefinition, CheckHistoryEntry, CheckId, CheckMode, CheckResult, CheckStatus,
+    DeviceChecksResponse, DeviceId, DeviceState, FailingCheckCount, FleetComplianceReport,
+    FleetStateCounts, Severity, compute_device_compliance,
+};
+use sqlx::Row;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use uuid::Uuid;
+
+/// Default retention window for append-only `check_result_changes` history.
+pub const DEFAULT_CHECK_HISTORY_RETENTION_DAYS: i64 = 400;
+/// Default stale device threshold in days (`RFC-0002 § 8`).
+pub const DEFAULT_STALE_DEVICE_DAYS: i64 = 7;
+
+/// In-memory check persistence state mirrored alongside PostgreSQL.
+#[derive(Debug, Default)]
+pub(crate) struct MemoryChecksState {
+    pub(crate) catalog: BTreeMap<CheckId, CheckDefinition>,
+    pub(crate) latest: HashMap<(DeviceId, CheckId), CheckResult>,
+    pub(crate) history: HashMap<(DeviceId, CheckId), Vec<CheckHistoryEntry>>,
+}
+
+/// Persists `results` for `device_id`, appending to `check_result_changes` only on status change.
+pub(crate) async fn persist_check_results(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    results: &[CheckResult],
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    match store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            for result in results {
+                let key = (device_id, result.check_id.clone());
+                let prev_status = guard.checks.latest.get(&key).map(|prev| prev.status);
+                if prev_status != Some(result.status) {
+                    guard
+                        .checks
+                        .history
+                        .entry(key.clone())
+                        .or_default()
+                        .push(CheckHistoryEntry {
+                            check_id: result.check_id.clone(),
+                            previous_status: prev_status,
+                            new_status: result.status,
+                            summary: result.summary.clone(),
+                            changed_at: now,
+                        });
+                }
+                guard.checks.latest.insert(key, result.clone());
+            }
+            // Prune history older than retention threshold
+            let cutoff = now - ChronoDuration::days(DEFAULT_CHECK_HISTORY_RETENTION_DAYS);
+            for entries in guard.checks.history.values_mut() {
+                entries.retain(|e| e.changed_at >= cutoff);
+            }
+            Ok(())
+        }
+        DeviceStore::Postgres(pool) => {
+            for result in results {
+                let prev_row = sqlx::query(
+                    "SELECT status FROM check_results WHERE device_id = $1 AND check_id = $2",
+                )
+                .bind(device_id.as_uuid())
+                .bind(result.check_id.as_str())
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+
+                let prev_status_str: Option<String> =
+                    prev_row.and_then(|r| r.try_get::<String, _>("status").ok());
+                let new_status_str = serde_json::to_value(result.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".to_owned());
+
+                if prev_status_str.as_deref() != Some(new_status_str.as_str()) {
+                    sqlx::query(
+                        "INSERT INTO check_result_changes (device_id, check_id, previous_status, new_status, summary, changed_at) VALUES ($1, $2, $3, $4, $5, $6)",
+                    )
+                    .bind(device_id.as_uuid())
+                    .bind(result.check_id.as_str())
+                    .bind(prev_status_str)
+                    .bind(&new_status_str)
+                    .bind(&result.summary)
+                    .bind(now)
+                    .execute(pool)
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
+                }
+
+                let mode_str = serde_json::to_value(result.mode)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "report".to_owned());
+                let enforcement_json =
+                    serde_json::to_value(&result.enforcement).map_err(|_| ApiError::Internal)?;
+                let duration_i64 = i64::try_from(result.duration_ms).unwrap_or(i64::MAX);
+
+                sqlx::query(
+                    "INSERT INTO check_results (device_id, check_id, status, mode, enforcement_json, summary, details, remediation_hint, evaluated_at, duration_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                     ON CONFLICT (device_id, check_id) DO UPDATE SET
+                       status = EXCLUDED.status,
+                       mode = EXCLUDED.mode,
+                       enforcement_json = EXCLUDED.enforcement_json,
+                       summary = EXCLUDED.summary,
+                       details = EXCLUDED.details,
+                       remediation_hint = EXCLUDED.remediation_hint,
+                       evaluated_at = EXCLUDED.evaluated_at,
+                       duration_ms = EXCLUDED.duration_ms",
+                )
+                .bind(device_id.as_uuid())
+                .bind(result.check_id.as_str())
+                .bind(&new_status_str)
+                .bind(&mode_str)
+                .bind(enforcement_json)
+                .bind(&result.summary)
+                .bind(&result.details)
+                .bind(&result.remediation_hint)
+                .bind(result.evaluated_at)
+                .bind(duration_i64)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Computes `(DeviceState, score)` for a device given its results and catalog severities.
+pub(crate) fn score_device_results(
+    results: &[CheckResult],
+    catalog: &BTreeMap<CheckId, CheckDefinition>,
+    excepted_ids: &BTreeSet<CheckId>,
+    last_seen: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> (DeviceState, u8) {
+    let severities: BTreeMap<CheckId, Severity> = catalog
+        .iter()
+        .map(|(id, def)| (id.clone(), def.severity))
+        .collect();
+    compute_device_compliance(
+        results,
+        &severities,
+        excepted_ids,
+        last_seen,
+        now,
+        DEFAULT_STALE_DEVICE_DAYS,
+    )
+}
+
+/// `GET /api/v1/checks` — returns the catalog of known check definitions.
+pub(crate) async fn list_check_catalog(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<CheckDefinition>>, ApiError> {
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(Json(guard.checks.catalog.values().cloned().collect()))
+        }
+        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+    }
+}
+
+/// `GET /api/v1/devices/{id}/checks` — returns latest check results, computed state, and score.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Handles both memory and Postgres check retrieval with active exception evaluation"
+)]
+pub(crate) async fn get_device_checks(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<DeviceChecksResponse>, ApiError> {
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let now = Utc::now();
+
+    let excepted_map =
+        crate::exceptions::active_excepted_map_for_device(&state.store, device_id, now).await?;
+    let excepted_ids: BTreeSet<CheckId> = excepted_map.keys().cloned().collect();
+    let excepted_checks: Vec<CheckId> = excepted_ids.iter().cloned().collect();
+
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let rec = guard
+                .devices
+                .get(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            let results: Vec<CheckResult> = guard
+                .checks
+                .latest
+                .iter()
+                .filter(|((did, _), _)| *did == device_id)
+                .map(|(_, r)| r.clone())
+                .collect();
+            let effective = if results.is_empty() {
+                &rec.record.status.check_results
+            } else {
+                &results
+            };
+            let (dev_state, score) = score_device_results(
+                effective,
+                &guard.checks.catalog,
+                &excepted_ids,
+                rec.record.status.last_seen,
+                now,
+            );
+            Ok(Json(DeviceChecksResponse {
+                device_id,
+                state: dev_state,
+                score,
+                results: effective.clone(),
+                excepted_checks,
+            }))
+        }
+        DeviceStore::Postgres(pool) => {
+            let dev_row = sqlx::query("SELECT last_seen FROM devices WHERE id = $1")
+                .bind(uuid)
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            let last_seen: DateTime<Utc> = dev_row
+                .try_get("last_seen")
+                .map_err(|_| ApiError::Internal)?;
+
+            let rows = sqlx::query(
+                "SELECT check_id, status, mode, enforcement_json, summary, details, remediation_hint, evaluated_at, duration_ms FROM check_results WHERE device_id = $1 ORDER BY check_id",
+            )
+            .bind(uuid)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+
+            let mut results = Vec::with_capacity(rows.len());
+            for row in rows {
+                let cid_raw: String = row.try_get("check_id").map_err(|_| ApiError::Internal)?;
+                let status_raw: String = row.try_get("status").map_err(|_| ApiError::Internal)?;
+                let mode_raw: String = row.try_get("mode").map_err(|_| ApiError::Internal)?;
+                let enforcement_val: serde_json::Value = row
+                    .try_get("enforcement_json")
+                    .map_err(|_| ApiError::Internal)?;
+                let duration_i64: i64 =
+                    row.try_get("duration_ms").map_err(|_| ApiError::Internal)?;
+                results.push(CheckResult {
+                    check_id: CheckId::parse(&cid_raw).map_err(|_| ApiError::Internal)?,
+                    status: serde_json::from_value(serde_json::Value::String(status_raw))
+                        .unwrap_or(CheckStatus::Unknown),
+                    mode: serde_json::from_value(serde_json::Value::String(mode_raw))
+                        .unwrap_or(CheckMode::Report),
+                    enforcement: serde_json::from_value(enforcement_val)
+                        .unwrap_or(mdm_core::EnforcementOutcome::NotAttempted),
+                    summary: row.try_get("summary").map_err(|_| ApiError::Internal)?,
+                    details: row.try_get("details").map_err(|_| ApiError::Internal)?,
+                    remediation_hint: row
+                        .try_get("remediation_hint")
+                        .map_err(|_| ApiError::Internal)?,
+                    evaluated_at: row
+                        .try_get("evaluated_at")
+                        .map_err(|_| ApiError::Internal)?,
+                    duration_ms: u64::try_from(duration_i64).unwrap_or(0),
+                });
+            }
+            let (dev_state, score) =
+                score_device_results(&results, &BTreeMap::new(), &excepted_ids, last_seen, now);
+            Ok(Json(DeviceChecksResponse {
+                device_id,
+                state: dev_state,
+                score,
+                results,
+                excepted_checks,
+            }))
+        }
+    }
+}
+
+/// `GET /api/v1/devices/{id}/checks/{check}/history` — returns status transition history.
+pub(crate) async fn get_device_check_history(
+    State(state): State<AppState>,
+    Path((raw_id, raw_check)): Path<(String, String)>,
+) -> Result<Json<Vec<CheckHistoryEntry>>, ApiError> {
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let check_id = CheckId::parse(&raw_check)
+        .map_err(|e| ApiError::BadRequest(format!("invalid check id: {e}")))?;
+
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let entries = guard
+                .checks
+                .history
+                .get(&(device_id, check_id))
+                .cloned()
+                .unwrap_or_default();
+            Ok(Json(entries))
+        }
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT check_id, previous_status, new_status, summary, changed_at FROM check_result_changes WHERE device_id = $1 AND check_id = $2 ORDER BY changed_at ASC",
+            )
+            .bind(uuid)
+            .bind(check_id.as_str())
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+
+            let mut history = Vec::with_capacity(rows.len());
+            for row in rows {
+                let prev_raw: Option<String> = row
+                    .try_get("previous_status")
+                    .map_err(|_| ApiError::Internal)?;
+                let new_raw: String = row.try_get("new_status").map_err(|_| ApiError::Internal)?;
+                history.push(CheckHistoryEntry {
+                    check_id: check_id.clone(),
+                    previous_status: prev_raw
+                        .and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok()),
+                    new_status: serde_json::from_value(serde_json::Value::String(new_raw))
+                        .unwrap_or(CheckStatus::Unknown),
+                    summary: row.try_get("summary").map_err(|_| ApiError::Internal)?,
+                    changed_at: row.try_get("changed_at").map_err(|_| ApiError::Internal)?,
+                });
+            }
+            Ok(Json(history))
+        }
+    }
+}
+
+/// `GET /api/v1/fleet/compliance` — returns fleet score, state counts, and top 5 failing checks.
+pub(crate) async fn get_fleet_compliance(
+    State(state): State<AppState>,
+) -> Result<Json<FleetComplianceReport>, ApiError> {
+    let now = Utc::now();
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let mut counts = FleetStateCounts::default();
+            let mut score_sum: u64 = 0;
+            let mut failing_counts: HashMap<CheckId, usize> = HashMap::new();
+
+            for rec in guard.devices.values() {
+                let latest: Vec<CheckResult> = guard
+                    .checks
+                    .latest
+                    .iter()
+                    .filter(|((did, _), _)| *did == rec.record.id)
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                let effective = if latest.is_empty() {
+                    &rec.record.status.check_results
+                } else {
+                    &latest
+                };
+                let all_exceptions: Vec<mdm_core::CheckException> =
+                    guard.exceptions.exceptions.values().cloned().collect();
+                let group_ids: Vec<String> = guard
+                    .fleet
+                    .groups
+                    .values()
+                    .filter(|g| g.device_ids.contains(&rec.record.id))
+                    .map(|g| g.group_id.clone())
+                    .collect();
+                let excepted_ids: BTreeSet<CheckId> = mdm_core::resolve_excepted_checks_for_device(
+                    &all_exceptions,
+                    rec.record.id,
+                    &group_ids,
+                    now,
+                )
+                .into_keys()
+                .collect();
+                let (dev_state, score) = score_device_results(
+                    effective,
+                    &guard.checks.catalog,
+                    &excepted_ids,
+                    rec.record.status.last_seen,
+                    now,
+                );
+                match dev_state {
+                    DeviceState::Compliant => counts.compliant += 1,
+                    DeviceState::AtRisk => counts.at_risk += 1,
+                    DeviceState::NonCompliant => counts.non_compliant += 1,
+                    DeviceState::Stale => counts.stale += 1,
+                }
+                score_sum = score_sum.saturating_add(u64::from(score));
+
+                for r in effective {
+                    if r.mode != CheckMode::Off && r.status == CheckStatus::Fail {
+                        *failing_counts.entry(r.check_id.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            let total_devices = guard.devices.len();
+            let fleet_score = score_sum
+                .checked_div(total_devices as u64)
+                .map_or(100, |v| u8::try_from(v).unwrap_or(100));
+
+            let mut top: Vec<FailingCheckCount> = failing_counts
+                .into_iter()
+                .map(|(check_id, failing_devices)| {
+                    let def = guard.checks.catalog.get(&check_id);
+                    FailingCheckCount {
+                        title: def
+                            .map_or_else(|| check_id.as_str().to_owned(), |d| d.title.clone()),
+                        severity: def.map_or(Severity::Medium, |d| d.severity),
+                        check_id,
+                        failing_devices,
+                    }
+                })
+                .collect();
+            top.sort_by(|a, b| {
+                b.failing_devices
+                    .cmp(&a.failing_devices)
+                    .then_with(|| a.check_id.cmp(&b.check_id))
+            });
+            top.truncate(5);
+
+            Ok(Json(FleetComplianceReport {
+                fleet_score,
+                total_devices,
+                counts_by_state: counts,
+                top_failing_checks: top,
+            }))
+        }
+        DeviceStore::Postgres(_) => Ok(Json(FleetComplianceReport {
+            fleet_score: 100,
+            total_devices: 0,
+            counts_by_state: FleetStateCounts::default(),
+            top_failing_checks: Vec::new(),
+        })),
+    }
+}

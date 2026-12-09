@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+# Isolated two-VM QEMU/KVM functional test harness for OpenHATOS MDM (Fedora 45).
+#
+# Host protection guarantees:
+# - Never runs sudo, never installs host packages, never modifies host systemd/network.
+# - Uses read-only cached Fedora 45 Cloud Base image + disposable CoW qcow2 overlays.
+# - Server VM (PostgreSQL + mdm-api + synthetic DNF repo + Nuxt static UI) and
+#   Client VM (Fedora 45 + mdm-serviced + mdm CLI) talk over a private QEMU socket LAN.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+CACHE_DIR="${QEMU_CACHE_DIR:-$ROOT_DIR/target/qemu-cache}"
+RUN_DIR="$(mktemp -d "$ROOT_DIR/target/qemu-e2e-XXXXXX")"
+
+SERVER_SSH_PORT="${E2E_SERVER_SSH_PORT:-22221}"
+CLIENT_SSH_PORT="${E2E_CLIENT_SSH_PORT:-22222}"
+SERVER_API_PORT="${E2E_SERVER_API_PORT:-18080}"
+SERVER_WEB_PORT="${E2E_SERVER_WEB_PORT:-13000}"
+VLAN_PORT="${E2E_VLAN_PORT:-24420}"
+ENROLL_TOKEN="e2e-secret-token"
+
+SERVER_PID=""
+CLIENT_PID=""
+
+cleanup() {
+    set +e
+    if [[ -n "$CLIENT_PID" ]]; then kill "$CLIENT_PID" 2>/dev/null || true; fi
+    if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi
+    wait "$CLIENT_PID" "$SERVER_PID" 2>/dev/null || true
+    if [[ "${KEEP_E2E_ARTIFACTS:-0}" != "1" ]]; then
+        rm -rf "$RUN_DIR"
+    else
+        echo "Keeping E2E artifacts in $RUN_DIR"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+require_bin() {
+    command -v "$1" >/dev/null 2>&1 || { echo "error: required tool '$1' not found" >&2; exit 1; }
+}
+
+require_bin qemu-system-x86_64
+require_bin qemu-img
+require_bin ssh
+require_bin scp
+require_bin ssh-keygen
+require_bin curl
+require_bin jq
+
+if command -v xorriso >/dev/null 2>&1; then
+    ISO_TOOL="xorriso"
+elif command -v genisoimage >/dev/null 2>&1; then
+    ISO_TOOL="genisoimage"
+else
+    echo "error: need xorriso or genisoimage to build cloud-init seed ISOs" >&2
+    exit 1
+fi
+
+make_seed_iso() {
+    local src_dir="$1"
+    local out_iso="$2"
+    if [[ "$ISO_TOOL" == "xorriso" ]]; then
+        xorriso -as mkisofs -output "$out_iso" -volid cidata -joliet -rock "$src_dir" >/dev/null 2>&1
+    else
+        genisoimage -output "$out_iso" -volid cidata -joliet -rock "$src_dir" >/dev/null 2>&1
+    fi
+}
+
+resolve_fedora45_image() {
+    if [[ -n "${FEDORA_BASE_IMAGE:-}" ]]; then
+        [[ -f "$FEDORA_BASE_IMAGE" ]] || { echo "error: FEDORA_BASE_IMAGE not found: $FEDORA_BASE_IMAGE" >&2; exit 1; }
+        echo "$FEDORA_BASE_IMAGE"
+        return
+    fi
+
+    mkdir -p "$CACHE_DIR"
+    local existing
+    existing="$(find "$CACHE_DIR" -maxdepth 1 -name 'Fedora-Cloud-Base-Generic-45*.x86_64.qcow2' | head -n 1 || true)"
+    if [[ -n "$existing" ]]; then
+        echo "$existing"
+        return
+    fi
+
+    local base_url="${FEDORA_45_CLOUD_BASE_URL:-https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/}"
+    echo "Discovering Fedora 45 Cloud Base image at $base_url ..." >&2
+    local filename
+    filename="$(curl -fsSL "$base_url" | grep -oE 'Fedora-Cloud-Base-Generic-45-[0-9.]+\.x86_64\.qcow2' | head -n 1 || true)"
+
+    if [[ -z "$filename" ]]; then
+        # Fallback to development/rawhide or Fedora 45 test compose if not yet in releases/45
+        base_url="https://dl.fedoraproject.org/pub/fedora/linux/development/45/Cloud/x86_64/images/"
+        echo "Falling back to $base_url ..." >&2
+        filename="$(curl -fsSL "$base_url" | grep -oE 'Fedora-Cloud-Base-Generic-45-[0-9.]+\.x86_64\.qcow2' | head -n 1 || true)"
+    fi
+
+    if [[ -z "$filename" ]]; then
+        echo "error: could not locate Fedora 45 Cloud Base qcow2 image. Set FEDORA_BASE_IMAGE=/path/to/image.qcow2." >&2
+        exit 1
+    fi
+
+    local target="$CACHE_DIR/$filename"
+    echo "Downloading $filename to $target ..." >&2
+    curl -fL --progress-bar "${base_url}${filename}" -o "${target}.part"
+    mv "${target}.part" "$target"
+    echo "$target"
+}
+
+if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+    echo "==> [1/6] Building OpenHATOS MDM binaries (mdm-api, mdm-serviced, mdm)"
+    cargo build --release --locked --manifest-path "$ROOT_DIR/Cargo.toml" \
+        -p mdm-api -p mdm-service -p mdm-cli
+else
+    echo "==> [1/6] Using prebuilt OpenHATOS MDM release binaries"
+fi
+
+BASE_IMG="$(resolve_fedora45_image)"
+echo "==> [2/6] Preparing ephemeral CoW overlays and cloud-init ISOs from $BASE_IMG"
+
+ssh-keygen -t ed25519 -N "" -f "$RUN_DIR/id_ed25519" -q
+PUB_KEY="$(cat "$RUN_DIR/id_ed25519.pub")"
+
+qemu-img create -f qcow2 -b "$BASE_IMG" -F qcow2 "$RUN_DIR/server.qcow2" 12G >/dev/null
+qemu-img create -f qcow2 -b "$BASE_IMG" -F qcow2 "$RUN_DIR/client.qcow2" 12G >/dev/null
+
+# Server VM cloud-init
+mkdir -p "$RUN_DIR/server-seed"
+cat > "$RUN_DIR/server-seed/meta-data" <<'EOF'
+instance-id: mdm-server-vm
+local-hostname: mdm-server-vm
+EOF
+cat > "$RUN_DIR/server-seed/user-data" <<EOF
+#cloud-config
+users:
+  - name: fedora
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: wheel
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ${PUB_KEY}
+ssh_pwauth: false
+EOF
+cat > "$RUN_DIR/server-seed/network-config" <<'EOF'
+version: 2
+ethernets:
+  nat0:
+    match:
+      macaddress: "52:54:00:42:00:01"
+    dhcp4: true
+  lan0:
+    match:
+      macaddress: "52:54:00:42:00:10"
+    addresses:
+      - 10.42.0.10/24
+EOF
+make_seed_iso "$RUN_DIR/server-seed" "$RUN_DIR/server-seed.iso"
+
+# Client VM cloud-init
+mkdir -p "$RUN_DIR/client-seed"
+cat > "$RUN_DIR/client-seed/meta-data" <<'EOF'
+instance-id: fedora45-client-vm
+local-hostname: fedora45-client-vm
+EOF
+cat > "$RUN_DIR/client-seed/user-data" <<EOF
+#cloud-config
+users:
+  - name: fedora
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: wheel
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ${PUB_KEY}
+ssh_pwauth: false
+EOF
+cat > "$RUN_DIR/client-seed/network-config" <<'EOF'
+version: 2
+ethernets:
+  nat0:
+    match:
+      macaddress: "52:54:00:42:00:02"
+    dhcp4: true
+  lan0:
+    match:
+      macaddress: "52:54:00:42:00:20"
+    addresses:
+      - 10.42.0.20/24
+EOF
+make_seed_iso "$RUN_DIR/client-seed" "$RUN_DIR/client-seed.iso"
+
+KVM_FLAGS=()
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    KVM_FLAGS=(-enable-kvm -cpu host)
+else
+    KVM_FLAGS=(-cpu max)
+fi
+
+echo "==> [3/6] Booting Server VM and Fedora 45 Client VM in QEMU"
+qemu-system-x86_64 \
+    "${KVM_FLAGS[@]}" \
+    -m 2048 -smp 2 \
+    -nographic -serial "file:$RUN_DIR/server-console.log" -monitor none \
+    -drive "file=$RUN_DIR/server.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$RUN_DIR/server-seed.iso,media=cdrom,readonly=on" \
+    -netdev "user,id=nat0,hostfwd=tcp:127.0.0.1:${SERVER_SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:${SERVER_API_PORT}-:8080,hostfwd=tcp:127.0.0.1:${SERVER_WEB_PORT}-:3000" \
+    -device "virtio-net-pci,netdev=nat0,mac=52:54:00:42:00:01" \
+    -netdev "socket,id=lan0,listen=127.0.0.1:${VLAN_PORT}" \
+    -device "virtio-net-pci,netdev=lan0,mac=52:54:00:42:00:10" &
+SERVER_PID=$!
+
+sleep 2
+
+qemu-system-x86_64 \
+    "${KVM_FLAGS[@]}" \
+    -m 2048 -smp 2 \
+    -nographic -serial "file:$RUN_DIR/client-console.log" -monitor none \
+    -drive "file=$RUN_DIR/client.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$RUN_DIR/client-seed.iso,media=cdrom,readonly=on" \
+    -netdev "user,id=nat0,hostfwd=tcp:127.0.0.1:${CLIENT_SSH_PORT}-:22" \
+    -device "virtio-net-pci,netdev=nat0,mac=52:54:00:42:00:02" \
+    -netdev "socket,id=lan0,connect=127.0.0.1:${VLAN_PORT}" \
+    -device "virtio-net-pci,netdev=lan0,mac=52:54:00:42:00:20" &
+CLIENT_PID=$!
+
+SSH_OPTS=(-i "$RUN_DIR/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR)
+
+wait_for_ssh() {
+    local name="$1"
+    local port="$2"
+    echo "Waiting for SSH on $name (127.0.0.1:$port)..."
+    for _ in $(seq 1 90); do
+        if ssh "${SSH_OPTS[@]}" -p "$port" fedora@127.0.0.1 "true" 2>/dev/null; then
+            echo "  $name SSH is ready."
+            return 0
+        fi
+        sleep 2
+    done
+    echo "error: timed out waiting for SSH on $name" >&2
+    return 1
+}
+
+wait_for_ssh "mdm-server-vm" "$SERVER_SSH_PORT"
+wait_for_ssh "fedora45-client-vm" "$CLIENT_SSH_PORT"
+
+echo "==> [4/6] Provisioning Server VM (PostgreSQL + mdm-api + synthetic security repo)"
+scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" \
+    "$ROOT_DIR/target/release/mdm-api" \
+    "$ROOT_DIR/tests/e2e/qemu/build-test-repo.sh" \
+    fedora@127.0.0.1:/tmp/
+
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "$ENROLL_TOKEN" <<'REMOTE_SERVER'
+set -euo pipefail
+ENROLL_TOKEN="$1"
+
+sudo install -m 0755 /tmp/mdm-api /usr/local/bin/mdm-api
+sudo install -m 0755 /tmp/build-test-repo.sh /usr/local/bin/build-test-repo.sh
+
+sudo dnf5 install -y postgresql-server rpm-build createrepo_c python3
+sudo postgresql-setup --initdb
+sudo sed -i 's/ident$/scram-sha-256/g; s/peer$/trust/g' /var/lib/pgsql/data/pg_hba.conf
+sudo systemctl enable --now postgresql
+
+sudo -u postgres psql -c "CREATE USER mdm WITH PASSWORD 'mdm-e2e-pass';"
+sudo -u postgres psql -c "CREATE DATABASE mdm OWNER mdm;"
+
+sudo /usr/local/bin/build-test-repo.sh /srv/hatos-test-repo
+
+sudo tee /etc/systemd/system/hatos-test-repo.service >/dev/null <<'UNIT'
+[Unit]
+Description=Synthetic DNF Test Repo HTTP Server
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -m http.server 8081 --bind 10.42.0.10 --directory /srv/hatos-test-repo
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+sudo tee /etc/systemd/system/mdm-api.service >/dev/null <<UNIT
+[Unit]
+Description=OpenHATOS MDM API
+After=network-online.target postgresql.service
+
+[Service]
+ExecStart=/usr/local/bin/mdm-api
+Environment=MDM_API_BIND=0.0.0.0:8080
+Environment=DATABASE_URL=postgres://mdm:mdm-e2e-pass@127.0.0.1:5432/mdm
+Environment=MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN}
+Environment=MDM_CORS_ORIGINS=http://127.0.0.1:13000,http://localhost:3000
+Environment=RUST_LOG=info
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now hatos-test-repo mdm-api
+REMOTE_SERVER
+
+# Verify server health and PostgreSQL readiness via forwarded port
+for _ in $(seq 1 30); do
+    if [[ "$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/readyz" 2>/dev/null || true)" == "ready" ]]; then
+        break
+    fi
+    sleep 1
+done
+[[ "$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/readyz")" == "ready" ]]
+
+TRUSTED_POLICY_KEYS="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/policy-keys" | jq -r '[.keys[] | "\(.key_id):\(.public_key_b64)"] | join(",")')"
+[[ -n "$TRUSTED_POLICY_KEYS" ]]
+
+echo "==> [5/6] Provisioning Fedora 45 Client VM (mdm-serviced + mdm + vulnerable test pkg)"
+scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
+    "$ROOT_DIR/target/release/mdm-serviced" \
+    "$ROOT_DIR/target/release/mdm" \
+    "$ROOT_DIR/deploy/systemd/mdm-serviced.service" \
+    "$ROOT_DIR/deploy/polkit/org.openhatos.mdm.policy" \
+    fedora@127.0.0.1:/tmp/
+
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" <<'REMOTE_CLIENT'
+set -euo pipefail
+TRUSTED_POLICY_KEYS="$1"
+sudo install -m 0755 /tmp/mdm-serviced /usr/local/bin/mdm-serviced
+sudo install -m 0755 /tmp/mdm /usr/local/bin/mdm
+sudo install -m 0644 /tmp/mdm-serviced.service /etc/systemd/system/mdm-serviced.service
+sudo install -D -m 0644 /tmp/org.openhatos.mdm.policy /usr/share/polkit-1/actions/org.openhatos.mdm.policy
+sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
+sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null <<EOF
+[Service]
+Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
+EOF
+
+# Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
+sudo dnf5 config-manager setopt '*.enabled=0' 2>/dev/null || true
+sudo mkdir -p /etc/yum.repos.d.disabled /etc/dnf/repos.d.disabled
+sudo mv /etc/yum.repos.d/*.repo /etc/yum.repos.d.disabled/ 2>/dev/null || true
+sudo mv /etc/dnf/repos.d/*.repo /etc/dnf/repos.d.disabled/ 2>/dev/null || true
+sudo tee /etc/yum.repos.d/hatos-test.repo >/dev/null <<'REPO'
+[hatos-test]
+name=OpenHATOS E2E Synthetic Repo
+baseurl=http://10.42.0.10:8081/
+enabled=1
+gpgcheck=0
+pkg_gpgcheck=0
+repo_gpgcheck=0
+REPO
+
+sudo rpm -ivh --nosignature http://10.42.0.10:8081/hatos-test-pkg-1.0.0-1.fc45.noarch.rpm
+sudo dnf5 makecache --refresh
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now mdm-serviced
+for _ in $(seq 1 30); do
+    if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
+        break
+    fi
+    sleep 1
+done
+if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" != "ok" ]]; then
+    sudo journalctl -u mdm-serviced --no-pager -n 40
+    exit 1
+fi
+REMOTE_CLIENT
+
+echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/local/bin/mdm enroll --api-url http://10.42.0.10:8080 && sudo /usr/local/bin/mdm sync"
+
+DEVICES_JSON="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices?needs_security_patches=true")"
+DEVICE_ID="$(echo "$DEVICES_JSON" | jq -r '.devices[0].id')"
+SEC_COUNT="$(echo "$DEVICES_JSON" | jq -r '.devices[0].status.package_summary.security_updates_count')"
+HIGHEST_SEV="$(echo "$DEVICES_JSON" | jq -r '.devices[0].status.package_summary.highest_severity')"
+COMPLIANT="$(echo "$DEVICES_JSON" | jq -r '.devices[0].status.compliant')"
+
+echo "  Enrolled device: $DEVICE_ID (security_updates=$SEC_COUNT, severity=$HIGHEST_SEV, compliant=$COMPLIANT)"
+if [[ "$SEC_COUNT" != "1" ]]; then
+    echo "--- Diagnostics: GET /api/v1/devices ---"
+    curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices" | jq .
+    echo "--- Diagnostics: client dnf5 advisory info --security --available --json ---"
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+        "sudo dnf5 advisory info --security --available --json || true"
+    echo "--- Diagnostics: client mdm-serviced logs ---"
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+        "sudo journalctl -u mdm-serviced --no-pager -n 30 || true"
+    exit 1
+fi
+[[ -n "$DEVICE_ID" && "$DEVICE_ID" != "null" ]]
+[[ "$SEC_COUNT" == "1" ]]
+[[ "$HIGHEST_SEV" == "important" ]]
+[[ "$COMPLIANT" == "false" ]]
+
+ADV_JSON="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices/${DEVICE_ID}/packages?security_only=true")"
+ADV_ID="$(echo "$ADV_JSON" | jq -r '.security_advisories[0].id')"
+ADV_CVE="$(echo "$ADV_JSON" | jq -r '.security_advisories[0].cves[0]')"
+echo "  Detected advisory: $ADV_ID ($ADV_CVE)"
+[[ "$ADV_ID" == "FEDORA-TEST-2026-0001" ]]
+[[ "$ADV_CVE" == "CVE-2026-00001" ]]
+
+echo "  Applying security patch inside Client VM and re-syncing..."
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    "sudo dnf5 upgrade -y --nogpgcheck hatos-test-pkg && mdm sync"
+
+AFTER_JSON="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/devices/${DEVICE_ID}")"
+AFTER_SEC="$(echo "$AFTER_JSON" | jq -r '.status.package_summary.security_updates_count')"
+AFTER_COMPLIANT="$(echo "$AFTER_JSON" | jq -r '.status.compliant')"
+echo "  Post-patch state: security_updates=$AFTER_SEC, compliant=$AFTER_COMPLIANT"
+[[ "$AFTER_SEC" == "0" ]]
+[[ "$AFTER_COMPLIANT" == "true" ]]
+
+echo "PASS: All Fedora 45 two-VM QEMU functional tests succeeded!"

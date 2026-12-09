@@ -1,0 +1,210 @@
+use crate::{ApiError, AppState, DeviceStore, admin_auth};
+use axum::Json;
+use axum::extract::{Extension, Path, State};
+use chrono::Utc;
+use mdm_core::{
+    AdminSessionInfo, DeviceId, FirewallIsolationState, HostIsolationAuditEvent,
+    HostIsolationRequest,
+};
+use sqlx::Row;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+/// In-memory host isolation audit log.
+#[derive(Debug, Default)]
+pub(crate) struct MemoryIsolationState {
+    pub(crate) events: HashMap<DeviceId, Vec<HostIsolationAuditEvent>>,
+}
+
+/// `POST /api/v1/devices/{id}/isolate` — triggers emergency Network Host Isolation (Admin/Owner).
+pub(crate) async fn isolate_device(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<HostIsolationRequest>,
+) -> Result<Json<FirewallIsolationState>, ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    if req.reason.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "isolation reason is required".to_owned(),
+        ));
+    }
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let now = Utc::now();
+
+    let isolation = FirewallIsolationState {
+        isolated: true,
+        previous_default_zone: Some("public".to_owned()),
+        control_plane_host: req.control_plane_host,
+        control_plane_port: req.control_plane_port.or(Some(443)),
+        isolated_at: Some(now),
+        reason: Some(req.reason.trim().to_owned()),
+    };
+
+    let event = HostIsolationAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        device_id,
+        action: "isolate".to_owned(),
+        actor: session.user.email.clone(),
+        reason: req.reason.trim().to_owned(),
+        timestamp: now,
+    };
+
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let stored = guard
+                .devices
+                .get_mut(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            stored.record.spec.host_isolation = Some(isolation.clone());
+            guard
+                .isolation
+                .events
+                .entry(device_id)
+                .or_default()
+                .push(event);
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT spec_json FROM devices WHERE id = $1")
+                .bind(uuid)
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            let mut spec: mdm_core::DeviceSpec =
+                serde_json::from_value(row.try_get("spec_json").map_err(|_| ApiError::Internal)?)
+                    .map_err(|_| ApiError::Internal)?;
+            spec.host_isolation = Some(isolation.clone());
+            let spec_json = serde_json::to_value(&spec).map_err(|_| ApiError::Internal)?;
+            sqlx::query("UPDATE devices SET spec_json = $2 WHERE id = $1")
+                .bind(uuid)
+                .bind(spec_json)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            sqlx::query(
+                "INSERT INTO host_isolation_events (event_id, device_id, action, actor, reason, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&event.event_id)
+            .bind(uuid)
+            .bind(&event.action)
+            .bind(&event.actor)
+            .bind(&event.reason)
+            .bind(event.timestamp)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+    }
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "host_isolate",
+        "success",
+        &format!("isolated device {device_id}"),
+    )
+    .await;
+    Ok(Json(isolation))
+}
+
+/// `POST /api/v1/devices/{id}/isolate/release` — releases Network Host Isolation (Admin/Owner).
+pub(crate) async fn release_isolation(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<HostIsolationRequest>,
+) -> Result<Json<FirewallIsolationState>, ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let now = Utc::now();
+
+    let released = FirewallIsolationState {
+        isolated: false,
+        previous_default_zone: None,
+        control_plane_host: None,
+        control_plane_port: None,
+        isolated_at: None,
+        reason: Some(req.reason.trim().to_owned()),
+    };
+
+    let event = HostIsolationAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        device_id,
+        action: "release".to_owned(),
+        actor: session.user.email.clone(),
+        reason: req.reason.trim().to_owned(),
+        timestamp: now,
+    };
+
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let stored = guard
+                .devices
+                .get_mut(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            stored.record.spec.host_isolation = Some(released.clone());
+            guard
+                .isolation
+                .events
+                .entry(device_id)
+                .or_default()
+                .push(event);
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT spec_json FROM devices WHERE id = $1")
+                .bind(uuid)
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            let mut spec: mdm_core::DeviceSpec =
+                serde_json::from_value(row.try_get("spec_json").map_err(|_| ApiError::Internal)?)
+                    .map_err(|_| ApiError::Internal)?;
+            spec.host_isolation = Some(released.clone());
+            let spec_json = serde_json::to_value(&spec).map_err(|_| ApiError::Internal)?;
+            sqlx::query("UPDATE devices SET spec_json = $2 WHERE id = $1")
+                .bind(uuid)
+                .bind(spec_json)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            sqlx::query(
+                "INSERT INTO host_isolation_events (event_id, device_id, action, actor, reason, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&event.event_id)
+            .bind(uuid)
+            .bind(&event.action)
+            .bind(&event.actor)
+            .bind(&event.reason)
+            .bind(event.timestamp)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+    }
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "host_isolate_release",
+        "success",
+        &format!("released isolation for device {device_id}"),
+    )
+    .await;
+    Ok(Json(released))
+}

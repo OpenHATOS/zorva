@@ -1,0 +1,20 @@
+[Unit]
+Description=OpenHATOS MDM Static Web Console
+After=mdm-api.service
+
+[Container]
+Image=ghcr.io/openhatos/mdm-web:latest
+ContainerName=mdm-web
+AutoUpdate=registry
+Network=mdm.network
+PublishPort=127.0.0.1:3000:80
+HealthCmd=wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

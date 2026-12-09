@@ -1,0 +1,19 @@
+[package]
+name = "mdm-ipc"
+description = "Shared IPC types and client for communicating with the local OpenHATOS MDM service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+mdm-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true

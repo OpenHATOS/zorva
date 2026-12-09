@@ -1,0 +1,574 @@
+//! Read-only Fedora (`rpm` + `dnf5`) package and security advisory collector.
+
+use chrono::{DateTime, Utc};
+use mdm_core::{
+    AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageInventory, SecurityAdvisory,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::process::Command;
+
+/// Errors that can occur while collecting Fedora package inventory.
+#[derive(Debug, thiserror::Error)]
+pub enum CollectorError {
+    /// Failed to spawn an external package-query tool (`rpm` or `dnf5`).
+    #[error("failed to execute '{program}': {source}")]
+    Spawn {
+        /// Executable name.
+        program: &'static str,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// External command exited with an unexpected status code.
+    #[error("'{program}' exited with status {code}: {stderr}")]
+    CommandFailed {
+        /// Executable name.
+        program: &'static str,
+        /// Process exit code (`-1` if terminated by signal).
+        code: i32,
+        /// Captured stderr output.
+        stderr: String,
+    },
+
+    /// Failed to parse JSON output from `dnf5`.
+    #[error("failed to parse dnf5 JSON output: {0}")]
+    InvalidJson(#[from] serde_json::Error),
+}
+
+/// Collects installed RPMs, available `dnf5` upgrades, and unapplied security advisories.
+///
+/// All commands are strictly read-only and never mutate system packages.
+///
+/// # Errors
+///
+/// Returns [`CollectorError`] if `rpm` fails. If `dnf5` metadata is unavailable or offline,
+/// updates/advisories degrade gracefully with a warning log rather than failing collection.
+pub fn collect_fedora_inventory() -> Result<PackageInventory, CollectorError> {
+    let installed = query_installed_rpms()?;
+    let installed_map: HashMap<(&str, &str), String> = installed
+        .iter()
+        .map(|pkg| ((pkg.name.as_str(), pkg.arch.as_str()), pkg.evr()))
+        .collect();
+
+    let security_advisories = match query_dnf5_security_advisories() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(%err, "failed to query dnf5 security advisories; continuing with empty list");
+            Vec::new()
+        }
+    };
+
+    let mut updates = match query_dnf5_check_upgrade(&installed_map) {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(%err, "failed to query dnf5 check-upgrade; continuing with empty list");
+            Vec::new()
+        }
+    };
+
+    correlate_updates_with_advisories(&mut updates, &security_advisories);
+
+    Ok(PackageInventory::from_parts(
+        Utc::now(),
+        installed,
+        updates,
+        security_advisories,
+    ))
+}
+
+fn query_installed_rpms() -> Result<Vec<InstalledPackage>, CollectorError> {
+    let output = Command::new("rpm")
+        .args([
+            "-qa",
+            "--qf",
+            "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n",
+        ])
+        .output()
+        .map_err(|source| CollectorError::Spawn {
+            program: "rpm",
+            source,
+        })?;
+
+    if !output.status.success() {
+        return Err(CollectorError::CommandFailed {
+            program: "rpm",
+            code: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_rpm_qa(&stdout))
+}
+
+fn query_dnf5_check_upgrade(
+    installed_map: &HashMap<(&str, &str), String>,
+) -> Result<Vec<AvailableUpdate>, CollectorError> {
+    let output = Command::new("dnf5")
+        .args(["check-upgrade", "-q", "--setopt=logdir=/tmp"])
+        .output()
+        .map_err(|source| CollectorError::Spawn {
+            program: "dnf5",
+            source,
+        })?;
+
+    // dnf5 check-upgrade returns 0 (no updates) or 100 (updates available).
+    let code = output.status.code().unwrap_or(-1);
+    if code != 0 && code != 100 {
+        return Err(CollectorError::CommandFailed {
+            program: "dnf5",
+            code,
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_dnf_check_upgrade(&stdout, installed_map))
+}
+
+fn query_dnf5_security_advisories() -> Result<Vec<SecurityAdvisory>, CollectorError> {
+    let output = Command::new("dnf5")
+        .args([
+            "advisory",
+            "info",
+            "--security",
+            "--available",
+            "--json",
+            "--setopt=logdir=/tmp",
+        ])
+        .output()
+        .map_err(|source| CollectorError::Spawn {
+            program: "dnf5",
+            source,
+        })?;
+
+    if !output.status.success() {
+        return Err(CollectorError::CommandFailed {
+            program: "dnf5",
+            code: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_dnf5_advisories_json(&stdout)
+}
+
+/// Parses tab-separated output from `rpm -qa --qf '%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n'`.
+#[must_use]
+pub fn parse_rpm_qa(output: &str) -> Vec<InstalledPackage> {
+    let mut packages = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('\t');
+        let (Some(name), Some(epoch_str), Some(version), Some(release), Some(arch)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if name.is_empty() || version.is_empty() {
+            continue;
+        }
+        let epoch = epoch_str.parse::<u32>().unwrap_or(0);
+        packages.push(InstalledPackage {
+            name: name.to_owned(),
+            epoch,
+            version: version.to_owned(),
+            release: release.to_owned(),
+            arch: arch.to_owned(),
+        });
+    }
+    packages.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.arch.cmp(&b.arch)));
+    packages
+}
+
+/// Parses `dnf5 check-upgrade -q` output lines (`<name>.<arch> <available-evr> <repo>`).
+#[must_use]
+pub fn parse_dnf_check_upgrade<S: std::hash::BuildHasher>(
+    output: &str,
+    installed_map: &HashMap<(&str, &str), String, S>,
+) -> Vec<AvailableUpdate> {
+    let mut updates = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Obsoleting")
+            || trimmed.starts_with("Updating")
+            || trimmed.starts_with("Repositories")
+        {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let Some((name, arch)) = fields[0].rsplit_once('.') else {
+            continue;
+        };
+        if name.is_empty() || arch.is_empty() {
+            continue;
+        }
+        let available_version = fields[1].to_owned();
+        let repository = fields[2].to_owned();
+        let current_version = installed_map.get(&(name, arch)).cloned();
+
+        updates.push(AvailableUpdate {
+            name: name.to_owned(),
+            current_version,
+            available_version,
+            arch: arch.to_owned(),
+            repository,
+            advisory_id: None,
+            severity: None,
+        });
+    }
+    updates.sort_by(|a, b| a.name.cmp(&b.name));
+    updates
+}
+
+/// Parses JSON output from `dnf5 advisory info --security --available --json`
+/// (and also tolerates flat `dnf5 advisory list --json` rows).
+///
+/// # Errors
+///
+/// Returns [`CollectorError::InvalidJson`] if `output` is non-empty and not valid JSON.
+pub fn parse_dnf5_advisories_json(output: &str) -> Result<Vec<SecurityAdvisory>, CollectorError> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let root: Value = serde_json::from_str(trimmed)?;
+    let items = if let Some(arr) = root.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = root.get("advisories").and_then(Value::as_array) {
+        arr.as_slice()
+    } else {
+        return Ok(Vec::new());
+    };
+
+    let mut by_id: BTreeMap<String, SecurityAdvisory> = BTreeMap::new();
+
+    for item in items {
+        let Some(id) = item
+            .get("Name")
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("Id"))
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let title = item
+            .get("Title")
+            .or_else(|| item.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .trim()
+            .to_owned();
+
+        let severity = item
+            .get("Severity")
+            .or_else(|| item.get("severity"))
+            .and_then(Value::as_str)
+            .map_or(AdvisorySeverity::Unknown, AdvisorySeverity::from_label);
+
+        let issued_at = item
+            .get("Issued")
+            .or_else(|| item.get("issued"))
+            .or_else(|| item.get("buildtime"))
+            .or_else(|| item.get("date"))
+            .and_then(|v| {
+                v.as_i64()
+                    .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+                    .or_else(|| {
+                        v.as_str()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.with_timezone(&Utc))
+                    })
+            });
+
+        let cves = extract_advisory_cves(item);
+        let packages = extract_advisory_packages(item);
+
+        let entry = by_id
+            .entry(id.to_owned())
+            .or_insert_with(|| SecurityAdvisory {
+                id: id.to_owned(),
+                title,
+                severity,
+                cves: Vec::new(),
+                packages: Vec::new(),
+                issued_at,
+            });
+        if severity > entry.severity {
+            entry.severity = severity;
+        }
+        for cve in cves {
+            if !entry.cves.contains(&cve) {
+                entry.cves.push(cve);
+            }
+        }
+        for pkg in packages {
+            if !entry.packages.contains(&pkg) {
+                entry.packages.push(pkg);
+            }
+        }
+    }
+
+    let mut advisories: Vec<SecurityAdvisory> = by_id.into_values().collect();
+    advisories.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.id.cmp(&b.id)));
+    Ok(advisories)
+}
+
+fn extract_advisory_cves(item: &Value) -> Vec<String> {
+    let mut cves = Vec::new();
+    if let Some(refs) = item
+        .get("references")
+        .or_else(|| item.get("References"))
+        .and_then(Value::as_array)
+    {
+        for r in refs {
+            let ref_type = r
+                .get("Type")
+                .or_else(|| r.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if ref_type == "cve"
+                && let Some(cve_id) = r.get("Id").or_else(|| r.get("id")).and_then(Value::as_str)
+            {
+                cves.push(cve_id.to_owned());
+            }
+        }
+    }
+    cves
+}
+
+fn extract_advisory_packages(item: &Value) -> Vec<String> {
+    let mut packages = Vec::new();
+    if let Some(collections) = item.get("collections").or_else(|| item.get("Collections")) {
+        if let Some(arr) = collections.as_array() {
+            for col in arr {
+                if let Some(pkgs) = col.get("packages").and_then(Value::as_array) {
+                    for pkg in pkgs {
+                        if let Some(nevra) = extract_package_label(pkg) {
+                            packages.push(nevra);
+                        }
+                    }
+                }
+            }
+        } else if let Some(pkgs) = collections.get("packages").and_then(Value::as_array) {
+            for pkg in pkgs {
+                if let Some(nevra) = extract_package_label(pkg) {
+                    packages.push(nevra);
+                }
+            }
+        }
+    }
+    if let Some(pkgs) = item.get("packages").and_then(Value::as_array) {
+        for pkg in pkgs {
+            if let Some(nevra) = extract_package_label(pkg) {
+                packages.push(nevra);
+            }
+        }
+    }
+    if let Some(pkg_name) = item.get("package_name").and_then(Value::as_str) {
+        let label = match (
+            item.get("evr").and_then(Value::as_str),
+            item.get("arch").and_then(Value::as_str),
+        ) {
+            (Some(evr), Some(arch)) => format!("{pkg_name}-{evr}.{arch}"),
+            _ => pkg_name.to_owned(),
+        };
+        packages.push(label);
+    }
+    packages
+}
+
+fn extract_package_label(pkg: &Value) -> Option<String> {
+    if let Some(s) = pkg.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(nevra) = pkg.get("nevra").and_then(Value::as_str) {
+        return Some(nevra.to_owned());
+    }
+    let name = pkg.get("name").and_then(Value::as_str)?;
+    let evr = pkg.get("evr").and_then(Value::as_str);
+    let arch = pkg.get("arch").and_then(Value::as_str);
+    match (evr, arch) {
+        (Some(evr), Some(arch)) => Some(format!("{name}-{evr}.{arch}")),
+        _ => Some(name.to_owned()),
+    }
+}
+
+/// Annotates [`AvailableUpdate`] entries with matching security advisory IDs and severities.
+pub fn correlate_updates_with_advisories(
+    updates: &mut [AvailableUpdate],
+    advisories: &[SecurityAdvisory],
+) {
+    for update in updates {
+        let prefix = format!("{}-", update.name);
+        for adv in advisories {
+            let matches_pkg = adv
+                .packages
+                .iter()
+                .any(|p| p == &update.name || p.starts_with(&prefix));
+            if matches_pkg {
+                let replace = update.severity.is_none_or(|cur| adv.severity > cur);
+                if replace {
+                    update.advisory_id = Some(adv.id.clone());
+                    update.severity = Some(adv.severity);
+                }
+            }
+        }
+    }
+}
+
+/// Detects the OS pretty name from `/etc/os-release`, falling back to `default_version`.
+#[must_use]
+pub fn detect_os_version(default_version: &str) -> String {
+    let Ok(contents) = std::fs::read_to_string("/etc/os-release") else {
+        return default_version.to_owned();
+    };
+    parse_os_release_pretty_name(&contents).unwrap_or_else(|| default_version.to_owned())
+}
+
+/// Extracts `PRETTY_NAME` from `/etc/os-release` contents.
+#[must_use]
+pub fn parse_os_release_pretty_name(contents: &str) -> Option<String> {
+    for line in contents.lines() {
+        if let Some(raw) = line.strip_prefix("PRETTY_NAME=") {
+            let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rpm_qa_lines_and_ignores_malformed() {
+        let raw = "openssl-libs\t1\t3.2.4\t1.fc45\tx86_64\n\
+                   hatos-test-pkg\t0\t1.0.0\t1.fc45\tnoarch\n\
+                   corrupted-line\n";
+        let pkgs = parse_rpm_qa(raw);
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].name, "hatos-test-pkg");
+        assert_eq!(pkgs[0].evr(), "1.0.0-1.fc45");
+        assert_eq!(pkgs[1].name, "openssl-libs");
+        assert_eq!(pkgs[1].evr(), "1:3.2.4-1.fc45");
+    }
+
+    #[test]
+    fn parses_dnf5_check_upgrade_and_correlates_advisories() {
+        let installed = HashMap::from([(("hatos-test-pkg", "noarch"), "1.0.0-1.fc45".to_owned())]);
+        let raw_upgrades = "\nhatos-test-pkg.noarch   1.0.1-1.fc45   hatos-test\n";
+        let mut updates = parse_dnf_check_upgrade(raw_upgrades, &installed);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].current_version.as_deref(), Some("1.0.0-1.fc45"));
+
+        let advisory_json = r#"[
+            {
+                "name": "FEDORA-TEST-2026-0001",
+                "title": "Security fix for hatos-test-pkg",
+                "type": "security",
+                "severity": "Important",
+                "references": [
+                    { "id": "CVE-2026-00001", "type": "cve", "title": "Test CVE" }
+                ],
+                "collections": [
+                    {
+                        "packages": [
+                            { "name": "hatos-test-pkg", "evr": "1.0.1-1.fc45", "arch": "noarch" }
+                        ]
+                    }
+                ]
+            }
+        ]"#;
+
+        let advisories = parse_dnf5_advisories_json(advisory_json).expect("parse advisories");
+        assert_eq!(advisories.len(), 1);
+        assert_eq!(advisories[0].severity, AdvisorySeverity::Important);
+        assert_eq!(advisories[0].cves, vec!["CVE-2026-00001"]);
+
+        correlate_updates_with_advisories(&mut updates, &advisories);
+        assert_eq!(
+            updates[0].advisory_id.as_deref(),
+            Some("FEDORA-TEST-2026-0001")
+        );
+        assert_eq!(updates[0].severity, Some(AdvisorySeverity::Important));
+    }
+
+    #[test]
+    fn malformed_advisory_json_returns_error_without_panic() {
+        assert!(parse_dnf5_advisories_json("{not valid json").is_err());
+        assert_eq!(
+            parse_dnf5_advisories_json("").expect("empty string ok"),
+            Vec::<SecurityAdvisory>::new()
+        );
+    }
+
+    #[test]
+    fn parses_real_fedora45_dnf5_advisory_json() {
+        let raw = r#"[
+          {
+            "Name":"FEDORA-TEST-2026-0001",
+            "Title":"hatos-test-pkg-1.0.1-1.fc45 security update",
+            "Severity":"Important",
+            "Type":"security",
+            "Status":"final",
+            "Issued":1796083200,
+            "references":[
+              {
+                "Title":"CVE-2026-00001 synthetic test vulnerability",
+                "Id":"CVE-2026-00001",
+                "Type":"cve"
+              }
+            ],
+            "collections":{
+              "packages":[
+                "hatos-test-pkg-1.0.1-1.fc45.noarch"
+              ]
+            }
+          }
+        ]"#;
+        let advisories = parse_dnf5_advisories_json(raw).expect("parse fedora 45 json");
+        assert_eq!(advisories.len(), 1);
+        assert_eq!(advisories[0].id, "FEDORA-TEST-2026-0001");
+        assert_eq!(advisories[0].severity, AdvisorySeverity::Important);
+        assert_eq!(advisories[0].cves, vec!["CVE-2026-00001"]);
+        assert_eq!(
+            advisories[0].packages,
+            vec!["hatos-test-pkg-1.0.1-1.fc45.noarch"]
+        );
+        assert!(advisories[0].issued_at.is_some());
+    }
+
+    #[test]
+    fn parses_os_release_pretty_name() {
+        let sample =
+            "NAME=\"Fedora Linux\"\nPRETTY_NAME=\"Fedora Linux 45 (Workstation Edition)\"\n";
+        assert_eq!(
+            parse_os_release_pretty_name(sample).as_deref(),
+            Some("Fedora Linux 45 (Workstation Edition)")
+        );
+    }
+}

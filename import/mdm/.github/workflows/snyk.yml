@@ -1,0 +1,40 @@
+name: Snyk
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 7 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  snyk:
+    name: Snyk Dependencies, Code & IaC
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: just
+      - name: Install Snyk CLI # zizmor: ignore[adhoc-packages]
+        run: npm install --global snyk@1.1309.1
+      - name: Run Snyk scans
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: just snyk
+      - name: Upload Snyk reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snyk-reports
+          path: build/snyk/
+          if-no-files-found: ignore
+          retention-days: 14

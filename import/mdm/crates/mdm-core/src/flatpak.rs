@@ -1,0 +1,131 @@
+//! Flatpak application, remote, update inventory, and declarative policy types.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Scope of a Flatpak installation or remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlatpakInstallation {
+    /// System-wide Flatpak installation (`/var/lib/flatpak`).
+    System,
+    /// Per-user Flatpak installation (`~/.local/share/flatpak`).
+    User,
+}
+
+/// An installed Flatpak application observed on a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatpakApp {
+    /// Reverse-DNS application ID (e.g., `org.gnome.Calculator`).
+    pub app_id: String,
+    /// Human-readable application name.
+    pub name: String,
+    /// Application version string.
+    pub version: String,
+    /// Installed branch (e.g., `stable`).
+    pub branch: String,
+    /// Remote origin name (e.g., `flathub`).
+    pub origin: String,
+    /// System or user installation scope.
+    pub installation: FlatpakInstallation,
+    /// Associated runtime identifier, if reported.
+    pub runtime: Option<String>,
+}
+
+/// A configured Flatpak remote observed on a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatpakRemote {
+    /// Remote name (e.g., `flathub`, `fedora`).
+    pub name: String,
+    /// Remote repository URL.
+    pub url: String,
+    /// System or user scope.
+    pub installation: FlatpakInstallation,
+    /// Whether the remote uses a subset filter (e.g., `flathub-verified`).
+    pub filtered: bool,
+    /// Whether the remote is currently disabled.
+    pub disabled: bool,
+}
+
+/// A pending Flatpak application or runtime update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatpakUpdate {
+    /// Application or runtime ID.
+    pub app_id: String,
+    /// Target branch.
+    pub branch: String,
+    /// Source remote name.
+    pub origin: String,
+    /// Available version, if reported.
+    pub version: Option<String>,
+}
+
+/// Compact Flatpak posture summary embedded in [`crate::DeviceStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatpakSummary {
+    /// Total number of installed Flatpak applications.
+    pub installed_count: usize,
+    /// Total number of configured Flatpak remotes.
+    pub remotes_count: usize,
+    /// Number of pending Flatpak updates.
+    pub updates_available_count: usize,
+}
+
+/// Full Flatpak inventory collected from a managed device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatpakInventory {
+    /// Timestamp when the inventory was collected.
+    pub collected_at: DateTime<Utc>,
+    /// Compact counts.
+    pub summary: FlatpakSummary,
+    /// Installed Flatpak applications.
+    #[serde(default)]
+    pub apps: Vec<FlatpakApp>,
+    /// Configured Flatpak remotes.
+    #[serde(default)]
+    pub remotes: Vec<FlatpakRemote>,
+    /// Pending Flatpak updates.
+    #[serde(default)]
+    pub updates: Vec<FlatpakUpdate>,
+}
+
+impl FlatpakInventory {
+    /// Builds a [`FlatpakInventory`] and computes its [`FlatpakSummary`] automatically.
+    #[must_use]
+    pub fn from_parts(
+        collected_at: DateTime<Utc>,
+        apps: Vec<FlatpakApp>,
+        remotes: Vec<FlatpakRemote>,
+        updates: Vec<FlatpakUpdate>,
+    ) -> Self {
+        let summary = FlatpakSummary {
+            installed_count: apps.len(),
+            remotes_count: remotes.len(),
+            updates_available_count: updates.len(),
+        };
+        Self {
+            collected_at,
+            summary,
+            apps,
+            remotes,
+            updates,
+        }
+    }
+}
+
+/// Declarative Flatpak remote and application policy in [`crate::DeviceSpec`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatpakPolicySpec {
+    /// Allowed Flatpak remote names (empty allows any non-blocked remote).
+    #[serde(default)]
+    pub allowed_remotes: Vec<String>,
+    /// Explicitly prohibited Flatpak remote names.
+    #[serde(default)]
+    pub blocked_remotes: Vec<String>,
+    /// System-wide Flatpak app IDs that must be installed.
+    #[serde(default)]
+    pub required_apps: Vec<String>,
+    /// Flatpak app IDs that must not be installed.
+    #[serde(default)]
+    pub prohibited_apps: Vec<String>,
+}

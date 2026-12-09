@@ -1,0 +1,343 @@
+//! Local IPC protocol types and HTTP client for CLI/GUI <-> `mdm-service` communication.
+
+pub mod secrets;
+
+pub use mdm_core;
+pub use secrets::*;
+
+use chrono::{DateTime, Utc};
+use mdm_core::{
+    CheckDefinition, CheckResult, DeviceRecord, DeviceState, EnrollmentState, FirmwareInventory,
+    FlatpakInventory, PackageInventory,
+};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Default filesystem path where `mdm-serviced` listens on Unix platforms.
+pub const DEFAULT_SERVICE_SOCKET: &str = "/run/mdm-serviced/ipc.sock";
+
+/// Default local endpoint where `mdm-service` listens for CLI and GUI requests.
+pub const DEFAULT_SERVICE_URL: &str = "unix:///run/mdm-serviced/ipc.sock";
+
+/// Offline-capable local check results, score, and catalog returned by `mdm-serviced`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalChecksResponse {
+    /// Computed device compliance state.
+    pub state: DeviceState,
+    /// Weighted compliance score (0–100).
+    pub score: u8,
+    /// Cached check results (most recent local evaluation).
+    pub results: Vec<CheckResult>,
+    /// Registered check definitions (for title, description, severity, and fix steps).
+    pub catalog: Vec<CheckDefinition>,
+}
+
+/// Status snapshot returned by the local `mdm-service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalServiceStatus {
+    /// Current local device record.
+    pub device: DeviceRecord,
+    /// Configured remote Web API base URL, if any.
+    pub api_url: Option<String>,
+    /// Timestamp of the last successful sync with the remote Web API.
+    pub last_sync: Option<DateTime<Utc>>,
+}
+
+/// Request sent by CLI or GUI to configure or update the remote Web API endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollRequest {
+    /// Base URL of the remote `mdm-api` server (e.g., `https://mdm.example.com`).
+    pub api_url: String,
+    /// Optional enrollment token for initial registration.
+    pub enrollment_token: Option<String>,
+}
+
+/// Outcome of a manual or scheduled sync triggered via the local service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncOutcome {
+    /// Whether a remote API was configured and contacted.
+    pub remote_synced: bool,
+    /// Resulting enrollment state after the sync attempt.
+    pub enrollment: EnrollmentState,
+    /// Human-readable status summary.
+    pub message: String,
+    /// Timestamp when the sync completed.
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Request sent by CLI or GUI to unenroll the device using a server-issued token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnenrollRequest {
+    /// Time-bound, single-use unenrollment token issued by `mdm-api`.
+    pub token: String,
+}
+
+/// Outcome of a local unenrollment request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnenrollOutcome {
+    /// Whether the device was successfully unenrolled.
+    pub unenrolled: bool,
+    /// Resulting enrollment state.
+    pub enrollment: EnrollmentState,
+    /// Human-readable status summary.
+    pub message: String,
+    /// Timestamp when the operation completed.
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Errors returned by [`LocalServiceClient`].
+#[derive(Debug, thiserror::Error)]
+pub enum IpcError {
+    /// Endpoint URI or socket path is invalid or unsupported on this platform.
+    #[error("invalid IPC endpoint: {0}")]
+    InvalidEndpoint(String),
+
+    /// Failed to construct or execute an HTTP request to the local service.
+    #[error("IPC transport error: {0}")]
+    Transport(#[from] reqwest::Error),
+
+    /// Local service returned a non-success HTTP status.
+    #[error("local service returned HTTP {status}: {body}")]
+    ServiceRejected {
+        /// HTTP status code returned by `mdm-service`.
+        status: u16,
+        /// Response body returned by `mdm-service`.
+        body: String,
+    },
+}
+
+/// Async client used by `mdm-cli` and `mdm-gui` to talk to `mdm-service`.
+#[derive(Debug, Clone)]
+pub struct LocalServiceClient {
+    base_url: String,
+    http: Client,
+}
+
+impl LocalServiceClient {
+    /// Creates a new client targeting `endpoint` (a `unix:///path` or `/path` Unix socket,
+    /// or an `http://...` URL for dev/tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::InvalidEndpoint`] if the endpoint is empty or unsupported on this
+    /// platform, or [`IpcError::Transport`] if the underlying HTTP client cannot be constructed.
+    pub fn new(endpoint: impl Into<String>) -> Result<Self, IpcError> {
+        let raw = endpoint.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::InvalidEndpoint(
+                "IPC endpoint must not be empty".to_owned(),
+            ));
+        }
+
+        let mut builder = Client::builder()
+            .use_rustls_tls()
+            .timeout(Duration::from_secs(10));
+
+        let base_url = if let Some(sock_path) = parse_unix_socket_path(trimmed) {
+            if sock_path.is_empty() {
+                return Err(IpcError::InvalidEndpoint(
+                    "Unix socket path must not be empty".to_owned(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                builder = builder.unix_socket(PathBuf::from(sock_path));
+                "http://localhost".to_owned()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock_path;
+                return Err(IpcError::InvalidEndpoint(
+                    "Unix domain sockets are only supported on Unix platforms".to_owned(),
+                ));
+            }
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.trim_end_matches('/').to_owned()
+        } else {
+            return Err(IpcError::InvalidEndpoint(format!(
+                "unsupported IPC endpoint scheme: {trimmed}"
+            )));
+        };
+
+        let http = builder.build()?;
+        Ok(Self { base_url, http })
+    }
+
+    /// Returns the normalized base URL configured for this client.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Fetches the current status from the local service.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn status(&self) -> Result<LocalServiceStatus, IpcError> {
+        let url = format!("{}/v1/status", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Enrolls or reconfigures the local service to sync with a remote Web API.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn enroll(&self, req: &EnrollRequest) -> Result<LocalServiceStatus, IpcError> {
+        let url = format!("{}/v1/enroll", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Triggers an immediate sync with the configured remote Web API.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn sync(&self) -> Result<SyncOutcome, IpcError> {
+        let url = format!("{}/v1/sync", self.base_url);
+        let resp = self.http.post(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Requests local unenrollment using a server-issued, time-bound token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or if the token/authorization is rejected.
+    pub async fn unenroll(&self, req: &UnenrollRequest) -> Result<UnenrollOutcome, IpcError> {
+        let url = format!("{}/v1/unenroll", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the latest local package and security advisory inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn packages(&self, security_only: bool) -> Result<PackageInventory, IpcError> {
+        let url = if security_only {
+            format!("{}/v1/packages?security_only=true", self.base_url)
+        } else {
+            format!("{}/v1/packages", self.base_url)
+        };
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the latest local Flatpak application and remote inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn flatpaks(&self) -> Result<FlatpakInventory, IpcError> {
+        let url = format!("{}/v1/flatpaks", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the latest local `fwupd` hardware firmware inventory and HSI level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn firmware(&self) -> Result<FirmwareInventory, IpcError> {
+        let url = format!("{}/v1/firmware", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches the registered RFC-0002 check catalog from `mdm-serviced`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn checks_catalog(&self) -> Result<Vec<CheckDefinition>, IpcError> {
+        let url = format!("{}/v1/checks/catalog", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Reads locally cached check results, state, score, and catalog (works offline).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if communication or deserialization fails.
+    pub async fn checks_results(&self) -> Result<LocalChecksResponse, IpcError> {
+        let url = format!("{}/v1/checks", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Triggers immediate re-evaluation of all registered checks and returns updated results.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if communication, Polkit authorization, or evaluation fails.
+    pub async fn checks_run(&self) -> Result<LocalChecksResponse, IpcError> {
+        let url = format!("{}/v1/checks/run", self.base_url);
+        let resp = self.http.post(url).send().await?;
+        parse_json_response(resp).await
+    }
+}
+
+fn parse_unix_socket_path(endpoint: &str) -> Option<&str> {
+    if let Some(rest) = endpoint.strip_prefix("unix://") {
+        Some(rest)
+    } else if endpoint.starts_with('/') {
+        Some(endpoint)
+    } else {
+        None
+    }
+}
+
+async fn parse_json_response<T: for<'de> Deserialize<'de>>(
+    resp: reqwest::Response,
+) -> Result<T, IpcError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(IpcError::ServiceRejected {
+            status: status.as_u16(),
+            body,
+        });
+    }
+    Ok(resp.json::<T>().await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_trims_trailing_slash() {
+        let client =
+            LocalServiceClient::new("http://127.0.0.1:47821/").expect("build local IPC client");
+        assert_eq!(client.base_url(), "http://127.0.0.1:47821");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_accepts_unix_socket_uri_and_raw_path() {
+        let from_uri = LocalServiceClient::new(DEFAULT_SERVICE_URL).expect("build UDS URI client");
+        assert_eq!(from_uri.base_url(), "http://localhost");
+
+        let from_path =
+            LocalServiceClient::new(DEFAULT_SERVICE_SOCKET).expect("build UDS path client");
+        assert_eq!(from_path.base_url(), "http://localhost");
+    }
+
+    #[test]
+    fn client_rejects_empty_or_invalid_endpoint() {
+        assert!(LocalServiceClient::new("   ").is_err());
+        assert!(LocalServiceClient::new("unix://").is_err());
+        assert!(LocalServiceClient::new("ftp://127.0.0.1:21").is_err());
+    }
+}

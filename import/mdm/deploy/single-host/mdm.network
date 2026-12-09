@@ -1,0 +1,5 @@
+[Unit]
+Description=OpenHATOS MDM Private Podman Network
+
+[Network]
+NetworkName=mdm-internal

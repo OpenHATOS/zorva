@@ -1,0 +1,20 @@
+## <summary>OpenHATOS MDM local device daemon (mdm-serviced).</summary>
+
+########################################
+## <summary>
+##      Connect to mdm-serviced over its local Unix stream socket.
+## </summary>
+## <param name="domain">
+##      <summary>
+##      Domain allowed access.
+##      </summary>
+## </param>
+#
+interface(`mdm_serviced_stream_connect',`
+    gen_require(`
+        type mdm_serviced_t, mdm_serviced_var_run_t;
+    ')
+
+    files_search_pids($1)
+    stream_connect_pattern($1, mdm_serviced_var_run_t, mdm_serviced_var_run_t, mdm_serviced_t)
+')

@@ -1,0 +1,611 @@
+use crate::{ApiError, AppState, DeviceStore, admin_auth};
+use axum::Json;
+use axum::extract::{Extension, Path, State};
+use axum::http::StatusCode;
+use chrono::Utc;
+use mdm_core::{
+    AdminSessionInfo, CheckDefinition, CheckId, CheckMode, CheckOverride, CheckPack,
+    ConfirmEnforcementRequest, ConfirmEnforcementResponse, DeviceAssignment,
+    DeviceAssignmentRequest, DeviceId, DeviceSpec, ParamValue, ResolvedCheck, StoredCheckPack,
+    UpsertCheckPackRequest,
+};
+use sqlx::Row;
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+
+/// In-memory check pack and device assignment state.
+#[derive(Debug)]
+pub(crate) struct MemoryPacksState {
+    pub(crate) packs: BTreeMap<String, StoredCheckPack>,
+    pub(crate) assignments: HashMap<DeviceId, DeviceAssignment>,
+}
+
+impl Default for MemoryPacksState {
+    fn default() -> Self {
+        let mut packs = BTreeMap::new();
+        for pack in builtin_packs() {
+            packs.insert(pack.pack.id.clone(), pack);
+        }
+        Self {
+            packs,
+            assignments: HashMap::new(),
+        }
+    }
+}
+
+/// Returns the three built-in check packs (`essentials`, `recommended`, `strict`).
+#[must_use]
+pub(crate) fn builtin_packs() -> Vec<StoredCheckPack> {
+    mdm_core::builtin_check_packs()
+}
+
+/// Validates entries/overrides against the catalog and resolves `Vec<ResolvedCheck>`.
+fn resolve_checks(
+    pack: &CheckPack,
+    overrides: &[CheckOverride],
+    catalog: &BTreeMap<CheckId, CheckDefinition>,
+) -> Result<Vec<ResolvedCheck>, ApiError> {
+    let mut map: BTreeMap<CheckId, (CheckMode, BTreeMap<String, ParamValue>)> = BTreeMap::new();
+    for entry in &pack.entries {
+        validate_check_params(&entry.check_id, &entry.params, catalog)?;
+        map.insert(entry.check_id.clone(), (entry.mode, entry.params.clone()));
+    }
+    for ov in overrides {
+        validate_check_params(&ov.check_id, &ov.params, catalog)?;
+        let entry = map
+            .entry(ov.check_id.clone())
+            .or_insert_with(|| (CheckMode::Report, BTreeMap::new()));
+        if let Some(mode) = ov.mode {
+            entry.0 = mode;
+        }
+        for (k, v) in &ov.params {
+            entry.1.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(map
+        .into_iter()
+        .map(|(check_id, (mode, params))| ResolvedCheck {
+            check_id,
+            mode,
+            params,
+            auto_confirm: false,
+            confirmed: false,
+            opt_in_fix: false,
+            settings_key: Some(format!("{}:{}", pack.id, pack.version)),
+            excepted_until: None,
+        })
+        .collect())
+}
+
+/// Loads a pack by ID from memory or Postgres and resolves its checks with overrides.
+pub(crate) async fn resolve_pack_checks_for_store(
+    store: &DeviceStore,
+    pack_id: &str,
+    overrides: &[CheckOverride],
+) -> Result<Vec<ResolvedCheck>, ApiError> {
+    let (pack, catalog) = match store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let pack = guard
+                .packs
+                .packs
+                .get(pack_id)
+                .map(|p| p.pack.clone())
+                .ok_or_else(|| ApiError::NotFound(format!("check pack {pack_id} not found")))?;
+            (pack, guard.checks.catalog.clone())
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT pack_id, name, version, description, entries FROM check_packs WHERE pack_id = $1",
+            )
+            .bind(pack_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(r) = row else {
+                return Err(ApiError::NotFound(format!(
+                    "check pack {pack_id} not found"
+                )));
+            };
+            let entries: sqlx::types::Json<Vec<mdm_core::PackEntry>> =
+                r.try_get("entries").map_err(|_| ApiError::Internal)?;
+            let pack = CheckPack {
+                id: r.try_get("pack_id").map_err(|_| ApiError::Internal)?,
+                name: r.try_get("name").map_err(|_| ApiError::Internal)?,
+                version: r.try_get("version").map_err(|_| ApiError::Internal)?,
+                description: r.try_get("description").map_err(|_| ApiError::Internal)?,
+                entries: entries.0,
+            };
+            (pack, BTreeMap::new())
+        }
+    };
+    resolve_checks(&pack, overrides, &catalog)
+}
+
+fn validate_check_params(
+    check_id: &CheckId,
+    params: &BTreeMap<String, ParamValue>,
+    catalog: &BTreeMap<CheckId, CheckDefinition>,
+) -> Result<(), ApiError> {
+    if catalog.is_empty() {
+        return Ok(());
+    }
+    let Some(def) = catalog.get(check_id) else {
+        return Err(ApiError::Unprocessable(format!(
+            "check_id '{check_id}' is not present in the registered check catalog"
+        )));
+    };
+    for (key, value) in params {
+        let Some(spec) = def.params.iter().find(|p| &p.name == key) else {
+            return Err(ApiError::Unprocessable(format!(
+                "params.{key}: unknown parameter for check '{check_id}'"
+            )));
+        };
+        if let Err(err) = spec.validate(value) {
+            return Err(ApiError::Unprocessable(format!("params.{key}: {err}")));
+        }
+    }
+    Ok(())
+}
+
+/// `GET /api/v1/packs`
+pub(crate) async fn list_packs(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<StoredCheckPack>>, ApiError> {
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(Json(guard.packs.packs.values().cloned().collect()))
+        }
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT id, name, description, version, builtin, entries_json FROM check_packs ORDER BY builtin DESC, id ASC",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let entries_val: serde_json::Value = row
+                    .try_get("entries_json")
+                    .map_err(|_| ApiError::Internal)?;
+                out.push(StoredCheckPack {
+                    pack: CheckPack {
+                        id: row.try_get("id").map_err(|_| ApiError::Internal)?,
+                        name: row.try_get("name").map_err(|_| ApiError::Internal)?,
+                        description: row.try_get("description").map_err(|_| ApiError::Internal)?,
+                        version: row.try_get("version").map_err(|_| ApiError::Internal)?,
+                        entries: serde_json::from_value(entries_val)
+                            .map_err(|_| ApiError::Internal)?,
+                    },
+                    builtin: row.try_get("builtin").map_err(|_| ApiError::Internal)?,
+                });
+            }
+            if out.is_empty() {
+                return Ok(Json(builtin_packs()));
+            }
+            Ok(Json(out))
+        }
+    }
+}
+
+/// `GET /api/v1/packs/{id}`
+pub(crate) async fn get_pack(
+    State(state): State<AppState>,
+    Path(pack_id): Path<String>,
+) -> Result<Json<StoredCheckPack>, ApiError> {
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard
+                .packs
+                .packs
+                .get(&pack_id)
+                .cloned()
+                .map(Json)
+                .ok_or_else(|| ApiError::NotFound(format!("pack '{pack_id}' not found")))
+        }
+        DeviceStore::Postgres(_) => builtin_packs()
+            .into_iter()
+            .find(|p| p.pack.id == pack_id)
+            .map(Json)
+            .ok_or_else(|| ApiError::NotFound(format!("pack '{pack_id}' not found"))),
+    }
+}
+
+/// `POST /api/v1/packs`
+pub(crate) async fn create_pack(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Json(req): Json<UpsertCheckPackRequest>,
+) -> Result<(StatusCode, Json<StoredCheckPack>), ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    let id = req.id.trim().to_owned();
+    if id.is_empty() {
+        return Err(ApiError::Unprocessable("id must not be empty".to_owned()));
+    }
+    let stored = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if guard.packs.packs.contains_key(&id) {
+                return Err(ApiError::Unprocessable(format!(
+                    "pack '{id}' already exists"
+                )));
+            }
+            let entries = if req.entries.is_empty()
+                && let Some(ref base_id) = req.copy_from
+            {
+                guard
+                    .packs
+                    .packs
+                    .get(base_id)
+                    .ok_or_else(|| {
+                        ApiError::NotFound(format!("source pack '{base_id}' not found"))
+                    })?
+                    .pack
+                    .entries
+                    .clone()
+            } else {
+                req.entries
+            };
+            for entry in &entries {
+                validate_check_params(&entry.check_id, &entry.params, &guard.checks.catalog)?;
+            }
+            let pack = StoredCheckPack {
+                pack: CheckPack {
+                    id: id.clone(),
+                    name: req.name,
+                    description: req.description,
+                    version: req.version,
+                    entries,
+                },
+                builtin: false,
+            };
+            guard.packs.packs.insert(id.clone(), pack.clone());
+            pack
+        }
+        DeviceStore::Postgres(pool) => {
+            let entries_json =
+                serde_json::to_value(&req.entries).map_err(|_| ApiError::Internal)?;
+            sqlx::query(
+                "INSERT INTO check_packs (id, name, description, version, builtin, entries_json) VALUES ($1, $2, $3, $4, FALSE, $5)",
+            )
+            .bind(&id)
+            .bind(&req.name)
+            .bind(&req.description)
+            .bind(&req.version)
+            .bind(entries_json)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Unprocessable(format!("unable to create pack '{id}'")))?;
+            StoredCheckPack {
+                pack: CheckPack {
+                    id: id.clone(),
+                    name: req.name,
+                    description: req.description,
+                    version: req.version,
+                    entries: req.entries,
+                },
+                builtin: false,
+            }
+        }
+    };
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "pack_create",
+        "success",
+        &format!("created custom pack {id}"),
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(stored)))
+}
+
+/// `PUT /api/v1/packs/{id}`
+pub(crate) async fn update_pack(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(pack_id): Path<String>,
+    Json(req): Json<UpsertCheckPackRequest>,
+) -> Result<Json<StoredCheckPack>, ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    let updated = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let existing = guard
+                .packs
+                .packs
+                .get(&pack_id)
+                .ok_or_else(|| ApiError::NotFound(format!("pack '{pack_id}' not found")))?;
+            if existing.builtin {
+                return Err(ApiError::Forbidden(
+                    "built-in packs are read-only; create a custom copy".to_owned(),
+                ));
+            }
+            for entry in &req.entries {
+                validate_check_params(&entry.check_id, &entry.params, &guard.checks.catalog)?;
+            }
+            let pack = StoredCheckPack {
+                pack: CheckPack {
+                    id: pack_id.clone(),
+                    name: req.name,
+                    description: req.description,
+                    version: req.version,
+                    entries: req.entries,
+                },
+                builtin: false,
+            };
+            guard.packs.packs.insert(pack_id.clone(), pack.clone());
+            pack
+        }
+        DeviceStore::Postgres(_) => {
+            return Err(ApiError::Forbidden(
+                "built-in pack update unsupported".to_owned(),
+            ));
+        }
+    };
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "pack_update",
+        "success",
+        &format!("updated pack {pack_id}"),
+    )
+    .await;
+    Ok(Json(updated))
+}
+
+/// `DELETE /api/v1/packs/{id}`
+pub(crate) async fn delete_pack(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(pack_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let existing = guard
+                .packs
+                .packs
+                .get(&pack_id)
+                .ok_or_else(|| ApiError::NotFound(format!("pack '{pack_id}' not found")))?;
+            if existing.builtin {
+                return Err(ApiError::Forbidden(
+                    "built-in packs cannot be deleted".to_owned(),
+                ));
+            }
+            guard.packs.packs.remove(&pack_id);
+        }
+        DeviceStore::Postgres(pool) => {
+            let res = sqlx::query("DELETE FROM check_packs WHERE id = $1 AND builtin = FALSE")
+                .bind(&pack_id)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            if res.rows_affected() == 0 {
+                return Err(ApiError::Forbidden(
+                    "pack not found or is built-in read-only".to_owned(),
+                ));
+            }
+        }
+    }
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "pack_delete",
+        "success",
+        &format!("deleted pack {pack_id}"),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/v1/devices/{id}/assignment`
+pub(crate) async fn assign_device_pack(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<DeviceAssignmentRequest>,
+) -> Result<Json<DeviceAssignment>, ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let now = Utc::now();
+
+    let assignment = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            let pack = guard
+                .packs
+                .packs
+                .get(&req.pack_id)
+                .ok_or_else(|| ApiError::NotFound(format!("pack '{}' not found", req.pack_id)))?
+                .clone();
+            let resolved = resolve_checks(&pack.pack, &req.overrides, &guard.checks.catalog)?;
+
+            if let Some(stored) = guard.devices.get_mut(&device_id) {
+                stored.record.spec.checks.clone_from(&resolved);
+                if let Some(ref window) = req.maintenance_window_utc {
+                    stored
+                        .record
+                        .spec
+                        .policies
+                        .insert("patches.maintenance_window_utc".to_owned(), window.clone());
+                }
+            }
+            let assignment = DeviceAssignment {
+                device_id,
+                pack_id: pack.pack.id,
+                pack_version: pack.pack.version,
+                overrides: req.overrides,
+                maintenance_window_utc: req.maintenance_window_utc,
+                resolved_checks: resolved,
+                updated_at: now,
+            };
+            guard
+                .packs
+                .assignments
+                .insert(device_id, assignment.clone());
+            assignment
+        }
+        DeviceStore::Postgres(_) => {
+            return Err(ApiError::Unprocessable(
+                "postgres assignment requires migrated pack rows".to_owned(),
+            ));
+        }
+    };
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "device_assignment_update",
+        "success",
+        &format!("assigned pack {} to device {device_id}", assignment.pack_id),
+    )
+    .await;
+    Ok(Json(assignment))
+}
+
+/// `PUT /api/v1/devices/{id}/spec`
+pub(crate) async fn update_device_spec(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(raw_id): Path<String>,
+    Json(mut new_spec): Json<DeviceSpec>,
+) -> Result<Json<DeviceSpec>, ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+
+    let saved = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let stored = guard
+                .devices
+                .get_mut(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            // Preserve resolved checks managed via /assignment if caller omitted them.
+            if new_spec.checks.is_empty() && !stored.record.spec.checks.is_empty() {
+                new_spec.checks.clone_from(&stored.record.spec.checks);
+            }
+            stored.record.spec = new_spec.clone();
+            new_spec
+        }
+        DeviceStore::Postgres(pool) => {
+            let spec_json = serde_json::to_value(&new_spec).map_err(|_| ApiError::Internal)?;
+            let res = sqlx::query("UPDATE devices SET spec_json = $2 WHERE id = $1")
+                .bind(uuid)
+                .bind(spec_json)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            if res.rows_affected() == 0 {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            new_spec
+        }
+    };
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "device_spec_update",
+        "success",
+        &format!("updated feature spec for device {device_id}"),
+    )
+    .await;
+    Ok(Json(saved))
+}
+
+/// `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`
+pub(crate) async fn confirm_enforcement(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path((raw_id, raw_check)): Path<(String, String)>,
+    Json(req): Json<ConfirmEnforcementRequest>,
+) -> Result<Json<ConfirmEnforcementResponse>, ApiError> {
+    if !session.user.role.can_mutate() {
+        return Err(ApiError::Forbidden(
+            "admin or owner role required".to_owned(),
+        ));
+    }
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let check_id = CheckId::parse(&raw_check)
+        .map_err(|e| ApiError::BadRequest(format!("invalid check id: {e}")))?;
+
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let stored = guard
+                .devices
+                .get_mut(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            let Some(chk) = stored
+                .record
+                .spec
+                .checks
+                .iter_mut()
+                .find(|c| c.check_id == check_id)
+            else {
+                return Err(ApiError::NotFound(format!(
+                    "check '{check_id}' is not assigned to device {device_id}"
+                )));
+            };
+            chk.confirmed = true;
+            if req.opt_in_fix {
+                chk.opt_in_fix = true;
+            }
+        }
+        DeviceStore::Postgres(_) => {
+            return Err(ApiError::Unprocessable(
+                "postgres confirm-enforcement requires migrated spec row".to_owned(),
+            ));
+        }
+    }
+
+    admin_auth::record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "confirm_enforcement",
+        "success",
+        &format!("confirmed enforcement of {check_id} on {device_id}"),
+    )
+    .await;
+    Ok(Json(ConfirmEnforcementResponse {
+        device_id,
+        check_id,
+        confirmed: true,
+        opt_in_fix: req.opt_in_fix,
+    }))
+}

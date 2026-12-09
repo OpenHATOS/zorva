@@ -1,0 +1,3760 @@
+//! `OpenHATOS` MDM HTTP Web API (`mdm-api`).
+//!
+//! Backed by PostgreSQL via `sqlx` (with an in-memory backend for isolated unit tests),
+//! serving device fleet and package/security advisory data to the static Nuxt Web UI
+//! and processing sync requests from `mdm-serviced`.
+
+pub mod admin_auth;
+mod alerts;
+pub mod backup;
+mod checks_store;
+mod commands;
+mod enrollment;
+mod exceptions;
+mod fleet;
+mod isolation;
+pub mod mesh;
+mod packs;
+mod reports;
+
+pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use mdm_core::{
+    CertRenewRequest, CertRenewResponse, CsrEnrollRequest, CsrEnrollResponse, DeviceCa, DeviceId,
+    DeviceRecord, DeviceSpec, DeviceStatus, EncryptionBackend, EnrollmentState,
+    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, FirmwareInventory, FlatpakInventory,
+    FormFactor, POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
+    PolicySigningKey, ProblemDetails, RecoveryKeyAuditEvent, RevealRecoveryKeyRequest,
+    RevealRecoveryKeyResponse, RevokeDeviceResponse, SyncRequest, SyncResponse, TamperEvent,
+    TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest, UnenrollTokenResponse,
+    UnenrollVerifyRequest, UnenrollVerifyResponse, generate_escrow_master_key,
+    generate_random_token, hash_token_hex, open_recovery_key, seal_recovery_key, validate_hostname,
+    verify_device_csr,
+};
+use rustls::RootCertStore;
+use rustls::server::WebPkiClientVerifier;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::RwLock;
+use tower_http::{
+    compression::CompressionLayer,
+    cors::{AllowOrigin, CorsLayer},
+    limit::RequestBodyLimitLayer,
+    timeout::TimeoutLayer,
+    trace::TraceLayer,
+};
+use uuid::Uuid;
+
+/// Configuration for the `mdm-api` HTTP server.
+#[derive(Debug, Clone)]
+pub struct ApiConfig {
+    /// Socket address to listen on.
+    pub bind_addr: SocketAddr,
+    /// PostgreSQL connection URL (e.g., `postgres://mdm:secret@localhost:5432/mdm`).
+    pub database_url: Option<String>,
+    /// Allowed CORS origins for browser clients (e.g., the static Nuxt UI).
+    pub cors_origins: Vec<String>,
+    /// Optional shared enrollment token required on `POST /api/v1/sync`.
+    pub enrollment_token: Option<String>,
+    /// Optional Ed25519 signing key used to sign policy bundles (ephemeral if omitted).
+    pub policy_signing_key: Option<Arc<PolicySigningKey>>,
+    /// Optional Ed25519 CA used to issue and verify mTLS device client certificates.
+    pub device_ca: Option<Arc<DeviceCa>>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            database_url: None,
+            cors_origins: vec!["http://localhost:3000".to_owned()],
+            enrollment_token: None,
+            policy_signing_key: None,
+            device_ca: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoredDevice {
+    record: DeviceRecord,
+    packages: Option<PackageInventory>,
+    flatpak: Option<FlatpakInventory>,
+    firmware: Option<FirmwareInventory>,
+    policy_sequence: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StoredUnenrollToken {
+    device_id: DeviceId,
+    expires_at: DateTime<Utc>,
+    used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredDeviceCert {
+    device_id: DeviceId,
+    fingerprint_sha256: String,
+    not_after: DateTime<Utc>,
+    revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+struct StoredRecoveryEscrow {
+    device_id: DeviceId,
+    key_id: String,
+    volume_path: String,
+    sealed_key: String,
+}
+
+#[derive(Debug, Default)]
+struct MemoryStore {
+    devices: HashMap<DeviceId, StoredDevice>,
+    unenroll_tokens: HashMap<String, StoredUnenrollToken>,
+    tamper_events: HashMap<DeviceId, Vec<TamperEvent>>,
+    certificates: HashMap<String, StoredDeviceCert>,
+    recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
+    recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
+    admin_auth: admin_auth::AdminAuthMemory,
+    checks: checks_store::MemoryChecksState,
+    packs: packs::MemoryPacksState,
+    isolation: isolation::MemoryIsolationState,
+    commands: HashMap<DeviceId, Vec<mdm_core::SignedRemoteCommand>>,
+    fleet: fleet::MemoryFleetState,
+    exceptions: exceptions::MemoryExceptionsState,
+    alerts: alerts::MemoryAlertsState,
+    enrollment: enrollment::MemoryEnrollmentState,
+    mesh: mesh::MemoryMeshState,
+}
+
+#[derive(Debug, Clone)]
+enum DeviceStore {
+    Postgres(PgPool),
+    Memory(Arc<RwLock<MemoryStore>>),
+}
+
+/// Shared application state passed into Axum handlers.
+#[derive(Debug, Clone)]
+pub struct AppState {
+    store: DeviceStore,
+    enrollment_token: Option<String>,
+    signing_keys: Arc<RwLock<Vec<Arc<PolicySigningKey>>>>,
+    device_ca: Arc<DeviceCa>,
+    escrow_master_key: [u8; 32],
+    oidc: Option<OidcConfig>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::in_memory(None)
+    }
+}
+
+impl AppState {
+    /// Creates an in-memory [`AppState`] suitable for unit tests and local dev without Postgres.
+    #[must_use]
+    pub fn in_memory(enrollment_token: Option<String>) -> Self {
+        Self::in_memory_with_signing_key(enrollment_token, generate_ephemeral_signing_key())
+    }
+
+    /// Creates an in-memory [`AppState`] with an explicit Ed25519 [`PolicySigningKey`].
+    #[must_use]
+    pub fn in_memory_with_signing_key(
+        enrollment_token: Option<String>,
+        signing_key: Arc<PolicySigningKey>,
+    ) -> Self {
+        Self::in_memory_with_keys(
+            enrollment_token,
+            signing_key,
+            generate_ephemeral_device_ca(),
+        )
+    }
+
+    /// Creates an in-memory [`AppState`] with explicit policy signing key and device CA.
+    #[must_use]
+    pub fn in_memory_with_keys(
+        enrollment_token: Option<String>,
+        signing_key: Arc<PolicySigningKey>,
+        device_ca: Arc<DeviceCa>,
+    ) -> Self {
+        Self {
+            store: DeviceStore::Memory(Arc::new(RwLock::new(MemoryStore::default()))),
+            enrollment_token,
+            signing_keys: Arc::new(RwLock::new(vec![signing_key])),
+            device_ca,
+            escrow_master_key: load_escrow_master_key(),
+            oidc: OidcConfig::from_env(),
+        }
+    }
+
+    /// Creates an in-memory [`AppState`] with an explicit [`OidcConfig`] for integration tests.
+    #[must_use]
+    pub fn in_memory_with_oidc(oidc: OidcConfig) -> Self {
+        Self {
+            oidc: Some(oidc),
+            ..Self::default()
+        }
+    }
+
+    /// Connects to PostgreSQL, runs embedded migrations, and returns an [`AppState`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`sqlx::Error`] if connecting or running migrations fails.
+    pub async fn connect_postgres(
+        database_url: &str,
+        enrollment_token: Option<String>,
+        signing_key: Option<Arc<PolicySigningKey>>,
+        device_ca: Option<Arc<DeviceCa>>,
+    ) -> Result<Self, sqlx::Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .acquire_timeout(Duration::from_secs(5))
+            .idle_timeout(Duration::from_secs(300))
+            .connect(database_url)
+            .await?;
+
+        sqlx::migrate!("./migrations").run(&pool).await?;
+
+        let active_key = signing_key.unwrap_or_else(generate_ephemeral_signing_key);
+        let ca = device_ca.unwrap_or_else(generate_ephemeral_device_ca);
+
+        Ok(Self {
+            store: DeviceStore::Postgres(pool),
+            enrollment_token,
+            signing_keys: Arc::new(RwLock::new(vec![active_key])),
+            device_ca: ca,
+            escrow_master_key: load_escrow_master_key(),
+            oidc: OidcConfig::from_env(),
+        })
+    }
+
+    /// Returns the active [`DeviceCa`] used for mTLS device certificates.
+    #[must_use]
+    pub fn device_ca(&self) -> &DeviceCa {
+        &self.device_ca
+    }
+
+    /// Returns all active and historical public policy verification keys.
+    pub async fn policy_keys(&self) -> Vec<TrustedPolicyKey> {
+        let guard = self.signing_keys.read().await;
+        guard.iter().map(|k| k.public_key()).collect()
+    }
+
+    /// Rotates the active policy signing key while retaining prior public keys for verification.
+    pub async fn rotate_signing_key(&self, new_key: PolicySigningKey) {
+        let mut guard = self.signing_keys.write().await;
+        guard.push(Arc::new(new_key));
+    }
+}
+
+fn generate_ephemeral_signing_key() -> Arc<PolicySigningKey> {
+    tracing::warn!(
+        "MDM_POLICY_SIGNING_KEY not configured; generating ephemeral Ed25519 policy signing key"
+    );
+    #[expect(
+        clippy::expect_used,
+        reason = "system CSPRNG failure during key generation is unrecoverable"
+    )]
+    Arc::new(PolicySigningKey::generate("ephemeral-1").expect("generate ephemeral signing key"))
+}
+
+fn generate_ephemeral_device_ca() -> Arc<DeviceCa> {
+    tracing::warn!("MDM_CA_KEY not configured; generating ephemeral Ed25519 mTLS Device CA");
+    #[expect(
+        clippy::expect_used,
+        reason = "system CSPRNG failure during CA generation is unrecoverable"
+    )]
+    Arc::new(DeviceCa::generate().expect("generate ephemeral device CA"))
+}
+
+/// Builds a pure-Rust `rustls::ServerConfig` requiring client certificates signed by `ca`.
+///
+/// # Errors
+///
+/// Returns an error if PEM parsing or `rustls` configuration fails.
+pub fn build_mtls_server_config(
+    ca: &DeviceCa,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+) -> Result<rustls::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+    let mut roots = RootCertStore::empty();
+    let ca_der = CertificateDer::from(ca.ca_cert_der().to_vec());
+    roots.add(ca_der)?;
+
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(server_cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes())?;
+
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)?;
+    Ok(config)
+}
+
+/// Response wrapper for `GET /api/v1/policy-keys`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PolicyKeysResponse {
+    /// Trusted public Ed25519 keys for verifying signed policy bundles.
+    pub keys: Vec<TrustedPolicyKey>,
+}
+
+/// Response wrapper for `GET /api/v1/devices`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeviceListResponse {
+    /// Registered devices.
+    pub devices: Vec<DeviceRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DevicesQuery {
+    #[serde(default)]
+    needs_security_patches: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackagesQuery {
+    #[serde(default)]
+    security_only: bool,
+    search: Option<String>,
+}
+
+/// Response wrapper for `GET /api/v1/devices/{id}/tamper-events`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TamperEventsResponse {
+    /// Recorded tamper and failed unenrollment events for the device.
+    pub events: Vec<TamperEvent>,
+}
+
+/// Centralized API error serialized as RFC 9457 Problem Details.
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    /// Request validation failed.
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
+    /// Missing or invalid enrollment token.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    /// Operation denied by policy or invalid/expired unenrollment token.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    /// Requested resource was not found.
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// Semantic validation failed (RFC 9457 `422 Unprocessable Entity`).
+    #[error("unprocessable entity: {0}")]
+    Unprocessable(String),
+
+    /// Internal database or serialization error (never leaked verbatim to clients).
+    #[error("internal server error")]
+    Internal,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, problem_type, title, detail) = match self {
+            Self::BadRequest(msg) => (
+                StatusCode::BAD_REQUEST,
+                "https://openhatos.org/problems/bad-request",
+                "Bad Request",
+                msg,
+            ),
+            Self::Unauthorized(msg) => (
+                StatusCode::UNAUTHORIZED,
+                "https://openhatos.org/problems/unauthorized",
+                "Unauthorized",
+                msg,
+            ),
+            Self::Forbidden(msg) => (
+                StatusCode::FORBIDDEN,
+                "https://openhatos.org/problems/forbidden",
+                "Forbidden",
+                msg,
+            ),
+            Self::NotFound(msg) => (
+                StatusCode::NOT_FOUND,
+                "https://openhatos.org/problems/not-found",
+                "Not Found",
+                msg,
+            ),
+            Self::Unprocessable(msg) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "https://openhatos.org/problems/unprocessable-entity",
+                "Unprocessable Entity",
+                msg,
+            ),
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "https://openhatos.org/problems/internal",
+                "Internal Server Error",
+                "An unexpected internal error occurred.".to_owned(),
+            ),
+        };
+
+        let body = ProblemDetails::new(problem_type, title, status.as_u16(), detail);
+        (
+            status,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            )],
+            Json(body),
+        )
+            .into_response()
+    }
+}
+
+/// Builds the Axum [`Router`] with production middleware layers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Composes device, auth, and admin routers with security middleware"
+)]
+pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
+    let parsed_origins: Vec<HeaderValue> = cors_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .collect();
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(parsed_origins))
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::HeaderName::from_static("x-enrollment-token"),
+            header::HeaderName::from_static("x-csrf-token"),
+        ]);
+
+    let device_router = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/api/v1/ca.pem", get(get_ca_pem))
+        .route("/api/v1/policy-keys", get(get_policy_keys))
+        .route("/api/v1/enroll/csr", post(enroll_csr))
+        .route("/api/v1/enroll/code", post(enrollment::enroll_with_code))
+        .route("/api/v1/mesh/register", post(mesh::register_mesh_node))
+        .route("/api/v1/mesh/map/{id}", get(mesh::get_network_map))
+        .route("/api/v1/mesh/certs", post(mesh::issue_mesh_cert))
+        .route("/api/v1/enroll/renew", post(renew_cert))
+        .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
+        .route(
+            "/api/v1/devices/{id}/commands/{cmd_id}/result",
+            post(commands::report_command_result),
+        )
+        .route("/api/v1/sync", post(sync_device));
+
+    let auth_router = Router::new()
+        .route(
+            "/api/v1/auth/bootstrap",
+            post(admin_auth::complete_bootstrap),
+        )
+        .route(
+            "/api/v1/auth/passkey/login/start",
+            post(admin_auth::passkey_login_start),
+        )
+        .route(
+            "/api/v1/auth/passkey/login/finish",
+            post(admin_auth::passkey_login_finish),
+        )
+        .route("/api/v1/auth/oidc/login", get(admin_auth::oidc_login_start))
+        .route("/api/v1/auth/oidc/callback", get(admin_auth::oidc_callback));
+
+    let admin_router = Router::new()
+        .route("/api/v1/auth/me", get(admin_auth::get_me))
+        .route("/api/v1/auth/logout", post(admin_auth::logout))
+        .route(
+            "/api/v1/auth/passkey/register/start",
+            post(admin_auth::passkey_register_start),
+        )
+        .route(
+            "/api/v1/auth/passkey/register/finish",
+            post(admin_auth::passkey_register_finish),
+        )
+        .route("/api/v1/admin/users", get(admin_auth::list_admin_users))
+        .route(
+            "/api/v1/admin/users/{id}/role",
+            post(admin_auth::update_admin_role),
+        )
+        .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
+        .route("/api/v1/checks", get(checks_store::list_check_catalog))
+        .route(
+            "/api/v1/packs",
+            get(packs::list_packs).post(packs::create_pack),
+        )
+        .route(
+            "/api/v1/packs/{id}",
+            get(packs::get_pack)
+                .put(packs::update_pack)
+                .delete(packs::delete_pack),
+        )
+        .route(
+            "/api/v1/fleet/compliance",
+            get(checks_store::get_fleet_compliance),
+        )
+        .route("/api/v1/devices", get(list_devices))
+        .route("/api/v1/devices/{id}", get(get_device))
+        .route(
+            "/api/v1/devices/{id}/assignment",
+            axum::routing::put(packs::assign_device_pack),
+        )
+        .route(
+            "/api/v1/devices/{id}/spec",
+            axum::routing::put(packs::update_device_spec),
+        )
+        .route(
+            "/api/v1/devices/{id}/checks",
+            get(checks_store::get_device_checks),
+        )
+        .route(
+            "/api/v1/devices/{id}/checks/{check}/history",
+            get(checks_store::get_device_check_history),
+        )
+        .route(
+            "/api/v1/devices/{id}/checks/{check}/confirm-enforcement",
+            post(packs::confirm_enforcement),
+        )
+        .route("/api/v1/devices/{id}/packages", get(get_device_packages))
+        .route("/api/v1/devices/{id}/flatpaks", get(get_device_flatpaks))
+        .route("/api/v1/devices/{id}/firmware", get(get_device_firmware))
+        .route(
+            "/api/v1/devices/{id}/recovery-keys",
+            post(escrow_recovery_key),
+        )
+        .route(
+            "/api/v1/devices/{id}/recovery-keys/{escrow_id}/reveal",
+            post(reveal_recovery_key),
+        )
+        .route(
+            "/api/v1/devices/{id}/recovery-keys/audit",
+            get(get_recovery_key_audit),
+        )
+        .route(
+            "/api/v1/devices/{id}/unenroll-token",
+            post(issue_unenroll_token),
+        )
+        .route("/api/v1/devices/{id}/revoke", post(revoke_device))
+        .route("/api/v1/devices/{id}/tamper-events", get(get_tamper_events))
+        .route(
+            "/api/v1/devices/{id}/isolate",
+            post(isolation::isolate_device),
+        )
+        .route(
+            "/api/v1/devices/{id}/isolate/release",
+            post(isolation::release_isolation),
+        )
+        .route(
+            "/api/v1/devices/{id}/commands",
+            post(commands::enqueue_device_command).get(commands::list_device_commands),
+        )
+        .route(
+            "/api/v1/groups",
+            get(fleet::list_groups).post(fleet::upsert_group),
+        )
+        .route(
+            "/api/v1/groups/{group_id}",
+            axum::routing::delete(fleet::delete_group),
+        )
+        .route(
+            "/api/v1/rollouts",
+            get(fleet::list_rollouts).post(fleet::create_rollout),
+        )
+        .route(
+            "/api/v1/rollouts/{rollout_id}/advance",
+            post(fleet::advance_rollout),
+        )
+        .route("/api/v1/audit", get(fleet::list_audit_events))
+        .route(
+            "/api/v1/audit/sinks",
+            get(fleet::list_audit_sinks).post(fleet::create_audit_sink),
+        )
+        .route(
+            "/api/v1/exceptions",
+            get(exceptions::list_exceptions).post(exceptions::create_exception),
+        )
+        .route(
+            "/api/v1/exceptions/expiring",
+            get(exceptions::get_expiring_exceptions),
+        )
+        .route(
+            "/api/v1/exceptions/{exception_id}",
+            axum::routing::delete(exceptions::delete_exception),
+        )
+        .route(
+            "/api/v1/alerts/channels",
+            get(alerts::list_channels).post(alerts::create_channel),
+        )
+        .route(
+            "/api/v1/alerts/channels/{channel_id}",
+            axum::routing::delete(alerts::delete_channel),
+        )
+        .route(
+            "/api/v1/alerts/channels/{channel_id}/test",
+            post(alerts::test_channel),
+        )
+        .route("/api/v1/alerts/deliveries", get(alerts::list_deliveries))
+        .route(
+            "/api/v1/reports/compliance",
+            get(reports::export_compliance_report),
+        )
+        .route(
+            "/api/v1/reports/questionnaire",
+            get(reports::get_insurance_questionnaire),
+        )
+        .route(
+            "/api/v1/enrollment-codes",
+            get(enrollment::list_enrollment_codes).post(enrollment::create_enrollment_code),
+        )
+        .route(
+            "/api/v1/enrollment-codes/{code_id}",
+            axum::routing::delete(enrollment::revoke_enrollment_code),
+        )
+        .route("/api/v1/mesh/nodes", get(mesh::list_mesh_nodes))
+        .route(
+            "/api/v1/mesh/nodes/{id}/approve-routes",
+            post(mesh::approve_mesh_subnets),
+        )
+        .route(
+            "/api/v1/mesh/resources",
+            get(mesh::list_resources).post(mesh::upsert_resource),
+        )
+        .route(
+            "/api/v1/mesh/resources/{id}",
+            axum::routing::delete(mesh::delete_resource),
+        )
+        .route(
+            "/api/v1/mesh/grants",
+            get(mesh::list_grants).post(mesh::upsert_grant),
+        )
+        .route(
+            "/api/v1/mesh/grants/{id}",
+            axum::routing::delete(mesh::delete_grant),
+        )
+        .route("/api/v1/mesh/certs", get(mesh::list_mesh_certs))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_auth::require_admin_session,
+        ));
+
+    Router::new()
+        .merge(device_router)
+        .merge(auth_router)
+        .merge(admin_router)
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
+        .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+        .layer(cors)
+        .layer(CompressionLayer::new())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// Starts the HTTP server with graceful shutdown on `SIGINT` / `SIGTERM`.
+///
+/// # Errors
+///
+/// Returns an error if database connection/migration or socket binding fails.
+pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let state = if let Some(ref db_url) = config.database_url {
+        tracing::info!("connecting to PostgreSQL database");
+        AppState::connect_postgres(
+            db_url,
+            config.enrollment_token.clone(),
+            config.policy_signing_key.clone(),
+            config.device_ca.clone(),
+        )
+        .await?
+    } else {
+        tracing::warn!("DATABASE_URL not set; running with in-memory store");
+        let signing_key = config
+            .policy_signing_key
+            .clone()
+            .unwrap_or_else(generate_ephemeral_signing_key);
+        let device_ca = config
+            .device_ca
+            .clone()
+            .unwrap_or_else(generate_ephemeral_device_ca);
+        AppState::in_memory_with_keys(config.enrollment_token.clone(), signing_key, device_ca)
+    };
+
+    let _ = ensure_bootstrap_token(&state).await?;
+    let app = build_router(state, &config.cors_origins);
+    tracing::info!(bind_addr = %config.bind_addr, "starting mdm-api");
+    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError> {
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            sqlx::query("SELECT 1").execute(pool).await.map_err(|err| {
+                tracing::error!(%err, "readiness probe failed against PostgreSQL");
+                ApiError::Internal
+            })?;
+            Ok("ready")
+        }
+        DeviceStore::Memory(map) => {
+            let _guard = map.read().await;
+            Ok("ready")
+        }
+    }
+}
+
+async fn get_ca_pem(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-pem-file"),
+        )],
+        state.device_ca.ca_cert_pem().to_owned(),
+    )
+}
+
+async fn get_policy_keys(State(state): State<AppState>) -> Json<PolicyKeysResponse> {
+    Json(PolicyKeysResponse {
+        keys: state.policy_keys().await,
+    })
+}
+
+async fn list_devices(
+    State(state): State<AppState>,
+    Query(query): Query<DevicesQuery>,
+) -> Result<Json<DeviceListResponse>, ApiError> {
+    let mut devices = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT id, hostname, platform, form_factor, enrollment, spec, status FROM devices",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to list devices from PostgreSQL");
+                ApiError::Internal
+            })?;
+
+            rows.into_iter()
+                .map(|row| row_to_device_record(&row))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard.devices.values().map(|s| s.record.clone()).collect()
+        }
+    };
+
+    if query.needs_security_patches {
+        devices.retain(|d| d.status.package_summary.security_updates_count > 0);
+    }
+
+    // Surface devices with unapplied security patches at the top, ordered by severity & count.
+    devices.sort_by(|a, b| {
+        b.status
+            .package_summary
+            .highest_severity
+            .cmp(&a.status.package_summary.highest_severity)
+            .then_with(|| {
+                b.status
+                    .package_summary
+                    .security_updates_count
+                    .cmp(&a.status.package_summary.security_updates_count)
+            })
+            .then_with(|| a.hostname.cmp(&b.hostname))
+    });
+
+    Ok(Json(DeviceListResponse { devices }))
+}
+
+async fn get_device(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<DeviceRecord>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let record = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT id, hostname, platform, form_factor, enrollment, spec, status FROM devices WHERE id = $1",
+            )
+            .bind(device_id.as_uuid())
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to fetch device from PostgreSQL");
+                ApiError::Internal
+            })?;
+
+            match row {
+                Some(r) => row_to_device_record(&r)?,
+                None => return Err(ApiError::NotFound(format!("device {device_id} not found"))),
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard
+                .devices
+                .get(&device_id)
+                .map(|s| s.record.clone())
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?
+        }
+    };
+    Ok(Json(record))
+}
+
+async fn get_device_packages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<PackagesQuery>,
+) -> Result<Json<PackageInventory>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let packages_opt = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT packages FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| {
+                    tracing::error!(%err, "failed to fetch packages from PostgreSQL");
+                    ApiError::Internal
+                })?;
+
+            let Some(row) = row else {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            };
+
+            let raw: Option<sqlx::types::Json<PackageInventory>> =
+                row.try_get("packages").map_err(|err| {
+                    tracing::error!(%err, "failed to decode packages JSONB");
+                    ApiError::Internal
+                })?;
+            raw.map(|j| j.0)
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let stored = guard
+                .devices
+                .get(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            stored.packages.clone()
+        }
+    };
+
+    let mut inv = packages_opt.unwrap_or_else(|| {
+        PackageInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new())
+    });
+
+    if query.security_only {
+        inv.installed.clear();
+        inv.updates.retain(|u| u.advisory_id.is_some());
+    }
+
+    if let Some(ref needle) = query.search {
+        let lower = needle.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            inv.installed
+                .retain(|p| p.name.to_ascii_lowercase().contains(&lower));
+            inv.updates
+                .retain(|u| u.name.to_ascii_lowercase().contains(&lower));
+            inv.security_advisories.retain(|a| {
+                a.id.to_ascii_lowercase().contains(&lower)
+                    || a.title.to_ascii_lowercase().contains(&lower)
+                    || a.cves
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(&lower))
+                    || a.packages
+                        .iter()
+                        .any(|p| p.to_ascii_lowercase().contains(&lower))
+            });
+        }
+    }
+
+    Ok(Json(inv))
+}
+
+async fn get_device_flatpaks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<FlatpakInventory>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let flatpak_opt = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT flatpak FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| {
+                    tracing::error!(%err, "failed to fetch flatpak inventory from PostgreSQL");
+                    ApiError::Internal
+                })?;
+
+            let Some(row) = row else {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            };
+
+            let raw: Option<sqlx::types::Json<FlatpakInventory>> =
+                row.try_get("flatpak").map_err(|err| {
+                    tracing::error!(%err, "failed to decode flatpak JSONB");
+                    ApiError::Internal
+                })?;
+            raw.map(|j| j.0)
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let stored = guard
+                .devices
+                .get(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            stored.flatpak.clone()
+        }
+    };
+
+    Ok(Json(flatpak_opt.unwrap_or_else(|| {
+        FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new())
+    })))
+}
+
+async fn get_device_firmware(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<FirmwareInventory>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let firmware_opt = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT firmware FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| {
+                    tracing::error!(%err, "failed to fetch firmware inventory from PostgreSQL");
+                    ApiError::Internal
+                })?;
+
+            let Some(row) = row else {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            };
+
+            let raw: Option<sqlx::types::Json<FirmwareInventory>> =
+                row.try_get("firmware").map_err(|err| {
+                    tracing::error!(%err, "failed to decode firmware JSONB");
+                    ApiError::Internal
+                })?;
+            raw.map(|j| j.0)
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let stored = guard
+                .devices
+                .get(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            stored.firmware.clone()
+        }
+    };
+
+    Ok(Json(firmware_opt.unwrap_or_else(|| {
+        FirmwareInventory::from_parts(Utc::now(), None, Vec::new())
+    })))
+}
+
+fn load_escrow_master_key() -> [u8; 32] {
+    if let Ok(raw) = std::env::var("MDM_ESCROW_MASTER_KEY") {
+        let trimmed = raw.trim();
+        if trimmed.len() == 64 {
+            let mut key = [0_u8; 32];
+            let mut valid = true;
+            for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+                if let Ok(s) = std::str::from_utf8(chunk)
+                    && let Ok(byte) = u8::from_str_radix(s, 16)
+                {
+                    key[idx] = byte;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                return key;
+            }
+        }
+    }
+    generate_escrow_master_key()
+}
+
+fn backend_as_str(backend: EncryptionBackend) -> &'static str {
+    match backend {
+        EncryptionBackend::Luks2 => "luks2",
+        EncryptionBackend::Stratis => "stratis",
+        EncryptionBackend::Unencrypted => "unencrypted",
+        EncryptionBackend::Unknown => "unknown",
+    }
+}
+
+async fn escrow_recovery_key(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<EscrowRecoveryKeyRequest>,
+) -> Result<(StatusCode, Json<EscrowRecoveryKeyResponse>), ApiError> {
+    let device_id = parse_device_id(&id)?;
+    if req.key_id.trim().is_empty()
+        || req.volume_path.trim().is_empty()
+        || req.recovery_key.trim().is_empty()
+    {
+        return Err(ApiError::BadRequest(
+            "key_id, volume_path, and recovery_key must be non-empty".to_owned(),
+        ));
+    }
+
+    let escrow_id = uuid::Uuid::new_v4().to_string();
+    let created_at = Utc::now();
+    let aad = format!("{device_id}:{}", req.volume_path);
+    let sealed = seal_recovery_key(&state.escrow_master_key, aad.as_bytes(), &req.recovery_key)
+        .map_err(|err| {
+            tracing::error!(%err, "failed to seal recovery key");
+            ApiError::Internal
+        })?;
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let exists: Option<uuid::Uuid> =
+                sqlx::query_scalar("SELECT id FROM devices WHERE id = $1")
+                    .bind(device_id.as_uuid())
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(%err, "failed to verify device existence");
+                        ApiError::Internal
+                    })?;
+            if exists.is_none() {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            sqlx::query(
+                "INSERT INTO recovery_key_escrows (escrow_id, device_id, key_id, volume_path, backend, sealed_key, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(&escrow_id)
+            .bind(device_id.as_uuid())
+            .bind(&req.key_id)
+            .bind(&req.volume_path)
+            .bind(backend_as_str(req.backend))
+            .bind(&sealed)
+            .bind(created_at)
+            .execute(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to persist escrowed recovery key");
+                ApiError::Internal
+            })?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            guard.recovery_key_escrows.insert(
+                escrow_id.clone(),
+                StoredRecoveryEscrow {
+                    device_id,
+                    key_id: req.key_id.clone(),
+                    volume_path: req.volume_path.clone(),
+                    sealed_key: sealed,
+                },
+            );
+        }
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(EscrowRecoveryKeyResponse {
+            escrow_id,
+            device_id,
+            key_id: req.key_id,
+            volume_path: req.volume_path,
+            backend: req.backend,
+            created_at,
+        }),
+    ))
+}
+
+async fn reveal_recovery_key(
+    State(state): State<AppState>,
+    Path((id, escrow_id)): Path<(String, String)>,
+    Json(req): Json<RevealRecoveryKeyRequest>,
+) -> Result<Json<RevealRecoveryKeyResponse>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    if req.actor.trim().is_empty() || req.reason.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "actor and reason are required to reveal a recovery key".to_owned(),
+        ));
+    }
+
+    let revealed_at = Utc::now();
+    let event_id = uuid::Uuid::new_v4().to_string();
+
+    let (key_id, volume_path, sealed_key) = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT key_id, volume_path, backend, sealed_key FROM recovery_key_escrows WHERE escrow_id = $1 AND device_id = $2",
+            )
+            .bind(&escrow_id)
+            .bind(device_id.as_uuid())
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to query escrowed recovery key");
+                ApiError::Internal
+            })?;
+            let Some(row) = row else {
+                return Err(ApiError::NotFound(format!(
+                    "recovery key escrow {escrow_id} not found"
+                )));
+            };
+            let key_id: String = row.try_get("key_id").map_err(|_| ApiError::Internal)?;
+            let volume_path: String = row.try_get("volume_path").map_err(|_| ApiError::Internal)?;
+            let sealed_key: String = row.try_get("sealed_key").map_err(|_| ApiError::Internal)?;
+
+            sqlx::query(
+                "INSERT INTO recovery_key_audit (event_id, escrow_id, device_id, actor, reason, revealed_at) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&event_id)
+            .bind(&escrow_id)
+            .bind(device_id.as_uuid())
+            .bind(&req.actor)
+            .bind(&req.reason)
+            .bind(revealed_at)
+            .execute(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to record recovery key reveal audit event");
+                ApiError::Internal
+            })?;
+
+            (key_id, volume_path, sealed_key)
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let stored = guard
+                .recovery_key_escrows
+                .get(&escrow_id)
+                .filter(|e| e.device_id == device_id)
+                .ok_or_else(|| {
+                    ApiError::NotFound(format!("recovery key escrow {escrow_id} not found"))
+                })?
+                .clone();
+            guard
+                .recovery_key_audit
+                .entry(device_id)
+                .or_default()
+                .push(RecoveryKeyAuditEvent {
+                    event_id,
+                    escrow_id: escrow_id.clone(),
+                    device_id,
+                    actor: req.actor,
+                    reason: req.reason,
+                    revealed_at,
+                });
+            (stored.key_id, stored.volume_path, stored.sealed_key)
+        }
+    };
+
+    let aad = format!("{device_id}:{volume_path}");
+    let recovery_key = open_recovery_key(&state.escrow_master_key, aad.as_bytes(), &sealed_key)
+        .map_err(|err| {
+            tracing::error!(%err, "failed to decrypt escrowed recovery key");
+            ApiError::Internal
+        })?;
+
+    Ok(Json(RevealRecoveryKeyResponse {
+        escrow_id,
+        device_id,
+        key_id,
+        recovery_key,
+        revealed_at,
+    }))
+}
+
+async fn get_recovery_key_audit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<RecoveryKeyAuditEvent>>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let events = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT event_id, escrow_id, actor, reason, revealed_at FROM recovery_key_audit WHERE device_id = $1 ORDER BY revealed_at DESC",
+            )
+            .bind(device_id.as_uuid())
+            .fetch_all(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to fetch recovery key audit events");
+                ApiError::Internal
+            })?;
+            rows.into_iter()
+                .map(|row| -> Result<RecoveryKeyAuditEvent, ApiError> {
+                    Ok(RecoveryKeyAuditEvent {
+                        event_id: row.try_get("event_id").map_err(|_| ApiError::Internal)?,
+                        escrow_id: row.try_get("escrow_id").map_err(|_| ApiError::Internal)?,
+                        device_id,
+                        actor: row.try_get("actor").map_err(|_| ApiError::Internal)?,
+                        reason: row.try_get("reason").map_err(|_| ApiError::Internal)?,
+                        revealed_at: row.try_get("revealed_at").map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            guard
+                .recovery_key_audit
+                .get(&device_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    Ok(Json(events))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Syncs posture, checks, exceptions, group inheritance, commands, and non-blocking alerts"
+)]
+async fn sync_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SyncRequest>,
+) -> Result<Json<SyncResponse>, ApiError> {
+    let cert_fingerprint = headers
+        .get("x-client-cert-fingerprint")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(ref fp) = cert_fingerprint {
+        verify_active_client_cert(&state.store, req.device_id, fp).await?;
+    } else if let Some(expected) = &state.enrollment_token {
+        let provided = headers
+            .get("x-enrollment-token")
+            .and_then(|v| v.to_str().ok());
+        if provided != Some(expected.as_str()) {
+            return Err(ApiError::Unauthorized(
+                "missing or invalid enrollment token or client certificate".to_owned(),
+            ));
+        }
+    }
+
+    ensure_device_not_revoked(&state.store, req.device_id).await?;
+
+    let hostname = validate_hostname(&req.hostname)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .to_owned();
+
+    let mut status = req.status;
+    if let Some(ref fp) = req.flatpak {
+        status.flatpak_summary = Some(fp.summary.clone());
+    }
+    if let Some(ref fw) = req.firmware {
+        status.firmware_summary = Some(fw.summary.clone());
+    }
+    if let Some(ref inv) = req.packages {
+        status.package_summary = inv.summary.clone();
+    }
+
+    let synced_at = Utc::now();
+    let check_results = status.check_results.clone();
+    let catalog_snapshot = match &state.store {
+        DeviceStore::Memory(mem) => mem.read().await.checks.catalog.clone(),
+        DeviceStore::Postgres(_) => std::collections::BTreeMap::new(),
+    };
+    let excepted_ids: std::collections::BTreeSet<mdm_core::CheckId> =
+        exceptions::active_excepted_map_for_device(&state.store, req.device_id, synced_at)
+            .await?
+            .into_keys()
+            .collect();
+    let (computed_state, _) = checks_store::score_device_results(
+        &check_results,
+        &catalog_snapshot,
+        &excepted_ids,
+        synced_at,
+        synced_at,
+    );
+    status.state = computed_state;
+    status.compliant = computed_state == mdm_core::DeviceState::Compliant;
+    let incoming_tamper_events = req.tamper_events;
+
+    let (enrollment, spec, sequence) = upsert_synced_device(
+        &state.store,
+        req.device_id,
+        hostname,
+        req.platform,
+        req.form_factor,
+        status,
+        req.packages,
+        req.flatpak,
+        req.firmware,
+        synced_at,
+    )
+    .await?;
+
+    if !check_results.is_empty() {
+        checks_store::persist_check_results(&state.store, req.device_id, &check_results, synced_at)
+            .await?;
+    }
+
+    if !incoming_tamper_events.is_empty() {
+        record_tamper_events(&state.store, req.device_id, &incoming_tamper_events).await?;
+        alerts::dispatch_alert_background(
+            state.store.clone(),
+            state.escrow_master_key,
+            mdm_core::AlertPayload {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                event_kind: mdm_core::AlertEventKind::TamperEvent,
+                title: "Tamper event reported".to_owned(),
+                message: format!(
+                    "Device {} reported {} tamper event(s)",
+                    req.device_id,
+                    incoming_tamper_events.len()
+                ),
+                device_id: Some(req.device_id),
+                dedup_key: format!("tamper:{}", req.device_id),
+                occurred_at: synced_at,
+            },
+        );
+    }
+
+    if computed_state == mdm_core::DeviceState::NonCompliant {
+        alerts::dispatch_alert_background(
+            state.store.clone(),
+            state.escrow_master_key,
+            mdm_core::AlertPayload {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                event_kind: mdm_core::AlertEventKind::DeviceNonCompliantOrStale,
+                title: "Device non-compliant".to_owned(),
+                message: format!("Device {} transitioned to non_compliant", req.device_id),
+                device_id: Some(req.device_id),
+                dedup_key: format!("non_compliant:{}", req.device_id),
+                occurred_at: synced_at,
+            },
+        );
+    }
+
+    let spec = fleet::apply_group_inheritance(&state.store, req.device_id, &spec).await?;
+    let bundle = sign_device_bundle(&state, req.device_id, sequence, synced_at, &spec).await?;
+    let pending_commands = commands::load_pending_commands(&state.store, req.device_id).await?;
+
+    Ok(Json(SyncResponse {
+        enrollment,
+        spec,
+        synced_at,
+        signed_bundle: Some(bundle),
+        pending_commands,
+    }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper bundling validated sync fields for Postgres/memory upsert"
+)]
+async fn upsert_synced_device(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    hostname: String,
+    platform: Platform,
+    form_factor: FormFactor,
+    status: DeviceStatus,
+    packages: Option<PackageInventory>,
+    flatpak: Option<FlatpakInventory>,
+    firmware: Option<FirmwareInventory>,
+    synced_at: chrono::DateTime<Utc>,
+) -> Result<(EnrollmentState, DeviceSpec, u64), ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let platform_json = serialize_enum(&platform)?;
+            let form_factor_json = serialize_enum(&form_factor)?;
+            let enrollment_json = serialize_enum(&EnrollmentState::Enrolled)?;
+            let default_spec = DeviceSpec::default();
+
+            let row = sqlx::query(
+                r"
+                INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, packages, flatpak, firmware, updated_at, policy_sequence)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1)
+                ON CONFLICT (id) DO UPDATE SET
+                    hostname = EXCLUDED.hostname,
+                    platform = EXCLUDED.platform,
+                    form_factor = EXCLUDED.form_factor,
+                    enrollment = EXCLUDED.enrollment,
+                    status = EXCLUDED.status,
+                    packages = COALESCE(EXCLUDED.packages, devices.packages),
+                    flatpak = COALESCE(EXCLUDED.flatpak, devices.flatpak),
+                    firmware = COALESCE(EXCLUDED.firmware, devices.firmware),
+                    updated_at = EXCLUDED.updated_at,
+                    policy_sequence = devices.policy_sequence + 1
+                RETURNING enrollment, spec, policy_sequence
+                ",
+            )
+            .bind(device_id.as_uuid())
+            .bind(&hostname)
+            .bind(&platform_json)
+            .bind(&form_factor_json)
+            .bind(&enrollment_json)
+            .bind(sqlx::types::Json(&default_spec))
+            .bind(sqlx::types::Json(&status))
+            .bind(packages.as_ref().map(sqlx::types::Json))
+            .bind(flatpak.as_ref().map(sqlx::types::Json))
+            .bind(firmware.as_ref().map(sqlx::types::Json))
+            .bind(synced_at)
+            .fetch_one(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to upsert device in PostgreSQL");
+                ApiError::Internal
+            })?;
+
+            let enrolled_str: String = row.try_get("enrollment").map_err(|_| ApiError::Internal)?;
+            let enrollment: EnrollmentState = deserialize_enum(&enrolled_str)?;
+            let spec: sqlx::types::Json<DeviceSpec> =
+                row.try_get("spec").map_err(|_| ApiError::Internal)?;
+            let seq_raw: i64 = row
+                .try_get("policy_sequence")
+                .map_err(|_| ApiError::Internal)?;
+            let sequence = u64::try_from(seq_raw).map_err(|_| ApiError::Internal)?;
+            Ok((enrollment, spec.0, sequence))
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let entry = guard
+                .devices
+                .entry(device_id)
+                .and_modify(|existing| {
+                    existing.record.hostname.clone_from(&hostname);
+                    existing.record.platform = platform;
+                    existing.record.form_factor = form_factor;
+                    existing.record.enrollment = EnrollmentState::Enrolled;
+                    existing.record.status = status.clone();
+                    if packages.is_some() {
+                        existing.packages.clone_from(&packages);
+                    }
+                    if flatpak.is_some() {
+                        existing.flatpak.clone_from(&flatpak);
+                    }
+                    if firmware.is_some() {
+                        existing.firmware.clone_from(&firmware);
+                    }
+                    existing.policy_sequence = existing.policy_sequence.saturating_add(1);
+                })
+                .or_insert_with(|| StoredDevice {
+                    record: DeviceRecord {
+                        id: device_id,
+                        hostname,
+                        platform,
+                        form_factor,
+                        enrollment: EnrollmentState::Enrolled,
+                        spec: DeviceSpec::default(),
+                        status,
+                    },
+                    packages,
+                    flatpak,
+                    firmware,
+                    policy_sequence: 1,
+                });
+            Ok((
+                entry.record.enrollment,
+                entry.record.spec.clone(),
+                entry.policy_sequence,
+            ))
+        }
+    }
+}
+
+async fn sign_device_bundle(
+    state: &AppState,
+    device_id: DeviceId,
+    sequence: u64,
+    issued_at: chrono::DateTime<Utc>,
+    spec: &DeviceSpec,
+) -> Result<mdm_core::SignedPolicyBundle, ApiError> {
+    let active_key = {
+        let guard = state.signing_keys.read().await;
+        guard.last().cloned().ok_or(ApiError::Internal)?
+    };
+    active_key
+        .sign(&PolicyBundlePayload {
+            version: POLICY_BUNDLE_SCHEMA_VERSION,
+            device_id,
+            sequence,
+            issued_at,
+            expires_at: None,
+            spec: spec.clone(),
+        })
+        .map_err(|err| {
+            tracing::error!(%err, "failed to sign policy bundle");
+            ApiError::Internal
+        })
+}
+
+async fn issue_unenroll_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Option<Json<UnenrollTokenIssueRequest>>,
+) -> Result<(StatusCode, Json<UnenrollTokenResponse>), ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let ttl_secs = req
+        .and_then(|Json(r)| r.ttl_secs)
+        .unwrap_or(300)
+        .clamp(30, 3600);
+    let ttl_i64 = i64::try_from(ttl_secs).unwrap_or(300);
+    let expires_at = Utc::now() + ChronoDuration::seconds(ttl_i64);
+    let token = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let token_hash = hash_token_hex(&token);
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let exists = sqlx::query("SELECT 1 FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| {
+                    tracing::error!(%err, "failed to verify device before issuing unenroll token");
+                    ApiError::Internal
+                })?;
+            if exists.is_none() {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            sqlx::query(
+                "INSERT INTO unenroll_tokens (token_hash, device_id, expires_at) VALUES ($1, $2, $3)",
+            )
+            .bind(&token_hash)
+            .bind(device_id.as_uuid())
+            .bind(expires_at)
+            .execute(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to persist unenroll token");
+                ApiError::Internal
+            })?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            guard.unenroll_tokens.insert(
+                token_hash,
+                StoredUnenrollToken {
+                    device_id,
+                    expires_at,
+                    used_at: None,
+                },
+            );
+        }
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(UnenrollTokenResponse {
+            device_id,
+            token,
+            expires_at,
+        }),
+    ))
+}
+
+async fn verify_unenroll(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UnenrollVerifyRequest>,
+) -> Result<Json<UnenrollVerifyResponse>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let token = req.token.trim();
+    if token.is_empty() {
+        record_failed_unenroll(
+            &state.store,
+            device_id,
+            TamperEventKind::InvalidUnenrollToken,
+            "empty unenrollment token presented",
+        )
+        .await;
+        return Err(ApiError::Forbidden("invalid unenrollment token".to_owned()));
+    }
+
+    let token_hash = hash_token_hex(token);
+    let now = Utc::now();
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            verify_unenroll_postgres(pool, device_id, &token_hash, now).await
+        }
+        DeviceStore::Memory(mem) => verify_unenroll_memory(mem, device_id, &token_hash, now).await,
+    }
+}
+
+async fn verify_unenroll_postgres(
+    pool: &PgPool,
+    device_id: DeviceId,
+    token_hash: &str,
+    now: DateTime<Utc>,
+) -> Result<Json<UnenrollVerifyResponse>, ApiError> {
+    let device_exists = sqlx::query("SELECT 1 FROM devices WHERE id = $1")
+        .bind(device_id.as_uuid())
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    if device_exists.is_none() {
+        return Err(ApiError::NotFound(format!("device {device_id} not found")));
+    }
+
+    let row = sqlx::query(
+        "SELECT device_id, expires_at, used_at FROM unenroll_tokens WHERE token_hash = $1",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+
+    let Some(row) = row else {
+        record_failed_unenroll_pg(
+            pool,
+            device_id,
+            TamperEventKind::InvalidUnenrollToken,
+            "unknown unenrollment token presented",
+        )
+        .await;
+        return Err(ApiError::Forbidden("invalid unenrollment token".to_owned()));
+    };
+
+    let token_device: Uuid = row.try_get("device_id").map_err(|_| ApiError::Internal)?;
+    let expires_at: DateTime<Utc> = row.try_get("expires_at").map_err(|_| ApiError::Internal)?;
+    let used_at: Option<DateTime<Utc>> = row.try_get("used_at").map_err(|_| ApiError::Internal)?;
+
+    if token_device != device_id.as_uuid() || used_at.is_some() {
+        record_failed_unenroll_pg(
+            pool,
+            device_id,
+            TamperEventKind::InvalidUnenrollToken,
+            "unenrollment token already used or bound to another device",
+        )
+        .await;
+        return Err(ApiError::Forbidden("invalid unenrollment token".to_owned()));
+    }
+
+    if now > expires_at {
+        record_failed_unenroll_pg(
+            pool,
+            device_id,
+            TamperEventKind::ExpiredUnenrollToken,
+            "expired unenrollment token presented",
+        )
+        .await;
+        return Err(ApiError::Forbidden(
+            "unenrollment token has expired".to_owned(),
+        ));
+    }
+
+    let updated = sqlx::query(
+        "UPDATE unenroll_tokens SET used_at = $1 WHERE token_hash = $2 AND used_at IS NULL",
+    )
+    .bind(now)
+    .bind(token_hash)
+    .execute(pool)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::Forbidden(
+            "unenrollment token already consumed".to_owned(),
+        ));
+    }
+
+    let revoked_json = serialize_enum(&EnrollmentState::Revoked)?;
+    sqlx::query("UPDATE devices SET enrollment = $1, updated_at = $2 WHERE id = $3")
+        .bind(&revoked_json)
+        .bind(now)
+        .bind(device_id.as_uuid())
+        .execute(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+
+    Ok(Json(UnenrollVerifyResponse {
+        device_id,
+        enrollment: EnrollmentState::Revoked,
+        unenrolled_at: now,
+    }))
+}
+
+async fn verify_unenroll_memory(
+    mem: &Arc<RwLock<MemoryStore>>,
+    device_id: DeviceId,
+    token_hash: &str,
+    now: DateTime<Utc>,
+) -> Result<Json<UnenrollVerifyResponse>, ApiError> {
+    let mut guard = mem.write().await;
+    if !guard.devices.contains_key(&device_id) {
+        return Err(ApiError::NotFound(format!("device {device_id} not found")));
+    }
+
+    let validation = match guard.unenroll_tokens.get(token_hash) {
+        None => Err((
+            TamperEventKind::InvalidUnenrollToken,
+            "unknown unenrollment token presented",
+            "invalid unenrollment token",
+        )),
+        Some(tok) if tok.device_id != device_id || tok.used_at.is_some() => Err((
+            TamperEventKind::InvalidUnenrollToken,
+            "unenrollment token already used or bound to another device",
+            "invalid unenrollment token",
+        )),
+        Some(tok) if now > tok.expires_at => Err((
+            TamperEventKind::ExpiredUnenrollToken,
+            "expired unenrollment token presented",
+            "unenrollment token has expired",
+        )),
+        Some(_) => Ok(()),
+    };
+
+    if let Err((kind, detail, err_msg)) = validation {
+        tracing::warn!(%device_id, %kind, "{detail}");
+        guard
+            .tamper_events
+            .entry(device_id)
+            .or_default()
+            .push(TamperEvent {
+                id: Uuid::new_v4(),
+                kind,
+                detail: detail.to_owned(),
+                occurred_at: now,
+            });
+        return Err(ApiError::Forbidden(err_msg.to_owned()));
+    }
+
+    if let Some(tok) = guard.unenroll_tokens.get_mut(token_hash) {
+        tok.used_at = Some(now);
+    }
+    if let Some(dev) = guard.devices.get_mut(&device_id) {
+        dev.record.enrollment = EnrollmentState::Revoked;
+    }
+
+    Ok(Json(UnenrollVerifyResponse {
+        device_id,
+        enrollment: EnrollmentState::Revoked,
+        unenrolled_at: now,
+    }))
+}
+
+async fn get_tamper_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TamperEventsResponse>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let events = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let exists = sqlx::query("SELECT 1 FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            if exists.is_none() {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            let rows = sqlx::query(
+                "SELECT id, kind, detail, occurred_at FROM tamper_events WHERE device_id = $1 ORDER BY occurred_at DESC",
+            )
+            .bind(device_id.as_uuid())
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+
+            rows.into_iter()
+                .map(|row| {
+                    let event_id: Uuid = row.try_get("id").map_err(|_| ApiError::Internal)?;
+                    let kind_raw: String = row.try_get("kind").map_err(|_| ApiError::Internal)?;
+                    let kind: TamperEventKind = deserialize_enum(&kind_raw)?;
+                    let detail: String = row.try_get("detail").map_err(|_| ApiError::Internal)?;
+                    let occurred_at: DateTime<Utc> =
+                        row.try_get("occurred_at").map_err(|_| ApiError::Internal)?;
+                    Ok(TamperEvent {
+                        id: event_id,
+                        kind,
+                        detail,
+                        occurred_at,
+                    })
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            guard
+                .tamper_events
+                .get(&device_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    Ok(Json(TamperEventsResponse { events }))
+}
+
+async fn record_tamper_events(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    events: &[TamperEvent],
+) -> Result<(), ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            for event in events {
+                let kind_json = serialize_enum(&event.kind)?;
+                sqlx::query(
+                    "INSERT INTO tamper_events (id, device_id, kind, detail, occurred_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(event.id)
+                .bind(device_id.as_uuid())
+                .bind(&kind_json)
+                .bind(&event.detail)
+                .bind(event.occurred_at)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let entry = guard.tamper_events.entry(device_id).or_default();
+            for event in events {
+                if !entry.iter().any(|existing| existing.id == event.id) {
+                    entry.push(event.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn record_failed_unenroll(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    kind: TamperEventKind,
+    detail: &str,
+) {
+    tracing::warn!(%device_id, %kind, "{detail}");
+    if let DeviceStore::Postgres(pool) = store {
+        record_failed_unenroll_pg(pool, device_id, kind, detail).await;
+    } else if let DeviceStore::Memory(mem) = store {
+        let mut guard = mem.write().await;
+        if guard.devices.contains_key(&device_id) {
+            guard
+                .tamper_events
+                .entry(device_id)
+                .or_default()
+                .push(TamperEvent {
+                    id: Uuid::new_v4(),
+                    kind,
+                    detail: detail.to_owned(),
+                    occurred_at: Utc::now(),
+                });
+        }
+    }
+}
+
+async fn record_failed_unenroll_pg(
+    pool: &PgPool,
+    device_id: DeviceId,
+    kind: TamperEventKind,
+    detail: &str,
+) {
+    tracing::warn!(%device_id, %kind, "{detail}");
+    if let Ok(kind_json) = serialize_enum(&kind) {
+        let _ = sqlx::query(
+            "INSERT INTO tamper_events (id, device_id, kind, detail, occurred_at) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(device_id.as_uuid())
+        .bind(kind_json)
+        .bind(detail)
+        .bind(Utc::now())
+        .execute(pool)
+        .await;
+    }
+}
+
+async fn enroll_csr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CsrEnrollRequest>,
+) -> Result<(StatusCode, Json<CsrEnrollResponse>), ApiError> {
+    if let Some(expected) = &state.enrollment_token {
+        let provided = headers
+            .get("x-enrollment-token")
+            .and_then(|v| v.to_str().ok());
+        if provided != Some(expected.as_str()) {
+            return Err(ApiError::Unauthorized(
+                "missing or invalid bootstrap enrollment token".to_owned(),
+            ));
+        }
+    }
+
+    let hostname = validate_hostname(&req.hostname)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .to_owned();
+    let pubkey = verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    ensure_device_not_revoked(&state.store, req.csr.device_id).await?;
+
+    let now = Utc::now();
+    let status = DeviceStatus {
+        os_version: "unknown".to_owned(),
+        compliant: true,
+        last_seen: now,
+        package_summary: mdm_core::PackageSummary::default(),
+        facts: std::collections::BTreeMap::from([(
+            "tpm_backed".to_owned(),
+            req.csr.tpm_backed.to_string(),
+        )]),
+        policy_statuses: Vec::new(),
+        applied_policy_sequence: None,
+        tamper_events: Vec::new(),
+        reboot_required: false,
+        repo_audit: None,
+        flatpak_summary: None,
+        firmware_summary: None,
+        disk_encryption: None,
+        check_results: Vec::new(),
+        state: mdm_core::DeviceState::Stale,
+    };
+
+    let (enrollment, _, _) = upsert_synced_device(
+        &state.store,
+        req.csr.device_id,
+        hostname,
+        req.platform,
+        req.form_factor,
+        status,
+        None,
+        None,
+        None,
+        now,
+    )
+    .await?;
+
+    let cert = state
+        .device_ca
+        .issue_client_cert(req.csr.device_id, &pubkey, 86_400)
+        .map_err(|_| ApiError::Internal)?;
+    store_device_cert(&state.store, req.csr.device_id, &cert, req.csr.tpm_backed).await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CsrEnrollResponse {
+            enrollment,
+            certificate: cert,
+        }),
+    ))
+}
+
+async fn renew_cert(
+    State(state): State<AppState>,
+    Json(req): Json<CertRenewRequest>,
+) -> Result<Json<CertRenewResponse>, ApiError> {
+    let pubkey = verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    ensure_device_not_revoked(&state.store, req.csr.device_id).await?;
+    verify_active_client_cert(
+        &state.store,
+        req.csr.device_id,
+        req.current_fingerprint_sha256.trim(),
+    )
+    .await?;
+
+    let cert = state
+        .device_ca
+        .issue_client_cert(req.csr.device_id, &pubkey, 86_400)
+        .map_err(|_| ApiError::Internal)?;
+    store_device_cert(&state.store, req.csr.device_id, &cert, req.csr.tpm_backed).await?;
+
+    Ok(Json(CertRenewResponse {
+        enrollment: EnrollmentState::Enrolled,
+        certificate: cert,
+    }))
+}
+
+async fn revoke_device(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<RevokeDeviceResponse>, ApiError> {
+    let device_id = parse_device_id(&id)?;
+    let now = Utc::now();
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let revoked_json = serialize_enum(&EnrollmentState::Revoked)?;
+            let updated =
+                sqlx::query("UPDATE devices SET enrollment = $1, updated_at = $2 WHERE id = $3")
+                    .bind(&revoked_json)
+                    .bind(now)
+                    .bind(device_id.as_uuid())
+                    .execute(pool)
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
+            if updated.rows_affected() == 0 {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            sqlx::query(
+                "UPDATE device_certificates SET revoked_at = $1 WHERE device_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(device_id.as_uuid())
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let Some(dev) = guard.devices.get_mut(&device_id) else {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            };
+            dev.record.enrollment = EnrollmentState::Revoked;
+            for cert in guard.certificates.values_mut() {
+                if cert.device_id == device_id && cert.revoked_at.is_none() {
+                    cert.revoked_at = Some(now);
+                }
+            }
+        }
+    }
+
+    Ok(Json(RevokeDeviceResponse {
+        device_id,
+        enrollment: EnrollmentState::Revoked,
+        revoked_at: now,
+    }))
+}
+
+async fn store_device_cert(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    cert: &mdm_core::ClientCertBundle,
+    tpm_backed: bool,
+) -> Result<(), ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after, tpm_backed) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&cert.serial_hex)
+            .bind(device_id.as_uuid())
+            .bind(&cert.fingerprint_sha256)
+            .bind(cert.not_before)
+            .bind(cert.not_after)
+            .bind(tpm_backed)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard.certificates.insert(
+                cert.fingerprint_sha256.clone(),
+                StoredDeviceCert {
+                    device_id,
+                    fingerprint_sha256: cert.fingerprint_sha256.clone(),
+                    not_after: cert.not_after,
+                    revoked_at: None,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_device_not_revoked(
+    store: &DeviceStore,
+    device_id: DeviceId,
+) -> Result<(), ApiError> {
+    let is_revoked = match store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT enrollment FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            match row {
+                Some(r) => {
+                    let raw: String = r.try_get("enrollment").map_err(|_| ApiError::Internal)?;
+                    let state: EnrollmentState = deserialize_enum(&raw)?;
+                    state == EnrollmentState::Revoked
+                }
+                None => false,
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard
+                .devices
+                .get(&device_id)
+                .is_some_and(|d| d.record.enrollment == EnrollmentState::Revoked)
+        }
+    };
+
+    if is_revoked {
+        return Err(ApiError::Forbidden(format!(
+            "device {device_id} enrollment has been revoked"
+        )));
+    }
+    Ok(())
+}
+
+async fn verify_active_client_cert(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    fingerprint: &str,
+) -> Result<(), ApiError> {
+    let now = Utc::now();
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT device_id, not_after, revoked_at FROM device_certificates WHERE fingerprint_sha256 = $1",
+            )
+            .bind(fingerprint)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(row) = row else {
+                return Err(ApiError::Unauthorized(
+                    "unrecognized client certificate".to_owned(),
+                ));
+            };
+            let cert_dev: Uuid = row.try_get("device_id").map_err(|_| ApiError::Internal)?;
+            let not_after: DateTime<Utc> =
+                row.try_get("not_after").map_err(|_| ApiError::Internal)?;
+            let revoked_at: Option<DateTime<Utc>> =
+                row.try_get("revoked_at").map_err(|_| ApiError::Internal)?;
+            if cert_dev != device_id.as_uuid() || revoked_at.is_some() || now > not_after {
+                return Err(ApiError::Forbidden(
+                    "client certificate is revoked, expired, or bound to another device".to_owned(),
+                ));
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let Some(cert) = guard.certificates.get(fingerprint) else {
+                return Err(ApiError::Unauthorized(
+                    "unrecognized client certificate".to_owned(),
+                ));
+            };
+            if cert.device_id != device_id
+                || cert.revoked_at.is_some()
+                || now > cert.not_after
+                || cert.fingerprint_sha256 != fingerprint
+            {
+                return Err(ApiError::Forbidden(
+                    "client certificate is revoked, expired, or bound to another device".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_device_id(id: &str) -> Result<DeviceId, ApiError> {
+    let uuid = Uuid::parse_str(id)
+        .map_err(|_| ApiError::BadRequest(format!("invalid device UUID: {id}")))?;
+    Ok(DeviceId::from_uuid(uuid))
+}
+
+fn serialize_enum<T: Serialize>(value: &T) -> Result<String, ApiError> {
+    serde_json::to_string(value).map_err(|_| ApiError::Internal)
+}
+
+fn deserialize_enum<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, ApiError> {
+    serde_json::from_str(raw).map_err(|_| ApiError::Internal)
+}
+
+fn row_to_device_record(row: &sqlx::postgres::PgRow) -> Result<DeviceRecord, ApiError> {
+    let id: Uuid = row.try_get("id").map_err(|_| ApiError::Internal)?;
+    let hostname: String = row.try_get("hostname").map_err(|_| ApiError::Internal)?;
+    let platform_raw: String = row.try_get("platform").map_err(|_| ApiError::Internal)?;
+    let form_factor_raw: String = row.try_get("form_factor").map_err(|_| ApiError::Internal)?;
+    let enrollment_raw: String = row.try_get("enrollment").map_err(|_| ApiError::Internal)?;
+    let spec: sqlx::types::Json<DeviceSpec> =
+        row.try_get("spec").map_err(|_| ApiError::Internal)?;
+    let status: sqlx::types::Json<DeviceStatus> =
+        row.try_get("status").map_err(|_| ApiError::Internal)?;
+
+    let platform: Platform = deserialize_enum(&platform_raw)?;
+    let form_factor: FormFactor = deserialize_enum(&form_factor_raw)?;
+    let enrollment: EnrollmentState = deserialize_enum(&enrollment_raw)?;
+
+    Ok(DeviceRecord {
+        id: DeviceId::from_uuid(id),
+        hostname,
+        platform,
+        form_factor,
+        enrollment,
+        spec: spec.0,
+        status: status.0,
+    })
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use mdm_core::{
+        AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
+    };
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn health_and_ready_endpoints_return_ok() {
+        let app = build_router(AppState::default(), &[]);
+
+        for uri in ["/healthz", "/readyz"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("call router");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_stores_packages_and_highlights_security_patches() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let device_id = DeviceId::new();
+
+        let inv = PackageInventory::from_parts(
+            Utc::now(),
+            vec![InstalledPackage {
+                name: "hatos-test-pkg".to_owned(),
+                epoch: 0,
+                version: "1.0.0".to_owned(),
+                release: "1.fc45".to_owned(),
+                arch: "noarch".to_owned(),
+            }],
+            vec![AvailableUpdate {
+                name: "hatos-test-pkg".to_owned(),
+                current_version: Some("1.0.0-1.fc45".to_owned()),
+                available_version: "1.0.1-1.fc45".to_owned(),
+                arch: "noarch".to_owned(),
+                repository: "hatos-test".to_owned(),
+                advisory_id: Some("FEDORA-TEST-2026-0001".to_owned()),
+                severity: Some(AdvisorySeverity::Important),
+            }],
+            vec![SecurityAdvisory {
+                id: "FEDORA-TEST-2026-0001".to_owned(),
+                title: "Test security fix".to_owned(),
+                severity: AdvisorySeverity::Important,
+                cves: vec!["CVE-2026-00001".to_owned()],
+                packages: vec!["hatos-test-pkg-1.0.1-1.fc45.noarch".to_owned()],
+                issued_at: None,
+            }],
+        );
+
+        let mut sync_req = build_test_sync_req(device_id, "fedora45-ws-01");
+        sync_req.packages = Some(inv);
+        sync_req.status.check_results.push(mdm_core::CheckResult {
+            check_id: mdm_core::CheckId::parse("updates.security_pending").expect("id"),
+            status: mdm_core::CheckStatus::Fail,
+            mode: mdm_core::CheckMode::Report,
+            enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+            summary: "1 security update pending".to_owned(),
+            details: None,
+            remediation_hint: Some("Run dnf5 upgrade --security".to_owned()),
+            evaluated_at: Utc::now(),
+            duration_ms: 2,
+        });
+
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize sync request"),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("sync call");
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+
+        // Device should be marked non-compliant due to unapplied security advisory.
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/devices/{device_id}"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("get device");
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(get_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read body");
+        let rec: DeviceRecord = serde_json::from_slice(&bytes).expect("parse device");
+        assert!(!rec.status.compliant);
+        assert_eq!(rec.status.package_summary.security_updates_count, 1);
+
+        // Packages endpoint with security_only=true returns the advisory.
+        let pkg_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/devices/{device_id}/packages?security_only=true"
+                    ))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("get packages");
+        assert_eq!(pkg_resp.status(), StatusCode::OK);
+        let pkg_bytes = axum::body::to_bytes(pkg_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read pkg body");
+        let parsed: PackageInventory = serde_json::from_slice(&pkg_bytes).expect("parse pkg inv");
+        assert_eq!(parsed.installed, Vec::<InstalledPackage>::new());
+        assert_eq!(parsed.security_advisories.len(), 1);
+        assert_eq!(parsed.security_advisories[0].id, "FEDORA-TEST-2026-0001");
+    }
+
+    #[tokio::test]
+    async fn sync_rejects_missing_enrollment_token_when_configured() {
+        let app = build_router(AppState::in_memory(Some("secret-token".to_owned())), &[]);
+        let sync_req = SyncRequest {
+            device_id: DeviceId::new(),
+            hostname: "fedora45-ws-01".to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            status: DeviceStatus {
+                os_version: "45".to_owned(),
+                compliant: true,
+                last_seen: Utc::now(),
+                package_summary: PackageSummary::default(),
+                facts: BTreeMap::new(),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: None,
+                tamper_events: Vec::new(),
+                reboot_required: false,
+                repo_audit: None,
+                flatpak_summary: None,
+                firmware_summary: None,
+                disk_encryption: None,
+                check_results: Vec::new(),
+                state: mdm_core::DeviceState::Stale,
+            },
+            packages: None,
+            tamper_events: Vec::new(),
+            flatpak: None,
+            firmware: None,
+        };
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize sync request"),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("sync call");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn sync_returns_verifiable_signed_bundle_with_monotonic_sequence() {
+        let signing_key =
+            Arc::new(PolicySigningKey::generate("api-k1").expect("generate signing key"));
+        let state = AppState::in_memory_with_signing_key(None, signing_key);
+        let app = build_router(state, &[]);
+        let device_id = DeviceId::new();
+
+        let keys_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/policy-keys")
+                    .body(Body::empty())
+                    .expect("build keys request"),
+            )
+            .await
+            .expect("fetch policy keys");
+        assert_eq!(keys_resp.status(), StatusCode::OK);
+        let keys_bytes = axum::body::to_bytes(keys_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read keys body");
+        let keys_payload: PolicyKeysResponse =
+            serde_json::from_slice(&keys_bytes).expect("parse keys");
+        let keyring =
+            mdm_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
+
+        let mut last_seq = 0;
+        for expected_seq in [1_u64, 2_u64] {
+            let sync_req = SyncRequest {
+                device_id,
+                hostname: "fedora45-ws-02".to_owned(),
+                platform: Platform::Fedora,
+                form_factor: FormFactor::Desktop,
+                status: DeviceStatus {
+                    os_version: "45".to_owned(),
+                    compliant: true,
+                    last_seen: Utc::now(),
+                    package_summary: PackageSummary::default(),
+                    facts: BTreeMap::new(),
+                    policy_statuses: Vec::new(),
+                    applied_policy_sequence: None,
+                    tamper_events: Vec::new(),
+                    reboot_required: false,
+                    repo_audit: None,
+                    flatpak_summary: None,
+                    firmware_summary: None,
+                    disk_encryption: None,
+                    check_results: Vec::new(),
+                    state: mdm_core::DeviceState::Stale,
+                },
+                packages: None,
+                tamper_events: Vec::new(),
+                flatpak: None,
+                firmware: None,
+            };
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&sync_req).expect("serialize sync request"),
+                        ))
+                        .expect("build sync request"),
+                )
+                .await
+                .expect("call sync");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .expect("read sync body");
+            let sync_resp: SyncResponse = serde_json::from_slice(&bytes).expect("parse sync");
+            let bundle = sync_resp
+                .signed_bundle
+                .expect("sync response must carry signed_bundle");
+            let verified = keyring
+                .verify(&bundle, device_id, last_seq, Utc::now())
+                .expect("verify bundle");
+            assert_eq!(verified.sequence, expected_seq);
+            last_seq = verified.sequence;
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_key_rotation_exposes_old_and_new_keys() {
+        let initial_key =
+            Arc::new(PolicySigningKey::generate("api-k1").expect("generate initial key"));
+        let state = AppState::in_memory_with_signing_key(None, initial_key);
+        let rotated_key = PolicySigningKey::generate("api-k2").expect("generate rotated key");
+        state.rotate_signing_key(rotated_key).await;
+
+        let app = build_router(state, &[]);
+        let keys_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/policy-keys")
+                    .body(Body::empty())
+                    .expect("build keys request"),
+            )
+            .await
+            .expect("fetch policy keys");
+        let keys_bytes = axum::body::to_bytes(keys_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read keys body");
+        let keys_payload: PolicyKeysResponse =
+            serde_json::from_slice(&keys_bytes).expect("parse keys");
+        let key_ids: Vec<&str> = keys_payload
+            .keys
+            .iter()
+            .map(|k| k.key_id.as_str())
+            .collect();
+        assert_eq!(key_ids, vec!["api-k1", "api-k2"]);
+
+        let device_id = DeviceId::new();
+        let sync_req = SyncRequest {
+            device_id,
+            hostname: "fedora45-ws-03".to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            status: DeviceStatus {
+                os_version: "45".to_owned(),
+                compliant: true,
+                last_seen: Utc::now(),
+                package_summary: PackageSummary::default(),
+                facts: BTreeMap::new(),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: None,
+                tamper_events: Vec::new(),
+                reboot_required: false,
+                repo_audit: None,
+                flatpak_summary: None,
+                firmware_summary: None,
+                disk_encryption: None,
+                check_results: Vec::new(),
+                state: mdm_core::DeviceState::Stale,
+            },
+            packages: None,
+            tamper_events: Vec::new(),
+            flatpak: None,
+            firmware: None,
+        };
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize sync"),
+                    ))
+                    .expect("build sync"),
+            )
+            .await
+            .expect("call sync");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .expect("read sync");
+        let sync_resp: SyncResponse = serde_json::from_slice(&bytes).expect("parse sync");
+        let bundle = sync_resp.signed_bundle.expect("signed bundle");
+        assert_eq!(bundle.key_id, "api-k2");
+
+        let keyring =
+            mdm_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
+        assert!(keyring.verify(&bundle, device_id, 0, Utc::now()).is_ok());
+    }
+
+    pub(crate) fn build_test_sync_req(device_id: DeviceId, hostname: &str) -> SyncRequest {
+        SyncRequest {
+            device_id,
+            hostname: hostname.to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            status: DeviceStatus {
+                os_version: "45".to_owned(),
+                compliant: true,
+                last_seen: Utc::now(),
+                package_summary: PackageSummary::default(),
+                facts: BTreeMap::new(),
+                policy_statuses: Vec::new(),
+                applied_policy_sequence: None,
+                tamper_events: Vec::new(),
+                reboot_required: false,
+                repo_audit: None,
+                flatpak_summary: None,
+                firmware_summary: None,
+                disk_encryption: None,
+                check_results: Vec::new(),
+                state: mdm_core::DeviceState::Stale,
+            },
+            packages: None,
+            tamper_events: Vec::new(),
+            flatpak: None,
+            firmware: None,
+        }
+    }
+
+    pub(crate) async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
+        let sync_req = build_test_sync_req(device_id, hostname);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize"),
+                    ))
+                    .expect("build sync"),
+            )
+            .await
+            .expect("sync");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end single-use unenroll token and tamper-audit flow"
+    )]
+    async fn time_bound_unenroll_token_is_single_use_and_audits_tamper_attempts() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "fedora45-ws-unenroll").await;
+
+        // Issue single-use token
+        let issue_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll-token"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .expect("build issue"),
+            )
+            .await
+            .expect("issue token");
+        assert_eq!(issue_resp.status(), StatusCode::CREATED);
+        let issue_bytes = axum::body::to_bytes(issue_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read issue");
+        let issued: UnenrollTokenResponse =
+            serde_json::from_slice(&issue_bytes).expect("parse token");
+
+        // Wrong token is rejected with 403 and logged as tamper event
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"token":"wrong-token"}"#))
+                    .expect("build bad unenroll"),
+            )
+            .await
+            .expect("bad unenroll");
+        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+        // Valid token succeeds once
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UnenrollVerifyRequest {
+                            token: issued.token.clone(),
+                        })
+                        .expect("serialize verify"),
+                    ))
+                    .expect("build ok unenroll"),
+            )
+            .await
+            .expect("ok unenroll");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read ok");
+        let verified: UnenrollVerifyResponse =
+            serde_json::from_slice(&ok_bytes).expect("parse verify");
+        assert_eq!(verified.enrollment, EnrollmentState::Revoked);
+
+        // Reusing the same token fails with 403 and logs another tamper event
+        let reuse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UnenrollVerifyRequest {
+                            token: issued.token,
+                        })
+                        .expect("serialize reuse"),
+                    ))
+                    .expect("build reuse"),
+            )
+            .await
+            .expect("reuse unenroll");
+        assert_eq!(reuse_resp.status(), StatusCode::FORBIDDEN);
+
+        // Tamper events are surfaced on GET /api/v1/devices/{id}/tamper-events
+        let events_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/devices/{device_id}/tamper-events"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("build tamper events"),
+            )
+            .await
+            .expect("get tamper events");
+        assert_eq!(events_resp.status(), StatusCode::OK);
+        let events_bytes = axum::body::to_bytes(events_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read events");
+        let parsed: TamperEventsResponse =
+            serde_json::from_slice(&events_bytes).expect("parse events");
+        assert_eq!(parsed.events.len(), 2);
+        assert!(
+            parsed
+                .events
+                .iter()
+                .all(|e| e.kind == TamperEventKind::InvalidUnenrollToken)
+        );
+    }
+
+    async fn post_json<T: serde::Serialize>(app: &Router, uri: &str, body: &T) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(body).expect("serialize")))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router")
+    }
+
+    #[tokio::test]
+    async fn csr_enrollment_rotation_and_revocation_flow() {
+        let state = AppState::in_memory(Some("bootstrap-tok".to_owned()));
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let device_id = DeviceId::new();
+        let identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate key");
+
+        let enroll_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/enroll/csr")
+                    .header("content-type", "application/json")
+                    .header("x-enrollment-token", "bootstrap-tok")
+                    .body(Body::from(
+                        serde_json::to_vec(&CsrEnrollRequest {
+                            hostname: "fedora45-tpm-01".to_owned(),
+                            platform: Platform::Fedora,
+                            form_factor: FormFactor::Desktop,
+                            csr: identity.sign_csr(device_id),
+                        })
+                        .expect("serialize csr"),
+                    ))
+                    .expect("build csr request"),
+            )
+            .await
+            .expect("call enroll/csr");
+        assert_eq!(enroll_resp.status(), StatusCode::CREATED);
+        let enroll_bytes = axum::body::to_bytes(enroll_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read enroll body");
+        let enrolled: CsrEnrollResponse =
+            serde_json::from_slice(&enroll_bytes).expect("parse enroll");
+        assert_eq!(enrolled.enrollment, EnrollmentState::Enrolled);
+
+        // Rotate cert via /api/v1/enroll/renew
+        let new_identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate rotated");
+        let renew_resp = post_json(
+            &app,
+            "/api/v1/enroll/renew",
+            &CertRenewRequest {
+                current_fingerprint_sha256: enrolled.certificate.fingerprint_sha256.clone(),
+                csr: new_identity.sign_csr(device_id),
+            },
+        )
+        .await;
+        assert_eq!(renew_resp.status(), StatusCode::OK);
+        let renew_bytes = axum::body::to_bytes(renew_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read renew body");
+        let renewed: CertRenewResponse = serde_json::from_slice(&renew_bytes).expect("parse renew");
+
+        // Sync with rotated cert fingerprint succeeds
+        let sync_req = build_test_sync_req(device_id, "fedora45-tpm-01");
+        let sync_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .header(
+                        "x-client-cert-fingerprint",
+                        &renewed.certificate.fingerprint_sha256,
+                    )
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize"),
+                    ))
+                    .expect("build sync"),
+            )
+            .await
+            .expect("call sync");
+        assert_eq!(sync_ok.status(), StatusCode::OK);
+
+        // Revoke device -> subsequent sync must fail with 403 Forbidden
+        let revoke_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/revoke"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .expect("build revoke"),
+            )
+            .await
+            .expect("call revoke");
+        assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+        let sync_revoked = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .header(
+                        "x-client-cert-fingerprint",
+                        &renewed.certificate.fingerprint_sha256,
+                    )
+                    .body(Body::from(
+                        serde_json::to_vec(&sync_req).expect("serialize"),
+                    ))
+                    .expect("build sync"),
+            )
+            .await
+            .expect("call sync revoked");
+        assert_eq!(sync_revoked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn real_rustls_mtls_handshake_accepts_device_ca_client_cert() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let ca = DeviceCa::generate().expect("generate CA");
+        let server_key = mdm_core::DeviceIdentityKey::generate(false).expect("server key");
+        let server_csr = server_key.sign_csr(DeviceId::new());
+        let server_pub = verify_device_csr(&server_csr).expect("server pub");
+        let server_cert_pem = ca
+            .issue_localhost_server_cert(&server_pub)
+            .expect("server cert");
+
+        let server_cfg = build_mtls_server_config(&ca, &server_cert_pem, &server_key.pkcs8_pem())
+            .expect("build mTLS server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let client_key = mdm_core::DeviceIdentityKey::generate(true).expect("client key");
+        let client_id = DeviceId::new();
+        let client_pub = verify_device_csr(&client_key.sign_csr(client_id)).expect("client pub");
+        let client_bundle = ca
+            .issue_client_cert(client_id, &client_pub, 3600)
+            .expect("client cert");
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+            .expect("add root");
+        let client_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(client_bundle.cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse client cert");
+        let client_priv = PrivateKeyDer::from_pem_slice(client_key.pkcs8_pem().as_bytes())
+            .expect("parse client key");
+        let client_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(client_certs, client_priv)
+            .expect("client auth cert");
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut tls = acceptor.accept(tcp).await.expect("tls accept");
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await.expect("read ping");
+            assert_eq!(&buf, b"ping");
+            tls.write_all(b"pong").await.expect("write pong");
+            tls.shutdown().await.expect("shutdown");
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let server_name = rustls_pki_types::ServerName::try_from("localhost").expect("server name");
+        let mut tls = connector
+            .connect(server_name, tcp)
+            .await
+            .expect("tls connect");
+        tls.write_all(b"ping").await.expect("write ping");
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.expect("read pong");
+        assert_eq!(&buf, b"pong");
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn invalid_device_id_returns_rfc9457_problem_details() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/devices/not-a-uuid")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call router");
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_key_escrow_encrypts_and_audits_reveals() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "luks-host").await;
+
+        let secret = "999111-222333-444555-666777";
+        let escrow_req = EscrowRecoveryKeyRequest {
+            key_id: "mdm-recovery-1".to_owned(),
+            volume_path: "/dev/nvme0n1p3".to_owned(),
+            backend: EncryptionBackend::Luks2,
+            recovery_key: secret.to_owned(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/recovery-keys"))
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        serde_json::to_vec(&escrow_req).expect("serialize escrow"),
+                    ))
+                    .expect("build escrow request"),
+            )
+            .await
+            .expect("call escrow");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .expect("read escrow body");
+        let escrow_resp: EscrowRecoveryKeyResponse =
+            serde_json::from_slice(&bytes).expect("parse escrow");
+
+        if let DeviceStore::Memory(mem) = &state.store {
+            let guard = mem.read().await;
+            let stored = guard
+                .recovery_key_escrows
+                .get(&escrow_resp.escrow_id)
+                .expect("stored escrow");
+            assert_ne!(stored.sealed_key, secret);
+        }
+
+        let reveal_req = RevealRecoveryKeyRequest {
+            actor: "secops@example.com".to_owned(),
+            reason: "INC-4521 laptop unlock".to_owned(),
+        };
+        let reveal_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/devices/{device_id}/recovery-keys/{}/reveal",
+                        escrow_resp.escrow_id
+                    ))
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        serde_json::to_vec(&reveal_req).expect("serialize reveal"),
+                    ))
+                    .expect("build reveal request"),
+            )
+            .await
+            .expect("call reveal");
+        assert_eq!(reveal_resp.status(), StatusCode::OK);
+        let reveal_bytes = axum::body::to_bytes(reveal_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read reveal body");
+        let revealed: RevealRecoveryKeyResponse =
+            serde_json::from_slice(&reveal_bytes).expect("parse reveal");
+        assert_eq!(revealed.recovery_key, secret);
+
+        let audit_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/devices/{device_id}/recovery-keys/audit"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("build audit request"),
+            )
+            .await
+            .expect("call audit");
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+        let audit_bytes = axum::body::to_bytes(audit_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read audit body");
+        let events: Vec<RecoveryKeyAuditEvent> =
+            serde_json::from_slice(&audit_bytes).expect("parse audit");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor, "secops@example.com");
+        assert_eq!(events[0].reason, "INC-4521 laptop unlock");
+    }
+
+    pub(crate) async fn create_test_admin_session(
+        state: &AppState,
+        role: mdm_core::AdminRole,
+    ) -> (String, String) {
+        let raw_token = generate_random_token().expect("token");
+        let csrf = generate_random_token().expect("csrf");
+        let uid = uuid::Uuid::new_v4();
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            let user = mdm_core::AdminUser {
+                id: uid,
+                email: format!("{uid}@test.local"),
+                display_name: "Test Admin".to_owned(),
+                role,
+                created_at: Utc::now(),
+            };
+            guard.admin_auth.users.insert(uid, user);
+            guard.admin_auth.sessions.insert(
+                hash_token_hex(&raw_token),
+                admin_auth::StoredSession {
+                    user_id: uid,
+                    csrf_token: csrf.clone(),
+                    expires_at: Utc::now() + ChronoDuration::minutes(30),
+                },
+            );
+        }
+        (
+            format!("{}={raw_token}", admin_auth::SESSION_COOKIE_NAME),
+            csrf,
+        )
+    }
+
+    #[tokio::test]
+    async fn admin_endpoints_require_session_and_enforce_viewer_rbac() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "rbac-host").await;
+
+        // Every admin route in route_classification rejects unauthenticated callers with 401.
+        for (path, zone) in route_classification() {
+            if *zone != RouteZone::Admin {
+                continue;
+            }
+            let uri = path
+                .replace("{id}", &device_id.to_string())
+                .replace("{escrow_id}", "missing");
+            let method = if path.ends_with("/logout")
+                || path.contains("/role")
+                || path.ends_with("/recovery-keys")
+                || path.ends_with("/reveal")
+                || path.ends_with("/unenroll-token")
+                || path.ends_with("/revoke")
+                || path.contains("/register/")
+            {
+                "POST"
+            } else {
+                "GET"
+            };
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("call");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "route {uri}");
+        }
+
+        // Viewer can GET /api/v1/devices but receives 403 on state-changing POST.
+        let (viewer_cookie, viewer_csrf) =
+            create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+        let get_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/devices")
+                    .header(header::COOKIE, &viewer_cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(get_ok.status(), StatusCode::OK);
+
+        let post_forbidden = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/revoke"))
+                    .header(header::COOKIE, &viewer_cookie)
+                    .header("x-csrf-token", &viewer_csrf)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(post_forbidden.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn first_admin_bootstrap_is_single_use_and_creates_owner() {
+        let state = AppState::default();
+        let token = ensure_bootstrap_token(&state)
+            .await
+            .expect("bootstrap")
+            .expect("token");
+        let app = build_router(state.clone(), &[]);
+
+        let pubkey_b64 = PolicySigningKey::generate("owner-passkey")
+            .expect("key")
+            .public_key()
+            .public_key_b64;
+        let req = mdm_core::BootstrapCompleteRequest {
+            token: token.clone(),
+            email: "owner@example.com".to_owned(),
+            display_name: "Owner".to_owned(),
+            credential_id: "cred-owner-1".to_owned(),
+            public_key_b64: pubkey_b64,
+            label: Some("YubiKey".to_owned()),
+        };
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&req).expect("ser")))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert!(first.headers().contains_key(header::SET_COOKIE));
+
+        // Reuse must fail with 401.
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&req).expect("ser")))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            ensure_bootstrap_token(&state)
+                .await
+                .expect("check")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_login_against_mock_provider_creates_session() {
+        let mock_app = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(serde_json::json!({ "access_token": "tok-123" })) }),
+            )
+            .route(
+                "/userinfo",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "email": "sso-admin@example.com",
+                        "name": "SSO Admin"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let state = AppState::in_memory_with_oidc(OidcConfig {
+            client_id: "mdm".to_owned(),
+            client_secret: "secret".to_owned(),
+            auth_url: format!("http://{addr}/auth"),
+            token_url: format!("http://{addr}/token"),
+            userinfo_url: format!("http://{addr}/userinfo"),
+            redirect_uri: "https://mdm.example.com/api/v1/auth/oidc/callback".to_owned(),
+        });
+        let app = build_router(state, &[]);
+
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/oidc/login")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(start.status(), StatusCode::OK);
+        let start_val: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(start.into_body(), 16 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        let state_nonce = start_val["state"].as_str().expect("state");
+
+        let cb = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/auth/oidc/callback?code=abc&state={state_nonce}"
+                    ))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(cb.status(), StatusCode::OK);
+        assert!(cb.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests bootstrap, invalid signature rejection, and valid Ed25519 passkey login"
+    )]
+    async fn passkey_login_verifies_ed25519_signature_and_rejects_bad_signature() {
+        let state = AppState::default();
+        let token = ensure_bootstrap_token(&state)
+            .await
+            .expect("bootstrap")
+            .expect("token");
+        let app = build_router(state, &[]);
+        let key = mdm_core::DeviceIdentityKey::generate(false).expect("key");
+
+        let boot_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/bootstrap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::BootstrapCompleteRequest {
+                            token,
+                            email: "passkey-owner@example.com".to_owned(),
+                            display_name: "Passkey Owner".to_owned(),
+                            credential_id: "cred-passkey-1".to_owned(),
+                            public_key_b64: key.public_key_b64(),
+                            label: Some("Laptop".to_owned()),
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(boot_resp.status(), StatusCode::CREATED);
+
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/start")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let challenge: mdm_core::PasskeyChallengeResponse = serde_json::from_slice(
+            &axum::body::to_bytes(start_resp.into_body(), 16 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("challenge");
+
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/finish")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::PasskeyAssertionRequest {
+                            challenge_id: challenge.challenge_id.clone(),
+                            credential_id: "cred-passkey-1".to_owned(),
+                            signature_b64: mdm_core::generate_random_b64(64),
+                            sign_count: 1,
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Challenges are single-use on failure/consumption; request a fresh challenge for valid login.
+        let retry_start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/start")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(retry_start_resp.status(), StatusCode::OK);
+        let retry_challenge: mdm_core::PasskeyChallengeResponse = serde_json::from_slice(
+            &axum::body::to_bytes(retry_start_resp.into_body(), 16 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("retry challenge");
+
+        let signature_b64 = key.sign_b64(retry_challenge.challenge_b64.as_bytes());
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/finish")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::PasskeyAssertionRequest {
+                            challenge_id: retry_challenge.challenge_id,
+                            credential_id: "cred-passkey-1".to_owned(),
+                            signature_b64,
+                            sign_count: 1,
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert!(ok_resp.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn sync_persists_check_results_and_only_appends_history_on_status_change() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+        let device_id = DeviceId::new();
+        let check_id = mdm_core::CheckId::parse("disk.luks_enabled").expect("id");
+
+        for status in [
+            mdm_core::CheckStatus::Fail,
+            mdm_core::CheckStatus::Fail,
+            mdm_core::CheckStatus::Pass,
+        ] {
+            let mut sync_req = build_test_sync_req(device_id, "fedora45-checks-01");
+            sync_req.status.check_results = vec![mdm_core::CheckResult {
+                check_id: check_id.clone(),
+                status,
+                mode: mdm_core::CheckMode::Report,
+                enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                summary: format!("status={status:?}"),
+                details: None,
+                remediation_hint: None,
+                evaluated_at: Utc::now(),
+                duration_ms: 1,
+            }];
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
+                        .expect("req"),
+                )
+                .await
+                .expect("call");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let dev_checks = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/devices/{device_id}/checks"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(dev_checks.status(), StatusCode::OK);
+        let dev_val: mdm_core::DeviceChecksResponse = serde_json::from_slice(
+            &axum::body::to_bytes(dev_checks.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("parse");
+        assert_eq!(dev_val.state, mdm_core::DeviceState::Compliant);
+        assert_eq!(dev_val.score, 100);
+
+        let hist_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/devices/{device_id}/checks/{check_id}/history"
+                    ))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(hist_resp.status(), StatusCode::OK);
+        let history: Vec<mdm_core::CheckHistoryEntry> = serde_json::from_slice(
+            &axum::body::to_bytes(hist_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("history");
+        // 3 syncs with Fail -> Fail -> Pass should produce only 2 history transitions.
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].new_status, mdm_core::CheckStatus::Fail);
+        assert_eq!(history[1].new_status, mdm_core::CheckStatus::Pass);
+    }
+
+    #[tokio::test]
+    async fn fleet_compliance_returns_state_counts_and_top_five_failing_checks() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+
+        let checks: Vec<mdm_core::CheckId> = (1..=6)
+            .map(|i| mdm_core::CheckId::parse(&format!("area.rule_{i}")).expect("id"))
+            .collect();
+
+        for d_idx in 0..2 {
+            let device_id = DeviceId::new();
+            let mut sync_req = build_test_sync_req(device_id, &format!("host-{d_idx}"));
+            sync_req.status.check_results = checks
+                .iter()
+                .enumerate()
+                .map(|(c_idx, cid)| mdm_core::CheckResult {
+                    check_id: cid.clone(),
+                    status: if d_idx == 0 || c_idx < 5 {
+                        mdm_core::CheckStatus::Fail
+                    } else {
+                        mdm_core::CheckStatus::Pass
+                    },
+                    mode: mdm_core::CheckMode::Report,
+                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    summary: "check".to_owned(),
+                    details: None,
+                    remediation_hint: None,
+                    evaluated_at: Utc::now(),
+                    duration_ms: 1,
+                })
+                .collect();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
+                        .expect("req"),
+                )
+                .await
+                .expect("call");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let fleet_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/fleet/compliance")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(fleet_resp.status(), StatusCode::OK);
+        let report: mdm_core::FleetComplianceReport = serde_json::from_slice(
+            &axum::body::to_bytes(fleet_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("report");
+        assert_eq!(report.total_devices, 2);
+        assert_eq!(report.counts_by_state.at_risk, 2);
+        assert_eq!(report.top_failing_checks.len(), 5);
+        assert_eq!(report.top_failing_checks[0].failing_devices, 2);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests catalog param validation (422), pack assignment, and signed bundle resolution"
+    )]
+    async fn assign_pack_validates_params_resolves_checks_and_writes_audit() {
+        let state = AppState::default();
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            let cid = mdm_core::CheckId::parse("updates.security_pending").expect("id");
+            guard.checks.catalog.insert(
+                cid.clone(),
+                mdm_core::CheckDefinition {
+                    id: cid,
+                    title: "Pending security updates".to_owned(),
+                    description: "Checks security updates".to_owned(),
+                    area: "updates".to_owned(),
+                    severity: mdm_core::Severity::High,
+                    default_mode: mdm_core::CheckMode::Report,
+                    remediation_kind: mdm_core::RemediationKind::Automatic,
+                    remediation_hint: "Run dnf5 upgrade".to_owned(),
+                    requires_confirmation: false,
+                    reboot_required: false,
+                    params: vec![mdm_core::ParamSpec {
+                        name: "max_age_days".to_owned(),
+                        description: "Max days".to_owned(),
+                        kind: mdm_core::ParamType::Int,
+                        default: mdm_core::ParamValue::Int(7),
+                        min: Some(0),
+                        max: Some(90),
+                        allowed_values: Vec::new(),
+                    }],
+                    references: Vec::new(),
+                },
+            );
+            for pack in mdm_core::builtin_check_packs() {
+                for entry in pack.pack.entries {
+                    if guard.checks.catalog.contains_key(&entry.check_id) {
+                        continue;
+                    }
+                    let id = entry.check_id;
+                    guard.checks.catalog.insert(
+                        id.clone(),
+                        mdm_core::CheckDefinition {
+                            title: id.as_str().to_owned(),
+                            description: id.as_str().to_owned(),
+                            area: id.area().to_owned(),
+                            id,
+                            severity: mdm_core::Severity::Medium,
+                            default_mode: mdm_core::CheckMode::Report,
+                            remediation_kind: mdm_core::RemediationKind::Manual,
+                            remediation_hint: "fix".to_owned(),
+                            requires_confirmation: false,
+                            reboot_required: false,
+                            params: entry
+                                .params
+                                .iter()
+                                .map(|(k, v)| mdm_core::ParamSpec {
+                                    name: k.clone(),
+                                    description: k.clone(),
+                                    kind: v.kind(),
+                                    default: v.clone(),
+                                    min: None,
+                                    max: None,
+                                    allowed_values: Vec::new(),
+                                })
+                                .collect(),
+                            references: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "pack-host-01").await;
+
+        let bad_assign = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/devices/{device_id}/assignment"))
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::DeviceAssignmentRequest {
+                            pack_id: "recommended".to_owned(),
+                            overrides: vec![mdm_core::CheckOverride {
+                                check_id: mdm_core::CheckId::parse("updates.security_pending")
+                                    .expect("id"),
+                                mode: Some(mdm_core::CheckMode::Enforce),
+                                severity: None,
+                                params: BTreeMap::from([(
+                                    "max_age_days".to_owned(),
+                                    mdm_core::ParamValue::Int(999),
+                                )]),
+                            }],
+                            maintenance_window_utc: None,
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(bad_assign.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let ok_assign = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/devices/{device_id}/assignment"))
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        serde_json::to_vec(&mdm_core::DeviceAssignmentRequest {
+                            pack_id: "recommended".to_owned(),
+                            overrides: vec![mdm_core::CheckOverride {
+                                check_id: mdm_core::CheckId::parse("flatpak.remotes_allowed")
+                                    .expect("id"),
+                                mode: Some(mdm_core::CheckMode::Enforce),
+                                severity: None,
+                                params: BTreeMap::new(),
+                            }],
+                            maintenance_window_utc: Some("02:00-04:00".to_owned()),
+                        })
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(ok_assign.status(), StatusCode::OK);
+
+        let sync_req = build_test_sync_req(device_id, "pack-host-01");
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+        let parsed_sync: SyncResponse = serde_json::from_slice(
+            &axum::body::to_bytes(sync_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("sync");
+        assert!(parsed_sync.signed_bundle.is_some());
+        assert!(parsed_sync.spec.checks.iter().any(|c| {
+            c.check_id.as_str() == "flatpak.remotes_allowed"
+                && c.mode == mdm_core::CheckMode::Enforce
+        }));
+    }
+}

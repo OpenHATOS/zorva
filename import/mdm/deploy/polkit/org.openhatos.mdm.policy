@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>OpenHATOS</vendor>
+  <vendor_url>https://github.com/OpenHATOS/mdm</vendor_url>
+
+  <action id="org.openhatos.mdm.enroll">
+    <description>Enroll or reconfigure OpenHATOS MDM management server</description>
+    <message>Authentication is required to change OpenHATOS MDM enrollment settings.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.mdm.sync">
+    <description>Trigger OpenHATOS MDM policy and telemetry sync</description>
+    <message>Authentication is required to trigger an immediate OpenHATOS MDM sync.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.mdm.unenroll">
+    <description>Unenroll device from OpenHATOS MDM management</description>
+    <message>Authentication and a server-issued token are required to unenroll this device.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.mdm.checks.read">
+    <description>Read cached local security check results and fix steps</description>
+    <message>Read local OpenHATOS MDM device health and check results.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.mdm.checks.run">
+    <description>Trigger local security check re-evaluation</description>
+    <message>Re-run local OpenHATOS MDM security checks.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.openhatos.mdm.checks.confirm">
+    <description>Confirm automatic enforcement changes on this workstation</description>
+    <message>Administrator authentication is required to confirm check enforcement.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

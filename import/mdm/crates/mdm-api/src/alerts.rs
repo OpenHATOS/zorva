@@ -1,0 +1,759 @@
+use crate::{ApiError, AppState, DeviceStore, fleet};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use chrono::{DateTime, Timelike, Utc};
+use mdm_core::{
+    AdminSessionInfo, AlertChannelKind, AlertChannelView, AlertEventKind, AlertPayload,
+    CreateAlertChannelRequest, is_in_quiet_hours, open_recovery_key, seal_recovery_key,
+    should_deduplicate, sign_webhook_hmac_sha256,
+};
+use sqlx::Row;
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredAlertChannel {
+    pub view: AlertChannelView,
+    pub sealed_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct AlertDeliveryRecord {
+    pub delivery_id: String,
+    pub channel_id: String,
+    pub dedup_key: String,
+    pub status: String,
+    pub attempts: u8,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MemoryAlertsState {
+    pub channels: HashMap<String, StoredAlertChannel>,
+    pub dedup_cache: HashMap<(String, String), DateTime<Utc>>,
+    pub deliveries: Vec<AlertDeliveryRecord>,
+}
+
+/// Lists recent alert delivery attempts (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if persistence lookup fails.
+pub(crate) async fn list_deliveries(
+    State(state): State<AppState>,
+    Extension(_session): Extension<AdminSessionInfo>,
+) -> Result<Json<Vec<AlertDeliveryRecord>>, ApiError> {
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(Json(guard.alerts.deliveries.clone()))
+        }
+        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+    }
+}
+
+/// Lists configured administrator alert channels (admin-only, secrets never returned).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if database lookup fails.
+pub(crate) async fn list_channels(
+    State(state): State<AppState>,
+    Extension(_session): Extension<AdminSessionInfo>,
+) -> Result<Json<Vec<AlertChannelView>>, ApiError> {
+    let channels = load_all_channels(&state.store).await?;
+    Ok(Json(channels.into_iter().map(|c| c.view).collect()))
+}
+
+/// Registers a new alert channel (`smtp`, `ntfy`, or `webhook`), encrypting any secret at rest.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if input is invalid or persistence fails.
+pub(crate) async fn create_channel(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Json(req): Json<CreateAlertChannelRequest>,
+) -> Result<(StatusCode, Json<AlertChannelView>), ApiError> {
+    if req.name.trim().is_empty() || req.target.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "alert channel name and target must not be empty".to_owned(),
+        ));
+    }
+    if req.kind == AlertChannelKind::Smtp
+        && req
+            .recipient
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty() || !r.contains('@'))
+    {
+        return Err(ApiError::BadRequest(
+            "SMTP alert channel requires a valid recipient email".to_owned(),
+        ));
+    }
+
+    let sealed_secret = req
+        .secret
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|raw| seal_recovery_key(&state.escrow_master_key, b"alert-channel", raw))
+        .transpose()
+        .map_err(|_| ApiError::Internal)?;
+
+    let now = Utc::now();
+    let view = AlertChannelView {
+        channel_id: Uuid::new_v4().to_string(),
+        name: req.name.trim().to_owned(),
+        kind: req.kind,
+        target: req.target.trim().to_owned(),
+        recipient: req.recipient.map(|r| r.trim().to_owned()),
+        has_secret: sealed_secret.is_some(),
+        event_filters: req.event_filters,
+        daily_digest: req.daily_digest,
+        quiet_start_hour: req.quiet_start_hour.map(|h| h.min(23)),
+        quiet_end_hour: req.quiet_end_hour.map(|h| h.min(23)),
+        dedup_window_secs: req.dedup_window_secs.unwrap_or(3600).max(0),
+        enabled: true,
+        created_at: now,
+    };
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO alert_channels (channel_id, name, kind, target, recipient, sealed_secret, event_filters, daily_digest, quiet_start_hour, quiet_end_hour, dedup_window_secs, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            )
+            .bind(&view.channel_id)
+            .bind(&view.name)
+            .bind(kind_as_str(view.kind))
+            .bind(&view.target)
+            .bind(&view.recipient)
+            .bind(&sealed_secret)
+            .bind(sqlx::types::Json(&view.event_filters))
+            .bind(view.daily_digest)
+            .bind(view.quiet_start_hour.map(i16::from))
+            .bind(view.quiet_end_hour.map(i16::from))
+            .bind(i32::try_from(view.dedup_window_secs).unwrap_or(3600))
+            .bind(view.enabled)
+            .bind(view.created_at)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard.alerts.channels.insert(
+                view.channel_id.clone(),
+                StoredAlertChannel {
+                    view: view.clone(),
+                    sealed_secret,
+                },
+            );
+        }
+    }
+
+    fleet::record_fleet_audit(
+        &state.store,
+        None,
+        "alert_channel",
+        &session.user.email,
+        &format!("created {:?} alert channel {}", view.kind, view.name),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// Deletes an alert channel (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if not found or persistence fails.
+pub(crate) async fn delete_channel(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(channel_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let res = sqlx::query("DELETE FROM alert_channels WHERE channel_id = $1")
+                .bind(&channel_id)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            if res.rows_affected() == 0 {
+                return Err(ApiError::NotFound(format!(
+                    "alert channel {channel_id} not found"
+                )));
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if guard.alerts.channels.remove(&channel_id).is_none() {
+                return Err(ApiError::NotFound(format!(
+                    "alert channel {channel_id} not found"
+                )));
+            }
+        }
+    }
+
+    fleet::record_fleet_audit(
+        &state.store,
+        None,
+        "alert_channel",
+        &session.user.email,
+        &format!("deleted alert channel {channel_id}"),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sends a test notification immediately through a specific alert channel (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if the channel does not exist or delivery fails.
+pub(crate) async fn test_channel(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(channel_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let channels = load_all_channels(&state.store).await?;
+    let ch = channels
+        .into_iter()
+        .find(|c| c.view.channel_id == channel_id)
+        .ok_or_else(|| ApiError::NotFound(format!("alert channel {channel_id} not found")))?;
+
+    let payload = AlertPayload {
+        event_id: Uuid::new_v4().to_string(),
+        event_kind: AlertEventKind::TestAlert,
+        title: "OpenHATOS MDM Test Alert".to_owned(),
+        message: format!("Test notification triggered by {}", session.user.email),
+        device_id: None,
+        dedup_key: format!("test:{}", Uuid::new_v4()),
+        occurred_at: Utc::now(),
+    };
+
+    deliver_to_channel(&ch, &state.escrow_master_key, &payload)
+        .await
+        .map_err(|err| ApiError::BadRequest(format!("alert test delivery failed: {err}")))?;
+
+    Ok(Json(serde_json::json!({
+        "status": "delivered",
+        "channel_id": channel_id,
+        "event_id": payload.event_id,
+    })))
+}
+
+/// Non-blocking background alert dispatcher (never blocks `/api/v1/sync`).
+pub(crate) fn dispatch_alert_background(
+    store: DeviceStore,
+    master_key: [u8; 32],
+    payload: AlertPayload,
+) {
+    tokio::spawn(async move {
+        if let Err(err) = dispatch_alert_now(&store, &master_key, &payload).await {
+            tracing::warn!(%err, event_id = %payload.event_id, "alert dispatch encountered errors");
+        }
+    });
+}
+
+/// Dispatches `payload` across matching channels with dedup, quiet-hours, and retry backoff.
+///
+/// # Errors
+///
+/// Returns an error string if any enabled channel fails after retries.
+pub(crate) async fn dispatch_alert_now(
+    store: &DeviceStore,
+    master_key: &[u8; 32],
+    payload: &AlertPayload,
+) -> Result<usize, String> {
+    let channels = load_all_channels(store)
+        .await
+        .map_err(|_| "failed to load alert channels".to_owned())?;
+    let now = Utc::now();
+    let hour_utc = u8::try_from(now.hour()).unwrap_or(0);
+    let mut delivered = 0_usize;
+
+    for ch in channels {
+        if !ch.view.enabled {
+            continue;
+        }
+        if !ch.view.event_filters.is_empty() && !ch.view.event_filters.contains(&payload.event_kind)
+        {
+            continue;
+        }
+        if ch.view.daily_digest && payload.event_kind != AlertEventKind::TamperEvent {
+            continue;
+        }
+        if is_in_quiet_hours(hour_utc, ch.view.quiet_start_hour, ch.view.quiet_end_hour) {
+            continue;
+        }
+
+        if let DeviceStore::Memory(mem) = store {
+            let guard = mem.read().await;
+            let last_sent = guard
+                .alerts
+                .dedup_cache
+                .get(&(ch.view.channel_id.clone(), payload.dedup_key.clone()))
+                .copied();
+            if should_deduplicate(last_sent, now, ch.view.dedup_window_secs) {
+                continue;
+            }
+        }
+
+        let mut last_err = None;
+        let mut ok = false;
+        let mut attempts = 0_u8;
+        for attempt in 1..=3_u8 {
+            attempts = attempt;
+            match deliver_to_channel(&ch, master_key, payload).await {
+                Ok(()) => {
+                    ok = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(20_u64 * u64::from(attempt))).await;
+                }
+            }
+        }
+
+        if ok {
+            delivered += 1;
+        } else if let Some(ref err) = last_err {
+            tracing::warn!(channel_id = %ch.view.channel_id, %err, "alert delivery failed after retries");
+        }
+
+        if let DeviceStore::Memory(mem) = store {
+            let mut guard = mem.write().await;
+            if ok {
+                guard
+                    .alerts
+                    .dedup_cache
+                    .insert((ch.view.channel_id.clone(), payload.dedup_key.clone()), now);
+            }
+            guard.alerts.deliveries.push(AlertDeliveryRecord {
+                delivery_id: Uuid::new_v4().to_string(),
+                channel_id: ch.view.channel_id.clone(),
+                dedup_key: payload.dedup_key.clone(),
+                status: if ok {
+                    "delivered".to_owned()
+                } else {
+                    "failed".to_owned()
+                },
+                attempts,
+            });
+        }
+    }
+
+    Ok(delivered)
+}
+
+async fn deliver_to_channel(
+    ch: &StoredAlertChannel,
+    master_key: &[u8; 32],
+    payload: &AlertPayload,
+) -> Result<(), String> {
+    let secret = ch
+        .sealed_secret
+        .as_deref()
+        .map(|s| open_recovery_key(master_key, b"alert-channel", s))
+        .transpose()
+        .map_err(|_| "failed to decrypt channel secret".to_owned())?;
+
+    match ch.view.kind {
+        AlertChannelKind::Smtp => {
+            let rcpt = ch
+                .view
+                .recipient
+                .as_deref()
+                .ok_or_else(|| "missing SMTP recipient".to_owned())?;
+            send_smtp_alert(&ch.view.target, rcpt, &payload.title, &payload.message).await
+        }
+        AlertChannelKind::Ntfy => {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let mut req = client
+                .post(&ch.view.target)
+                .header("Title", &payload.title)
+                .body(payload.message.clone());
+            if let Some(tok) = secret {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("ntfy returned {}", resp.status()));
+            }
+            Ok(())
+        }
+        AlertChannelKind::Webhook => {
+            let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let mut req = client
+                .post(&ch.view.target)
+                .header("content-type", "application/json");
+            if let Some(sec) = secret {
+                let sig = sign_webhook_hmac_sha256(&sec, &body);
+                req = req.header("X-MDM-Signature-256", sig);
+            }
+            let resp = req.body(body).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("webhook returned {}", resp.status()));
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn send_smtp_alert(
+    addr: &str,
+    recipient: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), String> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("SMTP connect failed: {e}"))?;
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+
+    expect_smtp_code(&mut lines, "220").await?;
+    writer
+        .write_all(b"EHLO mdm-api.local\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    expect_smtp_code(&mut lines, "250").await?;
+    writer
+        .write_all(b"MAIL FROM:<mdm-alerts@openhatos.local>\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    expect_smtp_code(&mut lines, "250").await?;
+    writer
+        .write_all(format!("RCPT TO:<{recipient}>\r\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    expect_smtp_code(&mut lines, "250").await?;
+    writer
+        .write_all(b"DATA\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    expect_smtp_code(&mut lines, "354").await?;
+    let msg = format!("Subject: {subject}\r\nTo: <{recipient}>\r\n\r\n{body}\r\n.\r\n");
+    writer
+        .write_all(msg.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    expect_smtp_code(&mut lines, "250").await?;
+    let _ = writer.write_all(b"QUIT\r\n").await;
+    Ok(())
+}
+
+async fn expect_smtp_code(
+    lines: &mut tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+    prefix: &str,
+) -> Result<(), String> {
+    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+        if line.starts_with(prefix) {
+            if line.as_bytes().get(3) == Some(&b'-') {
+                continue;
+            }
+            return Ok(());
+        }
+        return Err(format!("unexpected SMTP reply (expected {prefix}): {line}"));
+    }
+    Err(format!("SMTP connection closed before {prefix}"))
+}
+
+async fn load_all_channels(store: &DeviceStore) -> Result<Vec<StoredAlertChannel>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT channel_id, name, kind, target, recipient, sealed_secret, event_filters, daily_digest, quiet_start_hour, quiet_end_hour, dedup_window_secs, enabled, created_at FROM alert_channels ORDER BY created_at DESC",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<StoredAlertChannel, ApiError> {
+                    let kind_str: String = r.try_get("kind").map_err(|_| ApiError::Internal)?;
+                    let sealed_secret: Option<String> =
+                        r.try_get("sealed_secret").map_err(|_| ApiError::Internal)?;
+                    let filters: sqlx::types::Json<Vec<AlertEventKind>> =
+                        r.try_get("event_filters").map_err(|_| ApiError::Internal)?;
+                    let qs: Option<i16> = r
+                        .try_get("quiet_start_hour")
+                        .map_err(|_| ApiError::Internal)?;
+                    let qe: Option<i16> = r
+                        .try_get("quiet_end_hour")
+                        .map_err(|_| ApiError::Internal)?;
+                    let dedup_i32: i32 = r
+                        .try_get("dedup_window_secs")
+                        .map_err(|_| ApiError::Internal)?;
+                    Ok(StoredAlertChannel {
+                        view: AlertChannelView {
+                            channel_id: r.try_get("channel_id").map_err(|_| ApiError::Internal)?,
+                            name: r.try_get("name").map_err(|_| ApiError::Internal)?,
+                            kind: str_to_kind(&kind_str),
+                            target: r.try_get("target").map_err(|_| ApiError::Internal)?,
+                            recipient: r.try_get("recipient").map_err(|_| ApiError::Internal)?,
+                            has_secret: sealed_secret.is_some(),
+                            event_filters: filters.0,
+                            daily_digest: r
+                                .try_get("daily_digest")
+                                .map_err(|_| ApiError::Internal)?,
+                            quiet_start_hour: qs.and_then(|v| u8::try_from(v).ok()),
+                            quiet_end_hour: qe.and_then(|v| u8::try_from(v).ok()),
+                            dedup_window_secs: i64::from(dedup_i32),
+                            enabled: r.try_get("enabled").map_err(|_| ApiError::Internal)?,
+                            created_at: r.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                        },
+                        sealed_secret,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(guard.alerts.channels.values().cloned().collect())
+        }
+    }
+}
+
+const fn kind_as_str(kind: AlertChannelKind) -> &'static str {
+    match kind {
+        AlertChannelKind::Smtp => "smtp",
+        AlertChannelKind::Ntfy => "ntfy",
+        AlertChannelKind::Webhook => "webhook",
+    }
+}
+
+fn str_to_kind(s: &str) -> AlertChannelKind {
+    match s {
+        "smtp" => AlertChannelKind::Smtp,
+        "ntfy" => AlertChannelKind::Ntfy,
+        _ => AlertChannelKind::Webhook,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_router;
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, header},
+        routing::post,
+    };
+    use mdm_core::AdminRole;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Integration test for mock SMTP, mock ntfy/webhook, HMAC signing, and dedup"
+    )]
+    async fn delivers_smtp_ntfy_and_signed_webhook_alerts_and_deduplicates() {
+        // 1. Mock SMTP server
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.expect("smtp bind");
+        let smtp_addr = smtp_listener.local_addr().expect("addr").to_string();
+        let smtp_received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let smtp_rec_clone = Arc::clone(&smtp_received);
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = smtp_listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                let _ = w.write_all(b"220 mock-smtp ESMTP\r\n").await;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    smtp_rec_clone.lock().expect("lock").push(line.clone());
+                    if line.starts_with("DATA") {
+                        let _ = w.write_all(b"354 End data\r\n").await;
+                    } else if line == "." {
+                        let _ = w.write_all(b"250 Ok\r\n").await;
+                    } else if line.starts_with("QUIT") {
+                        let _ = w.write_all(b"221 Bye\r\n").await;
+                        break;
+                    } else if line.starts_with("EHLO")
+                        || line.starts_with("MAIL ")
+                        || line.starts_with("RCPT ")
+                    {
+                        let _ = w.write_all(b"250 Ok\r\n").await;
+                    }
+                }
+            }
+        });
+
+        // 2. Mock HTTP receiver for ntfy + signed webhook
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("http bind");
+        let http_addr = http_listener.local_addr().expect("addr");
+        let received_sigs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_ntfy = Arc::new(Mutex::new(0_usize));
+        let sigs_clone = Arc::clone(&received_sigs);
+        let ntfy_clone = Arc::clone(&received_ntfy);
+        let mock_app = Router::new()
+            .route(
+                "/webhook",
+                post(move |headers: axum::http::HeaderMap, _body: String| {
+                    let sigs = Arc::clone(&sigs_clone);
+                    async move {
+                        if let Some(val) = headers.get("x-mdm-signature-256") {
+                            sigs.lock()
+                                .expect("lock")
+                                .push(val.to_str().unwrap_or_default().to_owned());
+                        }
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/ntfy",
+                post(move |_body: String| {
+                    let n = Arc::clone(&ntfy_clone);
+                    async move {
+                        *n.lock().expect("lock") += 1;
+                        StatusCode::OK
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(http_listener, mock_app).await;
+        });
+
+        // 3. Register all 3 channels via API
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) =
+            crate::tests::create_test_admin_session(&state, AdminRole::Owner).await;
+
+        let smtp_req = CreateAlertChannelRequest {
+            name: "Ops Email".to_owned(),
+            kind: AlertChannelKind::Smtp,
+            target: smtp_addr,
+            recipient: Some("ops@example.com".to_owned()),
+            secret: None,
+            event_filters: vec![],
+            daily_digest: false,
+            quiet_start_hour: None,
+            quiet_end_hour: None,
+            dedup_window_secs: Some(3600),
+        };
+        let ntfy_req = CreateAlertChannelRequest {
+            name: "Ops ntfy".to_owned(),
+            kind: AlertChannelKind::Ntfy,
+            target: format!("http://{http_addr}/ntfy"),
+            recipient: None,
+            secret: None,
+            event_filters: vec![],
+            daily_digest: false,
+            quiet_start_hour: None,
+            quiet_end_hour: None,
+            dedup_window_secs: Some(3600),
+        };
+        let webhook_req = CreateAlertChannelRequest {
+            name: "Ops Webhook".to_owned(),
+            kind: AlertChannelKind::Webhook,
+            target: format!("http://{http_addr}/webhook"),
+            recipient: None,
+            secret: Some("hmac-secret-123".to_owned()),
+            event_filters: vec![],
+            daily_digest: false,
+            quiet_start_hour: None,
+            quiet_end_hour: None,
+            dedup_window_secs: Some(3600),
+        };
+
+        let mut smtp_id = String::new();
+        for (idx, body) in [
+            serde_json::to_vec(&smtp_req).expect("ser"),
+            serde_json::to_vec(&ntfy_req).expect("ser"),
+            serde_json::to_vec(&webhook_req).expect("ser"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/alerts/channels")
+                        .header("content-type", "application/json")
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::from(body))
+                        .expect("req"),
+                )
+                .await
+                .expect("call");
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            if idx == 0 {
+                let view: AlertChannelView = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                        .await
+                        .expect("body"),
+                )
+                .expect("view");
+                smtp_id = view.channel_id;
+            }
+        }
+
+        // Test-send endpoint works on SMTP channel.
+        let test_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/alerts/channels/{smtp_id}/test"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(test_resp.status(), StatusCode::OK);
+        assert!(
+            smtp_received
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|l| l.contains("RCPT TO:<ops@example.com>"))
+        );
+
+        // Dispatch real event -> delivers to ntfy + HMAC-signed webhook, and deduplicates repeat.
+        let payload = AlertPayload {
+            event_id: "ev-alert-1".to_owned(),
+            event_kind: AlertEventKind::TamperEvent,
+            title: "Tamper detected".to_owned(),
+            message: "Invalid unenroll token".to_owned(),
+            device_id: None,
+            dedup_key: "tamper:dev1".to_owned(),
+            occurred_at: Utc::now(),
+        };
+        let first = dispatch_alert_now(&state.store, &state.escrow_master_key, &payload)
+            .await
+            .expect("dispatch");
+        assert!(first >= 2);
+        let second = dispatch_alert_now(&state.store, &state.escrow_master_key, &payload)
+            .await
+            .expect("dedup");
+        assert_eq!(second, 0);
+
+        assert_eq!(*received_ntfy.lock().expect("lock"), 1);
+        let sigs = received_sigs.lock().expect("lock");
+        assert_eq!(sigs.len(), 1);
+        assert!(sigs[0].starts_with("sha256="));
+    }
+}

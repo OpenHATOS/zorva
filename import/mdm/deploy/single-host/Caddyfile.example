@@ -1,0 +1,15 @@
+mdm.example.com {
+    # Caddy provisions automatic ACME TLS certificates (Let's Encrypt / ZeroSSL).
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle /healthz {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle /readyz {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle {
+        reverse_proxy 127.0.0.1:3000
+    }
+}

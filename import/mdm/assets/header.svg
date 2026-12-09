@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="OpenHATOS MDM Header Banner">
+  <defs>
+    <linearGradient id="bgLight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F0F9FF" />
+      <stop offset="100%" stop-color="#E0F2FE" />
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="280" rx="16" fill="url(#bgLight)" />
+  <path d="M120 62 L186 88 V136 C186 178 158 206 120 220 C82 206 54 178 54 136 V88 Z" fill="#2563EB" />
+  <path d="M96 142 L114 160 L148 120" fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="230" y="132" font-family="system-ui, -apple-system, sans-serif" font-size="54" font-weight="700" fill="#0F172A">OpenHATOS MDM</text>
+  <text x="230" y="180" font-family="system-ui, -apple-system, sans-serif" font-size="24" fill="#1E3A5F">Open-source workstation security baselines &amp; fleet management for households and small businesses</text>
+</svg>

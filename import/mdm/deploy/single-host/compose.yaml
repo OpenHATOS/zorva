@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mdm
+      POSTGRES_USER: mdm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - mdm-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mdm -d mdm"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mdm-api:
+    image: ghcr.io/openhatos/mdm-api:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MDM_API_BIND: 0.0.0.0:8080
+      DATABASE_URL: postgres://mdm:${POSTGRES_PASSWORD}@postgres:5432/mdm
+      MDM_POLICY_SIGNING_KEY: ${MDM_POLICY_SIGNING_KEY:-}
+      MDM_CA_KEY: ${MDM_CA_KEY:-}
+      MDM_ESCROW_MASTER_KEY: ${MDM_ESCROW_MASTER_KEY:-}
+      MDM_CORS_ORIGINS: ${MDM_CORS_ORIGINS:-https://mdm.example.com}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - mdm-keys:/var/lib/mdm-api
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/readyz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  mdm-web:
+    image: ghcr.io/openhatos/mdm-web:latest
+    restart: unless-stopped
+    depends_on:
+      mdm-api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:80"
+
+volumes:
+  mdm-pgdata:
+  mdm-keys:

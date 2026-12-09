@@ -1,0 +1,5 @@
+target-level = 3
+fail-on = "error"
+
+[exempt]
+"cargo/license-dual" = "Client and shared crates are dual-licensed MIT OR Apache-2.0; server crate mdm-api is intentionally AGPL-3.0-or-later."

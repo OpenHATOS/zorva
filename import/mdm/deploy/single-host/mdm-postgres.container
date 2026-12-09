@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenHATOS MDM PostgreSQL Database
+After=local-fs.target
+
+[Container]
+Image=docker.io/library/postgres:16-alpine
+ContainerName=mdm-postgres
+AutoUpdate=registry
+Network=mdm.network
+Environment=POSTGRES_DB=mdm
+Environment=POSTGRES_USER=mdm
+Secret=mdm_pg_password,type=env,target=POSTGRES_PASSWORD
+Volume=mdm-pgdata.volume:/var/lib/postgresql/data:Z
+HealthCmd=pg_isready -U mdm -d mdm
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=5
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

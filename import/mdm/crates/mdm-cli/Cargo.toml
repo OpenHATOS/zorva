@@ -1,0 +1,24 @@
+[package]
+name = "mdm-cli"
+description = "Command-line interface for OpenHATOS MDM communicating with the local service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mdm"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+mdm-core.workspace = true
+mdm-ipc.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

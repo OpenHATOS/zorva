@@ -1,0 +1,65 @@
+policy_module(mdm_serviced, 1.0.0)
+
+########################################
+#
+# Declarations
+#
+
+type mdm_serviced_t;
+type mdm_serviced_exec_t;
+init_daemon_domain(mdm_serviced_t, mdm_serviced_exec_t)
+
+type mdm_serviced_var_lib_t;
+files_type(mdm_serviced_var_lib_t)
+
+type mdm_serviced_var_run_t;
+files_pid_file(mdm_serviced_var_run_t)
+
+type mdm_serviced_etc_t;
+files_config_file(mdm_serviced_etc_t)
+
+########################################
+#
+# Local policy
+#
+
+allow mdm_serviced_t self:capability { dac_override net_admin };
+allow mdm_serviced_t self:process { signal_perms };
+allow mdm_serviced_t self:tcp_socket create_stream_socket_perms;
+allow mdm_serviced_t self:udp_socket create_socket_perms;
+allow mdm_serviced_t self:unix_stream_socket create_stream_socket_perms;
+allow mdm_serviced_t self:unix_dgram_socket create_socket_perms;
+
+# State directory (/var/lib/mdm-service)
+manage_dirs_pattern(mdm_serviced_t, mdm_serviced_var_lib_t, mdm_serviced_var_lib_t)
+manage_files_pattern(mdm_serviced_t, mdm_serviced_var_lib_t, mdm_serviced_var_lib_t)
+files_var_lib_filetrans(mdm_serviced_t, mdm_serviced_var_lib_t, { dir file })
+
+# Runtime Unix socket directory (/run/mdm-serviced)
+manage_dirs_pattern(mdm_serviced_t, mdm_serviced_var_run_t, mdm_serviced_var_run_t)
+manage_files_pattern(mdm_serviced_t, mdm_serviced_var_run_t, mdm_serviced_var_run_t)
+manage_sock_files_pattern(mdm_serviced_t, mdm_serviced_var_run_t, mdm_serviced_var_run_t)
+files_pid_filetrans(mdm_serviced_t, mdm_serviced_var_run_t, { dir file sock_file })
+
+# Managed policy drop-ins (/etc/mdm-service)
+manage_dirs_pattern(mdm_serviced_t, mdm_serviced_etc_t, mdm_serviced_etc_t)
+manage_files_pattern(mdm_serviced_t, mdm_serviced_etc_t, mdm_serviced_etc_t)
+
+# System & network access for dnf5/rpm inventory, Polkit, and HTTPS sync to mdm-api
+corenet_tcp_connect_http_port(mdm_serviced_t)
+corenet_tcp_connect_http_cache_port(mdm_serviced_t)
+sysnet_dns_name_resolve(mdm_serviced_t)
+dev_read_urand(mdm_serviced_t)
+kernel_read_system_state(mdm_serviced_t)
+miscfiles_read_localization(mdm_serviced_t)
+miscfiles_read_generic_certs(mdm_serviced_t)
+
+optional_policy(`
+    policykit_domtrans_auth(mdm_serviced_t)
+    policykit_dbus_chat(mdm_serviced_t)
+')
+
+optional_policy(`
+    rpm_exec(mdm_serviced_t)
+    rpm_read_db(mdm_serviced_t)
+')

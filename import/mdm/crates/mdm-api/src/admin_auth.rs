@@ -1,0 +1,1246 @@
+use crate::{ApiError, AppState, DeviceStore};
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use mdm_core::{
+    AdminAuditEvent, AdminRole, AdminRoleUpdateRequest, AdminSessionInfo, AdminUser,
+    BootstrapCompleteRequest, OidcCallbackQuery, PasskeyAssertionRequest, PasskeyChallengeResponse,
+    PasskeyCredentialRecord, PasskeyRegisterFinishRequest, generate_random_b64,
+    generate_random_token, hash_token_hex, verify_ed25519_b64,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+/// Cookie name holding the opaque admin session token.
+pub const SESSION_COOKIE_NAME: &str = "mdm_session";
+/// Idle timeout for admin sessions (30 minutes).
+const SESSION_IDLE_MINUTES: i64 = 30;
+/// Bootstrap setup token lifetime (1 hour).
+const BOOTSTRAP_TTL_HOURS: i64 = 1;
+
+/// Classification of every route in `mdm-api` for deny-by-default router auditing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteZone {
+    /// Health, public CA/keys, or device-credential routes (mTLS / enrollment token).
+    Device,
+    /// Authentication, bootstrap, and OIDC handshake routes.
+    Auth,
+    /// Privileged console routes protected by `require_admin_session`.
+    Admin,
+}
+
+/// Optional OIDC provider configuration for enterprise SSO (`Authentik`, `Keycloak`, `Entra`, `Google`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcConfig {
+    /// OIDC client identifier.
+    pub client_id: String,
+    /// OIDC client secret.
+    pub client_secret: String,
+    /// Authorization endpoint URL.
+    pub auth_url: String,
+    /// Token exchange endpoint URL.
+    pub token_url: String,
+    /// `UserInfo` endpoint URL.
+    pub userinfo_url: String,
+    /// Registered callback URI.
+    pub redirect_uri: String,
+}
+
+impl OidcConfig {
+    /// Loads optional OIDC configuration from `MDM_OIDC_*` environment variables.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        Some(Self {
+            client_id: std::env::var("MDM_OIDC_CLIENT_ID").ok()?,
+            client_secret: std::env::var("MDM_OIDC_CLIENT_SECRET").ok()?,
+            auth_url: std::env::var("MDM_OIDC_AUTH_URL").ok()?,
+            token_url: std::env::var("MDM_OIDC_TOKEN_URL").ok()?,
+            userinfo_url: std::env::var("MDM_OIDC_USERINFO_URL").ok()?,
+            redirect_uri: std::env::var("MDM_OIDC_REDIRECT_URI").ok()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredPasskey {
+    pub user_id: Uuid,
+    pub record: PasskeyCredentialRecord,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredSession {
+    pub user_id: Uuid,
+    pub csrf_token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredBootstrapToken {
+    pub expires_at: DateTime<Utc>,
+    pub used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredChallenge {
+    pub challenge_b64: String,
+    pub user_id: Option<Uuid>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AdminAuthMemory {
+    pub users: HashMap<Uuid, AdminUser>,
+    pub users_by_email: HashMap<String, Uuid>,
+    pub passkeys: HashMap<String, StoredPasskey>,
+    pub sessions: HashMap<String, StoredSession>,
+    pub bootstrap_tokens: HashMap<String, StoredBootstrapToken>,
+    pub challenges: HashMap<String, StoredChallenge>,
+    pub oidc_states: HashMap<String, DateTime<Utc>>,
+    pub audit_events: Vec<AdminAuditEvent>,
+}
+
+/// Inserts a single-use bootstrap token (1h TTL) when zero admins exist, returning the raw token.
+///
+/// # Errors
+///
+/// Returns [`sqlx::Error`] if PostgreSQL persistence fails.
+pub async fn ensure_bootstrap_token(state: &AppState) -> Result<Option<String>, sqlx::Error> {
+    let has_admin = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_users")
+                .fetch_one(pool)
+                .await?;
+            count > 0
+        }
+        DeviceStore::Memory(mem) => !mem.read().await.admin_auth.users.is_empty(),
+    };
+    if has_admin {
+        return Ok(None);
+    }
+
+    let raw_token = generate_random_token().unwrap_or_else(|_| Uuid::new_v4().to_string());
+    let token_hash = hash_token_hex(&raw_token);
+    let expires_at = Utc::now() + ChronoDuration::hours(BOOTSTRAP_TTL_HOURS);
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO admin_bootstrap_tokens (token_hash, expires_at) VALUES ($1, $2)",
+            )
+            .bind(&token_hash)
+            .bind(expires_at)
+            .execute(pool)
+            .await?;
+        }
+        DeviceStore::Memory(mem) => {
+            mem.write().await.admin_auth.bootstrap_tokens.insert(
+                token_hash,
+                StoredBootstrapToken {
+                    expires_at,
+                    used_at: None,
+                },
+            );
+        }
+    }
+
+    tracing::warn!(
+        setup_url = format!("/setup?token={raw_token}"),
+        "No MDM admins exist; use this single-use 1h bootstrap setup URL to create the Owner account"
+    );
+    Ok(Some(raw_token))
+}
+
+/// Completes first-admin bootstrap atomically using the single-use setup token.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Handles atomic bootstrap verification and persistence across Memory and Postgres stores"
+)]
+pub(crate) async fn complete_bootstrap(
+    State(state): State<AppState>,
+    Json(req): Json<BootstrapCompleteRequest>,
+) -> Result<Response, ApiError> {
+    let email = req.email.trim().to_ascii_lowercase();
+    if email.is_empty() || req.display_name.trim().is_empty() || req.credential_id.trim().is_empty()
+    {
+        return Err(ApiError::BadRequest(
+            "email, display_name, and credential_id are required".to_owned(),
+        ));
+    }
+
+    let now = Utc::now();
+    let token_hash = hash_token_hex(req.token.trim());
+    let user = AdminUser {
+        id: Uuid::new_v4(),
+        email: email.clone(),
+        display_name: req.display_name.trim().to_owned(),
+        role: AdminRole::Owner,
+        created_at: now,
+    };
+    let passkey = PasskeyCredentialRecord {
+        credential_id: req.credential_id,
+        public_key_b64: req.public_key_b64,
+        sign_count: 0,
+        label: req.label.unwrap_or_else(|| "Owner Passkey".to_owned()),
+    };
+
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let Some(tok) = guard.admin_auth.bootstrap_tokens.get_mut(&token_hash) else {
+                drop(guard);
+                record_admin_audit(
+                    &state.store,
+                    Some(&email),
+                    "bootstrap",
+                    "failure",
+                    "invalid token",
+                )
+                .await;
+                return Err(ApiError::Unauthorized("invalid bootstrap token".to_owned()));
+            };
+            if tok.used_at.is_some() || tok.expires_at <= now {
+                drop(guard);
+                record_admin_audit(
+                    &state.store,
+                    Some(&email),
+                    "bootstrap",
+                    "failure",
+                    "expired or reused token",
+                )
+                .await;
+                return Err(ApiError::Unauthorized(
+                    "bootstrap token expired or already used".to_owned(),
+                ));
+            }
+            tok.used_at = Some(now);
+            guard.admin_auth.users.insert(user.id, user.clone());
+            guard
+                .admin_auth
+                .users_by_email
+                .insert(email.clone(), user.id);
+            guard.admin_auth.passkeys.insert(
+                passkey.credential_id.clone(),
+                StoredPasskey {
+                    user_id: user.id,
+                    record: passkey,
+                },
+            );
+        }
+        DeviceStore::Postgres(pool) => {
+            let updated = sqlx::query(
+                "UPDATE admin_bootstrap_tokens SET used_at = $2 WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2",
+            )
+            .bind(&token_hash)
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            if updated.rows_affected() == 0 {
+                return Err(ApiError::Unauthorized(
+                    "invalid or expired bootstrap token".to_owned(),
+                ));
+            }
+            sqlx::query(
+                "INSERT INTO admin_users (id, email, display_name, role, created_at) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(user.id)
+            .bind(&user.email)
+            .bind(&user.display_name)
+            .bind(user.role.as_str())
+            .bind(user.created_at)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            sqlx::query(
+                "INSERT INTO admin_passkeys (credential_id, user_id, public_key_b64, sign_count, label, created_at) VALUES ($1, $2, $3, 0, $4, $5)",
+            )
+            .bind(&passkey.credential_id)
+            .bind(user.id)
+            .bind(&passkey.public_key_b64)
+            .bind(&passkey.label)
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+    }
+
+    record_admin_audit(
+        &state.store,
+        Some(&user.email),
+        "bootstrap",
+        "success",
+        "created owner admin",
+    )
+    .await;
+    issue_session_response(&state.store, user, StatusCode::CREATED).await
+}
+
+pub(crate) async fn passkey_login_start(
+    State(state): State<AppState>,
+) -> Result<Json<PasskeyChallengeResponse>, ApiError> {
+    create_challenge(&state, None).await.map(Json)
+}
+
+pub(crate) async fn passkey_register_start(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+) -> Result<Json<PasskeyChallengeResponse>, ApiError> {
+    create_challenge(&state, Some(session.user.id))
+        .await
+        .map(Json)
+}
+
+async fn create_challenge(
+    state: &AppState,
+    user_id: Option<Uuid>,
+) -> Result<PasskeyChallengeResponse, ApiError> {
+    let challenge_id = Uuid::new_v4().to_string();
+    let challenge_b64 = generate_random_b64(32);
+    let expires_at = Utc::now() + ChronoDuration::minutes(5);
+
+    if let DeviceStore::Memory(mem) = &state.store {
+        mem.write().await.admin_auth.challenges.insert(
+            challenge_id.clone(),
+            StoredChallenge {
+                challenge_b64: challenge_b64.clone(),
+                user_id,
+                expires_at,
+            },
+        );
+    }
+
+    Ok(PasskeyChallengeResponse {
+        challenge_id,
+        challenge_b64,
+        rp_id: "openhatos-mdm".to_owned(),
+        expires_at,
+    })
+}
+
+pub(crate) async fn passkey_register_finish(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Json(req): Json<PasskeyRegisterFinishRequest>,
+) -> Result<StatusCode, ApiError> {
+    let challenge =
+        take_valid_challenge(&state.store, &req.challenge_id, Some(session.user.id)).await?;
+    verify_ed25519_b64(
+        &req.public_key_b64,
+        challenge.challenge_b64.as_bytes(),
+        &req.signature_b64,
+    )
+    .map_err(|_| ApiError::Unauthorized("invalid passkey registration signature".to_owned()))?;
+
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            mem.write().await.admin_auth.passkeys.insert(
+                req.credential_id.clone(),
+                StoredPasskey {
+                    user_id: session.user.id,
+                    record: PasskeyCredentialRecord {
+                        credential_id: req.credential_id,
+                        public_key_b64: req.public_key_b64,
+                        sign_count: 0,
+                        label: req.label,
+                    },
+                },
+            );
+        }
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO admin_passkeys (credential_id, user_id, public_key_b64, sign_count, label, created_at) VALUES ($1, $2, $3, 0, $4, $5)",
+            )
+            .bind(&req.credential_id)
+            .bind(session.user.id)
+            .bind(&req.public_key_b64)
+            .bind(&req.label)
+            .bind(Utc::now())
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+    }
+    Ok(StatusCode::CREATED)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies Ed25519 signature, monotonic sign_count, and loads admin across Memory and Postgres stores"
+)]
+pub(crate) async fn passkey_login_finish(
+    State(state): State<AppState>,
+    Json(req): Json<PasskeyAssertionRequest>,
+) -> Result<Response, ApiError> {
+    let challenge = take_valid_challenge(&state.store, &req.challenge_id, None).await?;
+    let user = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let Some(stored) = guard.admin_auth.passkeys.get_mut(&req.credential_id) else {
+                drop(guard);
+                record_admin_audit(
+                    &state.store,
+                    None,
+                    "passkey_login",
+                    "failure",
+                    "unknown credential",
+                )
+                .await;
+                return Err(ApiError::Unauthorized(
+                    "unknown passkey credential".to_owned(),
+                ));
+            };
+            if verify_ed25519_b64(
+                &stored.record.public_key_b64,
+                challenge.challenge_b64.as_bytes(),
+                &req.signature_b64,
+            )
+            .is_err()
+            {
+                drop(guard);
+                record_admin_audit(
+                    &state.store,
+                    None,
+                    "passkey_login",
+                    "failure",
+                    "invalid signature",
+                )
+                .await;
+                return Err(ApiError::Unauthorized(
+                    "invalid passkey signature".to_owned(),
+                ));
+            }
+            if req.sign_count > 0 && req.sign_count <= stored.record.sign_count {
+                drop(guard);
+                record_admin_audit(
+                    &state.store,
+                    None,
+                    "passkey_login",
+                    "failure",
+                    "stale sign_count",
+                )
+                .await;
+                return Err(ApiError::Unauthorized(
+                    "replayed authenticator counter".to_owned(),
+                ));
+            }
+            stored.record.sign_count = req.sign_count;
+            let uid = stored.user_id;
+            guard
+                .admin_auth
+                .users
+                .get(&uid)
+                .cloned()
+                .ok_or(ApiError::Internal)?
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT u.id, u.email, u.display_name, u.role, u.created_at, p.public_key_b64, p.sign_count FROM admin_passkeys p JOIN admin_users u ON u.id = p.user_id WHERE p.credential_id = $1",
+            )
+            .bind(&req.credential_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(row) = row else {
+                record_admin_audit(
+                    &state.store,
+                    None,
+                    "passkey_login",
+                    "failure",
+                    "unknown credential",
+                )
+                .await;
+                return Err(ApiError::Unauthorized(
+                    "unknown passkey credential".to_owned(),
+                ));
+            };
+            let pk: String = row
+                .try_get("public_key_b64")
+                .map_err(|_| ApiError::Internal)?;
+            let prev_count: i32 = row.try_get("sign_count").map_err(|_| ApiError::Internal)?;
+            if verify_ed25519_b64(&pk, challenge.challenge_b64.as_bytes(), &req.signature_b64)
+                .is_err()
+            {
+                record_admin_audit(
+                    &state.store,
+                    None,
+                    "passkey_login",
+                    "failure",
+                    "invalid signature",
+                )
+                .await;
+                return Err(ApiError::Unauthorized(
+                    "invalid passkey signature".to_owned(),
+                ));
+            }
+            if req.sign_count > 0 && i64::from(req.sign_count) <= i64::from(prev_count) {
+                return Err(ApiError::Unauthorized(
+                    "replayed authenticator counter".to_owned(),
+                ));
+            }
+            let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
+            AdminUser {
+                id: row.try_get("id").map_err(|_| ApiError::Internal)?,
+                email: row.try_get("email").map_err(|_| ApiError::Internal)?,
+                display_name: row
+                    .try_get("display_name")
+                    .map_err(|_| ApiError::Internal)?,
+                role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+            }
+        }
+    };
+
+    record_admin_audit(
+        &state.store,
+        Some(&user.email),
+        "passkey_login",
+        "success",
+        "passkey sign-in",
+    )
+    .await;
+    issue_session_response(&state.store, user, StatusCode::OK).await
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OidcLoginStartResponse {
+    authorize_url: String,
+    state: String,
+}
+
+pub(crate) async fn oidc_login_start(
+    State(state): State<AppState>,
+) -> Result<Json<OidcLoginStartResponse>, ApiError> {
+    let Some(ref oidc) = state.oidc else {
+        return Err(ApiError::BadRequest(
+            "OIDC provider not configured".to_owned(),
+        ));
+    };
+    let nonce = generate_random_token().map_err(|_| ApiError::Internal)?;
+    if let DeviceStore::Memory(mem) = &state.store {
+        mem.write()
+            .await
+            .admin_auth
+            .oidc_states
+            .insert(nonce.clone(), Utc::now() + ChronoDuration::minutes(10));
+    }
+    let url = format!(
+        "{}?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email%20profile&state={nonce}",
+        oidc.auth_url, oidc.client_id, oidc.redirect_uri
+    );
+    Ok(Json(OidcLoginStartResponse {
+        authorize_url: url,
+        state: nonce,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcTokenResponse {
+    access_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcUserInfoResponse {
+    email: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+pub(crate) async fn oidc_callback(
+    State(state): State<AppState>,
+    Query(query): Query<OidcCallbackQuery>,
+) -> Result<Response, ApiError> {
+    let Some(ref oidc) = state.oidc else {
+        return Err(ApiError::BadRequest(
+            "OIDC provider not configured".to_owned(),
+        ));
+    };
+    if let DeviceStore::Memory(mem) = &state.store {
+        let mut guard = mem.write().await;
+        let valid = guard
+            .admin_auth
+            .oidc_states
+            .remove(&query.state)
+            .is_some_and(|exp| exp > Utc::now());
+        if !valid {
+            return Err(ApiError::Unauthorized(
+                "invalid or expired OIDC state".to_owned(),
+            ));
+        }
+    }
+
+    let client = reqwest::Client::new();
+    let token_res = client
+        .post(&oidc.token_url)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", query.code.as_str()),
+            ("redirect_uri", oidc.redirect_uri.as_str()),
+            ("client_id", oidc.client_id.as_str()),
+            ("client_secret", oidc.client_secret.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|_| ApiError::Unauthorized("OIDC token exchange failed".to_owned()))?;
+    if !token_res.status().is_success() {
+        return Err(ApiError::Unauthorized("OIDC token rejected".to_owned()));
+    }
+    let token_body: OidcTokenResponse = token_res
+        .json()
+        .await
+        .map_err(|_| ApiError::Unauthorized("invalid OIDC token payload".to_owned()))?;
+
+    let info_res = client
+        .get(&oidc.userinfo_url)
+        .bearer_auth(&token_body.access_token)
+        .send()
+        .await
+        .map_err(|_| ApiError::Unauthorized("OIDC userinfo request failed".to_owned()))?;
+    let info: OidcUserInfoResponse = info_res
+        .json()
+        .await
+        .map_err(|_| ApiError::Unauthorized("invalid OIDC userinfo payload".to_owned()))?;
+
+    let email = info.email.trim().to_ascii_lowercase();
+    let display_name = info.name.unwrap_or_else(|| email.clone());
+    let user = upsert_oidc_admin(&state.store, &email, &display_name).await?;
+    record_admin_audit(
+        &state.store,
+        Some(&user.email),
+        "oidc_login",
+        "success",
+        "OIDC sign-in",
+    )
+    .await;
+    issue_session_response(&state.store, user, StatusCode::OK).await
+}
+
+async fn upsert_oidc_admin(
+    store: &DeviceStore,
+    email: &str,
+    display_name: &str,
+) -> Result<AdminUser, ApiError> {
+    let now = Utc::now();
+    match store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if let Some(uid) = guard.admin_auth.users_by_email.get(email).copied()
+                && let Some(user) = guard.admin_auth.users.get(&uid)
+            {
+                return Ok(user.clone());
+            }
+            let role = if guard.admin_auth.users.is_empty() {
+                AdminRole::Owner
+            } else {
+                AdminRole::Viewer
+            };
+            let user = AdminUser {
+                id: Uuid::new_v4(),
+                email: email.to_owned(),
+                display_name: display_name.to_owned(),
+                role,
+                created_at: now,
+            };
+            guard.admin_auth.users.insert(user.id, user.clone());
+            guard
+                .admin_auth
+                .users_by_email
+                .insert(email.to_owned(), user.id);
+            Ok(user)
+        }
+        DeviceStore::Postgres(pool) => {
+            if let Some(row) = sqlx::query(
+                "SELECT id, email, display_name, role, created_at FROM admin_users WHERE email = $1",
+            )
+            .bind(email)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            {
+                let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
+                return Ok(AdminUser {
+                    id: row.try_get("id").map_err(|_| ApiError::Internal)?,
+                    email: row.try_get("email").map_err(|_| ApiError::Internal)?,
+                    display_name: row.try_get("display_name").map_err(|_| ApiError::Internal)?,
+                    role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                    created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                });
+            }
+            let user = AdminUser {
+                id: Uuid::new_v4(),
+                email: email.to_owned(),
+                display_name: display_name.to_owned(),
+                role: AdminRole::Viewer,
+                created_at: now,
+            };
+            sqlx::query(
+                "INSERT INTO admin_users (id, email, display_name, role, created_at) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(user.id)
+            .bind(&user.email)
+            .bind(&user.display_name)
+            .bind(user.role.as_str())
+            .bind(user.created_at)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            Ok(user)
+        }
+    }
+}
+
+pub(crate) async fn get_me(
+    Extension(session): Extension<AdminSessionInfo>,
+) -> Json<AdminSessionInfo> {
+    Json(session)
+}
+
+pub(crate) async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(session): Extension<AdminSessionInfo>,
+) -> Result<Response, ApiError> {
+    if let Some(raw_token) = extract_session_token(&headers) {
+        let token_hash = hash_token_hex(&raw_token);
+        match &state.store {
+            DeviceStore::Memory(mem) => {
+                mem.write().await.admin_auth.sessions.remove(&token_hash);
+            }
+            DeviceStore::Postgres(pool) => {
+                let _ = sqlx::query("DELETE FROM admin_sessions WHERE session_token_hash = $1")
+                    .bind(&token_hash)
+                    .execute(pool)
+                    .await;
+            }
+        }
+    }
+    record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "logout",
+        "success",
+        "admin signed out",
+    )
+    .await;
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+    )) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    Ok(resp)
+}
+
+pub(crate) async fn list_admin_users(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AdminUser>>, ApiError> {
+    let users = match &state.store {
+        DeviceStore::Memory(mem) => mem
+            .read()
+            .await
+            .admin_auth
+            .users
+            .values()
+            .cloned()
+            .collect(),
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT id, email, display_name, role, created_at FROM admin_users ORDER BY created_at ASC",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<AdminUser, ApiError> {
+                    let role_str: String = r.try_get("role").map_err(|_| ApiError::Internal)?;
+                    Ok(AdminUser {
+                        id: r.try_get("id").map_err(|_| ApiError::Internal)?,
+                        email: r.try_get("email").map_err(|_| ApiError::Internal)?,
+                        display_name: r.try_get("display_name").map_err(|_| ApiError::Internal)?,
+                        role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                        created_at: r.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    Ok(Json(users))
+}
+
+pub(crate) async fn update_admin_role(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(id): Path<String>,
+    Json(req): Json<AdminRoleUpdateRequest>,
+) -> Result<Json<AdminUser>, ApiError> {
+    if session.user.role != AdminRole::Owner {
+        return Err(ApiError::Forbidden(
+            "only an Owner may modify administrator roles".to_owned(),
+        ));
+    }
+    let target_id = Uuid::parse_str(&id)
+        .map_err(|_| ApiError::BadRequest(format!("invalid admin UUID: {id}")))?;
+    let updated = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let user = guard
+                .admin_auth
+                .users
+                .get_mut(&target_id)
+                .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
+            user.role = req.role;
+            user.clone()
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "UPDATE admin_users SET role = $2 WHERE id = $1 RETURNING id, email, display_name, role, created_at",
+            )
+            .bind(target_id)
+            .bind(req.role.as_str())
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
+            AdminUser {
+                id: row.try_get("id").map_err(|_| ApiError::Internal)?,
+                email: row.try_get("email").map_err(|_| ApiError::Internal)?,
+                display_name: row
+                    .try_get("display_name")
+                    .map_err(|_| ApiError::Internal)?,
+                role: req.role,
+                created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+            }
+        }
+    };
+    record_admin_audit(
+        &state.store,
+        Some(&session.user.email),
+        "role_change",
+        "success",
+        &format!("set {} role to {}", updated.email, updated.role.as_str()),
+    )
+    .await;
+    Ok(Json(updated))
+}
+
+pub(crate) async fn list_admin_audit(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AdminAuditEvent>>, ApiError> {
+    let events = match &state.store {
+        DeviceStore::Memory(mem) => mem.read().await.admin_auth.audit_events.clone(),
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT event_id, actor, action, outcome, detail, occurred_at FROM admin_audit_events ORDER BY occurred_at DESC LIMIT 200",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<AdminAuditEvent, ApiError> {
+                    Ok(AdminAuditEvent {
+                        event_id: r.try_get("event_id").map_err(|_| ApiError::Internal)?,
+                        actor: r.try_get("actor").map_err(|_| ApiError::Internal)?,
+                        action: r.try_get("action").map_err(|_| ApiError::Internal)?,
+                        outcome: r.try_get("outcome").map_err(|_| ApiError::Internal)?,
+                        detail: r.try_get("detail").map_err(|_| ApiError::Internal)?,
+                        occurred_at: r.try_get("occurred_at").map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    Ok(Json(events))
+}
+
+/// Verifies a fresh passkey assertion for destructive admin actions (e.g., cryptographic wipe).
+pub(crate) async fn verify_fresh_passkey_assertion(
+    store: &DeviceStore,
+    expected_user: Uuid,
+    req: &PasskeyAssertionRequest,
+) -> Result<(), ApiError> {
+    let challenge = take_valid_challenge(store, &req.challenge_id, Some(expected_user)).await?;
+    match store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let Some(stored) = guard.admin_auth.passkeys.get_mut(&req.credential_id) else {
+                return Err(ApiError::Forbidden(
+                    "unknown passkey credential for re-authentication".to_owned(),
+                ));
+            };
+            if stored.user_id != expected_user {
+                return Err(ApiError::Forbidden(
+                    "passkey credential does not belong to current admin".to_owned(),
+                ));
+            }
+            if verify_ed25519_b64(
+                &stored.record.public_key_b64,
+                challenge.challenge_b64.as_bytes(),
+                &req.signature_b64,
+            )
+            .is_err()
+            {
+                return Err(ApiError::Forbidden(
+                    "invalid passkey re-authentication signature".to_owned(),
+                ));
+            }
+            if req.sign_count > 0 && req.sign_count <= stored.record.sign_count {
+                return Err(ApiError::Forbidden(
+                    "replayed passkey authenticator counter".to_owned(),
+                ));
+            }
+            stored.record.sign_count = req.sign_count;
+            Ok(())
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT user_id, public_key_b64, sign_count FROM admin_passkeys WHERE credential_id = $1",
+            )
+            .bind(&req.credential_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(row) = row else {
+                return Err(ApiError::Forbidden(
+                    "unknown passkey credential for re-authentication".to_owned(),
+                ));
+            };
+            let uid: Uuid = row.try_get("user_id").map_err(|_| ApiError::Internal)?;
+            if uid != expected_user {
+                return Err(ApiError::Forbidden(
+                    "passkey credential does not belong to current admin".to_owned(),
+                ));
+            }
+            let pk: String = row
+                .try_get("public_key_b64")
+                .map_err(|_| ApiError::Internal)?;
+            let prev_count: i32 = row.try_get("sign_count").map_err(|_| ApiError::Internal)?;
+            if verify_ed25519_b64(&pk, challenge.challenge_b64.as_bytes(), &req.signature_b64)
+                .is_err()
+            {
+                return Err(ApiError::Forbidden(
+                    "invalid passkey re-authentication signature".to_owned(),
+                ));
+            }
+            if req.sign_count > 0 && i64::from(req.sign_count) <= i64::from(prev_count) {
+                return Err(ApiError::Forbidden(
+                    "replayed passkey authenticator counter".to_owned(),
+                ));
+            }
+            sqlx::query("UPDATE admin_passkeys SET sign_count = $2 WHERE credential_id = $1")
+                .bind(&req.credential_id)
+                .bind(i32::try_from(req.sign_count).unwrap_or(i32::MAX))
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            Ok(())
+        }
+    }
+}
+
+/// Axum middleware enforcing an authenticated admin session, RBAC role check, and CSRF header.
+pub(crate) async fn require_admin_session(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let raw_token = extract_session_token(req.headers())
+        .ok_or_else(|| ApiError::Unauthorized("missing admin session cookie".to_owned()))?;
+    let token_hash = hash_token_hex(&raw_token);
+    let session = load_and_extend_session(&state.store, &token_hash)
+        .await?
+        .ok_or_else(|| ApiError::Unauthorized("invalid or expired admin session".to_owned()))?;
+
+    let is_mutation = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if is_mutation {
+        if !session.user.role.can_mutate() {
+            return Err(ApiError::Forbidden(
+                "viewer role cannot perform state-changing actions".to_owned(),
+            ));
+        }
+        let csrf_hdr = req
+            .headers()
+            .get("x-csrf-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        if csrf_hdr != Some(session.csrf_token.as_str()) {
+            return Err(ApiError::Forbidden(
+                "missing or invalid X-CSRF-Token".to_owned(),
+            ));
+        }
+    }
+
+    req.extensions_mut().insert(session);
+    Ok(next.run(req).await)
+}
+
+async fn take_valid_challenge(
+    store: &DeviceStore,
+    challenge_id: &str,
+    expected_user: Option<Uuid>,
+) -> Result<StoredChallenge, ApiError> {
+    match store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let ch = guard
+                .admin_auth
+                .challenges
+                .remove(challenge_id)
+                .ok_or_else(|| ApiError::Unauthorized("invalid or expired challenge".to_owned()))?;
+            if ch.expires_at <= Utc::now()
+                || (expected_user.is_some() && ch.user_id != expected_user)
+            {
+                return Err(ApiError::Unauthorized(
+                    "challenge expired or mismatched".to_owned(),
+                ));
+            }
+            Ok(ch)
+        }
+        DeviceStore::Postgres(_) => Err(ApiError::Internal),
+    }
+}
+
+async fn issue_session_response(
+    store: &DeviceStore,
+    user: AdminUser,
+    status: StatusCode,
+) -> Result<Response, ApiError> {
+    let raw_token = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let token_hash = hash_token_hex(&raw_token);
+    let csrf_token = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let expires_at = Utc::now() + ChronoDuration::minutes(SESSION_IDLE_MINUTES);
+
+    match store {
+        DeviceStore::Memory(mem) => {
+            mem.write().await.admin_auth.sessions.insert(
+                token_hash,
+                StoredSession {
+                    user_id: user.id,
+                    csrf_token: csrf_token.clone(),
+                    expires_at,
+                },
+            );
+        }
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO admin_sessions (session_token_hash, user_id, csrf_token, expires_at, created_at) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&token_hash)
+            .bind(user.id)
+            .bind(&csrf_token)
+            .bind(expires_at)
+            .bind(Utc::now())
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+    }
+
+    let info = AdminSessionInfo {
+        user,
+        csrf_token,
+        expires_at,
+    };
+    let mut resp = (status, Json(info)).into_response();
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}",
+        SESSION_IDLE_MINUTES * 60
+    );
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+async fn load_and_extend_session(
+    store: &DeviceStore,
+    token_hash: &str,
+) -> Result<Option<AdminSessionInfo>, ApiError> {
+    let now = Utc::now();
+    let new_expiry = now + ChronoDuration::minutes(SESSION_IDLE_MINUTES);
+    match store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let Some(sess) = guard.admin_auth.sessions.get_mut(token_hash) else {
+                return Ok(None);
+            };
+            if sess.expires_at <= now {
+                guard.admin_auth.sessions.remove(token_hash);
+                return Ok(None);
+            }
+            sess.expires_at = new_expiry;
+            let uid = sess.user_id;
+            let csrf = sess.csrf_token.clone();
+            let Some(user) = guard.admin_auth.users.get(&uid).cloned() else {
+                return Ok(None);
+            };
+            Ok(Some(AdminSessionInfo {
+                user,
+                csrf_token: csrf,
+                expires_at: new_expiry,
+            }))
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT s.csrf_token, s.expires_at, u.id, u.email, u.display_name, u.role, u.created_at FROM admin_sessions s JOIN admin_users u ON u.id = s.user_id WHERE s.session_token_hash = $1 AND s.expires_at > $2",
+            )
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let _ = sqlx::query(
+                "UPDATE admin_sessions SET expires_at = $2 WHERE session_token_hash = $1",
+            )
+            .bind(token_hash)
+            .bind(new_expiry)
+            .execute(pool)
+            .await;
+            let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
+            Ok(Some(AdminSessionInfo {
+                user: AdminUser {
+                    id: row.try_get("id").map_err(|_| ApiError::Internal)?,
+                    email: row.try_get("email").map_err(|_| ApiError::Internal)?,
+                    display_name: row
+                        .try_get("display_name")
+                        .map_err(|_| ApiError::Internal)?,
+                    role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                    created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                },
+                csrf_token: row.try_get("csrf_token").map_err(|_| ApiError::Internal)?,
+                expires_at: new_expiry,
+            }))
+        }
+    }
+}
+
+fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    let cookie_hdr = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in cookie_hdr.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=')
+            && k.trim() == SESSION_COOKIE_NAME
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) async fn record_admin_audit(
+    store: &DeviceStore,
+    actor: Option<&str>,
+    action: &str,
+    outcome: &str,
+    detail: &str,
+) {
+    let event = AdminAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        actor: actor.map(ToOwned::to_owned),
+        action: action.to_owned(),
+        outcome: outcome.to_owned(),
+        detail: detail.to_owned(),
+        occurred_at: Utc::now(),
+    };
+    match store {
+        DeviceStore::Memory(mem) => mem.write().await.admin_auth.audit_events.push(event),
+        DeviceStore::Postgres(pool) => {
+            let _ = sqlx::query(
+                "INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&event.event_id)
+            .bind(&event.actor)
+            .bind(&event.action)
+            .bind(&event.outcome)
+            .bind(&event.detail)
+            .bind(event.occurred_at)
+            .execute(pool)
+            .await;
+        }
+    }
+}
+
+/// Returns the explicit route classification table for every HTTP route in `mdm-api`.
+#[must_use]
+pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
+    &[
+        ("/healthz", RouteZone::Device),
+        ("/readyz", RouteZone::Device),
+        ("/api/v1/ca.pem", RouteZone::Device),
+        ("/api/v1/policy-keys", RouteZone::Device),
+        ("/api/v1/enroll/csr", RouteZone::Device),
+        ("/api/v1/enroll/code", RouteZone::Device),
+        ("/api/v1/mesh/register", RouteZone::Device),
+        ("/api/v1/mesh/map/{id}", RouteZone::Device),
+        ("/api/v1/mesh/certs", RouteZone::Device),
+        ("/api/v1/enroll/renew", RouteZone::Device),
+        ("/api/v1/devices/{id}/unenroll", RouteZone::Device),
+        (
+            "/api/v1/devices/{id}/commands/{cmd_id}/result",
+            RouteZone::Device,
+        ),
+        ("/api/v1/sync", RouteZone::Device),
+        ("/api/v1/auth/bootstrap", RouteZone::Auth),
+        ("/api/v1/auth/passkey/login/start", RouteZone::Auth),
+        ("/api/v1/auth/passkey/login/finish", RouteZone::Auth),
+        ("/api/v1/auth/oidc/login", RouteZone::Auth),
+        ("/api/v1/auth/oidc/callback", RouteZone::Auth),
+        ("/api/v1/auth/me", RouteZone::Admin),
+        ("/api/v1/auth/logout", RouteZone::Admin),
+        ("/api/v1/auth/passkey/register/start", RouteZone::Admin),
+        ("/api/v1/auth/passkey/register/finish", RouteZone::Admin),
+        ("/api/v1/admin/users", RouteZone::Admin),
+        ("/api/v1/admin/users/{id}/role", RouteZone::Admin),
+        ("/api/v1/admin/audit", RouteZone::Admin),
+        ("/api/v1/devices", RouteZone::Admin),
+        ("/api/v1/devices/{id}", RouteZone::Admin),
+        ("/api/v1/devices/{id}/packages", RouteZone::Admin),
+        ("/api/v1/devices/{id}/flatpaks", RouteZone::Admin),
+        ("/api/v1/devices/{id}/firmware", RouteZone::Admin),
+        ("/api/v1/devices/{id}/unenroll-token", RouteZone::Admin),
+        ("/api/v1/devices/{id}/revoke", RouteZone::Admin),
+        ("/api/v1/devices/{id}/tamper-events", RouteZone::Admin),
+        ("/api/v1/devices/{id}/recovery-keys", RouteZone::Admin),
+        (
+            "/api/v1/devices/{id}/recovery-keys/{escrow_id}/reveal",
+            RouteZone::Admin,
+        ),
+        ("/api/v1/devices/{id}/recovery-keys/audit", RouteZone::Admin),
+        ("/api/v1/devices/{id}/commands", RouteZone::Admin),
+        ("/api/v1/groups", RouteZone::Admin),
+        ("/api/v1/groups/{group_id}", RouteZone::Admin),
+        ("/api/v1/rollouts", RouteZone::Admin),
+        ("/api/v1/rollouts/{rollout_id}/advance", RouteZone::Admin),
+        ("/api/v1/audit", RouteZone::Admin),
+        ("/api/v1/audit/sinks", RouteZone::Admin),
+        ("/api/v1/exceptions", RouteZone::Admin),
+        ("/api/v1/exceptions/expiring", RouteZone::Admin),
+        ("/api/v1/exceptions/{exception_id}", RouteZone::Admin),
+        ("/api/v1/alerts/channels", RouteZone::Admin),
+        ("/api/v1/alerts/channels/{channel_id}", RouteZone::Admin),
+        (
+            "/api/v1/alerts/channels/{channel_id}/test",
+            RouteZone::Admin,
+        ),
+        ("/api/v1/alerts/deliveries", RouteZone::Admin),
+        ("/api/v1/reports/compliance", RouteZone::Admin),
+        ("/api/v1/reports/questionnaire", RouteZone::Admin),
+        ("/api/v1/enrollment-codes", RouteZone::Admin),
+        ("/api/v1/enrollment-codes/{code_id}", RouteZone::Admin),
+        ("/api/v1/mesh/nodes", RouteZone::Admin),
+        ("/api/v1/mesh/nodes/{id}/approve-routes", RouteZone::Admin),
+        ("/api/v1/mesh/resources", RouteZone::Admin),
+        ("/api/v1/mesh/resources/{id}", RouteZone::Admin),
+        ("/api/v1/mesh/grants", RouteZone::Admin),
+        ("/api/v1/mesh/grants/{id}", RouteZone::Admin),
+    ]
+}

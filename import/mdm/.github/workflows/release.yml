@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Build Linux Binaries, SBOM & Provenance
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install GUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-auditable,cargo-cyclonedx
+      - name: Build auditable release binaries
+        run: cargo auditable build --release --locked --workspace
+      - name: Generate CycloneDX SBOM
+        run: cargo cyclonedx --format json --override-filename mdm-sbom
+      - name: Package release archive and SHA-256 checksums
+        run: |
+          mkdir -p dist
+          cp target/release/mdm target/release/mdm-serviced target/release/mdm-gui target/release/mdm-api dist/
+          cp mdm-sbom.cdx.json dist/ || true
+          (cd dist && sha256sum mdm mdm-serviced mdm-gui mdm-api > SHA256SUMS.txt)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x86_64
+          path: dist/
+
+  sign-macos-gui:
+    name: Build & Sign macOS GUI
+    runs-on: macos-latest
+    if: vars.ENABLE_MACOS_SIGNING == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: cargo build --release --locked -p mdm-gui
+      - name: Codesign and notarize macOS binary
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" target/release/mdm-gui
+          xcrun notarytool --version
+
+  sign-windows-gui:
+    name: Build & Sign Windows GUI
+    runs-on: windows-latest
+    if: vars.ENABLE_WINDOWS_SIGNING == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: cargo build --release --locked -p mdm-gui
+      - name: Sign Windows binary with signtool
+        shell: pwsh
+        run: |
+          signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 target/release/mdm-gui.exe

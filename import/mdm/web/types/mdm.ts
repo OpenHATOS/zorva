@@ -1,0 +1,502 @@
+export type Platform = 'hatos' | 'fedora' | 'windows' | 'macos' | 'ios' | 'android'
+export type FormFactor = 'mobile' | 'iot' | 'desktop' | 'server'
+export type EnrollmentState = 'standalone' | 'pending' | 'enrolled' | 'revoked'
+export type AdvisorySeverity = 'critical' | 'important' | 'moderate' | 'low' | 'unknown'
+
+export interface InstalledPackage {
+  name: string
+  epoch: number
+  version: string
+  release: string
+  arch: string
+}
+
+export interface AvailableUpdate {
+  name: string
+  current_version: string | null
+  available_version: string
+  arch: string
+  repository: string
+  advisory_id: string | null
+  severity: AdvisorySeverity | null
+}
+
+export interface SecurityAdvisory {
+  id: string
+  title: string
+  severity: AdvisorySeverity
+  cves: string[]
+  packages: string[]
+  issued_at: string | null
+}
+
+export interface PackageSummary {
+  installed_count: number
+  updates_available_count: number
+  security_updates_count: number
+  highest_severity: AdvisorySeverity | null
+}
+
+export interface PackageInventory {
+  collected_at: string
+  summary: PackageSummary
+  installed: InstalledPackage[]
+  updates: AvailableUpdate[]
+  security_advisories: SecurityAdvisory[]
+}
+
+export interface DeviceSpec {
+  target_os_version: string | null
+  policies: Record<string, string>
+  packages: string[]
+}
+
+export interface FlatpakApp {
+  app_id: string
+  name: string
+  version: string
+  branch: string
+  origin: string
+  installation: 'system' | 'user'
+  runtime: string | null
+}
+
+export interface FlatpakRemote {
+  name: string
+  url: string
+  installation: 'system' | 'user'
+  filtered: boolean
+  disabled: boolean
+}
+
+export interface FlatpakUpdate {
+  app_id: string
+  branch: string
+  origin: string
+  version: string | null
+}
+
+export interface FlatpakSummary {
+  installed_count: number
+  remotes_count: number
+  updates_available_count: number
+}
+
+export interface FlatpakInventory {
+  collected_at: string
+  summary: FlatpakSummary
+  apps: FlatpakApp[]
+  remotes: FlatpakRemote[]
+  updates: FlatpakUpdate[]
+}
+
+export interface FirmwareDevice {
+  device_id: string
+  name: string
+  vendor: string
+  current_version: string
+  available_version: string | null
+  security_update: boolean
+  embargoed: boolean
+}
+
+export interface FirmwareSummary {
+  hsi_level: string | null
+  device_count: number
+  pending_updates: number
+  pending_security_updates: number
+}
+
+export interface FirmwareInventory {
+  collected_at: string
+  summary: FirmwareSummary
+  devices: FirmwareDevice[]
+}
+
+export interface VolumeEncryptionStatus {
+  mount_point: string
+  device_path: string
+  backend: 'luks2' | 'stratis' | 'unencrypted' | 'unknown'
+  encrypted: boolean
+  cipher?: string | null
+  keyslot_count?: number | null
+  tpm2_bound: boolean
+  clevis_bound: boolean
+  stratis_pool?: string | null
+}
+
+export interface DiskEncryptionPosture {
+  root_encrypted: boolean
+  home_encrypted: boolean
+  tpm2_auto_unlock: boolean
+  compliant: boolean
+  volumes: VolumeEncryptionStatus[]
+  notes: string[]
+}
+
+export interface DeviceStatus {
+  os_version: string
+  compliant: boolean
+  state?: 'compliant' | 'at_risk' | 'non_compliant' | 'stale'
+  last_seen: string
+  package_summary: PackageSummary
+  facts: Record<string, string>
+  reboot_required?: boolean
+  flatpak_summary?: FlatpakSummary | null
+  firmware_summary?: FirmwareSummary | null
+  disk_encryption?: DiskEncryptionPosture | null
+  check_results?: CheckResult[]
+}
+
+export type CheckStatus = 'pass' | 'fail' | 'error' | 'not_applicable' | 'unknown'
+export type CheckMode = 'off' | 'report' | 'enforce'
+export type CheckSeverity = 'critical' | 'high' | 'medium' | 'low'
+
+export interface CheckDefinition {
+  id: string
+  title: string
+  description: string
+  area: string
+  severity: CheckSeverity
+  default_mode: CheckMode
+  remediation_hint: string
+}
+
+export interface CheckResult {
+  check_id: string
+  status: CheckStatus
+  mode: CheckMode
+  summary: string
+  details?: string | null
+  remediation_hint?: string | null
+  evaluated_at: string
+  duration_ms: number
+}
+
+export interface DeviceChecksResponse {
+  device_id: string
+  state: 'compliant' | 'at_risk' | 'non_compliant' | 'stale'
+  score: number
+  results: CheckResult[]
+  excepted_checks: string[]
+}
+
+export interface FleetComplianceReport {
+  fleet_score: number
+  total_devices: number
+  counts_by_state: {
+    compliant: number
+    at_risk: number
+    non_compliant: number
+    stale: number
+  }
+  top_failing_checks: {
+    check_id: string
+    title: string
+    severity: CheckSeverity
+    failing_devices: number
+  }[]
+}
+
+export interface DeviceRecord {
+  id: string
+  hostname: string
+  platform: Platform
+  form_factor: FormFactor
+  enrollment: EnrollmentState
+  spec: DeviceSpec
+  status: DeviceStatus
+}
+
+export interface DeviceListResponse {
+  devices: DeviceRecord[]
+}
+
+export type AdminRole = 'owner' | 'admin' | 'viewer'
+
+export interface AdminUser {
+  id: string
+  email: string
+  display_name: string
+  role: AdminRole
+  created_at: string
+}
+
+export interface AdminSessionInfo {
+  user: AdminUser
+  csrf_token: string
+  expires_at: string
+}
+
+export interface BootstrapCompleteRequest {
+  token: string
+  email: string
+  display_name: string
+  credential_id: string
+  public_key_b64: string
+  label?: string | null
+}
+
+export interface PasskeyChallengeResponse {
+  challenge_id: string
+  challenge_b64: string
+  rp_id: string
+  expires_at: string
+}
+
+export interface PasskeyAssertionRequest {
+  challenge_id: string
+  credential_id: string
+  signature_b64: string
+  sign_count?: number
+}
+
+export interface PackEntry {
+  check_id: string
+  mode: CheckMode
+  params: Record<string, unknown>
+}
+
+export interface StoredCheckPack {
+  id: string
+  name: string
+  description: string
+  version: string
+  builtin: boolean
+  entries: PackEntry[]
+}
+
+export interface CheckOverride {
+  check_id: string
+  mode?: CheckMode | null
+  severity?: CheckSeverity | null
+  params: Record<string, unknown>
+}
+
+export interface DeviceAssignmentRequest {
+  pack_id: string
+  overrides: CheckOverride[]
+  maintenance_window_utc?: string | null
+}
+
+export interface DeviceAssignment {
+  device_id: string
+  pack_id: string
+  pack_version: string
+  overrides: CheckOverride[]
+  maintenance_window_utc?: string | null
+  updated_at: string
+}
+
+export interface DeviceGroup {
+  group_id: string
+  name: string
+  priority: number
+  tags: string[]
+  spec: Record<string, unknown>
+  pack_id?: string | null
+  pack_version?: number | null
+  check_overrides: CheckOverride[]
+  device_ids: string[]
+  created_at: string
+}
+
+export interface UpsertGroupRequest {
+  name: string
+  priority?: number
+  tags: string[]
+  spec: Record<string, unknown>
+  pack_id?: string | null
+  pack_version?: number | null
+  check_overrides?: CheckOverride[]
+  device_ids: string[]
+}
+
+export type RolloutStage = 'canary' | 'pilot' | 'broad' | 'halted' | 'completed'
+
+export interface RolloutRing {
+  rollout_id: string
+  name: string
+  group_id: string
+  pack_id?: string | null
+  from_pack_version?: number | null
+  to_pack_version?: number | null
+  stage: RolloutStage
+  failure_threshold_percent: number
+  evaluated_count: number
+  failed_count: number
+  updated_at: string
+}
+
+export interface CreateRolloutRequest {
+  name: string
+  group_id: string
+  pack_id?: string | null
+  from_pack_version?: number | null
+  to_pack_version?: number | null
+  failure_threshold_percent: number
+}
+
+export interface FleetAuditEvent {
+  event_id: string
+  device_id?: string | null
+  category: string
+  actor: string
+  summary: string
+  occurred_at: string
+}
+
+export type RemoteCommandKind =
+  | 'lock'
+  | 'reboot'
+  | 'vt_lockdown'
+  | 'cryptographic_wipe'
+  | 'isolate_host'
+  | 'release_isolation'
+  | 'rerun_checks'
+
+export interface SignedRemoteCommand {
+  payload: {
+    command_id: string
+    device_id: string
+    kind: RemoteCommandKind
+    sequence: number
+    issued_at: string
+    expires_at: string
+    wipe_target_device?: string | null
+    issued_by_admin_id?: string | null
+  }
+  lifecycle: 'queued' | 'delivered' | 'running' | 'succeeded' | 'failed' | 'expired'
+  result_message?: string | null
+  updated_at: string
+}
+
+export interface EnqueueCommandRequest {
+  kind: RemoteCommandKind
+  expires_in_secs?: number
+  wipe_confirm_hostname?: string
+  wipe_target_device?: string
+  wipe_passkey_assertion?: PasskeyAssertionRequest
+}
+
+export type ExceptionScope = 'fleet' | 'device' | 'group'
+
+export interface CheckException {
+  exception_id: string
+  check_id: string
+  scope_kind: ExceptionScope
+  scope_target_id?: string | null
+  reason: string
+  created_by: string
+  created_at: string
+  expires_at: string
+}
+
+export interface CreateExceptionRequest {
+  check_id: string
+  scope_kind: ExceptionScope
+  scope_target_id?: string | null
+  reason: string
+  expires_at: string
+}
+
+export type AlertChannelKind = 'smtp' | 'ntfy' | 'webhook'
+
+export interface AlertChannelView {
+  channel_id: string
+  name: string
+  kind: AlertChannelKind
+  target: string
+  recipient?: string | null
+  has_secret: boolean
+  daily_digest: boolean
+  dedup_window_secs: number
+  enabled: boolean
+  created_at: string
+}
+
+export interface CreateAlertChannelRequest {
+  name: string
+  kind: AlertChannelKind
+  target: string
+  recipient?: string | null
+  secret?: string | null
+}
+
+export type InsuranceAnswer = 'yes' | 'partly' | 'no'
+
+export interface InsuranceQuestionResult {
+  question_id: string
+  question: string
+  mapped_checks: string[]
+  answer: InsuranceAnswer
+  passing_devices: number
+  total_devices: number
+  failing_hostnames: string[]
+}
+
+export interface CreateEnrollmentCodeRequest {
+  max_uses?: number
+  expires_in_hours?: number
+  default_pack_id?: string | null
+  api_url?: string | null
+}
+
+export interface EnrollmentCodeView {
+  code_id: string
+  max_uses: number
+  used_count: number
+  default_pack_id?: string | null
+  created_by: string
+  created_at: string
+  expires_at: string
+  revoked_at?: string | null
+  compact_code?: string | null
+}
+
+export type PrivateResourceKind = 'node' | 'subnet_cidr' | 'dns_alias'
+export type RequiredMeshState = 'compliant' | 'at_risk'
+
+export interface MeshNodeConfig {
+  device_id: string
+  ipv4_cgnat: string
+  ipv6_ula?: string | null
+  wireguard_pubkey: string
+  endpoints: string[]
+  advertised_subnets: string[]
+  magic_dns_label: string
+}
+
+export interface PrivateResource {
+  resource_id: string
+  name: string
+  kind: PrivateResourceKind
+  target: string
+  dns_alias?: string | null
+}
+
+export interface PosturePredicate {
+  require_state?: RequiredMeshState | null
+  require_checks: string[]
+  allow_excepted: boolean
+  max_result_age_secs?: number | null
+}
+
+export interface AccessGrant {
+  grant_id: string
+  name: string
+  source_groups: string[]
+  destination_resources: string[]
+  ports: string[]
+  posture: PosturePredicate
+  expires_at?: string | null
+}
+
+export interface MeshCertResponse {
+  cert_id: string
+  device_id: string
+  fqdn: string
+  cert_pem: string
+  ca_pem: string
+  expires_at: string
+}

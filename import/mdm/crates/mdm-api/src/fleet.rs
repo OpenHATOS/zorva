@@ -1,0 +1,1049 @@
+use crate::{ApiError, AppState, DeviceStore, packs};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use chrono::Utc;
+use mdm_core::{
+    AdminSessionInfo, AuditSinkConfig, AuditSinkKind, CheckResult, CheckStatus,
+    CreateAuditSinkRequest, CreateRolloutRequest, DeviceGroup, DeviceId, DeviceSpec,
+    EnforcementOutcome, FleetAuditEvent, RolloutRing, RolloutStage, UpsertGroupRequest,
+    format_rfc5425_syslog, merge_device_spec, resolve_group_and_device_assignment,
+    should_halt_rollout,
+};
+use sqlx::Row;
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+
+#[derive(Debug, Default)]
+pub(crate) struct MemoryFleetState {
+    pub groups: HashMap<String, DeviceGroup>,
+    pub rollouts: HashMap<String, RolloutRing>,
+    pub audit_events: Vec<FleetAuditEvent>,
+    pub audit_sinks: HashMap<String, AuditSinkConfig>,
+}
+
+/// Records an append-only fleet audit event and dispatches enabled webhook/syslog sinks.
+pub(crate) async fn record_fleet_audit(
+    store: &DeviceStore,
+    device_id: Option<DeviceId>,
+    category: &str,
+    actor: &str,
+    summary: &str,
+) {
+    let now = Utc::now();
+    let event = FleetAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        device_id,
+        category: category.to_owned(),
+        actor: actor.to_owned(),
+        summary: summary.to_owned(),
+        occurred_at: now,
+    };
+    let rfc5425_line = format_rfc5425_syslog(&event);
+    tracing::info!(
+        category = %event.category,
+        actor = %event.actor,
+        syslog = %rfc5425_line,
+        "fleet audit event"
+    );
+
+    let sinks: Vec<AuditSinkConfig> = match store {
+        DeviceStore::Postgres(pool) => {
+            if let Err(err) = sqlx::query(
+                "INSERT INTO audit_events (event_id, device_id, category, actor, summary, rfc5425_message, occurred_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(&event.event_id)
+            .bind(event.device_id.map(DeviceId::as_uuid))
+            .bind(&event.category)
+            .bind(&event.actor)
+            .bind(&event.summary)
+            .bind(&rfc5425_line)
+            .bind(event.occurred_at)
+            .execute(pool)
+            .await
+            {
+                tracing::warn!(%err, "failed to persist audit_events row");
+            }
+            sqlx::query(
+                "SELECT sink_id, kind, target_url, enabled, created_at FROM audit_sinks WHERE enabled = TRUE",
+            )
+            .fetch_all(pool)
+            .await
+            .ok()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|r| {
+                let kind_str: String = r.try_get("kind").ok()?;
+                let kind = if kind_str == "rfc5425_syslog" {
+                    AuditSinkKind::Rfc5425Syslog
+                } else {
+                    AuditSinkKind::Webhook
+                };
+                Some(AuditSinkConfig {
+                    sink_id: r.try_get("sink_id").ok()?,
+                    kind,
+                    target_url: r.try_get("target_url").ok()?,
+                    enabled: r.try_get("enabled").ok()?,
+                    created_at: r.try_get("created_at").ok()?,
+                })
+            })
+            .collect()
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard.fleet.audit_events.push(event.clone());
+            guard
+                .fleet
+                .audit_sinks
+                .values()
+                .filter(|s| s.enabled)
+                .cloned()
+                .collect()
+        }
+    };
+
+    for sink in sinks {
+        if sink.kind == AuditSinkKind::Webhook {
+            let ev_clone = event.clone();
+            let url = sink.target_url.clone();
+            tokio::spawn(async move {
+                let client = reqwest::Client::new();
+                if let Err(err) = client.post(&url).json(&ev_clone).send().await {
+                    tracing::warn!(%err, %url, "audit webhook forwarding failed");
+                }
+            });
+        }
+    }
+}
+
+/// Resolves deterministic group + device inherited `DeviceSpec` and pack assignment for sync.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if database lookup fails.
+pub(crate) async fn apply_group_inheritance(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    device_spec: &DeviceSpec,
+) -> Result<DeviceSpec, ApiError> {
+    let groups = list_groups_for_device(store, device_id).await?;
+    if groups.is_empty() {
+        return Ok(device_spec.clone());
+    }
+
+    let mut sorted = groups;
+    sorted.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
+
+    let mut effective_spec = DeviceSpec::default();
+    for g in &sorted {
+        effective_spec = merge_device_spec(&effective_spec, &g.spec);
+    }
+    effective_spec = merge_device_spec(&effective_spec, device_spec);
+
+    let refs: Vec<&DeviceGroup> = sorted.iter().collect();
+    let (pack_opt, overrides) = resolve_group_and_device_assignment(&refs, None, &[]);
+    if let Some(pack_id) = pack_opt {
+        let resolved_checks =
+            packs::resolve_pack_checks_for_store(store, &pack_id, &overrides).await?;
+        let mut by_id: BTreeMap<String, mdm_core::ResolvedCheck> = resolved_checks
+            .into_iter()
+            .map(|c| (c.check_id.as_str().to_owned(), c))
+            .collect();
+        for c in &device_spec.checks {
+            by_id.insert(c.check_id.as_str().to_owned(), c.clone());
+        }
+        effective_spec.checks = by_id.into_values().collect();
+    }
+
+    let excepted_map =
+        crate::exceptions::active_excepted_map_for_device(store, device_id, Utc::now()).await?;
+    for c in &mut effective_spec.checks {
+        if let Some(exp) = excepted_map.get(&c.check_id) {
+            c.excepted_until = Some(*exp);
+        }
+    }
+
+    Ok(effective_spec)
+}
+
+/// Returns group IDs that `device_id` belongs to.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if database lookup fails.
+pub(crate) async fn device_group_ids(
+    store: &DeviceStore,
+    device_id: DeviceId,
+) -> Result<Vec<String>, ApiError> {
+    let groups = list_groups_for_device(store, device_id).await?;
+    Ok(groups.into_iter().map(|g| g.group_id).collect())
+}
+
+/// Creates or updates a device group (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] on invalid input or persistence failure.
+pub(crate) async fn upsert_group(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Json(req): Json<UpsertGroupRequest>,
+) -> Result<(StatusCode, Json<DeviceGroup>), ApiError> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "group name cannot be empty".to_owned(),
+        ));
+    }
+    let now = Utc::now();
+    let group_id = Uuid::new_v4().to_string();
+    let group = DeviceGroup {
+        group_id: group_id.clone(),
+        name: req.name.trim().to_owned(),
+        priority: req
+            .priority
+            .unwrap_or_else(mdm_core::default_group_priority),
+        tags: req.tags,
+        spec: req.spec,
+        pack_id: req.pack_id,
+        pack_version: req.pack_version,
+        check_overrides: req.check_overrides,
+        device_ids: req.device_ids,
+        created_at: now,
+    };
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO device_groups (group_id, name, priority, tags, spec, pack_id, pack_version, check_overrides, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            )
+            .bind(&group.group_id)
+            .bind(&group.name)
+            .bind(group.priority)
+            .bind(sqlx::types::Json(&group.tags))
+            .bind(sqlx::types::Json(&group.spec))
+            .bind(&group.pack_id)
+            .bind(group.pack_version.map(i32::try_from).transpose().map_err(|_| ApiError::BadRequest("invalid pack_version".to_owned()))?)
+            .bind(sqlx::types::Json(&group.check_overrides))
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            for dev_id in &group.device_ids {
+                sqlx::query(
+                    "INSERT INTO device_group_members (group_id, device_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                )
+                .bind(&group.group_id)
+                .bind(dev_id.as_uuid())
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard.fleet.groups.insert(group_id, group.clone());
+        }
+    }
+
+    record_fleet_audit(
+        &state.store,
+        None,
+        "group_update",
+        &session.user.email,
+        &format!(
+            "created group {} ({}) with {} member(s)",
+            group.name,
+            group.group_id,
+            group.device_ids.len()
+        ),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(group)))
+}
+
+/// Lists all device groups (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if database lookup fails.
+pub(crate) async fn list_groups(
+    State(state): State<AppState>,
+    Extension(_session): Extension<AdminSessionInfo>,
+) -> Result<Json<Vec<DeviceGroup>>, ApiError> {
+    let mut groups = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT group_id, name, priority, tags, spec, pack_id, pack_version, check_overrides, created_at FROM device_groups ORDER BY priority ASC, name ASC",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let gid: String = row.try_get("group_id").map_err(|_| ApiError::Internal)?;
+                let member_rows =
+                    sqlx::query("SELECT device_id FROM device_group_members WHERE group_id = $1")
+                        .bind(&gid)
+                        .fetch_all(pool)
+                        .await
+                        .map_err(|_| ApiError::Internal)?;
+                let device_ids = member_rows
+                    .into_iter()
+                    .filter_map(|m| {
+                        m.try_get::<Uuid, _>("device_id")
+                            .ok()
+                            .map(DeviceId::from_uuid)
+                    })
+                    .collect();
+                let tags: sqlx::types::Json<Vec<String>> =
+                    row.try_get("tags").map_err(|_| ApiError::Internal)?;
+                let spec: sqlx::types::Json<DeviceSpec> =
+                    row.try_get("spec").map_err(|_| ApiError::Internal)?;
+                let check_overrides: sqlx::types::Json<Vec<mdm_core::CheckOverride>> = row
+                    .try_get("check_overrides")
+                    .map_err(|_| ApiError::Internal)?;
+                let pv: Option<i32> = row
+                    .try_get("pack_version")
+                    .map_err(|_| ApiError::Internal)?;
+                out.push(DeviceGroup {
+                    group_id: gid,
+                    name: row.try_get("name").map_err(|_| ApiError::Internal)?,
+                    priority: row.try_get("priority").map_err(|_| ApiError::Internal)?,
+                    tags: tags.0,
+                    spec: spec.0,
+                    pack_id: row.try_get("pack_id").map_err(|_| ApiError::Internal)?,
+                    pack_version: pv.and_then(|v| u32::try_from(v).ok()),
+                    check_overrides: check_overrides.0,
+                    device_ids,
+                    created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                });
+            }
+            out
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard.fleet.groups.values().cloned().collect()
+        }
+    };
+    groups.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(Json(groups))
+}
+
+/// Deletes a device group (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if the group does not exist or deletion fails.
+pub(crate) async fn delete_group(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(group_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let res = sqlx::query("DELETE FROM device_groups WHERE group_id = $1")
+                .bind(&group_id)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            if res.rows_affected() == 0 {
+                return Err(ApiError::NotFound(format!("group {group_id} not found")));
+            }
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if guard.fleet.groups.remove(&group_id).is_none() {
+                return Err(ApiError::NotFound(format!("group {group_id} not found")));
+            }
+        }
+    }
+
+    record_fleet_audit(
+        &state.store,
+        None,
+        "group_update",
+        &session.user.email,
+        &format!("deleted group {group_id}"),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Creates a staged rollout ring (canary -> pilot -> broad) supporting pack version transitions.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if validation fails or persistence fails.
+pub(crate) async fn create_rollout(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Json(req): Json<CreateRolloutRequest>,
+) -> Result<(StatusCode, Json<RolloutRing>), ApiError> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "rollout name cannot be empty".to_owned(),
+        ));
+    }
+    let threshold = req.failure_threshold_percent.clamp(1, 100);
+    let now = Utc::now();
+    let ring = RolloutRing {
+        rollout_id: Uuid::new_v4().to_string(),
+        name: req.name.trim().to_owned(),
+        group_id: req.group_id,
+        pack_id: req.pack_id,
+        from_pack_version: req.from_pack_version,
+        to_pack_version: req.to_pack_version,
+        stage: RolloutStage::Canary,
+        failure_threshold_percent: threshold,
+        evaluated_count: 0,
+        failed_count: 0,
+        updated_at: now,
+    };
+
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO rollout_rings (rollout_id, name, group_id, pack_id, from_pack_version, to_pack_version, stage, failure_threshold_percent, evaluated_count, failed_count, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, $9)",
+            )
+            .bind(&ring.rollout_id)
+            .bind(&ring.name)
+            .bind(&ring.group_id)
+            .bind(&ring.pack_id)
+            .bind(ring.from_pack_version.and_then(|v| i32::try_from(v).ok()))
+            .bind(ring.to_pack_version.and_then(|v| i32::try_from(v).ok()))
+            .bind(stage_as_str(ring.stage))
+            .bind(i16::from(ring.failure_threshold_percent))
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard
+                .fleet
+                .rollouts
+                .insert(ring.rollout_id.clone(), ring.clone());
+        }
+    }
+
+    record_fleet_audit(
+        &state.store,
+        None,
+        "rollout",
+        &session.user.email,
+        &format!("created rollout {} ({})", ring.name, ring.rollout_id),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(ring)))
+}
+
+/// Lists all staged rollout rings (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if database lookup fails.
+pub(crate) async fn list_rollouts(
+    State(state): State<AppState>,
+    Extension(_session): Extension<AdminSessionInfo>,
+) -> Result<Json<Vec<RolloutRing>>, ApiError> {
+    let list = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT rollout_id, name, group_id, pack_id, from_pack_version, to_pack_version, stage, failure_threshold_percent, evaluated_count, failed_count, updated_at FROM rollout_rings ORDER BY updated_at DESC",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<RolloutRing, ApiError> {
+                    let stage_str: String = r.try_get("stage").map_err(|_| ApiError::Internal)?;
+                    let thresh: i16 = r
+                        .try_get("failure_threshold_percent")
+                        .map_err(|_| ApiError::Internal)?;
+                    let eval: i32 = r
+                        .try_get("evaluated_count")
+                        .map_err(|_| ApiError::Internal)?;
+                    let fail: i32 = r.try_get("failed_count").map_err(|_| ApiError::Internal)?;
+                    let from_v: Option<i32> = r
+                        .try_get("from_pack_version")
+                        .map_err(|_| ApiError::Internal)?;
+                    let to_v: Option<i32> = r
+                        .try_get("to_pack_version")
+                        .map_err(|_| ApiError::Internal)?;
+                    Ok(RolloutRing {
+                        rollout_id: r.try_get("rollout_id").map_err(|_| ApiError::Internal)?,
+                        name: r.try_get("name").map_err(|_| ApiError::Internal)?,
+                        group_id: r.try_get("group_id").map_err(|_| ApiError::Internal)?,
+                        pack_id: r.try_get("pack_id").map_err(|_| ApiError::Internal)?,
+                        from_pack_version: from_v.and_then(|v| u32::try_from(v).ok()),
+                        to_pack_version: to_v.and_then(|v| u32::try_from(v).ok()),
+                        stage: str_to_stage(&stage_str),
+                        failure_threshold_percent: u8::try_from(thresh).unwrap_or(10),
+                        evaluated_count: u32::try_from(eval).unwrap_or(0),
+                        failed_count: u32::try_from(fail).unwrap_or(0),
+                        updated_at: r.try_get("updated_at").map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard.fleet.rollouts.values().cloned().collect()
+        }
+    };
+    Ok(Json(list))
+}
+
+/// Evaluates group check health (`Error` and `FixFailed` count as errors) and advances or halts a rollout ring.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if the rollout does not exist or persistence fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Evaluates both memory and Postgres rollout state transitions in one handler"
+)]
+pub(crate) async fn advance_rollout(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Path(rollout_id): Path<String>,
+) -> Result<Json<RolloutRing>, ApiError> {
+    let now = Utc::now();
+    let updated = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let ring = guard
+                .fleet
+                .rollouts
+                .get(&rollout_id)
+                .cloned()
+                .ok_or_else(|| ApiError::NotFound(format!("rollout {rollout_id} not found")))?;
+            let member_ids: Vec<DeviceId> = guard
+                .fleet
+                .groups
+                .get(&ring.group_id)
+                .map_or_default(|g| g.device_ids.clone());
+
+            let mut evaluated = 0_u32;
+            let mut failed = 0_u32;
+            for dev_id in member_ids {
+                let dev_results: Vec<&CheckResult> = guard
+                    .checks
+                    .latest
+                    .iter()
+                    .filter(|((d, _), _)| *d == dev_id)
+                    .map(|(_, r)| r)
+                    .collect();
+                if !dev_results.is_empty() {
+                    evaluated = evaluated.saturating_add(1);
+                    if dev_results.iter().copied().any(is_rollout_error_result) {
+                        failed = failed.saturating_add(1);
+                    }
+                }
+            }
+
+            let mut next_ring = ring;
+            next_ring.evaluated_count = evaluated;
+            next_ring.failed_count = failed;
+            next_ring.updated_at = now;
+            next_ring.stage = if should_halt_rollout(&next_ring) {
+                RolloutStage::Halted
+            } else {
+                advance_stage(next_ring.stage)
+            };
+            guard
+                .fleet
+                .rollouts
+                .insert(rollout_id.clone(), next_ring.clone());
+            next_ring
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT rollout_id, name, group_id, pack_id, from_pack_version, to_pack_version, stage, failure_threshold_percent, evaluated_count, failed_count, updated_at FROM rollout_rings WHERE rollout_id = $1",
+            )
+            .bind(&rollout_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let Some(r) = row else {
+                return Err(ApiError::NotFound(format!(
+                    "rollout {rollout_id} not found"
+                )));
+            };
+            let stage_str: String = r.try_get("stage").map_err(|_| ApiError::Internal)?;
+            let thresh: i16 = r
+                .try_get("failure_threshold_percent")
+                .map_err(|_| ApiError::Internal)?;
+            let from_v: Option<i32> = r
+                .try_get("from_pack_version")
+                .map_err(|_| ApiError::Internal)?;
+            let to_v: Option<i32> = r
+                .try_get("to_pack_version")
+                .map_err(|_| ApiError::Internal)?;
+            let mut ring = RolloutRing {
+                rollout_id: r.try_get("rollout_id").map_err(|_| ApiError::Internal)?,
+                name: r.try_get("name").map_err(|_| ApiError::Internal)?,
+                group_id: r.try_get("group_id").map_err(|_| ApiError::Internal)?,
+                pack_id: r.try_get("pack_id").map_err(|_| ApiError::Internal)?,
+                from_pack_version: from_v.and_then(|v| u32::try_from(v).ok()),
+                to_pack_version: to_v.and_then(|v| u32::try_from(v).ok()),
+                stage: str_to_stage(&stage_str),
+                failure_threshold_percent: u8::try_from(thresh).unwrap_or(10),
+                evaluated_count: 0,
+                failed_count: 0,
+                updated_at: now,
+            };
+            ring.stage = if should_halt_rollout(&ring) {
+                RolloutStage::Halted
+            } else {
+                advance_stage(ring.stage)
+            };
+            sqlx::query(
+                "UPDATE rollout_rings SET stage = $2, updated_at = $3 WHERE rollout_id = $1",
+            )
+            .bind(&rollout_id)
+            .bind(stage_as_str(ring.stage))
+            .bind(now)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            ring
+        }
+    };
+
+    record_fleet_audit(
+        &state.store,
+        None,
+        "rollout",
+        &session.user.email,
+        &format!(
+            "rollout {} ({}) transitioned to {:?}",
+            updated.name, updated.rollout_id, updated.stage
+        ),
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+/// Lists append-only fleet audit events (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if database lookup fails.
+pub(crate) async fn list_audit_events(
+    State(state): State<AppState>,
+    Extension(_session): Extension<AdminSessionInfo>,
+) -> Result<Json<Vec<FleetAuditEvent>>, ApiError> {
+    let list = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT event_id, device_id, category, actor, summary, occurred_at FROM audit_events ORDER BY occurred_at DESC LIMIT 200",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<FleetAuditEvent, ApiError> {
+                    let dev_uuid: Option<Uuid> =
+                        r.try_get("device_id").map_err(|_| ApiError::Internal)?;
+                    Ok(FleetAuditEvent {
+                        event_id: r.try_get("event_id").map_err(|_| ApiError::Internal)?,
+                        device_id: dev_uuid.map(DeviceId::from_uuid),
+                        category: r.try_get("category").map_err(|_| ApiError::Internal)?,
+                        actor: r.try_get("actor").map_err(|_| ApiError::Internal)?,
+                        summary: r.try_get("summary").map_err(|_| ApiError::Internal)?,
+                        occurred_at: r.try_get("occurred_at").map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let mut events = guard.fleet.audit_events.clone();
+            events.reverse();
+            events
+        }
+    };
+    Ok(Json(list))
+}
+
+/// Registers an RFC 5425 syslog or webhook audit sink (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if URL validation or persistence fails.
+pub(crate) async fn create_audit_sink(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Json(req): Json<CreateAuditSinkRequest>,
+) -> Result<(StatusCode, Json<AuditSinkConfig>), ApiError> {
+    if req.target_url.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "audit sink target_url cannot be empty".to_owned(),
+        ));
+    }
+    let sink = AuditSinkConfig {
+        sink_id: Uuid::new_v4().to_string(),
+        kind: req.kind,
+        target_url: req.target_url.trim().to_owned(),
+        enabled: true,
+        created_at: Utc::now(),
+    };
+    match &state.store {
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO audit_sinks (sink_id, kind, target_url, enabled, created_at) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&sink.sink_id)
+            .bind(if sink.kind == AuditSinkKind::Rfc5425Syslog {
+                "rfc5425_syslog"
+            } else {
+                "webhook"
+            })
+            .bind(&sink.target_url)
+            .bind(sink.enabled)
+            .bind(sink.created_at)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard
+                .fleet
+                .audit_sinks
+                .insert(sink.sink_id.clone(), sink.clone());
+        }
+    }
+
+    record_fleet_audit(
+        &state.store,
+        None,
+        "audit_sink",
+        &session.user.email,
+        &format!("registered audit sink {}", sink.target_url),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(sink)))
+}
+
+/// Lists configured audit forwarding sinks (admin-only).
+///
+/// # Errors
+///
+/// Returns [`ApiError`] if database lookup fails.
+pub(crate) async fn list_audit_sinks(
+    State(state): State<AppState>,
+    Extension(_session): Extension<AdminSessionInfo>,
+) -> Result<Json<Vec<AuditSinkConfig>>, ApiError> {
+    let list = match &state.store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT sink_id, kind, target_url, enabled, created_at FROM audit_sinks ORDER BY created_at DESC",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<AuditSinkConfig, ApiError> {
+                    let kind_str: String = r.try_get("kind").map_err(|_| ApiError::Internal)?;
+                    Ok(AuditSinkConfig {
+                        sink_id: r.try_get("sink_id").map_err(|_| ApiError::Internal)?,
+                        kind: if kind_str == "rfc5425_syslog" {
+                            AuditSinkKind::Rfc5425Syslog
+                        } else {
+                            AuditSinkKind::Webhook
+                        },
+                        target_url: r.try_get("target_url").map_err(|_| ApiError::Internal)?,
+                        enabled: r.try_get("enabled").map_err(|_| ApiError::Internal)?,
+                        created_at: r.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard.fleet.audit_sinks.values().cloned().collect()
+        }
+    };
+    Ok(Json(list))
+}
+
+async fn list_groups_for_device(
+    store: &DeviceStore,
+    device_id: DeviceId,
+) -> Result<Vec<DeviceGroup>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT g.group_id, g.name, g.priority, g.tags, g.spec, g.pack_id, g.pack_version, g.check_overrides, g.created_at FROM device_groups g JOIN device_group_members m ON m.group_id = g.group_id WHERE m.device_id = $1",
+            )
+            .bind(device_id.as_uuid())
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let tags: sqlx::types::Json<Vec<String>> =
+                    row.try_get("tags").map_err(|_| ApiError::Internal)?;
+                let spec: sqlx::types::Json<DeviceSpec> =
+                    row.try_get("spec").map_err(|_| ApiError::Internal)?;
+                let check_overrides: sqlx::types::Json<Vec<mdm_core::CheckOverride>> = row
+                    .try_get("check_overrides")
+                    .map_err(|_| ApiError::Internal)?;
+                let pv: Option<i32> = row
+                    .try_get("pack_version")
+                    .map_err(|_| ApiError::Internal)?;
+                out.push(DeviceGroup {
+                    group_id: row.try_get("group_id").map_err(|_| ApiError::Internal)?,
+                    name: row.try_get("name").map_err(|_| ApiError::Internal)?,
+                    priority: row.try_get("priority").map_err(|_| ApiError::Internal)?,
+                    tags: tags.0,
+                    spec: spec.0,
+                    pack_id: row.try_get("pack_id").map_err(|_| ApiError::Internal)?,
+                    pack_version: pv.and_then(|v| u32::try_from(v).ok()),
+                    check_overrides: check_overrides.0,
+                    device_ids: vec![device_id],
+                    created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                });
+            }
+            Ok(out)
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(guard
+                .fleet
+                .groups
+                .values()
+                .filter(|g| g.device_ids.contains(&device_id))
+                .cloned()
+                .collect())
+        }
+    }
+}
+
+const fn is_rollout_error_result(res: &CheckResult) -> bool {
+    matches!(res.status, CheckStatus::Error)
+        || matches!(res.enforcement, EnforcementOutcome::Failed)
+}
+
+const fn advance_stage(stage: RolloutStage) -> RolloutStage {
+    match stage {
+        RolloutStage::Canary => RolloutStage::Pilot,
+        RolloutStage::Pilot => RolloutStage::Broad,
+        RolloutStage::Broad | RolloutStage::Completed => RolloutStage::Completed,
+        RolloutStage::Halted => RolloutStage::Halted,
+    }
+}
+
+const fn stage_as_str(stage: RolloutStage) -> &'static str {
+    match stage {
+        RolloutStage::Canary => "canary",
+        RolloutStage::Pilot => "pilot",
+        RolloutStage::Broad => "broad",
+        RolloutStage::Halted => "halted",
+        RolloutStage::Completed => "completed",
+    }
+}
+
+fn str_to_stage(s: &str) -> RolloutStage {
+    match s {
+        "pilot" => RolloutStage::Pilot,
+        "broad" => RolloutStage::Broad,
+        "halted" => RolloutStage::Halted,
+        "completed" => RolloutStage::Completed,
+        _ => RolloutStage::Canary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AppState, DeviceStore, build_router};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use chrono::Utc;
+    use mdm_core::{
+        AdminRole, CheckId, CheckMode, CheckResult, CheckStatus, CreateRolloutRequest, DeviceId,
+        DeviceSpec, EnforcementOutcome, FleetAuditEvent, RolloutRing, RolloutStage,
+        UpsertGroupRequest,
+    };
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests group CRUD, rollout auto-halt on FixFailed/Error, and audit trail"
+    )]
+    async fn groups_rollout_auto_halts_on_error_and_records_audit_events() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) =
+            crate::tests::create_test_admin_session(&state, AdminRole::Owner).await;
+        let d1 = DeviceId::new();
+        let d2 = DeviceId::new();
+        crate::tests::register_test_device(&app, d1, "ring-host-1").await;
+        crate::tests::register_test_device(&app, d2, "ring-host-2").await;
+
+        let grp_req = UpsertGroupRequest {
+            name: "workstations-canary".to_owned(),
+            priority: Some(50),
+            tags: vec!["canary".to_owned()],
+            spec: DeviceSpec::default(),
+            pack_id: Some("recommended".to_owned()),
+            pack_version: Some(3),
+            check_overrides: vec![],
+            device_ids: vec![d1, d2],
+        };
+        let grp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/groups")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(serde_json::to_vec(&grp_req).expect("ser")))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(grp_resp.status(), StatusCode::CREATED);
+        let group: mdm_core::DeviceGroup = serde_json::from_slice(
+            &axum::body::to_bytes(grp_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("parse");
+
+        // Inject a Failed enforcement result on d1 (50% error rate > 10% threshold).
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            let fw_id = CheckId::parse("firewall.enabled").expect("id");
+            guard.checks.latest.insert(
+                (d1, fw_id.clone()),
+                CheckResult {
+                    check_id: fw_id.clone(),
+                    status: CheckStatus::Fail,
+                    mode: CheckMode::Enforce,
+                    enforcement: EnforcementOutcome::Failed,
+                    summary: "firewalld stopped".to_owned(),
+                    details: None,
+                    remediation_hint: Some("systemctl enable --now firewalld".to_owned()),
+                    evaluated_at: Utc::now(),
+                    duration_ms: 12,
+                },
+            );
+            guard.checks.latest.insert(
+                (d2, fw_id.clone()),
+                CheckResult {
+                    check_id: fw_id,
+                    status: CheckStatus::Pass,
+                    mode: CheckMode::Enforce,
+                    enforcement: EnforcementOutcome::NotAttempted,
+                    summary: "ok".to_owned(),
+                    details: None,
+                    remediation_hint: None,
+                    evaluated_at: Utc::now(),
+                    duration_ms: 5,
+                },
+            );
+        }
+
+        let rollout_req = CreateRolloutRequest {
+            name: "Recommended v3 -> v4".to_owned(),
+            group_id: group.group_id,
+            pack_id: Some("recommended".to_owned()),
+            from_pack_version: Some(3),
+            to_pack_version: Some(4),
+            failure_threshold_percent: 10,
+        };
+        let r_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rollouts")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(serde_json::to_vec(&rollout_req).expect("ser")))
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(r_resp.status(), StatusCode::CREATED);
+        let ring: RolloutRing = serde_json::from_slice(
+            &axum::body::to_bytes(r_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("parse");
+
+        let adv_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/rollouts/{}/advance", ring.rollout_id))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(adv_resp.status(), StatusCode::OK);
+        let halted: RolloutRing = serde_json::from_slice(
+            &axum::body::to_bytes(adv_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("parse");
+        assert_eq!(halted.stage, RolloutStage::Halted);
+        assert_eq!(halted.evaluated_count, 2);
+        assert_eq!(halted.failed_count, 1);
+
+        let audit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/audit")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+        let events: Vec<FleetAuditEvent> = serde_json::from_slice(
+            &axum::body::to_bytes(audit_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("parse");
+        assert!(events.len() >= 3);
+        let _ = BTreeMap::<String, String>::new();
+    }
+}
