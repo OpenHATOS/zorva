@@ -97,6 +97,29 @@ GitHub Actions updates. The CI workflow must pass before a merge.
 - Major updates wait for a maintainer review.
 - New releases wait three days before Renovate proposes them.
 
+## Rust releases
+
+[Release-plz](https://release-plz.dev/docs/github/quickstart) prepares a
+separate release PR for the client and server workspaces. A release PR
+stays open for review and runs the required checks. Merge it to publish
+the packages and create GitHub releases. Package tags have the form
+`<package>-v<version>`. Close a release PR and push to `main` to
+regenerate it when necessary.
+
+Install a GitHub App on this repository with write access to contents
+and pull requests. Set the Actions variable `RELEASE_APP_CLIENT_ID`
+and the Actions secret `RELEASE_APP_PRIVATE_KEY`. The App opens release
+PRs so GitHub starts their required checks.
+
+Publish the first real version of each crate before you add its trusted
+publisher on crates.io. Set the publisher to `OpenHATOS/zorva` and the
+workflow to `release-plz.yml`. Publish shared client crates before a
+server release that depends on their new versions.
+
+Use **Run workflow** on `main` in the [Release-plz workflow](https://github.com/OpenHATOS/zorva/actions/workflows/release-plz.yml)
+for a dry run. This checks packaging without creating a PR, tag, or
+release. Review the log for workspaces or packages that the run skips.
+
 ## Keep the documentation current
 
 For each code change, find out if the documentation must change too.

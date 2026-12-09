@@ -1,0 +1,146 @@
+name: Release-plz
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'client/**'
+      - 'server/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/release-plz.yml'
+      - '.github/release-plz-*.toml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release-pr:
+    name: Prepare ${{ matrix.workspace }} release PR
+    needs: release
+    # The app token makes required PR checks run on bot-authored changes.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.RELEASE_APP_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace: [client, server]
+    concurrency:
+      group: release-pr-${{ matrix.workspace }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: main
+
+      - name: Create a release app token
+        id: release-app
+        if: hashFiles(format('{0}/Cargo.toml', matrix.workspace)) != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Install Linux build dependencies
+        if: steps.release-app.outcome == 'success'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
+
+      - name: Install release tools
+        if: steps.release-app.outcome == 'success'
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: release-plz@0.5.0,cargo-semver-checks@0.52
+
+      - name: Open a release PR
+        if: steps.release-app.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.release-app.outputs.token }}
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          prefix="release-plz-$WORKSPACE-"
+          open_pr=$(gh pr list --base main --state open \
+            --json headRefName,isCrossRepository \
+            --jq ".[] | select(.isCrossRepository == false and (.headRefName | startswith(\"$prefix\"))) | .headRefName")
+          if [[ -n "$open_pr" ]]; then
+            echo "Release PR already open for $WORKSPACE."
+            exit 0
+          fi
+
+          # release-plz release-pr can force-push existing branches.
+          # Generate the changes locally and use a new branch instead.
+          release-plz update --config ".github/release-plz-$WORKSPACE.toml" \
+            --manifest-path "$WORKSPACE/Cargo.toml"
+          git add -- "$WORKSPACE"
+          if git diff --cached --quiet; then
+            echo "No release changes for $WORKSPACE."
+            exit 0
+          fi
+
+          # The server lockfile can include shared packages from the client.
+          if [[ "$WORKSPACE" == client && -f server/Cargo.toml ]]; then
+            cargo metadata --manifest-path server/Cargo.toml --format-version 1 > /dev/null
+            git add -- server/Cargo.lock
+          fi
+
+          branch="$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          title="chore(release): prepare $WORKSPACE release"
+          git -c user.name="Zorva Release" -c user.email="zorva-release@users.noreply.github.com" \
+            commit -m "$title"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "$title" \
+            --body "Release-plz generated the version and changelog changes for the $WORKSPACE workspace."
+
+  release:
+    name: Publish ${{ matrix.workspace }} release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace: [client, server]
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: hashFiles(format('{0}/Cargo.toml', matrix.workspace)) != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
+
+      - name: Install release-plz
+        if: hashFiles(format('{0}/Cargo.toml', matrix.workspace)) != ''
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: release-plz@0.5.0
+
+      - name: Publish after the release PR merges
+        if: hashFiles(format('{0}/Cargo.toml', matrix.workspace)) != ''
+        env:
+          GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          config=".github/release-plz-$WORKSPACE.toml"
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            dry_run_config="$RUNNER_TEMP/release-plz-$WORKSPACE.toml"
+            sed 's/^release_always = false$/release_always = true/' "$config" > "$dry_run_config"
+            config="$dry_run_config"
+            args+=(--dry-run)
+          fi
+          release-plz release --forge github --config "$config" \
+            --manifest-path "$WORKSPACE/Cargo.toml" "${args[@]}"
