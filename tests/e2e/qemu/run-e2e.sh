@@ -587,6 +587,35 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'mdm status --json' | jq -e '.device | .enrollment == "enrolled" and
         all(.spec.checks[]; .check_id != "updates.reboot_pending")' >/dev/null
 
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_ISOLATION'
+set -euo pipefail
+SOCKET=/run/mdm-serviced/ipc.sock
+ISOLATION_URL=http://localhost/v1/protect/isolation
+set_isolation() {
+    sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
+        --data-binary "{\"isolated\":$1}" "$ISOLATION_URL"
+}
+status="$(curl -sS --unix-socket "$SOCKET" -o /dev/null -w '%{http_code}' \
+    -H 'Content-Type: application/json' --data-binary '{"isolated":true}' "$ISOLATION_URL")"
+[[ "$status" == 403 ]]
+# The live SSH session resumes after local release. Always try to release on failure.
+trap 'set_isolation false >/dev/null' EXIT
+set_isolation true | jq -e '.protection_status == "isolated"' >/dev/null
+if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null; then
+    echo "error: isolated host reached a non-management endpoint" >&2
+    exit 1
+fi
+if curl -fsS --connect-timeout 3 http://10.42.0.10:8081/repodata/repomd.xml -o /dev/null; then
+    echo "error: isolated host reached a different port on the management server" >&2
+    exit 1
+fi
+sudo mdm sync | grep -F 'Synced: true (Enrolled)'
+set_isolation false | jq -e '.protection_status == "protected"' >/dev/null
+trap - EXIT
+curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null
+echo "  Host isolation kept authenticated management sync available and release restored access."
+REMOTE_ISOLATION
+
 # Authenticate against the real owner bootstrap endpoint in the disposable VM.
 BOOTSTRAP_TOKEN="$(ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
     'sudo journalctl -u mdm-api --no-pager -o cat' |
@@ -698,6 +727,9 @@ fi
 sudo nft list table inet vm_unrelated >/dev/null
 if sudo test -e /run/systemd/resolved.conf.d/80-zorva.conf || resolvectl dns | grep -F '127.0.0.55' >/dev/null; then
     echo "error: unified resolver setting remains after agent removal" >&2
+    sudo ls -l /run/systemd/resolved.conf.d
+    resolvectl dns
+    sudo journalctl -u mdm-serviced -u systemd-resolved --no-pager -n 24
     exit 1
 fi
 sudo test -f /etc/systemd/resolved.conf.d/40-vm-unrelated.conf

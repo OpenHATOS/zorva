@@ -230,6 +230,11 @@ impl App {
 
         let protection_summary = match &self.protection {
             Some(Ok(status))
+                if status.protection_status == eep_core::ProtectionStatus::Isolated =>
+            {
+                "Protection: host isolated".to_owned()
+            }
+            Some(Ok(status))
                 if status.engine_health.download_watcher_active
                     || status.engine_health.fanotify_active =>
             {

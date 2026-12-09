@@ -404,8 +404,12 @@ pub struct DeviceRecord {
 pub use eep_core::EventKind as ProtectionEventKind;
 /// A bounded page of locally recorded endpoint protection events.
 pub use eep_core::EventPage as ProtectionEventPage;
+/// Request to enter or release host isolation.
+pub use eep_core::IsolationRequest as ProtectionIsolationRequest;
 /// A protection event recorded by the endpoint agent.
 pub use eep_core::SecurityEvent as ProtectionEvent;
+/// Local protection service status returned by agent IPC.
+pub use eep_core::ServiceStatus as ProtectionServiceStatus;
 
 /// Maximum number of protection events in one authenticated device sync.
 pub const MAX_SYNC_PROTECTION_EVENTS: usize = 32;

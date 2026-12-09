@@ -135,6 +135,24 @@ rules before enrolment. Check `engine_health.nftables_active` in
 The agent replaces its table when the rules change and removes it at
 shutdown. Other nftables tables are preserved.
 
+### Isolate a device locally
+
+The local root operator can activate or release isolation through the
+agent's Unix socket. Enable `ZORVA_PROTECTION_IP_FILTER=true` first.
+
+```sh
+sudo curl --unix-socket /run/mdm-serviced/ipc.sock \
+  --header 'Content-Type: application/json' \
+  --data '{"isolated":true}' http://localhost/v1/protect/isolation
+```
+
+Use `{"isolated":false}` to release isolation. Use a local console for these
+operations because isolation can disconnect SSH. The desktop app and
+`mdm protect status` show when the host is isolated. The agent keeps loopback,
+the mesh interface, and its current management IP and TCP port available.
+For an enrolled device, the configured management URL must use an IP
+address. Release isolation before changing the management endpoint.
+
 ### Filter DNS queries
 
 Set `ZORVA_PROTECTION_DNS_UPSTREAM` to the address and UDP port of your

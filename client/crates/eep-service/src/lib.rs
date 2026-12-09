@@ -284,6 +284,7 @@ struct InnerState {
     hostname: String,
     os: String,
     protection_status: ProtectionStatus,
+    management_exception: Option<SocketAddr>,
     engine_health: EngineHealth,
     dns_bypass_protection: bool,
     api_connected: bool,
@@ -395,6 +396,7 @@ impl ServiceState {
                 hostname,
                 os: std::env::consts::OS.to_owned(),
                 protection_status: ProtectionStatus::Protected,
+                management_exception: None,
                 engine_health,
                 dns_bypass_protection: config.block_dns_bypass,
                 api_connected: false,
@@ -495,13 +497,29 @@ impl ServiceState {
             return Ok(());
         };
         let _sync_guard = self.nftables_sync_lock.lock().await;
-        let (isolated, dns_bypass_enabled) = {
+        let (isolation, dns_bypass_enabled) = {
             let guard = self.inner.read().await;
-            (
-                guard.protection_status == ProtectionStatus::Isolated,
-                guard.dns_bypass_protection,
-            )
+            let isolation = match (guard.protection_status, table) {
+                (ProtectionStatus::Isolated, nftables::FirewallTable::Eep) => {
+                    nftables::IsolationMode::Legacy
+                }
+                (ProtectionStatus::Isolated, nftables::FirewallTable::Zorva) => {
+                    nftables::IsolationMode::Restricted(guard.management_exception)
+                }
+                _ => nftables::IsolationMode::Off,
+            };
+            (isolation, guard.dns_bypass_protection)
         };
+        self.apply_firewall(table, isolation, dns_bypass_enabled)
+            .await
+    }
+
+    async fn apply_firewall(
+        &self,
+        table: nftables::FirewallTable,
+        isolation: nftables::IsolationMode,
+        dns_bypass_enabled: bool,
+    ) -> Result<(), nftables::NftError> {
         let (v4, v6, dns_bypass) = {
             let guard = self.threats.read().await;
             let bypass = dns_bypass_enabled.then(|| nftables::DnsBypassConfig {
@@ -515,7 +533,7 @@ impl ServiceState {
                 bypass,
             )
         };
-        match nftables::apply_ruleset(table, &v4, &v6, isolated, dns_bypass.as_ref()).await {
+        match nftables::apply_ruleset(table, &v4, &v6, isolation, dns_bypass.as_ref()).await {
             Ok(()) => {
                 let mut guard = self.inner.write().await;
                 guard.engine_health.nftables_active = true;
@@ -523,7 +541,7 @@ impl ServiceState {
                 info!(
                     ipv4_count = v4.len(),
                     ipv6_count = v6.len(),
-                    isolated,
+                    isolated = !matches!(isolation, nftables::IsolationMode::Off),
                     dns_bypass = dns_bypass_enabled,
                     "applied nftables ruleset"
                 );
@@ -584,6 +602,43 @@ impl ServiceState {
         }
         self.sync_nftables().await;
         self.status().await
+    }
+
+    /// Changes isolation on the unified table and preserves the selected management endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the unified firewall is disabled or the kernel rejects the update.
+    pub async fn set_unified_isolation(
+        &self,
+        isolated: bool,
+        management: Option<SocketAddr>,
+    ) -> Result<ServiceStatus, ServiceError> {
+        let Some(table @ nftables::FirewallTable::Zorva) = self.nftables_table else {
+            return Err(ServiceError::BadRequest(
+                "host isolation requires the unified IP filter".to_owned(),
+            ));
+        };
+        let _sync_guard = self.nftables_sync_lock.lock().await;
+        let dns_bypass = self.inner.read().await.dns_bypass_protection;
+        let mode = if isolated {
+            nftables::IsolationMode::Restricted(management)
+        } else {
+            nftables::IsolationMode::Off
+        };
+        self.apply_firewall(table, mode, dns_bypass)
+            .await
+            .map_err(|err| ServiceError::Internal(err.to_string()))?;
+        {
+            let mut guard = self.inner.write().await;
+            guard.management_exception = management.filter(|_| isolated);
+            guard.protection_status = if isolated {
+                ProtectionStatus::Isolated
+            } else {
+                ProtectionStatus::Protected
+            };
+        }
+        Ok(self.status().await)
     }
 
     /// Enables or disables `nftables` DNS bypass protection (rogue DNS, `DoT`, and `DoH` blocking).

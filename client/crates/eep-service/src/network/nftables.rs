@@ -1,6 +1,7 @@
 //! Atomically replace the protection rules in the daemon's own nftables table.
 
 use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
 
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -25,6 +26,17 @@ impl FirewallTable {
             Self::Zorva => "zorva",
         }
     }
+}
+
+/// Host isolation rules for the active table.
+#[derive(Clone, Copy)]
+pub enum IsolationMode {
+    /// Apply only the configured block rules.
+    Off,
+    /// Preserve the standalone EEP isolation behavior.
+    Legacy,
+    /// Permit only local traffic, mesh traffic, and the management endpoint.
+    Restricted(Option<SocketAddr>),
 }
 
 /// Errors returned while applying or tearing down `nftables` rules.
@@ -105,7 +117,7 @@ pub fn render_ruleset(
     table: FirewallTable,
     ipv4: &[Ipv4Net],
     ipv6: &[Ipv6Net],
-    isolated: bool,
+    isolation: IsolationMode,
     dns_bypass: Option<&DnsBypassConfig>,
 ) -> String {
     let table = table.name();
@@ -138,19 +150,54 @@ pub fn render_ruleset(
         );
     }
 
-    if isolated {
-        // In host isolation mode, drop all non-loopback outbound traffic.
-        script.push_str("        ct state established,related accept\n");
-        script.push_str("        counter reject with icmpx type admin-prohibited\n");
-    } else {
-        script.push_str(
+    match isolation {
+        IsolationMode::Off => script.push_str(
             "        ip daddr @blocked_ipv4 counter reject with icmp type admin-prohibited\n\
              ip6 daddr @blocked_ipv6 counter reject with icmpv6 type admin-prohibited\n",
-        );
+        ),
+        IsolationMode::Legacy => script.push_str(
+            "        ct state established,related accept\n        counter reject with icmpx type admin-prohibited\n",
+        ),
+        IsolationMode::Restricted(management) => {
+            append_management_rule(&mut script, management, false);
+            script.push_str(
+                "        oifname \"wg-mdm0\" accept\n\
+                 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept\n\
+                 counter reject with icmpx type admin-prohibited\n    }\n\
+                 chain input {\n\
+                 type filter hook input priority -10; policy drop;\n\
+                 iifname \"lo\" accept\n\
+                 iifname \"wg-mdm0\" accept\n\
+                 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept\n",
+            );
+            append_management_rule(&mut script, management, true);
+        }
     }
-
     script.push_str("    }\n}\n");
     script
+}
+
+fn append_management_rule(script: &mut String, management: Option<SocketAddr>, inbound: bool) {
+    let Some(endpoint) = management else {
+        return;
+    };
+    let ip = endpoint.ip();
+    let family = match ip {
+        IpAddr::V4(_) => "ip",
+        IpAddr::V6(_) => "ip6",
+    };
+    let port = endpoint.port();
+    if inbound {
+        let _ = writeln!(
+            script,
+            "        {family} saddr {ip} tcp sport {port} ct state established accept"
+        );
+    } else {
+        let _ = writeln!(
+            script,
+            "        {family} daddr {ip} tcp dport {port} accept"
+        );
+    }
 }
 
 /// Applies the selected table atomically via `nft -f -`.
@@ -162,10 +209,10 @@ pub async fn apply_ruleset(
     table: FirewallTable,
     ipv4: &[Ipv4Net],
     ipv6: &[Ipv6Net],
-    isolated: bool,
+    isolation: IsolationMode,
     dns_bypass: Option<&DnsBypassConfig>,
 ) -> Result<(), NftError> {
-    let script = render_ruleset(table, ipv4, ipv6, isolated, dns_bypass);
+    let script = render_ruleset(table, ipv4, ipv6, isolation, dns_bypass);
     run_nft_script(&script).await
 }
 
@@ -212,7 +259,7 @@ mod tests {
     fn renders_atomic_nftables_script_with_ipv4_and_ipv6_sets() {
         let v4 = vec!["203.0.113.10/32".parse().expect("valid ipv4")];
         let v6 = vec!["2001:db8::1/128".parse().expect("valid ipv6")];
-        let script = render_ruleset(FirewallTable::Zorva, &v4, &v6, false, None);
+        let script = render_ruleset(FirewallTable::Zorva, &v4, &v6, IsolationMode::Off, None);
 
         assert!(script.contains("delete table inet zorva"));
         assert!(!script.contains("inet eep"));
@@ -226,7 +273,7 @@ mod tests {
 
     #[test]
     fn renders_isolation_mode_script() {
-        let script = render_ruleset(FirewallTable::Eep, &[], &[], true, None);
+        let script = render_ruleset(FirewallTable::Eep, &[], &[], IsolationMode::Legacy, None);
         assert!(script.contains("oifname \"lo\" accept"));
         assert!(script.contains("counter reject with icmpx type admin-prohibited"));
     }
@@ -238,7 +285,13 @@ mod tests {
             doh_ipv4: vec!["1.1.1.1/32".parse().expect("valid v4")],
             doh_ipv6: vec!["2606:4700:4700::1111/128".parse().expect("valid v6")],
         };
-        let script = render_ruleset(FirewallTable::Eep, &[], &[], false, Some(&bypass));
+        let script = render_ruleset(
+            FirewallTable::Eep,
+            &[],
+            &[],
+            IsolationMode::Off,
+            Some(&bypass),
+        );
 
         assert!(script.contains("set blocked_doh_ipv4"));
         assert!(script.contains("set blocked_doh_ipv6"));
@@ -271,7 +324,13 @@ mod tests {
             doh_ipv4: vec!["1.1.1.1/32".parse().expect("valid v4")],
             doh_ipv6: Vec::new(),
         };
-        let script = render_ruleset(FirewallTable::Eep, &[], &[], true, Some(&bypass));
+        let script = render_ruleset(
+            FirewallTable::Eep,
+            &[],
+            &[],
+            IsolationMode::Legacy,
+            Some(&bypass),
+        );
         let bypass_pos = script
             .find("meta skuid != 987")
             .expect("dns bypass rule present");

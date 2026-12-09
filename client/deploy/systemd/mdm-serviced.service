@@ -15,7 +15,7 @@ RuntimeDirectory=mdm-serviced
 RuntimeDirectoryMode=0755
 StateDirectory=mdm-service
 # Clean up an active resolver drop-in if the agent exits without graceful shutdown.
-ExecStopPost=-/bin/sh -c 'if test -f /run/systemd/resolved.conf.d/80-zorva.conf; then unlink /run/systemd/resolved.conf.d/80-zorva.conf && systemctl --no-block reload systemd-resolved.service; fi'
+ExecStopPost=-/bin/sh -c 'if test -f /run/systemd/resolved.conf.d/80-zorva.conf; then unlink /run/systemd/resolved.conf.d/80-zorva.conf && systemctl --no-block try-restart systemd-resolved.service; fi'
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

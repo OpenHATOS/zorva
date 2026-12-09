@@ -803,15 +803,19 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         });
     }
 
+    let management_state = state.clone();
     let mut app = build_router(state);
     let protection = if let Some((protection_config, protection_state)) = protection {
         let runtime =
             eep_service::ProtectionRuntime::start(&protection_config, &protection_state).await;
-        app = app.nest(
-            "/v1/protect",
-            eep_service::embedded_router(protection_state)
-                .layer(axum::middleware::from_fn(attach_protection_peer)),
-        );
+        let protection_routes = eep_service::embedded_router(protection_state.clone())
+            .merge(
+                Router::new()
+                    .route("/isolation", post(update_unified_isolation))
+                    .with_state((management_state, protection_state)),
+            )
+            .layer(axum::middleware::from_fn(attach_protection_peer));
+        app = app.nest("/v1/protect", protection_routes);
         Some(runtime)
     } else {
         None
@@ -822,6 +826,54 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         runtime.shutdown().await;
     }
     result
+}
+
+async fn update_unified_isolation(
+    State((management, protection)): State<(ServiceState, eep_service::ServiceState)>,
+    peer: Option<Extension<axum::extract::ConnectInfo<eep_service::auth::PeerCreds>>>,
+    Json(request): Json<mdm_core::ProtectionIsolationRequest>,
+) -> Result<Json<mdm_core::ProtectionServiceStatus>, eep_service::ServiceError> {
+    use eep_service::ServiceError;
+
+    if peer.is_none_or(|Extension(peer)| peer.0.uid != 0) {
+        return Err(ServiceError::Forbidden(
+            "host isolation requires a root Unix peer".to_owned(),
+        ));
+    }
+    let guard = management.inner.read().await;
+    let endpoint = guard
+        .api_url
+        .as_deref()
+        .filter(|_| request.isolated)
+        .map(isolation_management_endpoint)
+        .transpose()?;
+    protection
+        .set_unified_isolation(request.isolated, endpoint)
+        .await
+        .map(Json)
+}
+
+fn isolation_management_endpoint(raw: &str) -> Result<SocketAddr, eep_service::ServiceError> {
+    let url = reqwest::Url::parse(raw).map_err(|err| {
+        eep_service::ServiceError::BadRequest(format!("invalid management URL: {err}"))
+    })?;
+    let address = url
+        .host_str()
+        .and_then(|host| host.trim_matches(['[', ']']).parse().ok())
+        .ok_or_else(|| {
+            eep_service::ServiceError::BadRequest(
+                "host isolation requires a numeric management server address".to_owned(),
+            )
+        })?;
+    let port = url
+        .port_or_known_default()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| {
+            eep_service::ServiceError::BadRequest(
+                "host isolation requires a management server port".to_owned(),
+            )
+        })?;
+    Ok(SocketAddr::new(address, port))
 }
 
 fn prepare_protection_dir(path: &Path) -> std::io::Result<()> {

@@ -193,7 +193,7 @@ pub(crate) async fn configure_zorva_resolved() -> std::io::Result<()> {
     tokio::fs::rename(staging, ZORVA_RESOLVED_RUNTIME).await?;
     let result = label_zorva_dropin().await;
     let result = match result {
-        Ok(()) => reload_resolved().await,
+        Ok(()) => update_resolved("reload").await,
         Err(error) => Err(error),
     };
     if let Err(error) = result {
@@ -206,8 +206,8 @@ pub(crate) async fn configure_zorva_resolved() -> std::io::Result<()> {
 pub(crate) async fn teardown_zorva_resolved() {
     match tokio::fs::remove_file(ZORVA_RESOLVED_RUNTIME).await {
         Ok(()) => {
-            if let Err(error) = reload_resolved().await {
-                warn!(%error, "failed to reload systemd-resolved after removing the Zorva drop-in");
+            if let Err(error) = update_resolved("try-restart").await {
+                warn!(%error, "failed to restart systemd-resolved after removing the Zorva drop-in");
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -232,15 +232,17 @@ async fn label_zorva_dropin() -> std::io::Result<()> {
     }
 }
 
-async fn reload_resolved() -> std::io::Result<()> {
+async fn update_resolved(action: &str) -> std::io::Result<()> {
     let status = Command::new("systemctl")
-        .args(["reload", "systemd-resolved.service"])
+        .args([action, "systemd-resolved.service"])
         .status()
         .await?;
     if status.success() {
         Ok(())
     } else {
-        Err(std::io::Error::other("systemd-resolved reload failed"))
+        Err(std::io::Error::other(format!(
+            "systemd-resolved {action} failed"
+        )))
     }
 }
 
