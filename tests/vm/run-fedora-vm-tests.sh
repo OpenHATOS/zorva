@@ -6,6 +6,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CACHE_DIR="${REPO_ROOT}/target/vm-cache"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 DEFAULT_IMAGE_NAME="Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
 FEDORA_IMAGE_PATH="${FEDORA_IMAGE_PATH:-${CACHE_DIR}/${DEFAULT_IMAGE_NAME}}"
 FEDORA_IMAGE_URL="${FEDORA_IMAGE_URL:-https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/${DEFAULT_IMAGE_NAME}}"
@@ -27,7 +28,8 @@ if [[ ! -f "${FEDORA_IMAGE_PATH}" ]]; then
 fi
 
 echo "Building EEP binaries (eep-service, eep-cli, eep-gui)..."
-CCACHE_DISABLE=1 cargo build --locked -p eep-service -p eep-cli -p eep-gui
+CCACHE_DISABLE=1 cargo build --manifest-path "${REPO_ROOT}/client/Cargo.toml" \
+    --target-dir "${TARGET_DIR}" --locked -p eep-service -p eep-cli -p eep-gui
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/eep-vm-XXXXXX")"
 QEMU_PID=""
@@ -110,13 +112,13 @@ fi
 echo "Deploying EEP binaries and test suite into VM..."
 ssh "${SSH_OPTS[@]}" eep@127.0.0.1 "mkdir -p /tmp/eep-bins /home/eep/Documents /home/eep/Desktop"
 scp -q -i "${WORK_DIR}/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "${SSH_PORT}" \
-    "${REPO_ROOT}/target/debug/eep-service" \
-    "${REPO_ROOT}/target/debug/eep-cli" \
-    "${REPO_ROOT}/target/debug/eep-gui" \
-    "${REPO_ROOT}/deploy/fedora/eep-service.service" \
-    "${REPO_ROOT}/deploy/fedora/eep-gui.desktop" \
-    "${REPO_ROOT}/deploy/fedora/org.openhatos.eep.policy" \
-    "${REPO_ROOT}/deploy/fedora/install.sh" \
+    "${TARGET_DIR}/debug/eep-service" \
+    "${TARGET_DIR}/debug/eep-cli" \
+    "${TARGET_DIR}/debug/eep-gui" \
+    "${REPO_ROOT}/client/deploy/eep-fedora/eep-service.service" \
+    "${REPO_ROOT}/client/deploy/eep-fedora/eep-gui.desktop" \
+    "${REPO_ROOT}/client/deploy/eep-fedora/org.openhatos.eep.policy" \
+    "${REPO_ROOT}/client/deploy/eep-fedora/install.sh" \
     "${REPO_ROOT}/tests/vm/guest-functional-tests.sh" \
     eep@127.0.0.1:/tmp/eep-bins/
 

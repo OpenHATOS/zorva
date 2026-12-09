@@ -93,6 +93,10 @@ xorriso or genisoimage. The harness builds the binaries from the two
 workspaces and uses disposable Fedora Cloud VM overlays. Set
 `FEDORA_BASE_IMAGE` to use a local Fedora 45 Cloud Base QCOW2 image.
 
+Run `just vm-eep` for the inherited protection suite. It uses a separate
+Fedora guest and requires KVM and genisoimage. Set `FEDORA_IMAGE_PATH` to
+reuse the same Fedora image file.
+
 ## Dependency updates
 
 Renovate (see `renovate.json`) opens pull requests for npm, Cargo and

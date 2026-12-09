@@ -44,3 +44,7 @@ license-boundary:
 # Run the inherited device management scenario in two Fedora VMs.
 vm-mdm:
     bash tests/e2e/qemu/run-e2e.sh
+
+# Run the inherited endpoint protection scenarios in a Fedora VM.
+vm-eep:
+    bash tests/vm/run-fedora-vm-tests.sh

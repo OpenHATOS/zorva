@@ -336,6 +336,10 @@ criteria = "safe-to-deploy"
 version = "0.12.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.cosmic-text]]
+version = "0.15.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.cpufeatures]]
 version = "0.2.17"
 criteria = "safe-to-deploy"
@@ -548,12 +552,20 @@ criteria = "safe-to-deploy"
 version = "0.11.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.font-types]]
+version = "0.10.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.fontconfig-parser]]
 version = "0.5.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.fontdb]]
 version = "0.16.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.fontdb]]
+version = "0.23.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.foreign-types-macros]]
@@ -640,6 +652,10 @@ criteria = "safe-to-deploy"
 version = "2.7.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.harfrust]]
+version = "0.3.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.hashbrown]]
 version = "0.14.5"
 criteria = "safe-to-deploy"
@@ -716,12 +732,28 @@ criteria = "safe-to-deploy"
 version = "0.13.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.iced]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.iced_core]]
 version = "0.13.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.iced_core]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.iced_debug]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.iced_futures]]
 version = "0.13.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.iced_futures]]
+version = "0.14.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.iced_glyphon]]
@@ -732,16 +764,36 @@ criteria = "safe-to-deploy"
 version = "0.13.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.iced_graphics]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.iced_program]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.iced_renderer]]
 version = "0.13.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.iced_renderer]]
+version = "0.14.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.iced_runtime]]
 version = "0.13.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.iced_runtime]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.iced_tiny_skia]]
 version = "0.13.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.iced_tiny_skia]]
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.iced_wgpu]]
@@ -752,8 +804,16 @@ criteria = "safe-to-deploy"
 version = "0.13.4"
 criteria = "safe-to-deploy"
 
+[[exemptions.iced_widget]]
+version = "0.14.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.iced_winit]]
 version = "0.13.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.iced_winit]]
+version = "0.14.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.icu_collections]]
@@ -914,6 +974,14 @@ criteria = "safe-to-deploy"
 
 [[exemptions.libsqlite3-sys]]
 version = "0.40.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.lilt]]
+version = "0.8.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.linebender_resource_handle]]
+version = "0.1.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.linux-raw-sys]]
@@ -1276,6 +1344,10 @@ criteria = "safe-to-deploy"
 version = "0.22.7"
 criteria = "safe-to-deploy"
 
+[[exemptions.read-fonts]]
+version = "0.35.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.redox_syscall]]
 version = "0.2.16"
 criteria = "safe-to-deploy"
@@ -1480,6 +1552,10 @@ criteria = "safe-to-deploy"
 version = "1.0.4"
 criteria = "safe-to-deploy"
 
+[[exemptions.skrifa]]
+version = "0.37.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.slab]]
 version = "0.4.12"
 criteria = "safe-to-deploy"
@@ -1578,6 +1654,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.swash]]
 version = "0.1.19"
+criteria = "safe-to-deploy"
+
+[[exemptions.swash]]
+version = "0.2.10"
 criteria = "safe-to-deploy"
 
 [[exemptions.syn]]
@@ -1812,6 +1892,10 @@ criteria = "safe-to-deploy"
 version = "0.2.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.wasmtimer]]
+version = "0.4.5"
+criteria = "safe-to-deploy"
+
 [[exemptions.wayland-backend]]
 version = "0.3.17"
 criteria = "safe-to-deploy"
@@ -1910,6 +1994,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.window_clipboard]]
 version = "0.4.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.window_clipboard]]
+version = "0.5.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows]]
@@ -2088,6 +2176,10 @@ criteria = "safe-to-deploy"
 version = "0.1.6"
 criteria = "safe-to-deploy"
 
+[[exemptions.yazi]]
+version = "0.2.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.yoke]]
 version = "0.8.4"
 criteria = "safe-to-deploy"
@@ -2100,16 +2192,36 @@ criteria = "safe-to-deploy"
 version = "4.4.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.zbus]]
+version = "6.6.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.zbus_macros]]
 version = "4.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.zbus_macros]]
+version = "6.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zbus_names]]
 version = "3.0.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.zbus_utils]]
+version = "6.2.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.zcheapstr]]
+version = "1.4.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.zeno]]
 version = "0.2.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.zeno]]
+version = "0.3.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.zerocopy]]
@@ -2150,6 +2262,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.zmij]]
 version = "1.0.23"
+criteria = "safe-to-deploy"
+
+[[exemptions.zruntime]]
+version = "0.2.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.zvariant]]
