@@ -811,6 +811,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         let protection_state = eep_service::ServiceState::from_config(&protection_config)
             .map_err(|err| std::io::Error::other(err.to_string()))?
             .with_automatic_isolation(Arc::new(ProtectionIsolation(Arc::clone(&state.inner))));
+        let protection_state = mesh_runtime::attach_dns(&state, protection_state).await;
         protection_state.set_endpoint_id(device_id.as_uuid()).await;
         state.protection = Some(protection_state.clone());
         Some((protection_config, protection_state))

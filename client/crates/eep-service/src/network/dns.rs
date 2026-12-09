@@ -28,6 +28,12 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_HEADER_LEN: usize = 12;
 const MAX_IN_FLIGHT_QUERIES: usize = 64;
 
+/// Supplies local answers for names owned by an embedded resolver.
+pub trait LocalDnsAnswers: std::fmt::Debug + Send + Sync {
+    /// Returns a local response, or `None` for a name handled by the upstream resolver.
+    fn answer(&self, name: &str, packet: &[u8]) -> Option<Vec<u8>>;
+}
+
 /// Parsed first question of an RFC 1035 DNS query packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDnsQuery {
@@ -271,7 +277,7 @@ pub async fn run_dns_filter(
 ) -> std::io::Result<()> {
     let socket = UdpSocket::bind(listen_addr).await?;
     info!(listen = %socket.local_addr()?, upstream = %upstream, "local DNS filter listening");
-    serve_dns_filter(socket, upstream, threats, store, shutdown_rx).await;
+    serve_dns_filter(socket, upstream, threats, store, None, shutdown_rx).await;
     Ok(())
 }
 
@@ -280,6 +286,7 @@ pub(crate) async fn serve_dns_filter(
     upstream: SocketAddr,
     threats: Arc<RwLock<ThreatIndex>>,
     store: Store,
+    local_answers: Option<Arc<dyn LocalDnsAnswers>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let socket = Arc::new(socket);
@@ -309,6 +316,7 @@ pub(crate) async fn serve_dns_filter(
         let socket_clone = Arc::clone(&socket);
         let threats_clone = Arc::clone(&threats);
         let store_clone = store.clone();
+        let local_answers = local_answers.clone();
 
         queries.spawn(async move {
             handle_dns_packet(
@@ -318,6 +326,7 @@ pub(crate) async fn serve_dns_filter(
                 upstream,
                 &threats_clone,
                 &store_clone,
+                local_answers.as_deref(),
             )
             .await;
         });
@@ -331,6 +340,7 @@ async fn handle_dns_packet(
     upstream: SocketAddr,
     threats: &Arc<RwLock<ThreatIndex>>,
     store: &Store,
+    local_answers: Option<&dyn LocalDnsAnswers>,
 ) {
     let Some(parsed) = parse_dns_query(packet) else {
         return;
@@ -356,6 +366,11 @@ async fn handle_dns_packet(
             process: None,
         };
         let _ = store.insert_event(&event);
+        return;
+    }
+
+    if let Some(reply) = local_answers.and_then(|local| local.answer(&parsed.qname, packet)) {
+        let _ = socket.send_to(&reply, peer).await;
         return;
     }
 
@@ -427,6 +442,7 @@ mod tests {
             "127.0.0.1:5353".parse().expect("dummy upstream"),
             threats,
             store.clone(),
+            None,
             rx,
         ));
 

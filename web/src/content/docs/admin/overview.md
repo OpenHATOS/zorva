@@ -177,6 +177,13 @@ sync, the agent registers its public key, verifies the signed map, and
 configures `wg-mdm0`. The private key remains in the agent’s state directory.
 Read local mesh status at `GET /v1/mesh/status` on the agent’s Unix socket.
 
+When the protection DNS filter is enabled, it answers `mesh.internal`
+names from the applied mesh map at the same local DNS address. The
+filter applies DNS block rules before it checks mesh records. With
+systemd-resolved integration enabled, applications can use mesh names
+through the system resolver. After a grant is revoked and the device
+syncs, the filter stops publishing the names removed from its map.
+
 
 The mesh registration API requires a client certificate from the enrolled
 device. Use `POST /api/v1/mesh/register` to submit its WireGuard public

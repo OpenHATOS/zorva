@@ -22,6 +22,7 @@ pub(super) struct MeshRuntime {
     key: PathBuf,
     stopped: bool,
     status: MeshDataplaneStatus,
+    pub(super) dns: std::sync::Arc<crate::magicdns::MeshDnsAnswers>,
 }
 
 impl MeshRuntime {
@@ -31,6 +32,7 @@ impl MeshRuntime {
             key: state_path.with_extension("mesh.key"),
             stopped: false,
             status: MeshDataplaneStatus::default(),
+            dns: std::sync::Arc::default(),
         }
     }
 }
@@ -45,6 +47,16 @@ pub(super) fn validate_config(config: &crate::ServiceConfig) -> std::io::Result<
         ));
     }
     Ok(())
+}
+
+pub(super) async fn attach_dns(
+    state: &ServiceState,
+    protection: eep_service::ServiceState,
+) -> eep_service::ServiceState {
+    match &state.mesh {
+        Some(mesh) => protection.with_local_dns_answers(mesh.lock().await.dns.clone()),
+        None => protection,
+    }
 }
 
 pub(super) async fn status(state: &ServiceState) -> MeshDataplaneStatus {
@@ -100,7 +112,7 @@ async fn sync(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|err| err.to_string())?;
-    let map: SignedNetworkMap = http
+    let mut map: SignedNetworkMap = http
         .get(format!("{endpoint}/map/{device}"))
         .send()
         .await
@@ -130,11 +142,21 @@ async fn sync(
     }
     let key = mesh.key.clone();
     let port = mesh.endpoint.port();
+    let records = std::mem::take(&mut map.payload.dns_records);
     let applied = tokio::task::spawn_blocking(move || apply(&key, port, &map.payload))
         .await
         .map_err(|err| err.to_string())?;
     drop(current);
-    mesh.status = applied?;
+    match applied {
+        Ok(status) => {
+            mesh.status = status;
+            mesh.dns.replace(&records);
+        }
+        Err(err) => {
+            mesh.dns.replace(&[]);
+            return Err(err);
+        }
+    }
     Ok(())
 }
 
@@ -142,6 +164,7 @@ pub(super) async fn clear(state: &ServiceState, stop: bool) {
     let Some(mesh) = &state.mesh else { return };
     let mut mesh = mesh.lock().await;
     mesh.stopped |= stop;
+    mesh.dns.replace(&[]);
     match tokio::task::spawn_blocking(remove_owned_interface).await {
         Ok(Ok(())) => mesh.status = MeshDataplaneStatus::default(),
         Ok(Err(error)) => tracing::warn!(%error, "could not remove mesh interface"),

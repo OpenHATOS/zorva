@@ -283,6 +283,7 @@ pub struct ServiceState {
     quarantine_dir: PathBuf,
     nftables_table: Option<nftables::FirewallTable>,
     automatic_isolation: Option<Arc<dyn AutomaticIsolation>>,
+    local_dns_answers: Option<Arc<dyn dns::LocalDnsAnswers>>,
     online_feeds_enabled: bool,
     api_client: Option<ApiClient>,
     api_url: Option<String>,
@@ -323,6 +324,13 @@ impl ServiceState {
     #[must_use]
     pub fn with_automatic_isolation(mut self, handler: Arc<dyn AutomaticIsolation>) -> Self {
         self.automatic_isolation = Some(handler);
+        self
+    }
+
+    /// Answers managed local names through the protection filter's existing socket.
+    #[must_use]
+    pub fn with_local_dns_answers(mut self, answers: Arc<dyn dns::LocalDnsAnswers>) -> Self {
+        self.local_dns_answers = Some(answers);
         self
     }
 
@@ -444,6 +452,7 @@ impl ServiceState {
             quarantine_dir,
             nftables_table: config.enable_nftables.then_some(config.nftables_table),
             automatic_isolation: None,
+            local_dns_answers: None,
             online_feeds_enabled: config.enable_online_feeds,
             api_client,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
@@ -1440,6 +1449,7 @@ async fn start_dns_filter(
             upstream,
             Arc::clone(&dns_state.threats),
             dns_state.store.clone(),
+            dns_state.local_dns_answers.clone(),
             shutdown_rx,
         )
         .await;

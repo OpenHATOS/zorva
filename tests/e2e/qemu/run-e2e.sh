@@ -891,7 +891,8 @@ sync_mesh_peers
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_TARGET_ADDR" <<'REMOTE_MESH_TRAFFIC'
 set -euo pipefail
 ip route get "$1" | grep -F 'dev wg-mdm0'
-curl -fsS --retry 3 --retry-all-errors --max-time 4 "http://$1:8081/repodata/repomd.xml" -o /dev/null
+[[ "$(dig +short +tries=1 +time=3 @127.0.0.53 mesh-peer.mesh.internal A)" == "$1" ]]
+curl -fsS --retry 3 --retry-all-errors --max-time 4 http://mesh-peer.mesh.internal:8081/repodata/repomd.xml -o /dev/null
 if curl -ksS --max-time 2 "https://$1:8080/healthz" -o /dev/null; then
     echo "The HTTP-only grant allowed traffic to an additional port" >&2
     exit 1
@@ -902,6 +903,8 @@ sync_mesh_peers
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_TARGET_ADDR" <<'REMOTE_MESH_REVOKED'
 set -euo pipefail
 [[ -z "$(sudo wg show wg-mdm0 peers)" ]]
+dig +tries=1 +time=3 @127.0.0.53 mesh-peer.mesh.internal A |
+    grep -F 'status: NXDOMAIN'
 if curl -fsS --max-time 2 "http://$1:8081/repodata/repomd.xml" -o /dev/null; then
     echo "The revoked grant still allowed HTTP traffic" >&2
     exit 1
@@ -909,7 +912,7 @@ fi
 REMOTE_MESH_REVOKED
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
     'test -z "$(sudo wg show wg-mdm0 peers)" && sudo systemctl stop mdm-serviced'
-echo "  Two enrolled peers passed private HTTP traffic and removed access after grant revocation."
+echo "  Two enrolled peers passed private HTTP traffic through MagicDNS and removed access and the DNS name after grant revocation."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail

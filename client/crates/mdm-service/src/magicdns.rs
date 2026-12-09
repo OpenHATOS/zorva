@@ -3,6 +3,32 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
+/// Shares the last applied mesh DNS records with the protection DNS listener.
+#[derive(Debug, Default)]
+pub(crate) struct MeshDnsAnswers(std::sync::RwLock<MagicDnsResolver>);
+
+impl MeshDnsAnswers {
+    pub(crate) fn replace(&self, records: &[DnsRecord]) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            MagicDnsResolver::from_records(records);
+    }
+}
+
+impl eep_service::network::dns::LocalDnsAnswers for MeshDnsAnswers {
+    fn answer(&self, name: &str, packet: &[u8]) -> Option<Vec<u8>> {
+        if name != "mesh.internal" && !name.ends_with(".mesh.internal") {
+            return None;
+        }
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handle_dns_query(packet)
+    }
+}
+
 /// In-memory `MagicDNS` stub resolver backed by signed [`DnsRecord`]s.
 #[derive(Debug, Clone, Default)]
 pub struct MagicDnsResolver {
@@ -65,7 +91,11 @@ impl MagicDnsResolver {
             28 => self.resolve_aaaa(&qname).map(|ip| ip.octets().to_vec()),
             _ => None,
         };
-        let rcode: u16 = if answer_bytes.is_some() { 0 } else { 3 }; // NOERROR or NXDOMAIN
+        let rcode: u16 = if self.by_fqdn.contains_key(&qname.to_ascii_lowercase()) {
+            0
+        } else {
+            3
+        };
         let flags: u16 = 0x8180 | rcode;
         resp.extend_from_slice(&flags.to_be_bytes());
         resp.extend_from_slice(&1_u16.to_be_bytes()); // QDCOUNT
@@ -78,7 +108,7 @@ impl MagicDnsResolver {
             resp.extend_from_slice(&0xC00C_u16.to_be_bytes()); // Pointer to QNAME at offset 12
             resp.extend_from_slice(&qtype.to_be_bytes());
             resp.extend_from_slice(&1_u16.to_be_bytes()); // IN
-            resp.extend_from_slice(&60_u32.to_be_bytes()); // TTL 60s
+            resp.extend_from_slice(&0_u32.to_be_bytes()); // Grant changes take effect on the next lookup.
             resp.extend_from_slice(&u16::try_from(rdata.len()).unwrap_or(0).to_be_bytes());
             resp.extend_from_slice(&rdata);
         }
@@ -230,6 +260,30 @@ mod tests {
             .handle_dns_query(&build_a_query("missing.corp.internal"))
             .expect("nxdomain");
         assert_eq!(nx[3] & 0x0f, 3); // NXDOMAIN
+    }
+
+    #[test]
+    fn exposes_only_the_mesh_zone_and_removes_revoked_records() {
+        use eep_service::network::dns::LocalDnsAnswers as _;
+
+        let answers = MeshDnsAnswers::default();
+        let name = "peer.mesh.internal";
+        answers.replace(&[DnsRecord {
+            fqdn: name.to_owned(),
+            ipv4: Ipv4Addr::new(100, 64, 0, 20),
+            ipv6: None,
+        }]);
+        let packet = build_a_query(name);
+        assert_eq!(
+            answers.answer(name, &packet).expect("mesh answer")[3] & 0x0f,
+            0
+        );
+        assert!(answers.answer("public.example.com", &packet).is_none());
+        answers.replace(&[]);
+        assert_eq!(
+            answers.answer(name, &packet).expect("local NXDOMAIN")[3] & 0x0f,
+            3
+        );
     }
 
     #[test]
