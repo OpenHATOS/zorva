@@ -520,7 +520,11 @@ RECOVERY_FILE=/var/lib/mdm-service/rollback-vm/documents/recovery.txt
 mdm protect status --json | jq -e '.engine_health.btrfs_rollback_available' >/dev/null
 printf 'Original document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
 SNAPSHOT_ID="$(sudo mdm protect rollback create --reason 'Fedora VM release check' --json | jq -er '.id')"
-mdm protect rollback list --json |
+if mdm protect rollback list --json >/dev/null 2>&1; then
+    echo "error: unprivileged user could list rollback snapshots" >&2
+    exit 1
+fi
+sudo mdm protect rollback list --json |
     jq -e --arg id "$SNAPSHOT_ID" 'any(.[]; .id == $id)' >/dev/null
 printf 'Modified document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
 if mdm protect rollback restore "$SNAPSHOT_ID" "$RECOVERY_FILE" >/dev/null 2>&1; then

@@ -252,7 +252,7 @@ the agent’s writable state directory, add the necessary systemd path
 access before restarting.
 
 Create a snapshot with `sudo mdm protect rollback create --reason "Before updates"`.
-Use `mdm protect rollback list` to find the snapshot ID.
+Use `sudo mdm protect rollback list` to find the snapshot ID.
 Restore a file with `sudo mdm protect rollback restore SNAPSHOT_ID /absolute/path/to/file`.
 Use a file path within the source subvolume. The restore replaces the file at
 that path. These commands also work on standalone devices.
