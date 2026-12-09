@@ -89,10 +89,14 @@ impl EnforcementGuardrails {
     /// Records explicit admin confirmation for a check at `settings_key`.
     pub fn confirm_enforcement(&mut self, check_id: &str, settings_key: &str, opt_in: bool) {
         let entry = self.states.entry(check_id.to_owned()).or_default();
-        entry.confirmed_settings_key = Some(settings_key.to_owned());
         if opt_in {
             entry.opt_in_enabled = true;
         }
+        // Every reconciliation sees the same confirmed policy until its settings change.
+        if entry.confirmed_settings_key.as_deref() == Some(settings_key) {
+            return;
+        }
+        entry.confirmed_settings_key = Some(settings_key.to_owned());
         entry.consecutive_failures = 0;
         entry.suspended = false;
         entry.suspended_settings_key = None;
@@ -226,8 +230,11 @@ mod tests {
 
         // 3 consecutive failures trip circuit breaker
         assert!(!guardrails.record_failure("ssh.root_login", "pack-v1"));
+        guardrails.confirm_enforcement("ssh.root_login", "pack-v1", false);
         assert!(!guardrails.record_failure("ssh.root_login", "pack-v1"));
+        guardrails.confirm_enforcement("ssh.root_login", "pack-v1", false);
         assert!(guardrails.record_failure("ssh.root_login", "pack-v1"));
+        guardrails.confirm_enforcement("ssh.root_login", "pack-v1", false);
         assert_eq!(
             guardrails.evaluate_gate("ssh.root_login", "pack-v1", false, false, &preview),
             GuardrailDecision::Suspended

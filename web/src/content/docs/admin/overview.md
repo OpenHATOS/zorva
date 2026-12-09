@@ -348,6 +348,12 @@ For example, this policy adds a report-only check for security updates.
 
 Run `mdm status --json` to see the policy in `device.spec`.
 
+Use `mdm checks list --json` to see the enforcement state of each check. The agent
+suspends automatic remediation for a check after three consecutive failures
+under the same settings. A confirmed policy with the same settings keeps
+that check suspended. New check settings allow the agent to evaluate
+enforcement again.
+
 ## HTTPS for device sync
 
 Set `ZORVA_TLS_CERT_PATH` and `ZORVA_TLS_KEY_PATH` on the server to use its
