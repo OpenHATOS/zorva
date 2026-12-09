@@ -1,0 +1,8 @@
+# Licensing
+
+OpenHATOS EEP uses split licensing by component:
+
+* **Client, local service, CLI, GUI, and shared library crates** (`crates/eep-core`, `crates/eep-client`, `crates/eep-service`, `crates/eep-cli`, `crates/eep-gui`):
+  Dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)), at your option.
+* **Web API and Web UI** (`crates/eep-api`, `web/`, `deploy/docker/`, `deploy/helm/`):
+  Licensed under **GNU Affero General Public License v3.0 only** (`AGPL-3.0-only`, [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0)).

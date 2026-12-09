@@ -1,0 +1,42 @@
+[package]
+name = "eep-service"
+description = "Local endpoint protection service daemon for OpenHATOS EEP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+eep-client.workspace = true
+eep-core.workspace = true
+flate2.workspace = true
+hex.workspace = true
+ipnet.workspace = true
+jiff.workspace = true
+notify.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
