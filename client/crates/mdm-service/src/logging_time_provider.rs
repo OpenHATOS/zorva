@@ -180,7 +180,7 @@ impl CheckProvider for LoggingTimeCheckProvider {
                             duration_ms: 0,
                         });
                     }
-                    let (trk_code, trk_out, _) = ctx.cmd.run("chronyc", &["tracking"])?;
+                    let (trk_code, trk_out, _) = ctx.cmd.run("chronyc", &["-n", "tracking"])?;
                     let leap_normal = trk_code == 0 && trk_out.contains("Leap status     : Normal");
                     let max_secs_f = f64::from(i32::try_from(max_secs).unwrap_or(i32::MAX));
                     let offset_ok =
@@ -353,7 +353,7 @@ mod tests {
                     self.chrony_on.store(true, Ordering::SeqCst);
                     Ok((0, String::new(), String::new()))
                 }
-                ("chronyc", ["tracking"]) => Ok((
+                ("chronyc", ["-n", "tracking"]) => Ok((
                     0,
                     "System time     : 0.000123456 seconds fast of NTP time\nLeap status     : Normal\n".to_owned(),
                     String::new(),

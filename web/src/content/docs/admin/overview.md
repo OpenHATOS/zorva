@@ -366,6 +366,8 @@ On a managed device, assign a built-in pack through
 Use `essentials`, `recommended`, or `strict` as the `pack_id`.
 The agent sends its check catalog on sync. The server uses that catalog to
 validate the parameters of pack assignments for that device.
+The open-ports check reports `not_applicable` while firewalld is inactive.
+The firewall-enabled check still reports that firewalld needs attention.
 Use `GET /api/v1/checks` to see the check definitions reported by the fleet.
 After the device syncs, review the enforcement preview.
 Confirm a check with `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`.

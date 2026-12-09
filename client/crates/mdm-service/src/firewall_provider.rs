@@ -138,11 +138,8 @@ impl CheckProvider for FirewallCheckProvider {
                         _ => Vec::new(),
                     };
 
-                    let (svc_code, svc_out, _) =
-                        ctx.cmd.run("firewall-cmd", &["--list-services"])?;
-                    let (port_code, port_out, _) =
-                        ctx.cmd.run("firewall-cmd", &["--list-ports"])?;
-                    if svc_code != 0 || port_code != 0 {
+                    let (active, _, _) = ctx.cmd.run("systemctl", &["is-active", "firewalld"])?;
+                    if active != 0 {
                         return Ok(CheckResult {
                             check_id: check_id.clone(),
                             status: CheckStatus::NotApplicable,
@@ -155,6 +152,16 @@ impl CheckProvider for FirewallCheckProvider {
                             evaluated_at: now,
                             duration_ms: 0,
                         });
+                    }
+
+                    let (svc_code, svc_out, svc_err) =
+                        ctx.cmd.run("firewall-cmd", &["--list-services"])?;
+                    let (port_code, port_out, port_err) =
+                        ctx.cmd.run("firewall-cmd", &["--list-ports"])?;
+                    if svc_code != 0 || port_code != 0 {
+                        return Err(format!(
+                            "could not read firewalld rules: {svc_err}{port_err}"
+                        ));
                     }
 
                     let mut extra = Vec::new();
@@ -323,6 +330,9 @@ mod tests {
     impl CheckCommandRunner for FakeFirewallCmd {
         fn run(&self, program: &str, args: &[&str]) -> Result<(i32, String, String), String> {
             match (program, args) {
+                ("systemctl", ["is-active", "firewalld"]) => {
+                    Ok((i32::from(!self.running), String::new(), String::new()))
+                }
                 ("firewall-cmd", ["--state"]) => Ok((
                     i32::from(!self.running),
                     if self.running {
@@ -336,13 +346,11 @@ mod tests {
                 ("firewall-cmd", ["--get-default-zone"]) => {
                     Ok((0, format!("{}\n", self.zone), String::new()))
                 }
-                ("firewall-cmd", ["--list-services"]) => Ok((
-                    i32::from(!self.running),
-                    self.services.to_owned(),
-                    String::new(),
-                )),
-                ("firewall-cmd", ["--list-ports"]) => {
-                    Ok((i32::from(!self.running), String::new(), String::new()))
+                ("firewall-cmd", ["--list-services"]) if self.running => {
+                    Ok((0, self.services.to_owned(), String::new()))
+                }
+                ("firewall-cmd", ["--list-ports"]) if self.running => {
+                    Ok((0, String::new(), String::new()))
                 }
                 ("firewall-cmd", ["--check-config" | "--reload" | "--set-default-zone=public"])
                 | ("systemctl", ["enable", "--now", "firewalld"]) => {
@@ -380,6 +388,27 @@ mod tests {
                 .status,
             CheckStatus::Pass
         );
+        let stopped = CheckContext {
+            cmd: Arc::new(FakeFirewallCmd {
+                running: false,
+                zone: "",
+                services: "",
+            }),
+            ..CheckContext::system(BTreeMap::new())
+        };
+        assert_eq!(
+            provider
+                .evaluate(
+                    &CheckId::parse("firewall.open_ports").expect("id"),
+                    &BTreeMap::new(),
+                    &stopped,
+                )
+                .await
+                .expect("skip inactive firewalld")
+                .status,
+            CheckStatus::NotApplicable
+        );
+
         // ssh is not in default [dhcpv6-client, mdns] -> Fail
         assert_eq!(
             provider
