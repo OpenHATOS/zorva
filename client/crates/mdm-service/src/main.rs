@@ -93,6 +93,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|err| format!("invalid local policy {}: {err}", path.display()))?,
         );
     }
+    if let Some(path) = std::env::var_os("ZORVA_TLS_CA_PATH").filter(|path| !path.is_empty()) {
+        config.management_ca = Some(reqwest::Certificate::from_pem(&std::fs::read(path)?)?);
+    }
     serve(config).await?;
     Ok(())
 }

@@ -89,7 +89,8 @@ dependency graph.
 ### Device management VM test
 
 Run `just vm-mdm` on Linux with QEMU/KVM, OpenSSH, curl, jq, and either
-xorriso or genisoimage. The harness builds the binaries from the two
+xorriso or genisoimage. Install OpenSSL for the HTTPS test certificates.
+The harness builds the binaries from the two
 workspaces and uses disposable Fedora Cloud VM overlays. Set
 `FEDORA_BASE_IMAGE` to use a local Fedora 45 Cloud Base QCOW2 image.
 

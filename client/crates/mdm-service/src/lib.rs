@@ -58,7 +58,7 @@ use mdm_core::{
 };
 use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome, UnenrollOutcome, UnenrollRequest};
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
-use reqwest::Client;
+use reqwest::{Certificate, Client, ClientBuilder, Identity};
 use secrets::{DaemonSecretStore, SystemdCredsSecretStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -104,6 +104,8 @@ pub struct ServiceConfig {
     pub protection_data_dir: Option<PathBuf>,
     /// Administrator-selected policy for a standalone device.
     pub local_policy: Option<DeviceSpec>,
+    /// Additional trusted CA certificate for a private HTTPS management server.
+    pub management_ca: Option<Certificate>,
 }
 
 impl Default for ServiceConfig {
@@ -124,6 +126,7 @@ impl Default for ServiceConfig {
             apply_package_remediation: false,
             protection_data_dir: None,
             local_policy: None,
+            management_ca: None,
         }
     }
 }
@@ -157,6 +160,7 @@ struct InnerState {
 pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     http: Client,
+    management_ca: Option<Certificate>,
     state_path: Option<PathBuf>,
     secret_store: Option<Arc<dyn DaemonSecretStore>>,
     identity_store: Option<DeviceIdentityStore>,
@@ -185,9 +189,7 @@ impl ServiceState {
         reason = "Initializes HTTP client, identity keys, cached bundle, reconciler, and check engine"
     )]
     pub fn new(config: &ServiceConfig) -> Self {
-        let http = Client::builder()
-            .use_rustls_tls()
-            .timeout(Duration::from_secs(20))
+        let http = management_http_builder(config.management_ca.as_ref())
             .build()
             .expect("initialize rustls HTTP client");
 
@@ -311,6 +313,7 @@ impl ServiceState {
                 client_cert,
             })),
             http,
+            management_ca: config.management_ca.clone(),
             state_path: config.state_path.clone(),
             secret_store,
             identity_store,
@@ -1126,6 +1129,70 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
     )
 }
 
+fn management_http_builder(ca: Option<&Certificate>) -> ClientBuilder {
+    let builder = Client::builder()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20));
+    if let Some(ca) = ca {
+        builder.add_root_certificate(ca.clone())
+    } else {
+        builder
+    }
+}
+
+fn device_http_client(
+    state: &ServiceState,
+    api_url: &str,
+    certificate: Option<&ClientCertBundle>,
+) -> Result<Client, reqwest::Error> {
+    if !api_url.starts_with("https://") {
+        return Ok(state.http.clone());
+    }
+    let Some(cert) = certificate else {
+        return Ok(state.http.clone());
+    };
+    let pem = format!("{}\n{}", cert.cert_pem, state.identity_key.pkcs8_pem());
+    management_http_builder(state.management_ca.as_ref())
+        .identity(Identity::from_pem(pem.as_bytes())?)
+        .https_only(true)
+        .build()
+}
+
+fn sync_request(
+    state: &ServiceState,
+    endpoint: &str,
+    payload: &SyncRequest,
+    cert: Option<&ClientCertBundle>,
+    token: Option<&str>,
+) -> Result<reqwest::RequestBuilder, (StatusCode, ProblemDetails)> {
+    let http = device_http_client(state, endpoint, cert).map_err(|err| {
+        tracing::warn!(%err, "failed to initialize device TLS identity");
+        (
+            StatusCode::BAD_GATEWAY,
+            ProblemDetails::new(
+                "https://openhatos.org/problems/device-tls",
+                "Bad Gateway",
+                StatusCode::BAD_GATEWAY.as_u16(),
+                "Unable to initialize the device TLS identity.",
+            ),
+        )
+    })?;
+    let mut request = http.post(endpoint).json(payload);
+    if !endpoint.starts_with("https://") {
+        if let Some(cert) = cert {
+            request = request.header(
+                "x-client-cert-fingerprint",
+                cert.fingerprint_sha256.as_str(),
+            );
+        } else if let Some(tok) = token {
+            request = request.header("x-enrollment-token", tok);
+        }
+    }
+
+    Ok(request)
+}
+
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
@@ -1155,18 +1222,13 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     } else if let Some(ref cert) = existing_cert
         && cert.needs_renewal(Utc::now())
     {
-        renew_client_cert(state, &api_url, &cert.fingerprint_sha256).await;
+        renew_client_cert(state, &api_url, cert).await;
     }
 
-    let (payload, last_seq, cert_fingerprint) = build_sync_payload(state).await;
+    let (payload, last_seq, cert) = build_sync_payload(state).await;
 
     let endpoint = format!("{api_url}/api/v1/sync");
-    let mut request = state.http.post(&endpoint).json(&payload);
-    if let Some(fp) = cert_fingerprint {
-        request = request.header("x-client-cert-fingerprint", fp);
-    } else if let Some(tok) = token {
-        request = request.header("x-enrollment-token", tok);
-    }
+    let request = sync_request(state, &endpoint, &payload, cert.as_ref(), token.as_deref())?;
 
     match request.send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<SyncResponse>().await {
@@ -1220,7 +1282,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     }
 }
 
-async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<String>) {
+async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<ClientCertBundle>) {
     let guard = state.inner.read().await;
     let payload = SyncRequest {
         device_id: guard.device.id,
@@ -1236,10 +1298,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<S
     (
         payload,
         guard.last_policy_sequence,
-        guard
-            .client_cert
-            .as_ref()
-            .map(|c| c.fingerprint_sha256.clone()),
+        guard.client_cert.clone(),
     )
 }
 
@@ -1274,14 +1333,20 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
     }
 }
 
-async fn renew_client_cert(state: &ServiceState, api_url: &str, current_fingerprint: &str) {
+async fn renew_client_cert(state: &ServiceState, api_url: &str, cert: &ClientCertBundle) {
+    let http = match device_http_client(state, api_url, Some(cert)) {
+        Ok(http) => http,
+        Err(err) => {
+            tracing::warn!(%err, "failed to initialize TLS for certificate renewal");
+            return;
+        }
+    };
     let device_id = state.inner.read().await.device.id;
     let req_body = CertRenewRequest {
-        current_fingerprint_sha256: current_fingerprint.to_owned(),
+        current_fingerprint_sha256: cert.fingerprint_sha256.clone(),
         csr: state.identity_key.sign_csr(device_id),
     };
-    if let Ok(resp) = state
-        .http
+    if let Ok(resp) = http
         .post(format!("{api_url}/api/v1/enroll/renew"))
         .json(&req_body)
         .send()

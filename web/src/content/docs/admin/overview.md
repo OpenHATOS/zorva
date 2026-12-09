@@ -42,3 +42,15 @@ For example, this policy adds a report-only check for security updates.
 ```
 
 Run `mdm status --json` to see the policy in `device.spec`.
+
+## HTTPS for device sync
+
+Set `ZORVA_TLS_CERT_PATH` and `ZORVA_TLS_KEY_PATH` on the server to use its
+HTTPS certificate and private key. Set `MDM_CA_KEY` to the device certificate
+authority key. Keep that key across server restarts.
+
+Enrol devices with the server's HTTPS URL. For a server certificate from a
+private CA, set `ZORVA_TLS_CA_PATH` to its CA certificate on the device.
+
+The HTTPS listener verifies a device certificate on sync and renewal requests.
+Device enrolment and the administrator console use the same HTTPS address.

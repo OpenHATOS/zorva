@@ -47,6 +47,7 @@ require_bin ssh
 require_bin scp
 require_bin ssh-keygen
 require_bin curl
+require_bin openssl
 require_bin jq
 
 if command -v xorriso >/dev/null 2>&1; then
@@ -244,9 +245,38 @@ wait_for_ssh() {
 wait_for_ssh "mdm-server-vm" "$SERVER_SSH_PORT"
 wait_for_ssh "fedora45-client-vm" "$CLIENT_SSH_PORT"
 
+# The HTTPS trust root and the device-issuing CA are different credentials.
+# All keys are unique to the disposable test.
+(
+    umask 077
+    openssl req -x509 -newkey ed25519 -noenc -days 2 -subj /CN=Zorva-VM-Root \
+        -addext 'basicConstraints=critical,CA:TRUE' \
+        -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+        -keyout "$RUN_DIR/https-ca.key" -out "$RUN_DIR/https-ca.pem"
+    openssl req -new -newkey ed25519 -noenc -subj /CN=Zorva-VM-Server \
+        -keyout "$RUN_DIR/https-server.key" -out "$RUN_DIR/https-server.csr"
+    cat > "$RUN_DIR/https-server.extensions" <<'TLS_EXTENSIONS'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1,IP:10.42.0.10
+TLS_EXTENSIONS
+    openssl x509 -req -days 2 -in "$RUN_DIR/https-server.csr" \
+        -CA "$RUN_DIR/https-ca.pem" -CAkey "$RUN_DIR/https-ca.key" \
+        -CAcreateserial -extfile "$RUN_DIR/https-server.extensions" \
+        -out "$RUN_DIR/https-server.pem"
+    printf 'MDM_CA_KEY=%s\n' "$(openssl rand -base64 32)" > "$RUN_DIR/device-ca.env"
+)
+
+API_URL="https://127.0.0.1:${SERVER_API_PORT}"
+api_curl() {
+    curl --cacert "$RUN_DIR/https-ca.pem" "$@"
+}
+
 echo "==> [4/6] Provisioning Server VM (PostgreSQL + mdm-api + synthetic security repo)"
-scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" \
+scp "${SSH_OPTS[@]}" -p -P "$SERVER_SSH_PORT" \
     "$TARGET_DIR/release/mdm-api" \
+    "$RUN_DIR/https-server.pem" "$RUN_DIR/https-server.key" "$RUN_DIR/device-ca.env" \
     "$ROOT_DIR/tests/e2e/qemu/build-test-repo.sh" \
     fedora@127.0.0.1:/tmp/
 
@@ -255,6 +285,10 @@ set -euo pipefail
 ENROLL_TOKEN="$1"
 
 sudo install -m 0755 /tmp/mdm-api /usr/local/bin/mdm-api
+sudo install -D -m 0644 /tmp/https-server.pem /etc/mdm-e2e/server.pem
+sudo install -m 0600 /tmp/https-server.key /etc/mdm-e2e/server.key
+sudo install -m 0600 /tmp/device-ca.env /etc/mdm-e2e/device-ca.env
+rm /tmp/https-server.key /tmp/device-ca.env
 sudo install -m 0755 /tmp/build-test-repo.sh /usr/local/bin/build-test-repo.sh
 
 sudo dnf5 install -y postgresql-server rpm-build createrepo_c python3
@@ -288,6 +322,9 @@ After=network-online.target postgresql.service
 [Service]
 ExecStart=/usr/local/bin/mdm-api
 Environment=MDM_API_BIND=0.0.0.0:8080
+Environment=ZORVA_TLS_CERT_PATH=/etc/mdm-e2e/server.pem
+Environment=ZORVA_TLS_KEY_PATH=/etc/mdm-e2e/server.key
+EnvironmentFile=/etc/mdm-e2e/device-ca.env
 Environment=DATABASE_URL=postgres://mdm:mdm-e2e-pass@127.0.0.1:5432/mdm
 Environment=MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN}
 Environment=MDM_CORS_ORIGINS=http://127.0.0.1:13000,http://localhost:3000
@@ -304,19 +341,20 @@ REMOTE_SERVER
 
 # Verify server health and PostgreSQL readiness via forwarded port
 for _ in $(seq 1 30); do
-    if [[ "$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/readyz" 2>/dev/null || true)" == "ready" ]]; then
+    if [[ "$(api_curl -fsS "$API_URL/readyz" 2>/dev/null || true)" == "ready" ]]; then
         break
     fi
     sleep 1
 done
-[[ "$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/readyz")" == "ready" ]]
+[[ "$(api_curl -fsS "$API_URL/readyz")" == "ready" ]]
 
-TRUSTED_POLICY_KEYS="$(curl -fsS "http://127.0.0.1:${SERVER_API_PORT}/api/v1/policy-keys" | jq -r '[.keys[] | "\(.key_id):\(.public_key_b64)"] | join(",")')"
+TRUSTED_POLICY_KEYS="$(api_curl -fsS "$API_URL/api/v1/policy-keys" | jq -r '[.keys[] | "\(.key_id):\(.public_key_b64)"] | join(",")')"
 [[ -n "$TRUSTED_POLICY_KEYS" ]]
 
 echo "==> [5/6] Provisioning Fedora 45 Client VM (mdm-serviced + mdm + vulnerable test pkg)"
 scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
     "$TARGET_DIR/release/mdm-serviced" \
+    "$RUN_DIR/https-ca.pem" \
     "$TARGET_DIR/release/mdm" \
     "$ROOT_DIR/client/deploy/systemd/mdm-serviced.service" \
     "$ROOT_DIR/client/deploy/polkit/org.openhatos.mdm.policy" \
@@ -327,6 +365,7 @@ set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
 sudo install -m 0755 /tmp/mdm-serviced /usr/local/bin/mdm-serviced
 sudo install -m 0755 /tmp/mdm /usr/local/bin/mdm
+sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 sudo install -m 0644 /tmp/mdm-serviced.service /etc/systemd/system/mdm-serviced.service
 sudo install -D -m 0644 /tmp/org.openhatos.mdm.policy /usr/share/polkit-1/actions/org.openhatos.mdm.policy
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
@@ -337,6 +376,7 @@ sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null 
 [Service]
 Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
 Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
+Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 EOF
 
 # Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
@@ -387,13 +427,12 @@ REMOTE_PROTECTION
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/local/bin/mdm enroll --api-url http://10.42.0.10:8080 && sudo /usr/local/bin/mdm sync"
+    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/local/bin/mdm enroll --api-url https://10.42.0.10:8080 && sudo /usr/local/bin/mdm sync"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'mdm status --json' | jq -e '.device | .enrollment == "enrolled" and
         all(.spec.checks[]; .check_id != "updates.reboot_pending")' >/dev/null
 
 # Authenticate against the real owner bootstrap endpoint in the disposable VM.
-API_URL="http://127.0.0.1:${SERVER_API_PORT}"
 BOOTSTRAP_TOKEN="$(ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
     'sudo journalctl -u mdm-api --no-pager -o cat' |
     sed -nE 's/.*setup\?token=([a-zA-Z0-9_-]+).*/\1/p' | tail -n 1)"
@@ -406,7 +445,7 @@ jq -n --arg token "$BOOTSTRAP_TOKEN" --arg key "$ADMIN_PUBLIC_KEY" '{
     display_name: "VM Test Administrator",
     credential_id: "vm-admin",
     public_key_b64: $key
-}' | curl -fsS -o "$RUN_DIR/bootstrap.json" --dump-header "$RUN_DIR/bootstrap.headers" \
+}' | api_curl -fsS -o "$RUN_DIR/bootstrap.json" --dump-header "$RUN_DIR/bootstrap.headers" \
     -H 'Content-Type: application/json' --data-binary @- "$API_URL/api/v1/auth/bootstrap"
 sed -nE 's/^[Ss]et-[Cc]ookie: (mdm_session=[^;]+).*/Cookie: \1/p' \
     "$RUN_DIR/bootstrap.headers" > "$RUN_DIR/admin.header"
@@ -414,7 +453,7 @@ sed -nE 's/^[Ss]et-[Cc]ookie: (mdm_session=[^;]+).*/Cookie: \1/p' \
 unset BOOTSTRAP_TOKEN
 
 admin_get() {
-    curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL$1"
+    api_curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL$1"
 }
 
 # Assign just the report-only update check for this isolated fixture.
@@ -424,7 +463,7 @@ jq -n '{checks: [{
     check_id: "updates.security_pending",
     mode: "report",
     params: {max_age_days: 0}
-}]}' | curl -fsS -o /dev/null -X PUT -H "@$RUN_DIR/admin.header" \
+}]}' | api_curl -fsS -o /dev/null -X PUT -H "@$RUN_DIR/admin.header" \
     -H "X-CSRF-Token: $CSRF_TOKEN" -H 'Content-Type: application/json' \
     --data-binary @- "$API_URL/api/v1/devices/$DEVICE_ID/spec"
 

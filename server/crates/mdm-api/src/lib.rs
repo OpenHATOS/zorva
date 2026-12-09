@@ -16,12 +16,13 @@ mod isolation;
 pub mod mesh;
 mod packs;
 mod reports;
+mod tls;
 
 pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State},
+    Extension, Json, Router,
+    extract::{Path, Query, State, connect_info::ConnectInfo},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
@@ -75,6 +76,8 @@ pub struct ApiConfig {
     pub policy_signing_key: Option<Arc<PolicySigningKey>>,
     /// Optional Ed25519 CA used to issue and verify mTLS device client certificates.
     pub device_ca: Option<Arc<DeviceCa>>,
+    /// Server certificate and private key used for HTTPS with device mTLS.
+    pub tls_files: Option<TlsFiles>,
 }
 
 impl Default for ApiConfig {
@@ -86,8 +89,18 @@ impl Default for ApiConfig {
             enrollment_token: None,
             policy_signing_key: None,
             device_ca: None,
+            tls_files: None,
         }
     }
+}
+
+/// PEM file paths for the HTTPS listener.
+#[derive(Debug, Clone)]
+pub struct TlsFiles {
+    /// Server certificate chain.
+    pub certificate: std::path::PathBuf,
+    /// Server private key.
+    pub private_key: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -293,11 +306,25 @@ pub fn build_mtls_server_config(
     server_cert_pem: &str,
     server_key_pem: &str,
 ) -> Result<rustls::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+    build_tls_server_config(ca, server_cert_pem, server_key_pem, true)
+}
+
+fn build_tls_server_config(
+    ca: &DeviceCa,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+    require_client_cert: bool,
+) -> Result<rustls::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
     let mut roots = RootCertStore::empty();
     let ca_der = CertificateDer::from(ca.ca_cert_der().to_vec());
     roots.add(ca_der)?;
 
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots));
+    let verifier = if require_client_cert {
+        verifier.build()?
+    } else {
+        verifier.allow_unauthenticated().build()?
+    };
     let certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(server_cert_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()?;
@@ -699,13 +726,33 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
         AppState::in_memory_with_keys(config.enrollment_token.clone(), signing_key, device_ca)
     };
 
+    let tls_config = if let Some(files) = &config.tls_files {
+        let cert = std::fs::read_to_string(&files.certificate)?;
+        let key = std::fs::read_to_string(&files.private_key)?;
+        Some(
+            build_tls_server_config(&state.device_ca, &cert, &key, false)
+                .map_err(|err| std::io::Error::other(err.to_string()))?,
+        )
+    } else {
+        None
+    };
     let _ = ensure_bootstrap_token(&state).await?;
     let app = build_router(state, &config.cors_origins);
     tracing::info!(bind_addr = %config.bind_addr, "starting mdm-api");
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
-    axum::serve(listener, app)
+    if let Some(tls_config) = tls_config {
+        let listener = tls::TlsListener::new(listener, tls_config);
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<tls::TlsPeer>(),
+        )
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    }
     Ok(())
 }
 
@@ -1250,14 +1297,21 @@ async fn get_recovery_key_audit(
 async fn sync_device(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
-    let cert_fingerprint = headers
-        .get("x-client-cert-fingerprint")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let cert_fingerprint = if let Some(Extension(ConnectInfo(peer))) = peer {
+        Some(peer.fingerprint.ok_or_else(|| {
+            ApiError::Unauthorized("device sync requires a TLS client certificate".to_owned())
+        })?)
+    } else {
+        headers
+            .get("x-client-cert-fingerprint")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
 
     if let Some(ref fp) = cert_fingerprint {
         verify_active_client_cert(&state.store, req.device_id, fp).await?;
@@ -1981,16 +2035,20 @@ async fn enroll_csr(
 
 async fn renew_cert(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
     Json(req): Json<CertRenewRequest>,
 ) -> Result<Json<CertRenewResponse>, ApiError> {
     let pubkey = verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     ensure_device_not_revoked(&state.store, req.csr.device_id).await?;
-    verify_active_client_cert(
-        &state.store,
-        req.csr.device_id,
-        req.current_fingerprint_sha256.trim(),
-    )
-    .await?;
+    let claimed_fingerprint = req.current_fingerprint_sha256.trim();
+    if let Some(Extension(ConnectInfo(peer))) = peer
+        && peer.fingerprint.as_deref() != Some(claimed_fingerprint)
+    {
+        return Err(ApiError::Unauthorized(
+            "certificate renewal requires the current TLS client certificate".to_owned(),
+        ));
+    }
+    verify_active_client_cert(&state.store, req.csr.device_id, claimed_fingerprint).await?;
 
     let cert = state
         .device_ca
@@ -2892,6 +2950,96 @@ mod tests {
             .await
             .expect("call sync revoked");
         assert_eq!(sync_revoked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn https_sync_requires_enrolled_tls_identity() {
+        let state = AppState::default();
+        let server_key = mdm_core::DeviceIdentityKey::generate(false).expect("server key");
+        let server_public_key =
+            verify_device_csr(&server_key.sign_csr(DeviceId::new())).expect("server public key");
+        let server_cert = state
+            .device_ca
+            .issue_localhost_server_cert(&server_public_key)
+            .expect("server certificate");
+        let tls_config = build_tls_server_config(
+            &state.device_ca,
+            &server_cert,
+            &server_key.pkcs8_pem(),
+            false,
+        )
+        .expect("HTTPS config");
+        let root = reqwest::Certificate::from_pem(state.device_ca.ca_cert_pem().as_bytes())
+            .expect("CA certificate");
+
+        let key = mdm_core::DeviceIdentityKey::generate(false).expect("device key");
+        let id = DeviceId::new();
+        let public_key = verify_device_csr(&key.sign_csr(id)).expect("device public key");
+        let certificate = state
+            .device_ca
+            .issue_client_cert(id, &public_key, 3600)
+            .expect("device certificate");
+        store_device_cert(&state.store, id, &certificate, false)
+            .await
+            .expect("store certificate");
+        let identity = reqwest::Identity::from_pem(
+            format!("{}\n{}", certificate.cert_pem, key.pkcs8_pem()).as_bytes(),
+        )
+        .expect("client identity");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test API");
+        let port = listener.local_addr().expect("test API address").port();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                tls::TlsListener::new(listener, tls_config),
+                build_router(state, &[]).into_make_service_with_connect_info::<tls::TlsPeer>(),
+            )
+            .await
+        });
+
+        let http = || {
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .no_proxy()
+                .add_root_certificate(root.clone())
+                .timeout(Duration::from_secs(5))
+        };
+        let base_url = format!("https://localhost:{port}");
+        let anonymous = http().build().expect("anonymous HTTPS client");
+        assert_eq!(
+            anonymous
+                .get(format!("{base_url}/readyz"))
+                .send()
+                .await
+                .expect("HTTPS readiness")
+                .status(),
+            StatusCode::OK
+        );
+        let sync_url = format!("{base_url}/api/v1/sync");
+        let request = build_test_sync_req(id, "tls-vm");
+        let response = anonymous
+            .post(&sync_url)
+            .json(&request)
+            .send()
+            .await
+            .expect("anonymous sync response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let device = http()
+            .identity(identity)
+            .build()
+            .expect("device HTTPS client");
+        let response = device
+            .post(sync_url)
+            .json(&request)
+            .send()
+            .await
+            .expect("authenticated sync");
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: SyncResponse = response.json().await.expect("read signed response");
+        assert!(response.signed_bundle.is_some());
+        server.abort();
     }
 
     #[tokio::test]

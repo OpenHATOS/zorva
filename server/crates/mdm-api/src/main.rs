@@ -1,6 +1,6 @@
 //! Entry point for `mdm-api`.
 
-use mdm_api::{ApiConfig, backup, serve};
+use mdm_api::{ApiConfig, TlsFiles, backup, serve};
 use mdm_core::{DeviceCa, PolicySigningKey, generate_escrow_master_key};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -98,6 +98,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
     }
 
+    match (
+        std::env::var_os("ZORVA_TLS_CERT_PATH"),
+        std::env::var_os("ZORVA_TLS_KEY_PATH"),
+    ) {
+        (Some(certificate), Some(private_key)) => {
+            if config.device_ca.is_none() {
+                return Err(
+                    "configure MDM_CA_KEY before enabling HTTPS device authentication".into(),
+                );
+            }
+            config.tls_files = Some(TlsFiles {
+                certificate: certificate.into(),
+                private_key: private_key.into(),
+            });
+        }
+        (None, None) => {}
+        _ => return Err("configure both ZORVA_TLS_CERT_PATH and ZORVA_TLS_KEY_PATH".into()),
+    }
     serve(config).await?;
     Ok(())
 }
