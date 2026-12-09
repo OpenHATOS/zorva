@@ -198,6 +198,14 @@ Name a private node in `/api/v1/mesh/resources` and grant access to it in
 PostgreSQL. An enrolled device can fetch its signed map from
 `GET /api/v1/mesh/map/{id}`. When a required check fails, the next map
 omits the peer and rules that depended on that check.
+A mesh node can request a short-lived TLS certificate for its own
+`mesh.internal` hostname. Send the hostname and a Base64-encoded
+Ed25519 service public key to `POST /api/v1/mesh/certs` using the node’s
+enrolled client certificate. Keep the service private key on the node.
+The response includes the service certificate and the CA certificate
+that clients must trust. Administrators can list issued certificates with
+`GET /api/v1/mesh/certs`.
+
 The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for
 the destination to start a connection to the source.

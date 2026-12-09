@@ -782,43 +782,43 @@ pub(crate) async fn issue_mesh_cert(
             "fqdn must end with .mesh.internal".to_owned(),
         ));
     }
-    let authorized = match &state.store {
+    let response = match &state.store {
         DeviceStore::Memory(mem) => {
-            let guard = mem.read().await;
-            let Some(node) = guard.mesh.nodes.get(&req.device_id) else {
-                return Err(ApiError::NotFound(format!(
-                    "mesh node {} not found",
-                    req.device_id
-                )));
-            };
-            let own_fqdn = format!("{}.mesh.internal", node.magic_dns_label);
-            fqdn == own_fqdn
+            let mut guard = mem.write().await;
+            let node = guard.mesh.nodes.get(&req.device_id).ok_or_else(|| {
+                ApiError::NotFound(format!("mesh node {} not found", req.device_id))
+            })?;
+            let (_, response) =
+                sign_mesh_cert(&state.device_ca, &req, &fqdn, &node.magic_dns_label)?;
+            guard.mesh.certs.push(response.clone());
+            response
         }
-        DeviceStore::Postgres(_) => false,
+        DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            let label: String = sqlx::query_scalar(
+                "SELECT magic_dns_label FROM mesh_nodes WHERE device_id = $1 FOR SHARE",
+            )
+            .bind(req.device_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or_else(|| ApiError::NotFound(format!("mesh node {} not found", req.device_id)))?;
+            let (cert_id, response) = sign_mesh_cert(&state.device_ca, &req, &fqdn, &label)?;
+            sqlx::query(
+                "INSERT INTO mesh_certificates (cert_id, device_id, expires_at, certificate)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(cert_id)
+            .bind(req.device_id.as_uuid())
+            .bind(response.expires_at)
+            .bind(sqlx::types::Json(&response))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
+            response
+        }
     };
-    if !authorized {
-        return Err(ApiError::Forbidden(format!(
-            "device {} is not authorized for certificate FQDN '{fqdn}'",
-            req.device_id
-        )));
-    }
-    let ttl = req.ttl_hours.unwrap_or(24);
-    let (cert_pem, expires_at) = state
-        .device_ca
-        .issue_dns_server_cert_b64(&fqdn, &req.public_key_b64, ttl)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let resp = MeshCertResponse {
-        cert_id: uuid::Uuid::new_v4().to_string(),
-        device_id: req.device_id,
-        fqdn: fqdn.clone(),
-        cert_pem,
-        ca_pem: state.device_ca.ca_cert_pem().to_owned(),
-        expires_at,
-    };
-    if let DeviceStore::Memory(mem) = &state.store {
-        let mut guard = mem.write().await;
-        guard.mesh.certs.push(resp.clone());
-    }
     fleet::record_fleet_audit(
         &state.store,
         Some(req.device_id),
@@ -827,7 +827,40 @@ pub(crate) async fn issue_mesh_cert(
         &format!("issued short-lived internal TLS cert for {fqdn}"),
     )
     .await;
-    Ok((StatusCode::CREATED, Json(resp)))
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+fn sign_mesh_cert(
+    ca: &mdm_core::DeviceCa,
+    request: &MeshCertRequest,
+    fqdn: &str,
+    label: &str,
+) -> Result<(uuid::Uuid, MeshCertResponse), ApiError> {
+    if fqdn != format!("{label}.mesh.internal") {
+        return Err(ApiError::Forbidden(format!(
+            "device {} is not authorized for certificate FQDN '{fqdn}'",
+            request.device_id
+        )));
+    }
+    let (cert_pem, expires_at) = ca
+        .issue_dns_server_cert_b64(
+            fqdn,
+            &request.public_key_b64,
+            request.ttl_hours.unwrap_or(24),
+        )
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let cert_id = uuid::Uuid::new_v4();
+    Ok((
+        cert_id,
+        MeshCertResponse {
+            cert_id: cert_id.to_string(),
+            device_id: request.device_id,
+            fqdn: fqdn.to_owned(),
+            cert_pem,
+            ca_pem: ca.ca_cert_pem().to_owned(),
+            expires_at,
+        },
+    ))
 }
 
 /// Lists issued short-lived internal TLS certificates (admin-only).
@@ -840,7 +873,15 @@ pub(crate) async fn list_mesh_certs(
             let guard = mem.read().await;
             Ok(Json(guard.mesh.certs.clone()))
         }
-        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+        DeviceStore::Postgres(pool) => {
+            let rows: Vec<sqlx::types::Json<MeshCertResponse>> = sqlx::query_scalar(
+                "SELECT certificate FROM mesh_certificates ORDER BY expires_at, cert_id",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            Ok(Json(rows.into_iter().map(|row| row.0).collect()))
+        }
     }
 }
 
@@ -947,6 +988,7 @@ mod tests {
             .expect("registered nodes");
         assert!(nodes.contains(&renamed));
         assert!(nodes.contains(&second_node));
+        assert_postgres_mesh_certificate(&state, &session, &renamed, &second_node).await;
 
         let check_id = CheckId::parse("disk.root_encrypted").expect("check id");
         let resource = PrivateResource {
@@ -1068,6 +1110,62 @@ mod tests {
         )
         .await
         .expect("delete resource");
+    }
+
+    async fn assert_postgres_mesh_certificate(
+        state: &AppState,
+        session: &AdminSessionInfo,
+        node: &MeshNodeConfig,
+        other: &MeshNodeConfig,
+    ) {
+        let id = node.device_id;
+        let key = mdm_core::DeviceIdentityKey::generate(false).expect("device key");
+        let client_cert = state
+            .device_ca
+            .issue_client_cert(
+                id,
+                &mdm_core::verify_device_csr(&key.sign_csr(id)).expect("CSR"),
+                3600,
+            )
+            .expect("client certificate");
+        crate::store_device_cert(&state.store, id, &client_cert, false)
+            .await
+            .expect("store client certificate");
+        let peer = Some(Extension(ConnectInfo(TlsPeer {
+            fingerprint: Some(client_cert.fingerprint_sha256),
+        })));
+        let request = |label: &str| {
+            Json(MeshCertRequest {
+                device_id: id,
+                fqdn: format!("{label}.mesh.internal"),
+                public_key_b64: mdm_core::DeviceIdentityKey::generate(false)
+                    .expect("service key")
+                    .public_key_b64(),
+                ttl_hours: Some(1),
+            })
+        };
+        assert!(matches!(
+            issue_mesh_cert(
+                State(state.clone()),
+                peer.clone(),
+                request(&other.magic_dns_label)
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let (code, Json(issued)) =
+            issue_mesh_cert(State(state.clone()), peer, request(&node.magic_dns_label))
+                .await
+                .expect("issue local certificate");
+        assert_eq!(code, StatusCode::CREATED);
+        assert_eq!(
+            issued.fqdn,
+            format!("{}.mesh.internal", node.magic_dns_label)
+        );
+        let Json(certs) = list_mesh_certs(State(state.clone()), Extension(session.clone()))
+            .await
+            .expect("list issued certificates");
+        assert!(certs.contains(&issued));
     }
 
     #[tokio::test]
