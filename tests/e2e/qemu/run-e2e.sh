@@ -420,6 +420,9 @@ sudo truncate -s 512M /var/lib/mdm-service/rollback-vm.img
 sudo mkfs.btrfs -q /var/lib/mdm-service/rollback-vm.img
 sudo mount -o loop /var/lib/mdm-service/rollback-vm.img /var/lib/mdm-service/rollback-vm
 sudo btrfs subvolume create /var/lib/mdm-service/rollback-vm/documents
+if ! mountpoint -q /sys/kernel/tracing; then
+    sudo mount -t tracefs tracefs /sys/kernel/tracing
+fi
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
 sudo tee /etc/mdm-e2e-local-policy.json >/dev/null <<'POLICY'
 {"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}]}
@@ -440,6 +443,8 @@ Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
 Environment=ZORVA_PROTECTION_SNAPSHOT_SOURCE=/var/lib/mdm-service/rollback-vm/documents
 Environment=ZORVA_PROTECTION_SNAPSHOT_DIRECTORY=/var/lib/mdm-service/rollback-vm/snapshots
+Environment=ZORVA_PROTECTION_PROCESS_MONITOR=true
+ReadWritePaths=/sys/kernel/tracing
 EOF
 
 # Isolate DNF repos to the deterministic synthetic repo hosted on Server VM
@@ -505,6 +510,37 @@ jq -n --arg id "$SNAPSHOT_ID" --arg path "$RECOVERY_FILE" '{snapshot_id:$id,targ
         --data-binary @- http://localhost/v1/protect/rollback/restore >/dev/null
 [[ "$(sudo cat "$RECOVERY_FILE")" == "Original document" ]]
 echo "  The packaged standalone agent restored a document from a Btrfs snapshot."
+
+if ! mdm protect status --json | jq -e '.engine_health.process_monitor_active' >/dev/null; then
+    sudo journalctl -u mdm-serviced --no-pager -n 30
+    exit 1
+fi
+PROC_FIXTURE="$(mktemp /dev/shm/zproc.XXXXXX)"
+cp /usr/bin/sleep "$PROC_FIXTURE"
+chmod u+x "$PROC_FIXTURE"
+"$PROC_FIXTURE" 1
+unlink "$PROC_FIXTURE"
+for _ in $(seq 1 15); do
+    if sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/events?limit=50' |
+        jq -e --arg file "${PROC_FIXTURE##*/}" 'any(.[];
+            .kind == "suspicious_process_chain" and .rule_name == "dev_shm_execution"
+            and ((.process.lineage // "") | contains($file)))' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+if ! sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/events?limit=50' |
+    jq -e --arg file "${PROC_FIXTURE##*/}" 'any(.[];
+        .kind == "suspicious_process_chain" and .rule_name == "dev_shm_execution"
+        and ((.process.lineage // "") | contains($file)))' >/dev/null; then
+    sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/events?limit=20' |
+        jq -c 'map({kind, rule_name, target, fixture_lineage: .process.lineage})'
+    sudo journalctl -u mdm-serviced --no-pager -n 20
+    exit 1
+fi
+sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/processes?limit=10' |
+    jq -e 'length > 0' >/dev/null
+echo "  The packaged standalone agent recorded kernel process execution and lineage."
 sudo nft list table inet zorva >/dev/null
 TEST_REPO=http://10.42.0.11:8081/repodata/repomd.xml
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
@@ -813,6 +849,10 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e 'any(.[]; .kind == "ransomware_canary_tripped" and
         (.target | startswith("/var/lib/mdm-service/canaries/.eep-canary-")))' >/dev/null
+admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
+    jq -e 'any(.[]; .kind == "suspicious_process_chain" and .rule_name == "dev_shm_execution"
+        and .process == null and .summary == "Suspicious process execution detected"
+        and (.target | contains("zproc.")))' >/dev/null
 echo "  Queued protection event delivered once over authenticated sync."
 
 COMMANDS_PATH="/api/v1/devices/$DEVICE_ID/commands"
@@ -1041,6 +1081,9 @@ if rpm -q zorva-agent || systemctl is-active --quiet mdm-serviced; then
     exit 1
 fi
 sudo test -s /var/lib/mdm-service/state.json
+if sudo test -f /sys/kernel/tracing/instances/eep/tracing_on; then
+    [[ "$(sudo cat /sys/kernel/tracing/instances/eep/tracing_on)" == 0 ]]
+fi
 if sudo nft list table inet zorva >/dev/null 2>&1; then
     echo "error: unified firewall table remains after agent removal" >&2
     exit 1

@@ -218,6 +218,18 @@ The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for
 the destination to start a connection to the source.
 
+### Enable local process monitoring
+
+Set `ZORVA_PROTECTION_PROCESS_MONITOR=true` in the agent’s systemd service
+environment. Mount Linux tracefs at `/sys/kernel/tracing`, and add
+`ReadWritePaths=/sys/kernel/tracing` to the service drop-in before restarting.
+
+The monitor uses kernel execution events to identify suspicious process
+chains. Root can read recent events and tracked processes through
+`/v1/protect/events` and `/v1/protect/processes` on the agent’s Unix socket.
+When protection event sync is enabled, the management server receives the
+suspicious process alert. Process arguments and lineage stay local.
+
 ### Enable Btrfs rollback
 
 Set `ZORVA_PROTECTION_SNAPSHOT_SOURCE` to the absolute path of the

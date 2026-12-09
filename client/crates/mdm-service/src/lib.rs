@@ -123,6 +123,8 @@ pub struct ServiceConfig {
     pub protection_canary_dirs: Vec<PathBuf>,
     /// Optional Btrfs source subvolume and directory for its rollback snapshots.
     pub protection_snapshot_paths: Option<(PathBuf, PathBuf)>,
+    /// Observe local execution and process lineage through Linux tracefs.
+    pub protection_process_monitor: bool,
     /// Administrator-selected policy for a standalone device.
     pub local_policy: Option<DeviceSpec>,
     /// Additional trusted CA certificate for a private HTTPS management server.
@@ -160,6 +162,7 @@ impl Default for ServiceConfig {
             protection_persistence_interval_secs: None,
             protection_canary_dirs: Vec::new(),
             protection_snapshot_paths: None,
+            protection_process_monitor: false,
             local_policy: None,
             management_ca: None,
             protection_event_sync: false,
@@ -781,6 +784,7 @@ fn embedded_protection_config(
 ) -> eep_service::ServiceConfig {
     let mut protection =
         eep_service::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
+    protection.enable_process_monitor = config.protection_process_monitor;
     if let Some((source, directory)) = &config.protection_snapshot_paths {
         protection.snapshot_source.clone_from(source);
         protection.snapshot_directory = Some(directory.clone());
@@ -1514,6 +1518,9 @@ fn pending_protection_events(
                     // The local summary can contain a line from the audited file.
                     "Linux startup or scheduled configuration changed"
                         .clone_into(&mut event.summary);
+                } else if event.kind == mdm_core::ProtectionEventKind::SuspiciousProcessChain {
+                    // The detector includes the local lineage in its summary.
+                    "Suspicious process execution detected".clone_into(&mut event.summary);
                 } else {
                     event.summary = event.summary.chars().take(1024).collect();
                 }
