@@ -43,7 +43,7 @@ repository root.
 
 ```sh
 cargo build --manifest-path server/Cargo.toml --release --locked \
-  --target-dir target -p mdm-api
+  --target-dir target -p mdm-api -p mdm-relay
 bash scripts/package-fedora-rpm.sh server target/release target/rpm
 ```
 
@@ -92,12 +92,14 @@ the console and device enrollment on the same HTTPS origin.
 
 On an x86-64 Fedora build host with QEMU, KVM, and the RPM build tools,
 run `just fedora-release-candidate`. The test boots two Fedora guests
-and installs, exercises, and removes both packages. On success it saves
-the tested RPMs and `SHA256SUMS` to `target/fedora-release-candidate`.
+and installs, exercises, and removes both packages. It verifies private
+HTTPS through the packaged relay with direct WireGuard UDP blocked.
+On success it saves the tested RPMs and `SHA256SUMS` to `target/fedora-release-candidate`.
 Pass a new output directory as the recipe argument for another build.
 
 To retest an existing pair of RPMs, run
-`ZORVA_TEST_RPM_DIR=/path/to/rpms just vm-mdm`. The directory must contain
+`ZORVA_TEST_RELAY=1 ZORVA_TEST_RPM_DIR=/path/to/rpms just vm-mdm`.
+The directory must contain
 one agent RPM and one server RPM. The harness copies the inputs before
 boot and installs those copies in the guests.
 
@@ -215,9 +217,12 @@ the destination to start a connection to the source.
 
 ### Configure relay ticket authentication
 
+The Fedora `zorva-server` RPM includes the optional `mdm-relay.service`.
 Set `ZORVA_RELAY_TICKET_KEY` to the same 32-byte Base64 secret in the
-management API and `mdm-relay` environments. The relay listens on
-`127.0.0.1:3478` by default. Use a TLS reverse proxy for remote relay
+management API’s `/etc/zorva/server.env` and the relay’s
+`/etc/zorva/relay.env`. Set both files to mode `0600`. Restart
+`mdm-api`, then run `sudo systemctl enable --now mdm-relay`.
+The relay listens on `127.0.0.1:3478` by default. Use a TLS reverse proxy for remote relay
 clients. Enrolled devices can request a short-lived ticket for their
 registered WireGuard key with `POST /api/v1/mesh/relay-ticket/{id}`.
 The relay checks the ticket on registration, send, and receive.

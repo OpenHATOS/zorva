@@ -122,9 +122,9 @@ if [[ -n "${ZORVA_TEST_RPM_DIR:-}" ]]; then
 else
     require_bin rpmbuild
     if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
-        echo "==> [1/6] Building Zorva binaries (mdm-api, mdm-serviced, mdm)"
+        echo "==> [1/6] Building Zorva binaries (mdm-api, mdm-relay, mdm-serviced, mdm)"
         cargo build --release --locked --target-dir "$TARGET_DIR" \
-            --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api
+            --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api -p mdm-relay
         cargo build --release --locked --target-dir "$TARGET_DIR" \
             --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p mdm-cli
     else
@@ -151,11 +151,6 @@ if [[ -n "${ZORVA_TEST_RPM_DIR:-}" ]]; then
     cp -- "$AGENT_RPM" "$SERVER_RPM" "$RUN_DIR/rpm/"
     AGENT_RPM="$RUN_DIR/rpm/${AGENT_RPM##*/}"
     SERVER_RPM="$RUN_DIR/rpm/${SERVER_RPM##*/}"
-fi
-
-if [[ "${ZORVA_TEST_RELAY:-0}" == 1 ]]; then
-    cargo build --release --locked --target-dir "$TARGET_DIR" \
-        --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-relay
 fi
 
 BASE_IMG="$(resolve_fedora45_image)"
@@ -935,15 +930,19 @@ if curl -ksS --max-time 2 "https://$1:8080/healthz" -o /dev/null; then
 fi
 REMOTE_MESH_TRAFFIC
 if [[ "${ZORVA_TEST_RELAY:-0}" == 1 ]]; then
-    scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$TARGET_DIR/release/mdm-relay" \
+    scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" \
         "$ROOT_DIR/tests/e2e/qemu/relay-tls-proxy.py" fedora@127.0.0.1:/tmp/
     ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 sudo bash -s <<'REMOTE_RELAY'
 set -euo pipefail
 umask 077
-printf 'ZORVA_RELAY_TICKET_KEY=%s\n' "$(openssl rand -base64 32)" >>/etc/zorva/server.env
+if systemctl is-active --quiet mdm-relay; then
+    echo "error: the relay started without an administrator configuration" >&2
+    exit 1
+fi
+printf 'ZORVA_RELAY_TICKET_KEY=%s\n' "$(openssl rand -base64 32)" >/etc/zorva/relay.env
+cat /etc/zorva/relay.env >>/etc/zorva/server.env
 systemctl restart mdm-api
-install -m 0755 /tmp/mdm-relay /usr/local/bin/mdm-relay
-systemd-run --unit=zorva-test-relay --property=EnvironmentFile=/etc/zorva/server.env /usr/local/bin/mdm-relay
+systemctl enable --now mdm-relay
 systemd-run --unit=zorva-test-relay-tls /usr/bin/python3 /tmp/relay-tls-proxy.py
 for _ in $(seq 1 20); do
     if curl -fsS --max-time 1 http://127.0.0.1:3478/healthz >/dev/null; then break; fi
@@ -1021,17 +1020,20 @@ fi
 REMOTE_REMOVE
 echo "  Agent RPM removal stopped the service and preserved device state."
 
-ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_SERVER_REMOVE'
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "${ZORVA_TEST_RELAY:-0}" <<'REMOTE_SERVER_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-server
-if rpm -q zorva-server || systemctl is-active --quiet mdm-api; then
+if rpm -q zorva-server || systemctl is-active --quiet mdm-api mdm-relay; then
     echo "error: server package or running service remains after removal" >&2
     exit 1
+fi
+if [[ "$1" == 1 ]]; then
+    sudo test -s /etc/zorva/relay.env
 fi
 sudo test -s /etc/zorva/server.env
 sudo -u postgres psql -d mdm -Atc 'SELECT count(*) > 0 FROM protection_events' | grep -qx 't'
 REMOTE_SERVER_REMOVE
-echo "  Server RPM removal stopped the API and preserved the configuration and database."
+echo "  Server RPM removal stopped the packaged services and preserved the configuration and database."
 
 if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" ]]; then
     release_parent="$(dirname -- "$ZORVA_TESTED_RPM_DIR")"
