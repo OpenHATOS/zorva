@@ -39,6 +39,54 @@ pub(crate) fn builtin_packs() -> Vec<StoredCheckPack> {
     mdm_core::builtin_check_packs()
 }
 
+pub(crate) async fn seed_postgres_packs(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for StoredCheckPack { pack, .. } in builtin_packs() {
+        sqlx::query(
+            "INSERT INTO check_packs (id, name, description, version, builtin, entries_json)
+             VALUES ($1, $2, $3, $4, TRUE, $5)
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description,
+                 version = EXCLUDED.version, entries_json = EXCLUDED.entries_json, updated_at = NOW()
+             WHERE check_packs.builtin AND check_packs.version <> EXCLUDED.version",
+        )
+        .bind(pack.id)
+        .bind(pack.name)
+        .bind(pack.description)
+        .bind(pack.version)
+        .bind(sqlx::types::Json(pack.entries))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+async fn load_postgres_pack(
+    connection: &mut sqlx::PgConnection,
+    pack_id: &str,
+) -> Result<StoredCheckPack, ApiError> {
+    let row = sqlx::query(
+        "SELECT id, name, description, version, builtin, entries_json FROM check_packs WHERE id = $1 FOR SHARE",
+    )
+    .bind(pack_id)
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .ok_or_else(|| ApiError::NotFound(format!("pack '{pack_id}' not found")))?;
+    let entries: sqlx::types::Json<Vec<mdm_core::PackEntry>> = row
+        .try_get("entries_json")
+        .map_err(|_| ApiError::Internal)?;
+    Ok(StoredCheckPack {
+        pack: CheckPack {
+            id: row.try_get("id").map_err(|_| ApiError::Internal)?,
+            name: row.try_get("name").map_err(|_| ApiError::Internal)?,
+            description: row.try_get("description").map_err(|_| ApiError::Internal)?,
+            version: row.try_get("version").map_err(|_| ApiError::Internal)?,
+            entries: entries.0,
+        },
+        builtin: row.try_get("builtin").map_err(|_| ApiError::Internal)?,
+    })
+}
+
 /// Validates entries/overrides against the catalog and resolves `Vec<ResolvedCheck>`.
 fn resolve_checks(
     pack: &CheckPack,
@@ -95,28 +143,11 @@ pub(crate) async fn resolve_pack_checks_for_store(
             (pack, guard.checks.catalog.clone())
         }
         DeviceStore::Postgres(pool) => {
-            let row = sqlx::query(
-                "SELECT pack_id, name, version, description, entries FROM check_packs WHERE pack_id = $1",
+            let mut connection = pool.acquire().await.map_err(|_| ApiError::Internal)?;
+            (
+                load_postgres_pack(&mut connection, pack_id).await?.pack,
+                BTreeMap::new(),
             )
-            .bind(pack_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
-            let Some(r) = row else {
-                return Err(ApiError::NotFound(format!(
-                    "check pack {pack_id} not found"
-                )));
-            };
-            let entries: sqlx::types::Json<Vec<mdm_core::PackEntry>> =
-                r.try_get("entries").map_err(|_| ApiError::Internal)?;
-            let pack = CheckPack {
-                id: r.try_get("pack_id").map_err(|_| ApiError::Internal)?,
-                name: r.try_get("name").map_err(|_| ApiError::Internal)?,
-                version: r.try_get("version").map_err(|_| ApiError::Internal)?,
-                description: r.try_get("description").map_err(|_| ApiError::Internal)?,
-                entries: entries.0,
-            };
-            (pack, BTreeMap::new())
         }
     };
     resolve_checks(&pack, overrides, &catalog)
@@ -205,11 +236,12 @@ pub(crate) async fn get_pack(
                 .map(Json)
                 .ok_or_else(|| ApiError::NotFound(format!("pack '{pack_id}' not found")))
         }
-        DeviceStore::Postgres(_) => builtin_packs()
-            .into_iter()
-            .find(|p| p.pack.id == pack_id)
-            .map(Json)
-            .ok_or_else(|| ApiError::NotFound(format!("pack '{pack_id}' not found"))),
+        DeviceStore::Postgres(pool) => {
+            let mut connection = pool.acquire().await.map_err(|_| ApiError::Internal)?;
+            load_postgres_pack(&mut connection, &pack_id)
+                .await
+                .map(Json)
+        }
     }
 }
 
@@ -472,11 +504,7 @@ pub(crate) async fn assign_device_pack(
                 .insert(device_id, assignment.clone());
             assignment
         }
-        DeviceStore::Postgres(_) => {
-            return Err(ApiError::Unprocessable(
-                "postgres assignment requires migrated pack rows".to_owned(),
-            ));
-        }
+        DeviceStore::Postgres(pool) => assign_postgres_pack(pool, device_id, req, now).await?,
     };
 
     admin_auth::record_admin_audit(
@@ -488,6 +516,79 @@ pub(crate) async fn assign_device_pack(
     )
     .await;
     Ok(Json(assignment))
+}
+
+async fn assign_postgres_pack(
+    pool: &sqlx::PgPool,
+    device_id: DeviceId,
+    request: DeviceAssignmentRequest,
+    now: chrono::DateTime<Utc>,
+) -> Result<DeviceAssignment, ApiError> {
+    let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+    let pack = load_postgres_pack(&mut tx, &request.pack_id).await?.pack;
+    let resolved = resolve_checks(&pack, &request.overrides, &BTreeMap::new())?;
+    let mut spec = lock_device_spec(&mut tx, device_id).await?;
+    spec.checks.clone_from(&resolved);
+    if let Some(window) = &request.maintenance_window_utc {
+        spec.policies
+            .insert("patches.maintenance_window_utc".to_owned(), window.clone());
+    }
+    save_device_spec(&mut tx, device_id, spec).await?;
+    sqlx::query(
+        "INSERT INTO device_assignments (device_id, pack_id, pack_version, overrides_json, maintenance_window_utc, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (device_id) DO UPDATE SET pack_id = EXCLUDED.pack_id,
+           pack_version = EXCLUDED.pack_version, overrides_json = EXCLUDED.overrides_json,
+           maintenance_window_utc = EXCLUDED.maintenance_window_utc, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(device_id.as_uuid())
+    .bind(&pack.id)
+    .bind(&pack.version)
+    .bind(sqlx::types::Json(&request.overrides))
+    .bind(&request.maintenance_window_utc)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    tx.commit().await.map_err(|_| ApiError::Internal)?;
+    Ok(DeviceAssignment {
+        device_id,
+        pack_id: pack.id,
+        pack_version: pack.version,
+        overrides: request.overrides,
+        maintenance_window_utc: request.maintenance_window_utc,
+        resolved_checks: resolved,
+        updated_at: now,
+    })
+}
+
+async fn lock_device_spec(
+    connection: &mut sqlx::PgConnection,
+    device_id: DeviceId,
+) -> Result<DeviceSpec, ApiError> {
+    sqlx::query_scalar::<_, sqlx::types::Json<DeviceSpec>>(
+        "SELECT spec FROM devices WHERE id = $1 FOR UPDATE",
+    )
+    .bind(device_id.as_uuid())
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .map(|spec| spec.0)
+    .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))
+}
+
+async fn save_device_spec(
+    connection: &mut sqlx::PgConnection,
+    device_id: DeviceId,
+    spec: DeviceSpec,
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
+        .bind(device_id.as_uuid())
+        .bind(sqlx::types::Json(spec))
+        .execute(connection)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    Ok(())
 }
 
 /// `PUT /api/v1/devices/{id}/spec`
@@ -571,26 +672,19 @@ pub(crate) async fn confirm_enforcement(
                 .devices
                 .get_mut(&device_id)
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
-            let Some(chk) = stored
-                .record
-                .spec
-                .checks
-                .iter_mut()
-                .find(|c| c.check_id == check_id)
-            else {
-                return Err(ApiError::NotFound(format!(
-                    "check '{check_id}' is not assigned to device {device_id}"
-                )));
-            };
-            chk.confirmed = true;
-            if req.opt_in_fix {
-                chk.opt_in_fix = true;
-            }
+            confirm_spec_check(
+                &mut stored.record.spec,
+                device_id,
+                &check_id,
+                req.opt_in_fix,
+            )?;
         }
-        DeviceStore::Postgres(_) => {
-            return Err(ApiError::Unprocessable(
-                "postgres confirm-enforcement requires migrated spec row".to_owned(),
-            ));
+        DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            let mut spec = lock_device_spec(&mut tx, device_id).await?;
+            confirm_spec_check(&mut spec, device_id, &check_id, req.opt_in_fix)?;
+            save_device_spec(&mut tx, device_id, spec).await?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
 
@@ -608,4 +702,24 @@ pub(crate) async fn confirm_enforcement(
         confirmed: true,
         opt_in_fix: req.opt_in_fix,
     }))
+}
+
+fn confirm_spec_check(
+    spec: &mut DeviceSpec,
+    device_id: DeviceId,
+    check_id: &CheckId,
+    opt_in_fix: bool,
+) -> Result<(), ApiError> {
+    let check = spec
+        .checks
+        .iter_mut()
+        .find(|check| &check.check_id == check_id)
+        .ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "check '{check_id}' is not assigned to device {device_id}"
+            ))
+        })?;
+    check.confirmed = true;
+    check.opt_in_fix |= opt_in_fix;
+    Ok(())
 }

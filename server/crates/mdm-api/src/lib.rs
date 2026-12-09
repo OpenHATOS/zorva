@@ -254,6 +254,7 @@ impl AppState {
             .await?;
 
         sqlx::migrate!("./migrations").run(&pool).await?;
+        packs::seed_postgres_packs(&pool).await?;
 
         let active_key = signing_key.unwrap_or_else(generate_ephemeral_signing_key);
         let ca = device_ca.unwrap_or_else(generate_ephemeral_device_ca);
