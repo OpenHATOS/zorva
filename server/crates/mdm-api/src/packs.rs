@@ -300,31 +300,7 @@ pub(crate) async fn create_pack(
             guard.packs.packs.insert(id.clone(), pack.clone());
             pack
         }
-        DeviceStore::Postgres(pool) => {
-            let entries_json =
-                serde_json::to_value(&req.entries).map_err(|_| ApiError::Internal)?;
-            sqlx::query(
-                "INSERT INTO check_packs (id, name, description, version, builtin, entries_json) VALUES ($1, $2, $3, $4, FALSE, $5)",
-            )
-            .bind(&id)
-            .bind(&req.name)
-            .bind(&req.description)
-            .bind(&req.version)
-            .bind(entries_json)
-            .execute(pool)
-            .await
-            .map_err(|_| ApiError::Unprocessable(format!("unable to create pack '{id}'")))?;
-            StoredCheckPack {
-                pack: CheckPack {
-                    id: id.clone(),
-                    name: req.name,
-                    description: req.description,
-                    version: req.version,
-                    entries: req.entries,
-                },
-                builtin: false,
-            }
-        }
+        DeviceStore::Postgres(pool) => create_postgres_pack(&state, pool, &id, req).await?,
     };
 
     admin_auth::record_admin_audit(
@@ -336,6 +312,54 @@ pub(crate) async fn create_pack(
     )
     .await;
     Ok((StatusCode::CREATED, Json(stored)))
+}
+
+async fn create_postgres_pack(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    id: &str,
+    req: UpsertCheckPackRequest,
+) -> Result<StoredCheckPack, ApiError> {
+    let entries = if req.entries.is_empty()
+        && let Some(base_id) = &req.copy_from
+    {
+        let mut connection = pool.acquire().await.map_err(|_| ApiError::Internal)?;
+        load_postgres_pack(&mut connection, base_id)
+            .await?
+            .pack
+            .entries
+    } else {
+        validate_reported_pack_entries(state, &req.entries).await?;
+        req.entries
+    };
+    sqlx::query(
+        "INSERT INTO check_packs (id, name, description, version, builtin, entries_json) VALUES ($1, $2, $3, $4, FALSE, $5)",
+    )
+    .bind(id)
+    .bind(&req.name)
+    .bind(&req.description)
+    .bind(&req.version)
+    .bind(sqlx::types::Json(&entries))
+    .execute(pool)
+    .await
+    .map_err(|err| {
+        if err.as_database_error().is_some_and(sqlx::error::DatabaseError::is_unique_violation) {
+            ApiError::Unprocessable(format!("pack '{id}' already exists"))
+        } else {
+            tracing::warn!(%err, "failed to create check pack");
+            ApiError::Internal
+        }
+    })?;
+    Ok(StoredCheckPack {
+        pack: CheckPack {
+            id: id.to_owned(),
+            name: req.name,
+            description: req.description,
+            version: req.version,
+            entries,
+        },
+        builtin: false,
+    })
 }
 
 /// `PUT /api/v1/packs/{id}`
@@ -379,10 +403,41 @@ pub(crate) async fn update_pack(
             guard.packs.packs.insert(pack_id.clone(), pack.clone());
             pack
         }
-        DeviceStore::Postgres(_) => {
-            return Err(ApiError::Forbidden(
-                "built-in pack update unsupported".to_owned(),
-            ));
+        DeviceStore::Postgres(pool) => {
+            validate_reported_pack_entries(&state, &req.entries).await?;
+            let result = sqlx::query(
+                "UPDATE check_packs SET name = $2, description = $3, version = $4,
+                     entries_json = $5, updated_at = now()
+                 WHERE id = $1 AND NOT builtin",
+            )
+            .bind(&pack_id)
+            .bind(&req.name)
+            .bind(&req.description)
+            .bind(&req.version)
+            .bind(sqlx::types::Json(&req.entries))
+            .execute(pool)
+            .await
+            .map_err(|err| {
+                tracing::warn!(%err, "failed to update check pack");
+                ApiError::Internal
+            })?;
+            if result.rows_affected() == 0 {
+                let mut connection = pool.acquire().await.map_err(|_| ApiError::Internal)?;
+                load_postgres_pack(&mut connection, &pack_id).await?;
+                return Err(ApiError::Forbidden(
+                    "built-in packs are read-only; create a custom copy".to_owned(),
+                ));
+            }
+            StoredCheckPack {
+                pack: CheckPack {
+                    id: pack_id.clone(),
+                    name: req.name,
+                    description: req.description,
+                    version: req.version,
+                    entries: req.entries,
+                },
+                builtin: false,
+            }
         }
     };
 
@@ -395,6 +450,24 @@ pub(crate) async fn update_pack(
     )
     .await;
     Ok(Json(updated))
+}
+
+async fn validate_reported_pack_entries(
+    state: &AppState,
+    entries: &[mdm_core::PackEntry],
+) -> Result<(), ApiError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let Json(definitions) = checks_store::list_check_catalog(State(state.clone())).await?;
+    let catalog = definitions
+        .into_iter()
+        .map(|def| (def.id.clone(), def))
+        .collect();
+    for entry in entries {
+        validate_check_params(&entry.check_id, &entry.params, &catalog)?;
+    }
+    Ok(())
 }
 
 /// `DELETE /api/v1/packs/{id}`
@@ -734,6 +807,84 @@ fn confirm_spec_check(
 mod tests {
     use super::*;
 
+    fn owner_session(now: chrono::DateTime<Utc>) -> AdminSessionInfo {
+        AdminSessionInfo {
+            user: mdm_core::AdminUser {
+                id: Uuid::new_v4(),
+                email: "packs@example.test".to_owned(),
+                display_name: "Pack test owner".to_owned(),
+                role: mdm_core::AdminRole::Owner,
+                created_at: now,
+            },
+            csrf_token: String::new(),
+            expires_at: now + chrono::Duration::minutes(5),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_custom_pack_can_be_copied_and_updated() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .expect("migrated test database");
+        let session = owner_session(Utc::now());
+        let id = format!("custom-{}", Uuid::new_v4());
+        let mut request = UpsertCheckPackRequest {
+            id: id.clone(),
+            name: "Custom pack".to_owned(),
+            description: String::new(),
+            version: "1.0.0".to_owned(),
+            copy_from: Some("essentials".to_owned()),
+            entries: vec![],
+        };
+        let (status, Json(created)) = create_pack(
+            State(state.clone()),
+            Extension(session.clone()),
+            Json(request.clone()),
+        )
+        .await
+        .expect("copy built-in pack");
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!created.builtin);
+        assert!(
+            created
+                .pack
+                .entries
+                .iter()
+                .any(|entry| entry.check_id.as_str() == "firewall.enabled")
+        );
+        request.copy_from = None;
+        request.version = "1.1.0".to_owned();
+        assert!(matches!(
+            update_pack(
+                State(state.clone()),
+                Extension(session.clone()),
+                Path("essentials".to_owned()),
+                Json(request.clone())
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let Json(updated) = update_pack(
+            State(state.clone()),
+            Extension(session),
+            Path(id.clone()),
+            Json(request),
+        )
+        .await
+        .expect("update custom pack");
+        assert_eq!(updated.pack.version, "1.1.0");
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL store required")
+        };
+        let mut connection = pool.acquire().await.expect("acquire connection");
+        let stored = load_postgres_pack(&mut connection, &id)
+            .await
+            .expect("saved pack");
+        assert_eq!(stored.pack, updated.pack);
+    }
+
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
     async fn postgres_pack_assignment_and_confirmation() {
@@ -748,17 +899,7 @@ mod tests {
             panic!("PostgreSQL store required");
         };
         let now = Utc::now();
-        let session = AdminSessionInfo {
-            user: mdm_core::AdminUser {
-                id: Uuid::new_v4(),
-                email: "packs@example.test".to_owned(),
-                display_name: "Pack test owner".to_owned(),
-                role: mdm_core::AdminRole::Owner,
-                created_at: now,
-            },
-            csrf_token: String::new(),
-            expires_at: now + chrono::Duration::minutes(5),
-        };
+        let session = owner_session(now);
 
         for pack_id in ["essentials", "recommended", "strict"] {
             let Json(assignment) = assign_device_pack(

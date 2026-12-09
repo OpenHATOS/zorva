@@ -1254,6 +1254,28 @@ grep -aF '%PDF-1.4' "$RUN_DIR/fleet-compliance.pdf" >/dev/null
 grep -aF 'fedora45-client-vm | pack=essentials' "$RUN_DIR/fleet-compliance.pdf" >/dev/null
 echo "  The packaged server exported the enrolled client and its assigned pack in CSV and PDF."
 
+create_pack_body='{"id":"vm-custom","name":"VM Custom","description":"VM fixture","version":"1.0.0","copy_from":"essentials"}'
+api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+    -H 'Content-Type: application/json' --data "$create_pack_body" "$API_URL/api/v1/packs" |
+    jq -e '.id == "vm-custom" and (.builtin | not) and (.entries | length > 1)' >/dev/null
+update_pack_body='{"name":"VM Custom","description":"VM fixture","version":"1.1.0","entries":[{"check_id":"firewall.enabled","mode":"report"}]}'
+invalid_pack_body="$(jq -c '.entries[0].params = {invalid_test_parameter: true}' <<<"$update_pack_body")"
+invalid_pack_status="$(api_curl -sS -o "$RUN_DIR/invalid-custom-pack.json" -w '%{http_code}' \
+    -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" -X PUT \
+    -H 'Content-Type: application/json' --data "$invalid_pack_body" "$API_URL/api/v1/packs/vm-custom")"
+[[ "$invalid_pack_status" == 422 ]]
+jq -e '.detail | contains("invalid_test_parameter")' "$RUN_DIR/invalid-custom-pack.json" >/dev/null
+api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" -X PUT \
+    -H 'Content-Type: application/json' --data "$update_pack_body" "$API_URL/api/v1/packs/vm-custom" |
+    jq -e '.version == "1.1.0" and (.entries | length == 1)' >/dev/null
+api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" -X PUT \
+    -H 'Content-Type: application/json' --data '{"pack_id":"vm-custom"}' \
+    "$API_URL/api/v1/devices/$DEVICE_ID/assignment" |
+    jq -e '.pack_version == "1.1.0"' >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync >&2 && mdm status --json' |
+    jq -e '.device.spec.checks | length == 1 and .[0].check_id == "firewall.enabled" and .[0].mode == "report"' >/dev/null
+echo "  A custom pack was copied, validated, updated, and delivered over signed sync."
+
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-agent

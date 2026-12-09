@@ -364,6 +364,12 @@ opt-in for the current settings.
 On a managed device, assign a built-in pack through
 `PUT /api/v1/devices/{id}/assignment` with an administrator session.
 Use `essentials`, `recommended`, or `strict` as the `pack_id`.
+
+Create a custom pack with `POST /api/v1/packs`. Send the pack metadata and
+either the check entries or `copy_from` with the ID of a source pack.
+Edit a custom pack with `PUT /api/v1/packs/{id}`. Reassign the pack to a
+device to apply the new version. Built-in packs are read-only.
+
 The agent sends its check catalog on sync. The server uses that catalog to
 validate the parameters of pack assignments for that device.
 The open-ports check reports `not_applicable` while firewalld is inactive.
