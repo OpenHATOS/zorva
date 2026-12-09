@@ -428,6 +428,9 @@ pub struct SyncRequest {
     pub form_factor: FormFactor,
     /// Latest observed status.
     pub status: DeviceStatus,
+    /// Check definitions registered by this agent for policy validation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_catalog: Vec<CheckDefinition>,
     /// Full package and security advisory inventory, when collected.
     #[serde(default)]
     pub packages: Option<PackageInventory>,

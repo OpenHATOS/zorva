@@ -363,6 +363,8 @@ enforcement again.
 On a managed device, assign a built-in pack through
 `PUT /api/v1/devices/{id}/assignment` with an administrator session.
 Use `essentials`, `recommended`, or `strict` as the `pack_id`.
+The agent sends its check catalog on sync. The server uses that catalog to
+validate the parameters of pack assignments for that device.
 After the device syncs, review the enforcement preview.
 Confirm a check with `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`.
 

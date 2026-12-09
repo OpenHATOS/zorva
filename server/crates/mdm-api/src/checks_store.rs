@@ -20,8 +20,65 @@ pub const DEFAULT_STALE_DEVICE_DAYS: i64 = 7;
 #[derive(Debug, Default)]
 pub(crate) struct MemoryChecksState {
     pub(crate) catalog: BTreeMap<CheckId, CheckDefinition>,
+    pub(crate) device_catalogs: HashMap<DeviceId, BTreeMap<CheckId, CheckDefinition>>,
     pub(crate) latest: HashMap<(DeviceId, CheckId), CheckResult>,
     pub(crate) history: HashMap<(DeviceId, CheckId), Vec<CheckHistoryEntry>>,
+}
+
+pub(crate) async fn store_device_catalog(
+    store: &DeviceStore,
+    device: DeviceId,
+    definitions: Vec<CheckDefinition>,
+) -> Result<(), ApiError> {
+    if definitions.is_empty() {
+        return Ok(());
+    }
+    match store {
+        DeviceStore::Memory(mem) => {
+            let catalog = definitions
+                .into_iter()
+                .map(|def| (def.id.clone(), def))
+                .collect();
+            mem.write()
+                .await
+                .checks
+                .device_catalogs
+                .insert(device, catalog);
+        }
+        DeviceStore::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO device_check_catalogs (device_id, definitions) VALUES ($1, $2)
+                 ON CONFLICT (device_id) DO UPDATE SET definitions = EXCLUDED.definitions
+                 WHERE device_check_catalogs.definitions IS DISTINCT FROM EXCLUDED.definitions",
+            )
+            .bind(device.as_uuid())
+            .bind(sqlx::types::Json(definitions))
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn postgres_device_catalog(
+    connection: &mut sqlx::PgConnection,
+    device: DeviceId,
+) -> Result<BTreeMap<CheckId, CheckDefinition>, ApiError> {
+    let definitions = sqlx::query_scalar::<_, sqlx::types::Json<Vec<CheckDefinition>>>(
+        "SELECT definitions FROM device_check_catalogs WHERE device_id = $1",
+    )
+    .bind(device.as_uuid())
+    .fetch_optional(connection)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    Ok(definitions.map_or_else(BTreeMap::new, |definitions| {
+        definitions
+            .0
+            .into_iter()
+            .map(|def| (def.id.clone(), def))
+            .collect()
+    }))
 }
 
 /// Persists `results` for `device_id`, appending to `check_result_changes` only on status change.

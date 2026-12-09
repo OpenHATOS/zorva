@@ -1,4 +1,4 @@
-use crate::{ApiError, AppState, DeviceStore, admin_auth};
+use crate::{ApiError, AppState, DeviceStore, admin_auth, checks_store};
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
@@ -477,7 +477,12 @@ pub(crate) async fn assign_device_pack(
                 .get(&req.pack_id)
                 .ok_or_else(|| ApiError::NotFound(format!("pack '{}' not found", req.pack_id)))?
                 .clone();
-            let resolved = resolve_checks(&pack.pack, &req.overrides, &guard.checks.catalog)?;
+            let catalog = guard
+                .checks
+                .device_catalogs
+                .get(&device_id)
+                .unwrap_or(&guard.checks.catalog);
+            let resolved = resolve_checks(&pack.pack, &req.overrides, catalog)?;
 
             if let Some(stored) = guard.devices.get_mut(&device_id) {
                 stored.record.spec.checks.clone_from(&resolved);
@@ -526,8 +531,9 @@ async fn assign_postgres_pack(
 ) -> Result<DeviceAssignment, ApiError> {
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
     let pack = load_postgres_pack(&mut tx, &request.pack_id).await?.pack;
-    let resolved = resolve_checks(&pack, &request.overrides, &BTreeMap::new())?;
     let mut spec = lock_device_spec(&mut tx, device_id).await?;
+    let catalog = checks_store::postgres_device_catalog(&mut tx, device_id).await?;
+    let resolved = resolve_checks(&pack, &request.overrides, &catalog)?;
     spec.checks.clone_from(&resolved);
     if let Some(window) = &request.maintenance_window_utc {
         spec.policies

@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
+// These requests can run check providers before the agent's 60-second timeout.
+const CHECK_OPERATION_TIMEOUT: Duration = Duration::from_secs(65);
+
 /// Default filesystem path where `mdm-serviced` listens on Unix platforms.
 pub const DEFAULT_SERVICE_SOCKET: &str = "/run/mdm-serviced/ipc.sock";
 
@@ -356,7 +359,12 @@ impl LocalServiceClient {
     /// Returns [`IpcError`] on network failure or non-2xx responses.
     pub async fn sync(&self) -> Result<SyncOutcome, IpcError> {
         let url = format!("{}/v1/sync", self.base_url);
-        let resp = self.http.post(url).send().await?;
+        let resp = self
+            .http
+            .post(url)
+            .timeout(CHECK_OPERATION_TIMEOUT)
+            .send()
+            .await?;
         parse_json_response(resp).await
     }
 
@@ -437,7 +445,12 @@ impl LocalServiceClient {
     /// Returns [`IpcError`] if communication, Polkit authorization, or evaluation fails.
     pub async fn checks_run(&self) -> Result<LocalChecksResponse, IpcError> {
         let url = format!("{}/v1/checks/run", self.base_url);
-        let resp = self.http.post(url).send().await?;
+        let resp = self
+            .http
+            .post(url)
+            .timeout(CHECK_OPERATION_TIMEOUT)
+            .send()
+            .await?;
         parse_json_response(resp).await
     }
 }

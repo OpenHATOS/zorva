@@ -1429,6 +1429,7 @@ async fn sync_device(
 
     let protection_events_ack =
         protection_events::record_page(&state.store, req.device_id, req.protection_events).await?;
+    checks_store::store_device_catalog(&state.store, req.device_id, req.check_catalog).await?;
 
     if !check_results.is_empty() {
         checks_store::persist_check_results(&state.store, req.device_id, &check_results, synced_at)
@@ -2533,6 +2534,7 @@ mod tests {
             tamper_events: Vec::new(),
             flatpak: None,
             firmware: None,
+            check_catalog: Vec::new(),
             protection_events: None,
         };
 
@@ -2607,6 +2609,7 @@ mod tests {
                 tamper_events: Vec::new(),
                 flatpak: None,
                 firmware: None,
+                check_catalog: Vec::new(),
                 protection_events: None,
             };
             let resp = app
@@ -2697,6 +2700,7 @@ mod tests {
             tamper_events: Vec::new(),
             flatpak: None,
             firmware: None,
+            check_catalog: Vec::new(),
             protection_events: None,
         };
         let resp = app
@@ -2751,6 +2755,7 @@ mod tests {
             tamper_events: Vec::new(),
             flatpak: None,
             firmware: None,
+            check_catalog: Vec::new(),
             protection_events: None,
         }
     }

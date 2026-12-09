@@ -1729,6 +1729,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         platform: guard.device.platform,
         form_factor: guard.device.form_factor,
         status: guard.device.status.clone(),
+        check_catalog: state.check_engine.catalog().to_vec(),
         packages: guard.packages.clone(),
         tamper_events: guard.device.status.tamper_events.clone(),
         flatpak: guard.flatpak.clone(),

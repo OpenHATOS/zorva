@@ -1179,7 +1179,11 @@ for pack in essentials recommended strict; do
     expected="$(jq -Ser --arg pack "$pack" 'select(.pack_id == $pack) | .resolved_checks |
         select(length > 0 and all(.[]; .auto_confirm == false and .confirmed == false)) |
         sort_by(.check_id)' <<<"$assignment")"
-    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync' >/dev/null
+    if ! ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'; then
+        ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+            'sudo journalctl -u mdm-serviced --no-pager -n 25'
+        exit 1
+    fi
     actual="$(ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'mdm status --json' |
         jq -Ser '.device.spec.checks | sort_by(.check_id)')"
     [[ "$actual" == "$expected" ]]
@@ -1190,6 +1194,12 @@ for pack in essentials recommended strict; do
         '! systemctl is-active --quiet firewalld'
     echo "  $pack pack arrived over signed sync and previewed firewall enforcement."
 done
+invalid_status="$(api_curl -sS -o "$RUN_DIR/invalid-pack-assignment.json" -w '%{http_code}' \
+    -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" -X PUT -H 'Content-Type: application/json' \
+    --data '{"pack_id":"strict","overrides":[{"check_id":"firewall.enabled","params":{"invalid_test_parameter":true}}]}' \
+    "$API_URL/api/v1/devices/$DEVICE_ID/assignment")"
+[[ "$invalid_status" == 422 ]]
+jq -e '.detail | contains("invalid_test_parameter")' "$RUN_DIR/invalid-pack-assignment.json" >/dev/null
 api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
     -H 'Content-Type: application/json' --data '{}' \
     "$API_URL/api/v1/devices/$DEVICE_ID/checks/firewall.enabled/confirm-enforcement" |
