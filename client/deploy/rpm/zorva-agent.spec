@@ -16,12 +16,12 @@ agent, command-line interface, systemd unit and Polkit policy.
 %install
 install -D -m 0755 "%{zorva_binaries}/mdm-serviced" "%{buildroot}%{_bindir}/mdm-serviced"
 install -D -m 0755 "%{zorva_binaries}/mdm" "%{buildroot}%{_bindir}/mdm"
-install -D -m 0644 "%{zorva_client}/deploy/systemd/mdm-serviced.service" \
+install -D -m 0644 "%{zorva_workspace}/deploy/systemd/mdm-serviced.service" \
     "%{buildroot}%{_unitdir}/mdm-serviced.service"
-install -D -m 0644 "%{zorva_client}/deploy/polkit/org.openhatos.mdm.policy" \
+install -D -m 0644 "%{zorva_workspace}/deploy/polkit/org.openhatos.mdm.policy" \
     "%{buildroot}%{_datadir}/polkit-1/actions/org.openhatos.mdm.policy"
-install -D -m 0644 "%{zorva_client}/LICENSE-MIT" "%{buildroot}%{_licensedir}/%{name}/LICENSE-MIT"
-install -D -m 0644 "%{zorva_client}/LICENSE-APACHE" "%{buildroot}%{_licensedir}/%{name}/LICENSE-APACHE"
+install -D -m 0644 "%{zorva_workspace}/LICENSE-MIT" "%{buildroot}%{_licensedir}/%{name}/LICENSE-MIT"
+install -D -m 0644 "%{zorva_workspace}/LICENSE-APACHE" "%{buildroot}%{_licensedir}/%{name}/LICENSE-APACHE"
 
 %post
 %systemd_post mdm-serviced.service

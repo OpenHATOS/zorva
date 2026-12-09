@@ -1,0 +1,24 @@
+[Unit]
+Description=Zorva Management Server
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/bin/mdm-api
+Environment=MDM_API_BIND=127.0.0.1:8080
+EnvironmentFile=/etc/zorva/server.env
+LoadCredential=tls-cert:/etc/zorva/tls-cert.pem
+LoadCredential=tls-key:/etc/zorva/tls-key.pem
+Environment=ZORVA_TLS_CERT_PATH=%d/tls-cert
+Environment=ZORVA_TLS_KEY_PATH=%d/tls-key
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

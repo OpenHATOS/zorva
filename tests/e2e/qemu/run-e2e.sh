@@ -119,10 +119,13 @@ else
     echo "==> [1/6] Using prebuilt OpenHATOS MDM release binaries"
 fi
 
-echo "  Packaging the Fedora agent RPM"
-bash "$ROOT_DIR/scripts/package-agent-rpm.sh" "$TARGET_DIR/release" "$RUN_DIR/rpm"
+echo "  Packaging the Fedora agent and server RPMs"
+for package in agent server; do
+    bash "$ROOT_DIR/scripts/package-fedora-rpm.sh" "$package" "$TARGET_DIR/release" "$RUN_DIR/rpm"
+done
 mapfile -t AGENT_RPMS < <(find "$RUN_DIR/rpm" -name 'zorva-agent-*.rpm' -type f)
-[[ "${#AGENT_RPMS[@]}" == 1 ]]
+mapfile -t SERVER_RPMS < <(find "$RUN_DIR/rpm" -name 'zorva-server-*.rpm' -type f)
+[[ "${#AGENT_RPMS[@]}" == 1 && "${#SERVER_RPMS[@]}" == 1 ]]
 
 BASE_IMG="$(resolve_fedora45_image)"
 echo "==> [2/6] Preparing ephemeral CoW overlays and cloud-init ISOs from $BASE_IMG"
@@ -281,23 +284,23 @@ api_curl() {
 
 echo "==> [4/6] Provisioning Server VM (PostgreSQL + mdm-api + synthetic security repo)"
 scp "${SSH_OPTS[@]}" -p -P "$SERVER_SSH_PORT" \
-    "$TARGET_DIR/release/mdm-api" \
+    "${SERVER_RPMS[0]}" \
     "$RUN_DIR/https-server.pem" "$RUN_DIR/https-server.key" "$RUN_DIR/device-ca.env" \
     "$ROOT_DIR/tests/e2e/qemu/build-test-repo.sh" \
     fedora@127.0.0.1:/tmp/
 
-ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "$ENROLL_TOKEN" <<'REMOTE_SERVER'
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "$ENROLL_TOKEN" "${SERVER_RPMS[0]##*/}" <<'REMOTE_SERVER'
 set -euo pipefail
 ENROLL_TOKEN="$1"
 
-sudo install -m 0755 /tmp/mdm-api /usr/local/bin/mdm-api
-sudo install -D -m 0644 /tmp/https-server.pem /etc/mdm-e2e/server.pem
-sudo install -m 0600 /tmp/https-server.key /etc/mdm-e2e/server.key
-sudo install -m 0600 /tmp/device-ca.env /etc/mdm-e2e/device-ca.env
+sudo dnf5 install -y "/tmp/$2" postgresql-server rpm-build createrepo_c python3
+rpm -q zorva-server
+sudo install -m 0600 /tmp/https-server.pem /etc/zorva/tls-cert.pem
+sudo install -m 0600 /tmp/https-server.key /etc/zorva/tls-key.pem
+sudo install -m 0600 /tmp/device-ca.env /etc/zorva/server.env
 rm /tmp/https-server.key /tmp/device-ca.env
 sudo install -m 0755 /tmp/build-test-repo.sh /usr/local/bin/build-test-repo.sh
 
-sudo dnf5 install -y postgresql-server rpm-build createrepo_c python3
 sudo postgresql-setup --initdb
 sudo sed -i 's/ident$/scram-sha-256/g; s/peer$/trust/g' /var/lib/pgsql/data/pg_hba.conf
 sudo systemctl enable --now postgresql
@@ -320,26 +323,14 @@ Restart=on-failure
 WantedBy=multi-user.target
 UNIT
 
-sudo tee /etc/systemd/system/mdm-api.service >/dev/null <<UNIT
-[Unit]
-Description=OpenHATOS MDM API
-After=network-online.target postgresql.service
-
-[Service]
-ExecStart=/usr/local/bin/mdm-api
-Environment=MDM_API_BIND=0.0.0.0:8080
-Environment=ZORVA_TLS_CERT_PATH=/etc/mdm-e2e/server.pem
-Environment=ZORVA_TLS_KEY_PATH=/etc/mdm-e2e/server.key
-EnvironmentFile=/etc/mdm-e2e/device-ca.env
-Environment=DATABASE_URL=postgres://mdm:mdm-e2e-pass@127.0.0.1:5432/mdm
-Environment=MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN}
-Environment=MDM_CORS_ORIGINS=http://127.0.0.1:13000,http://localhost:3000
-Environment=RUST_LOG=info
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+sudo tee -a /etc/zorva/server.env >/dev/null <<EOF
+MDM_API_BIND=0.0.0.0:8080
+DATABASE_URL=postgres://mdm:mdm-e2e-pass@127.0.0.1:5432/mdm
+MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN}
+MDM_CORS_ORIGINS=http://127.0.0.1:13000,http://localhost:3000
+RUST_LOG=info
+MDM_POLICY_SIGNING_KEY=e2e-policy:$(openssl rand -base64 32)
+EOF
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now hatos-test-repo mdm-api
@@ -556,5 +547,17 @@ fi
 sudo test -s /var/lib/mdm-service/state.json
 REMOTE_REMOVE
 echo "  Agent RPM removal stopped the service and preserved device state."
+
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_SERVER_REMOVE'
+set -euo pipefail
+sudo dnf5 -y remove zorva-server
+if rpm -q zorva-server || systemctl is-active --quiet mdm-api; then
+    echo "error: server package or running service remains after removal" >&2
+    exit 1
+fi
+sudo test -s /etc/zorva/server.env
+sudo -u postgres psql -d mdm -Atc 'SELECT count(*) > 0 FROM protection_events' | grep -qx 't'
+REMOTE_SERVER_REMOVE
+echo "  Server RPM removal stopped the API and preserved the configuration and database."
 
 echo "PASS: All Fedora 45 two-VM QEMU functional tests succeeded!"

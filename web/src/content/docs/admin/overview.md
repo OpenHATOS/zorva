@@ -25,7 +25,7 @@ and `systemd-rpm-macros`. Run these commands from the repository root.
 ```sh
 cargo build --manifest-path client/Cargo.toml --release --locked \
   --target-dir target -p mdm-service -p mdm-cli
-bash scripts/package-agent-rpm.sh target/release target/rpm
+bash scripts/package-fedora-rpm.sh agent target/release target/rpm
 ```
 
 Install the resulting `zorva-agent` RPM on a Fedora device with
@@ -35,6 +35,39 @@ that the agent responds.
 
 To remove the package, run `sudo dnf remove zorva-agent`. Removal stops the
 service and retains device state in `/var/lib/mdm-service`.
+
+## Build and install the Fedora server RPM
+
+Use the same build tools as for the agent. Build the server from the
+repository root.
+
+```sh
+cargo build --manifest-path server/Cargo.toml --release --locked \
+  --target-dir target -p mdm-api
+bash scripts/package-fedora-rpm.sh server target/release target/rpm
+```
+
+Install the resulting `zorva-server` RPM on the server with
+`sudo dnf install /path/to/zorva-server.rpm`. Provision a PostgreSQL database
+and a role that can run migrations for it. In the root-owned
+`/etc/zorva/server.env` file, set the following values.
+
+| Setting | Value |
+| --- | --- |
+| `DATABASE_URL` | Connection URL for the Zorva database |
+| `MDM_CA_KEY` | Base64 seed for the device CA, generated with `openssl rand -base64 32` |
+| `MDM_POLICY_SIGNING_KEY` | Signing key identifier, a colon, and a separate base64 seed generated with `openssl rand -base64 32` |
+| `MDM_API_BIND` | Address and port on which the server accepts device connections. The default is `127.0.0.1:8080`. |
+
+Set the environment file mode to `0600`. Keep the device CA and signing
+seeds stable across restarts. Install the TLS certificate chain at
+`/etc/zorva/tls-cert.pem` and its private key at `/etc/zorva/tls-key.pem`.
+Keep the private key readable only by root. Systemd passes the credential
+files to the API process.
+
+Run `sudo systemctl enable --now mdm-api` to start the server. Verify that
+the HTTPS `/readyz` endpoint returns `ready`. Removing the RPM stops the
+API and retains its configuration and PostgreSQL database.
 
 ## Local protection in development builds
 
