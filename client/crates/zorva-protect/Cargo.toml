@@ -9,7 +9,7 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-standalone = ["dep:eep-client", "dep:tracing-subscriber"]
+standalone = ["dep:zorva-ipc", "dep:tracing-subscriber"]
 
 [[bin]]
 name = "eep-service"
@@ -22,7 +22,7 @@ workspace = true
 [dependencies]
 axum.workspace = true
 clap.workspace = true
-eep-client = { workspace = true, optional = true }
+zorva-ipc = { workspace = true, features = ["legacy-protection"], optional = true }
 zorva-core.workspace = true
 flate2.workspace = true
 hex.workspace = true

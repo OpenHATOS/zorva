@@ -129,10 +129,23 @@ and pull requests. Set the Actions variable `RELEASE_APP_CLIENT_ID`
 and the Actions secret `RELEASE_APP_PRIVATE_KEY`. The App opens release
 PRs so GitHub starts their required checks.
 
-Publish the first real version of each crate before you add its trusted
-publisher on crates.io. Set the publisher to `OpenHATOS/zorva` and the
-workflow to `release-plz.yml`. Publish shared client crates before a
-server release that depends on their new versions.
+The first version of each crate needs an initial manual publish on
+crates.io. After that publish, add `OpenHATOS/zorva` as the trusted
+publisher and set its workflow to `release-plz.yml`.
+
+For the first publish, use a checkout of the tested source. Set
+`publish = ["crates-io"]` in each unified crate manifest in that checkout,
+replacing `publish.workspace = true`. Publish in dependency order.
+
+1. Publish `zorva-core`.
+2. Publish `zorva-ipc`, `zorva-server`, and `zorva-relay`.
+3. Publish `zorva-protect`, `zorva-cli`, and `zorva`.
+4. Publish `zorva-mesh`.
+5. Publish `zorva-agent`.
+
+The EEP compatibility crates stay private. Enable publication for the
+unified crates individually after the first release and trusted publisher
+setup. The workspace defaults keep the compatibility crates private.
 
 Use **Run workflow** on `main` in the [Release-plz workflow](https://github.com/OpenHATOS/zorva/actions/workflows/release-plz.yml)
 for a dry run. This checks packaging without creating a PR, tag, or

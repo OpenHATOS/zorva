@@ -12,8 +12,4 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-zorva-core.workspace = true
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-thiserror.workspace = true
-url.workspace = true
-uuid.workspace = true
+zorva-ipc = { workspace = true, features = ["legacy-protection"] }

@@ -1,5 +1,7 @@
 //! Local IPC protocol types and HTTP client for CLI/GUI <-> `mdm-service` communication.
 
+#[cfg(feature = "legacy-protection")]
+pub mod legacy_protection;
 pub mod secrets;
 
 pub use secrets::*;

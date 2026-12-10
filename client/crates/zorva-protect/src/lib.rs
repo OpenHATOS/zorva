@@ -29,8 +29,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use clap::Parser;
-#[cfg(feature = "standalone")]
-use eep_client::ApiClient;
 use jiff::Timestamp;
 use serde::Deserialize;
 use tokio::sync::{RwLock, watch};
@@ -48,6 +46,8 @@ use zorva_core::protection::{
     RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, ScanRequest,
     ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest, SnapshotRecord,
 };
+#[cfg(feature = "standalone")]
+use zorva_ipc::legacy_protection::ApiClient;
 
 use crate::auth::{AuthPolicy, PeerCreds, PolkitAction};
 use crate::feed_store::{FeedStore, parse_verifying_key_hex};

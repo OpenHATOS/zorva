@@ -839,11 +839,7 @@ dependencies = [
 name = "eep-client"
 version = "0.1.0"
 dependencies = [
- "reqwest 0.13.5",
- "thiserror 2.0.21",
- "url",
- "uuid",
- "zorva-core",
+ "zorva-ipc",
 ]
 
 [[package]]
@@ -4776,8 +4772,10 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "reqwest 0.12.28",
+ "reqwest 0.13.5",
  "serde",
  "thiserror 2.0.21",
+ "url",
  "uuid",
  "zorva-core",
 ]
@@ -4801,7 +4799,6 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
- "eep-client",
  "flate2",
  "hex",
  "ipnet",
@@ -4823,6 +4820,7 @@ dependencies = [
  "url",
  "uuid",
  "zorva-core",
+ "zorva-ipc",
 ]
 
 [[package]]
