@@ -14,8 +14,11 @@ These commands apply to development builds that include the local protection eng
 1. Run `mdm status` to see the enrolment status.
 2. Run `mdm protect status` to see the protection status.
 
-These commands work without a server. The desktop window also shows the
-protection status. When an administrator configures download directories,
+Open **Zorva** from your Fedora application menu to see enrolment status,
+cached device health checks, and local protection status in one window.
+The app and the status commands work without a server.
+
+When an administrator configures download directories,
 the agent scans files as their downloads complete and quarantines files
 that match a blocking rule.
 

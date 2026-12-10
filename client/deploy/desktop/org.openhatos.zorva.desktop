@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Zorva
+Comment=View device management and endpoint protection status
+Exec=mdm-gui
+TryExec=mdm-gui
+Icon=security-high
+Terminal=false
+Categories=System;Security;

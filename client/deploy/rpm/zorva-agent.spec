@@ -7,6 +7,12 @@ URL:            https://github.com/OpenHATOS/zorva
 BuildRequires:  systemd-rpm-macros
 Requires:       polkit
 Requires:       policycoreutils
+# Iced loads these display libraries at runtime.
+Requires:       libX11-xcb%{?_isa}
+Requires:       libXcursor%{?_isa}
+Requires:       libXi%{?_isa}
+Requires:       libwayland-client%{?_isa}
+Requires:       libxkbcommon-x11%{?_isa}
 Recommends:     wireguard-tools
 Recommends:     iproute
 Recommends:     nftables
@@ -16,11 +22,14 @@ Recommends:     btrfs-progs
 %description
 The Zorva Linux agent provides local device policy and endpoint protection.
 It can also enrol with a Zorva management server. This package includes the
-agent, command-line interface, systemd unit and Polkit policy.
+agent, desktop app, command-line interface, systemd unit and Polkit policy.
 
 %install
 install -D -m 0755 "%{zorva_binaries}/mdm-serviced" "%{buildroot}%{_bindir}/mdm-serviced"
 install -D -m 0755 "%{zorva_binaries}/mdm" "%{buildroot}%{_bindir}/mdm"
+install -D -m 0755 "%{zorva_binaries}/mdm-gui" "%{buildroot}%{_bindir}/mdm-gui"
+install -D -m 0644 "%{zorva_workspace}/deploy/desktop/org.openhatos.zorva.desktop" \
+    "%{buildroot}%{_datadir}/applications/org.openhatos.zorva.desktop"
 install -D -m 0644 "%{zorva_workspace}/deploy/systemd/mdm-serviced.service" \
     "%{buildroot}%{_unitdir}/mdm-serviced.service"
 install -D -m 0644 "%{zorva_workspace}/deploy/polkit/org.openhatos.mdm.policy" \
@@ -45,6 +54,8 @@ install -D -m 0644 "%{zorva_workspace}/LICENSE-APACHE" "%{buildroot}%{_licensedi
 %license %{_licensedir}/%{name}/LICENSE-APACHE
 %{_bindir}/mdm-serviced
 %{_bindir}/mdm
+%{_bindir}/mdm-gui
+%{_datadir}/applications/org.openhatos.zorva.desktop
 %{_unitdir}/mdm-serviced.service
 %{_prefix}/lib/tmpfiles.d/zorva-resolved.conf
 %{_datadir}/polkit-1/actions/org.openhatos.mdm.policy

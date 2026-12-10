@@ -140,11 +140,11 @@ if [[ -n "${ZORVA_TEST_RPM_DIR:-}" ]]; then
 else
     require_bin rpmbuild
     if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
-        echo "==> [1/6] Building Zorva binaries (mdm-api, mdm-relay, mdm-serviced, mdm)"
+        echo "==> [1/6] Building Zorva server, relay, agent, CLI and desktop app"
         cargo build --release --locked --target-dir "$TARGET_DIR" \
             --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api -p mdm-relay
         cargo build --release --locked --target-dir "$TARGET_DIR" \
-            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p mdm-cli
+            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p mdm-cli -p mdm-gui
     else
         echo "==> [1/6] Using prebuilt Zorva release binaries"
     fi
@@ -420,8 +420,10 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
-sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld
+sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld \
+    desktop-file-utils xorg-x11-server-Xvfb xdotool glib2 dejavu-sans-fonts
 rpm -q zorva-agent
+desktop-file-validate /usr/share/applications/org.openhatos.zorva.desktop
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 sudo install -d /var/lib/mdm-service/rollback-vm
 sudo truncate -s 512M /var/lib/mdm-service/rollback-vm.img
@@ -799,6 +801,31 @@ fi
 echo "  Startup configuration audit recorded the local change and exposed it to the root CLI."
 
 REMOTE_PROTECTION
+
+echo "  Opening the installed Zorva desktop app as the device user..."
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_DESKTOP'
+set -euo pipefail
+desktop_dir="$(mktemp -d)"
+Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp \
+    3>"$desktop_dir/display" >"$desktop_dir/xvfb.log" 2>&1 &
+xvfb_pid=$!
+trap 'kill "$xvfb_pid" 2>/dev/null || true; rm -rf "$desktop_dir"' EXIT
+for _ in $(seq 1 20); do
+    [[ -s "$desktop_dir/display" ]] && break
+    sleep 0.2
+done
+if [[ ! -s "$desktop_dir/display" ]]; then
+    cat "$desktop_dir/xvfb.log" >&2
+    exit 1
+fi
+export DISPLAY=":$(cat "$desktop_dir/display")"
+gio launch /usr/share/applications/org.openhatos.zorva.desktop >"$desktop_dir/zorva.log" 2>&1
+if ! timeout 20 xdotool search --sync --onlyvisible --name '^Zorva$' >/dev/null; then
+    cat "$desktop_dir/zorva.log" >&2
+    exit 1
+fi
+echo "  The Fedora desktop launcher opened the Zorva window before enrolment."
+REMOTE_DESKTOP
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
@@ -1493,6 +1520,8 @@ if rpm -q zorva-agent || systemctl is-active --quiet mdm-serviced; then
     echo "error: agent package or running service remains after removal" >&2
     exit 1
 fi
+test ! -e /usr/share/applications/org.openhatos.zorva.desktop
+test ! -x /usr/bin/mdm-gui
 sudo test -s /var/lib/mdm-service/state.json
 if sudo test -f /sys/kernel/tracing/instances/eep/tracing_on; then
     [[ "$(sudo cat /sys/kernel/tracing/instances/eep/tracing_on)" == 0 ]]

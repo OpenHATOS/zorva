@@ -1,9 +1,9 @@
-//! Desktop GUI for `OpenHATOS` MDM built with Iced.
+//! Zorva desktop application built with Iced.
 //!
 //! Communicates asynchronously with the local `mdm-serviced` daemon via [`LocalServiceClient`]
 //! so network and IPC I/O never blocks the UI thread.
 
-use iced::widget::{button, column, container, row, text, text_input};
+use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length, Task};
 use mdm_ipc::{
     DEFAULT_SERVICE_URL, EnrollRequest, LocalChecksResponse, LocalServiceClient,
@@ -68,7 +68,7 @@ impl App {
     /// Returns the window title.
     #[must_use]
     pub fn title(&self) -> String {
-        "OpenHATOS MDM".to_owned()
+        "Zorva".to_owned()
     }
 
     /// Processes a [`Message`] and returns any follow-up async [`Task`].
@@ -249,7 +249,7 @@ impl App {
         };
 
         let content = column![
-            text("OpenHATOS MDM").size(24),
+            text("Zorva").size(24),
             text(&self.banner),
             device_summary,
             text(protection_summary),
@@ -259,7 +259,7 @@ impl App {
         .spacing(16)
         .padding(20);
 
-        container(content)
+        container(scrollable(content))
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
