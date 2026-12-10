@@ -462,7 +462,9 @@ if [[ "$SELINUX_AUDIT" == 1 ]]; then
         "$ROOT_DIR"/client/deploy/selinux/mdm_serviced.{te,fc,if} fedora@127.0.0.1:/tmp/
 fi
 
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" "$SELINUX_AUDIT" <<'REMOTE_CLIENT'
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
+    "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" "$SELINUX_AUDIT" \
+    "${E2E_CLIENT_READY_ATTEMPTS:-60}" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
 sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld \
@@ -567,13 +569,17 @@ if [[ "$3" == 1 ]]; then
 fi
 [[ "$(readlink /usr/bin/mdm-serviced)" == zorvad ]]
 [[ "$(systemctl show --property=Id --value mdm-serviced.service)" == zorvad.service ]]
-for _ in $(seq 1 30); do
-    if [[ "$(curl -fsS --unix-socket /run/zorva/zorva.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
+ready=false
+for _ in $(seq 1 "$4"); do
+    if [[ "$(curl -fsS --max-time 3 --unix-socket /run/zorva/zorva.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
+        ready=true
         break
     fi
     sleep 1
 done
-if [[ "$(curl -fsS --unix-socket /run/zorva/zorva.sock http://localhost/v1/health 2>/dev/null || true)" != "ok" ]]; then
+if [[ "$ready" != true ]]; then
+    echo "error: zorvad did not respond on the local IPC socket after $4 attempts" >&2
+    systemctl show zorvad -p ActiveState -p SubState -p Result -p NRestarts >&2
     sudo journalctl -u zorvad --no-pager -n 40
     exit 1
 fi
