@@ -1,4 +1,4 @@
-//! User-session Secret Service (`oo7`) helper for `mdm-cli` and `mdm-gui`.
+//! User-session Secret Service (`oo7`) helper for `zorva-cli` and `mdm-gui`.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;

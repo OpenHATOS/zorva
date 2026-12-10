@@ -26,7 +26,8 @@ agent, desktop app, command-line interface, systemd unit and Polkit policy.
 
 %install
 install -D -m 0755 "%{zorva_binaries}/mdm-serviced" "%{buildroot}%{_bindir}/mdm-serviced"
-install -D -m 0755 "%{zorva_binaries}/mdm" "%{buildroot}%{_bindir}/mdm"
+install -D -m 0755 "%{zorva_binaries}/zorva-cli" "%{buildroot}%{_bindir}/zorva-cli"
+ln -s zorva-cli "%{buildroot}%{_bindir}/mdm"
 install -D -m 0755 "%{zorva_binaries}/mdm-gui" "%{buildroot}%{_bindir}/mdm-gui"
 install -D -m 0644 "%{zorva_workspace}/deploy/desktop/org.openhatos.zorva.desktop" \
     "%{buildroot}%{_datadir}/applications/org.openhatos.zorva.desktop"
@@ -54,6 +55,7 @@ install -D -m 0644 "%{zorva_workspace}/LICENSE-APACHE" "%{buildroot}%{_licensedi
 %license %{_licensedir}/%{name}/LICENSE-APACHE
 %{_bindir}/mdm-serviced
 %{_bindir}/mdm
+%{_bindir}/zorva-cli
 %{_bindir}/mdm-gui
 %{_datadir}/applications/org.openhatos.zorva.desktop
 %{_unitdir}/mdm-serviced.service

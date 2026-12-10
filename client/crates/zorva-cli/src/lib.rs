@@ -1,4 +1,4 @@
-//! `OpenHATOS` MDM command-line interface (`mdm`).
+//! Zorva command-line interface (`zorva-cli`).
 //!
 //! Communicates with the local `mdm-serviced` daemon over IPC.
 
@@ -12,7 +12,11 @@ use std::path::PathBuf;
 
 /// Command-line interface for managing a device via the local `OpenHATOS` MDM service.
 #[derive(Debug, Parser)]
-#[command(name = "mdm", version, about = "OpenHATOS MDM CLI")]
+#[command(
+    name = "zorva-cli",
+    version,
+    about = "Zorva device management and endpoint protection"
+)]
 pub struct Cli {
     /// Base URL of the local `mdm-serviced` IPC endpoint.
     #[arg(long, env = "MDM_SERVICE_URL", default_value = DEFAULT_SERVICE_URL)]
@@ -38,15 +42,28 @@ pub enum Command {
         #[command(subcommand)]
         action: ProtectionCommand,
     },
+    /// Inspect software and firmware inventory.
+    Inventory {
+        /// Inventory to display.
+        #[command(subcommand)]
+        action: InventoryAction,
+    },
+    /// Enable host network isolation. Use a local console.
+    Isolate,
+    /// Release host network isolation.
+    Unisolate,
     /// Display installed packages, available updates, and unapplied security advisories.
+    #[command(hide = true)]
     Packages {
         /// Show only unapplied security advisories and security-related updates.
         #[arg(long)]
         security_only: bool,
     },
     /// Display installed Flatpak applications, remotes, and available updates.
+    #[command(hide = true)]
     Flatpaks,
     /// Display hardware firmware inventory, pending LVFS updates, and HSI level.
+    #[command(hide = true)]
     Firmware,
     /// Configure the local service to enroll with a remote `mdm-api` server using an enrollment code or `--api-url`.
     Enroll {
@@ -85,7 +102,22 @@ pub enum Command {
     },
 }
 
-/// Subcommands under `mdm cert`.
+/// Subcommands under `zorva-cli inventory`.
+#[derive(Debug, Subcommand)]
+pub enum InventoryAction {
+    /// Display installed packages, available updates, and security advisories.
+    Packages {
+        /// Show only unapplied security advisories and security-related updates.
+        #[arg(long)]
+        security_only: bool,
+    },
+    /// Display installed Flatpak applications, remotes, and available updates.
+    Flatpaks,
+    /// Display hardware firmware inventory, pending LVFS updates, and HSI level.
+    Firmware,
+}
+
+/// Subcommands under `zorva-cli cert`.
 #[derive(Debug, Subcommand)]
 pub enum CertAction {
     /// Issue a short-lived certificate for a `MagicDNS` FQDN.
@@ -103,14 +135,14 @@ pub enum CertAction {
     Status,
 }
 
-/// Subcommands under `mdm net`.
+/// Subcommands under `zorva-cli net`.
 #[derive(Debug, Subcommand)]
 pub enum NetAction {
     /// Show the overlay address and the applied mesh rules and peers.
     Status,
 }
 
-/// Subcommands under `mdm checks`.
+/// Subcommands under `zorva-cli checks`.
 #[derive(Debug, Subcommand)]
 pub enum ChecksAction {
     /// List cached check results (failing checks first) with severity and mode.
@@ -320,13 +352,9 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
     let client = LocalServiceClient::new(cli.service_url)?;
 
     match cli.command {
-        Command::Status => {
-            let status = client.status().await?;
-            if cli.json {
-                Ok(serde_json::to_string_pretty(&status)?)
-            } else {
-                Ok(format_status_output(&status))
-            }
+        Command::Status => run_status(&client, cli.json).await,
+        action @ (Command::Isolate | Command::Unisolate) => {
+            run_isolation(&client, matches!(action, Command::Isolate), cli.json).await
         }
         Command::Protect { action } => match action {
             ProtectionCommand::Status => {
@@ -338,14 +366,12 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 }
             }
             action @ (ProtectionCommand::Isolate | ProtectionCommand::Unisolate) => {
-                let status = client
-                    .set_protection_isolation(matches!(action, ProtectionCommand::Isolate))
-                    .await?;
-                if cli.json {
-                    Ok(serde_json::to_string_pretty(&status)?)
-                } else {
-                    Ok(format!("Protection: {:?}", status.protection_status))
-                }
+                run_isolation(
+                    &client,
+                    matches!(action, ProtectionCommand::Isolate),
+                    cli.json,
+                )
+                .await
             }
             ProtectionCommand::DnsBypass { action } => {
                 let status = client
@@ -452,7 +478,10 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 }
             }
         },
-        Command::Packages { security_only } => {
+        Command::Packages { security_only }
+        | Command::Inventory {
+            action: InventoryAction::Packages { security_only },
+        } => {
             let inv = client.packages(security_only).await?;
             if cli.json {
                 Ok(serde_json::to_string_pretty(&inv)?)
@@ -460,7 +489,10 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(format_packages_output(&inv))
             }
         }
-        Command::Flatpaks => {
+        Command::Flatpaks
+        | Command::Inventory {
+            action: InventoryAction::Flatpaks,
+        } => {
             let inv = client.flatpaks().await?;
             if cli.json {
                 Ok(serde_json::to_string_pretty(&inv)?)
@@ -468,7 +500,10 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(format_flatpaks_output(&inv))
             }
         }
-        Command::Firmware => {
+        Command::Firmware
+        | Command::Inventory {
+            action: InventoryAction::Firmware,
+        } => {
             let inv = client.firmware().await?;
             if cli.json {
                 Ok(serde_json::to_string_pretty(&inv)?)
@@ -722,6 +757,51 @@ fn format_protection_events(events: &[eep_core::SecurityEvent]) -> String {
         }
     }
     output
+}
+
+async fn run_status(client: &LocalServiceClient, json: bool) -> Result<String, CliError> {
+    let (status, protection) = tokio::join!(client.status(), client.protection_status());
+    let status = status?;
+    if json {
+        let mut output = serde_json::to_value(&status)?;
+        if let Ok(protection) = protection {
+            output["protection"] = serde_json::to_value(protection)?;
+        }
+        return Ok(serde_json::to_string_pretty(&output)?);
+    }
+
+    let mut output = format_status_output(&status);
+    let _ = write!(
+        output,
+        "\nPolicy Checks:    {}",
+        status.device.spec.checks.len()
+    );
+    match protection {
+        Ok(protection) => {
+            let _ = write!(
+                output,
+                "\nProtection:       {:?}",
+                protection.protection_status
+            );
+        }
+        Err(err) => {
+            let _ = write!(output, "\nProtection:       unavailable ({err})");
+        }
+    }
+    Ok(output)
+}
+
+async fn run_isolation(
+    client: &LocalServiceClient,
+    enabled: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let status = client.set_protection_isolation(enabled).await?;
+    if json {
+        Ok(serde_json::to_string_pretty(&status)?)
+    } else {
+        Ok(format!("Protection: {:?}", status.protection_status))
+    }
 }
 
 async fn run_protection_feeds(
@@ -993,6 +1073,22 @@ mod tests {
             Command::Packages { security_only } => assert!(security_only),
             _ => panic!("expected packages command"),
         }
+    }
+
+    #[test]
+    fn parses_zorva_inventory_and_isolation() {
+        let cli = Cli::try_parse_from(["zorva-cli", "inventory", "packages", "--security-only"])
+            .expect("parse inventory");
+        assert!(matches!(
+            cli.command,
+            Command::Inventory {
+                action: InventoryAction::Packages {
+                    security_only: true
+                }
+            },
+        ));
+        let cli = Cli::try_parse_from(["zorva-cli", "isolate"]).expect("parse isolation");
+        assert!(matches!(cli.command, Command::Isolate));
     }
 
     #[test]

@@ -11,8 +11,10 @@ These commands apply to development builds that include the local protection eng
 
 ## Check your device
 
-1. Run `mdm status` to see the enrolment status.
-2. Run `mdm protect status` to see the protection status.
+Run `zorva-cli status` to see enrolment, policy check count, and protection
+status. Use `zorva-cli protect status` for protection details and
+`zorva-cli inventory packages` for software updates. Existing scripts can
+continue to call `mdm`.
 
 Open **Zorva** from your Fedora application menu to see enrolment status,
 cached device health checks, and local protection status in one window.
@@ -31,7 +33,7 @@ is complete.
 
 ## Scan a file
 
-Run `sudo mdm protect scan /path/to/file` to scan a file. Read the result in
+Run `sudo zorva-cli protect scan /path/to/file` to scan a file. Read the result in
 the terminal.
 
 To quarantine the file if the scan finds a threat, add `--quarantine`.

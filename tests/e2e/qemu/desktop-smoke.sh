@@ -45,7 +45,7 @@ xdotool windowfocus --sync "$window"
 xclip -selection clipboard "$code_file" >"$desktop_dir/clipboard.log" 2>&1
 xdotool key --clearmodifiers --delay 250 ctrl+v Return
 for _ in $(seq 1 30); do
-    if mdm status --json | jq -e '.device.enrollment == "enrolled"' >/dev/null; then
+    if zorva-cli status --json | jq -e '.device.enrollment == "enrolled"' >/dev/null; then
         echo "  The desktop app enrolled the mesh peer with a CA-pinned code."
         exit 0
     fi

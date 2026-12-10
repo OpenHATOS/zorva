@@ -1,8 +1,8 @@
-//! Entry point for the `mdm` CLI binary.
+//! Entry point for the `zorva-cli` CLI binary.
 
 use clap::Parser;
-use mdm_cli::{Cli, run};
 use std::process::ExitCode;
+use zorva_cli::{Cli, run};
 
 #[tokio::main]
 async fn main() -> ExitCode {

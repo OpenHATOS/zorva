@@ -4,7 +4,7 @@ members = [
     "crates/mdm-core",
     "crates/mdm-ipc",
     "crates/mdm-service",
-    "crates/mdm-cli",
+    "crates/zorva-cli",
     "crates/mdm-gui",
     "crates/eep-core",
     "crates/eep-client",

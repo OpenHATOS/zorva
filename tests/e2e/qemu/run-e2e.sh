@@ -144,7 +144,7 @@ else
         cargo build --release --locked --target-dir "$TARGET_DIR" \
             --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api -p mdm-relay
         cargo build --release --locked --target-dir "$TARGET_DIR" \
-            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p mdm-cli -p mdm-gui
+            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p zorva-cli -p mdm-gui
     else
         echo "==> [1/6] Using prebuilt Zorva release binaries"
     fi
@@ -504,14 +504,21 @@ echo "  Checking local protection before enrolment on the shared socket..."
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_PROTECTION'
 set -eEuo pipefail
 trap 'echo "Standalone protection assertion failed at line $LINENO: $BASH_COMMAND" >&2' ERR
-LOCAL_ID="$(mdm status --json | jq -er '.device |
+[[ "$(readlink /usr/bin/mdm)" == zorva-cli ]]
+zorva-cli status --json | jq -e '
+    .device.enrollment == "standalone" and .protection.protection_status == "protected"' >/dev/null
+zorva-cli inventory packages --security-only --json > /tmp/zorva-inventory.json
+mdm packages --security-only --json > /tmp/zorva-legacy-inventory.json
+jq -s -e 'map(del(.collected_at)) | .[0] == .[1]' /tmp/zorva-inventory.json /tmp/zorva-legacy-inventory.json >/dev/null
+rm /tmp/zorva-inventory.json /tmp/zorva-legacy-inventory.json
+LOCAL_ID="$(zorva-cli status --json | jq -er '.device |
     select(.enrollment == "standalone" and .spec.checks[0].check_id == "updates.reboot_pending") | .id')"
-mdm cert status --json | jq -e '. == null' >/dev/null
-mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
+zorva-cli cert status --json | jq -e '. == null' >/dev/null
+zorva-cli protect status --json | jq -e --arg id "$LOCAL_ID" \
     '.endpoint_id == $id and .api_url == null and .feed_stats.blocked_hashes > 0' >/dev/null
-mdm protect status --json | jq -e '.engine_health.nftables_active' >/dev/null
-mdm protect status --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
-baseline_domains="$(mdm protect status --json | jq -er '.feed_stats.blocked_fqdns')"
+zorva-cli protect status --json | jq -e '.engine_health.nftables_active' >/dev/null
+zorva-cli protect status --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+baseline_domains="$(zorva-cli protect status --json | jq -er '.feed_stats.blocked_fqdns')"
 feed_dir="$(mktemp -d)"
 trap 'rm -rf "$feed_dir"' EXIT
 jq -nc --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -522,20 +529,20 @@ signature="$(od -An -v -tx1 "$feed_dir/signature" | tr -d '[:space:]')"
 jq -n --rawfile payload "$feed_dir/payload.json" --arg signature "$signature" \
     '{payload:$payload, signature:$signature}' >"$feed_dir/bundle.json"
 jq '.payload += " "' "$feed_dir/bundle.json" >"$feed_dir/tampered.json"
-if sudo mdm protect feeds apply "$feed_dir/tampered.json"; then
+if sudo zorva-cli protect feeds apply "$feed_dir/tampered.json"; then
     echo "error: CLI accepted the tampered feed" >&2
     exit 1
 fi
-if mdm protect feeds apply "$feed_dir/bundle.json"; then
+if zorva-cli protect feeds apply "$feed_dir/bundle.json"; then
     echo "error: unprivileged user applied a signed feed" >&2
     exit 1
 fi
-sudo mdm protect feeds apply "$feed_dir/bundle.json" --json |
+sudo zorva-cli protect feeds apply "$feed_dir/bundle.json" --json |
     jq -e --argjson expected "$((baseline_domains + 1))" '.blocked_fqdns == $expected' >/dev/null
-sudo mdm protect feeds update --json |
+sudo zorva-cli protect feeds update --json |
     jq -e --argjson expected "$((baseline_domains + 1))" '.blocked_fqdns == $expected' >/dev/null
-[[ "$(mdm protect status --json | jq -er '.feed_stats.blocked_fqdns')" == "$((baseline_domains + 1))" ]]
-if sudo mdm protect dns-bypass disable; then
+[[ "$(zorva-cli protect status --json | jq -er '.feed_stats.blocked_fqdns')" == "$((baseline_domains + 1))" ]]
+if sudo zorva-cli protect dns-bypass disable; then
     echo "error: CLI overrode standalone DNS bypass policy" >&2
     exit 1
 fi
@@ -543,15 +550,15 @@ jq 'del(.protection)' /etc/mdm-e2e-local-policy.json | sudo tee /etc/mdm-e2e-loc
 sudo mv /etc/mdm-e2e-local-policy.json.next /etc/mdm-e2e-local-policy.json
 sudo systemctl restart mdm-serviced
 for attempt in $(seq 1 30); do
-    if mdm protect status --json 2>/dev/null |
+    if zorva-cli protect status --json 2>/dev/null |
         jq -e '.engine_health.nftables_active and (.engine_health.dns_bypass_protection_active | not)' >/dev/null; then
         break
     fi
     sleep 1
 done
-mdm protect status --json |
+zorva-cli protect status --json |
     jq -e '.engine_health.nftables_active and (.engine_health.dns_bypass_protection_active | not)' >/dev/null
-[[ "$(mdm protect status --json | jq -er '.feed_stats.blocked_fqdns')" == "$((baseline_domains + 1))" ]]
+[[ "$(zorva-cli protect status --json | jq -er '.feed_stats.blocked_fqdns')" == "$((baseline_domains + 1))" ]]
 echo "  The standalone agent rejected a tampered feed and restored a verified feed after restart."
 echo "  The packaged agent applied standalone DNS bypass policy from its local file."
 
@@ -574,33 +581,33 @@ for endpoint in rules feeds/update; do
 done
 echo "  Standalone protection data and policy mutations are restricted to root."
 RECOVERY_FILE=/var/lib/mdm-service/rollback-vm/documents/recovery.txt
-mdm protect status --json | jq -e '.engine_health.btrfs_rollback_available' >/dev/null
+zorva-cli protect status --json | jq -e '.engine_health.btrfs_rollback_available' >/dev/null
 printf 'Original document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
-SNAPSHOT_ID="$(sudo mdm protect rollback create --reason 'Fedora VM release check' --json | jq -er '.id')"
-if mdm protect rollback list --json >/dev/null 2>&1; then
+SNAPSHOT_ID="$(sudo zorva-cli protect rollback create --reason 'Fedora VM release check' --json | jq -er '.id')"
+if zorva-cli protect rollback list --json >/dev/null 2>&1; then
     echo "error: unprivileged user could list rollback snapshots" >&2
     exit 1
 fi
-sudo mdm protect rollback list --json |
+sudo zorva-cli protect rollback list --json |
     jq -e --arg id "$SNAPSHOT_ID" 'any(.[]; .id == $id)' >/dev/null
 printf 'Modified document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
-if mdm protect rollback restore "$SNAPSHOT_ID" "$RECOVERY_FILE" >/dev/null 2>&1; then
+if zorva-cli protect rollback restore "$SNAPSHOT_ID" "$RECOVERY_FILE" >/dev/null 2>&1; then
     echo "error: unprivileged user could restore a file from a snapshot" >&2
     exit 1
 fi
 [[ "$(sudo cat "$RECOVERY_FILE")" == "Modified document" ]]
-sudo mdm protect rollback restore "$SNAPSHOT_ID" "$RECOVERY_FILE" --json |
+sudo zorva-cli protect rollback restore "$SNAPSHOT_ID" "$RECOVERY_FILE" --json |
     jq -e --arg id "$SNAPSHOT_ID" --arg path "$RECOVERY_FILE" \
         '.snapshot_id == $id and .restored_path == $path and .bytes_restored > 0' >/dev/null
 [[ "$(sudo cat "$RECOVERY_FILE")" == "Original document" ]]
 echo "  The packaged standalone CLI created, listed, and restored from a Btrfs snapshot."
 
-if ! mdm protect status --json | jq -e '.engine_health.process_monitor_active' >/dev/null; then
+if ! zorva-cli protect status --json | jq -e '.engine_health.process_monitor_active' >/dev/null; then
     sudo journalctl -u mdm-serviced --no-pager -n 30
     exit 1
 fi
 PROC_FIXTURE="$(mktemp /dev/shm/zproc.XXXXXX)"
-if mdm protect events --json >/dev/null 2>&1; then
+if zorva-cli protect events --json >/dev/null 2>&1; then
     echo "error: unprivileged user could read local protection events" >&2
     exit 1
 fi
@@ -609,7 +616,7 @@ chmod u+x "$PROC_FIXTURE"
 "$PROC_FIXTURE" 1
 unlink "$PROC_FIXTURE"
 for _ in $(seq 1 15); do
-    if sudo mdm protect events --limit 50 --json |
+    if sudo zorva-cli protect events --limit 50 --json |
         jq -e --arg file "${PROC_FIXTURE##*/}" 'any(.[];
             .kind == "suspicious_process_chain" and .rule_name == "dev_shm_execution"
             and ((.process.lineage // "") | contains($file)))' >/dev/null; then
@@ -617,11 +624,11 @@ for _ in $(seq 1 15); do
     fi
     sleep 1
 done
-if ! sudo mdm protect events --limit 50 --json |
+if ! sudo zorva-cli protect events --limit 50 --json |
     jq -e --arg file "${PROC_FIXTURE##*/}" 'any(.[];
         .kind == "suspicious_process_chain" and .rule_name == "dev_shm_execution"
         and ((.process.lineage // "") | contains($file)))' >/dev/null; then
-    sudo mdm protect events --limit 20 --json |
+    sudo zorva-cli protect events --limit 20 --json |
         jq -c 'map({kind, rule_name, target, fixture_lineage: .process.lineage})'
     sudo journalctl -u mdm-serviced --no-pager -n 20
     exit 1
@@ -629,27 +636,27 @@ fi
 sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/processes?limit=10' |
     jq -e 'length > 0' >/dev/null
 echo "  The packaged standalone agent recorded kernel process execution and lineage."
-sudo mdm protect events --limit 1 --json | jq -e 'length == 1' >/dev/null
+sudo zorva-cli protect events --limit 1 --json | jq -e 'length == 1' >/dev/null
 sudo nft list table inet zorva >/dev/null
 TEST_REPO=http://10.42.0.11:8081/repodata/repomd.xml
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
-if mdm protect rules block ip 10.42.0.11; then
+if zorva-cli protect rules block ip 10.42.0.11; then
     echo "error: an unprivileged CLI request added a protection rule" >&2
     exit 1
 fi
-RULE_ID="$(sudo mdm protect rules block ip 10.42.0.11 --reason 'VM fixture' --json |
+RULE_ID="$(sudo zorva-cli protect rules block ip 10.42.0.11 --reason 'VM fixture' --json |
     jq -er 'select(.kind == "ip" and .action == "block" and .reason == "VM fixture") | .id')"
-sudo mdm protect rules list --json | jq -e --arg id "$RULE_ID" 'any(.[]; .id == $id)' >/dev/null
+sudo zorva-cli protect rules list --json | jq -e --arg id "$RULE_ID" 'any(.[]; .id == $id)' >/dev/null
 if curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null; then
     echo "error: unified firewall allowed a blocked address" >&2
     exit 1
 fi
 sudo nft list table inet zorva | grep -F '10.42.0.11' >/dev/null
-sudo mdm protect rules remove "$RULE_ID" --json | jq -e '.removed' >/dev/null
-sudo mdm protect rules list --json | jq -e --arg id "$RULE_ID" 'all(.[]; .id != $id)' >/dev/null
+sudo zorva-cli protect rules remove "$RULE_ID" --json | jq -e '.removed' >/dev/null
+sudo zorva-cli protect rules list --json | jq -e --arg id "$RULE_ID" 'all(.[]; .id != $id)' >/dev/null
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
 echo "  Unified firewall blocked and restored a fixture connection while standalone."
-if ! mdm protect status --json | jq -e '.engine_health.dns_filter_active' >/dev/null; then
+if ! zorva-cli protect status --json | jq -e '.engine_health.dns_filter_active' >/dev/null; then
     sudo journalctl -u mdm-serviced --no-pager -n 20
     exit 1
 fi
@@ -658,11 +665,11 @@ BYPASS_URL=http://localhost/v1/protect/network/dns-bypass
 BYPASS_FORBIDDEN="$(curl -sS --unix-socket "$SOCKET" -o /dev/null -w '%{http_code}' \
     -H 'Content-Type: application/json' --data '{"enabled":true}' "$BYPASS_URL")"
 [[ "$BYPASS_FORBIDDEN" == 403 ]]
-if mdm protect dns-bypass enable; then
+if zorva-cli protect dns-bypass enable; then
     echo "error: an unprivileged CLI request changed DNS bypass protection" >&2
     exit 1
 fi
-sudo mdm protect dns-bypass enable --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+sudo zorva-cli protect dns-bypass enable --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
 sudo nft list set inet zorva blocked_doh_ipv4 | grep -F '1.1.1.1' >/dev/null
 sudo nft list chain inet zorva output | grep -F 'ip daddr @blocked_doh_ipv4 tcp dport 443' >/dev/null
 sudo nft list chain inet zorva output | grep -F 'tcp dport { 53, 853 }' >/dev/null
@@ -671,7 +678,7 @@ if dig +short +tries=1 +time=3 @10.42.0.10 bypass-fixture.zorva.test | grep -Fx 
     exit 1
 fi
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.55 allowed.zorva.test)" == "192.0.2.44" ]]
-sudo mdm protect dns-bypass disable --json | jq -e '.engine_health.dns_bypass_protection_active == false' >/dev/null
+sudo zorva-cli protect dns-bypass disable --json | jq -e '.engine_health.dns_bypass_protection_active == false' >/dev/null
 [[ "$(dig +short +tries=1 +time=3 @10.42.0.10 bypass-fixture.zorva.test)" == "192.0.2.53" ]]
 echo "  The unified DNS filter remained reachable while the firewall rejected direct DNS."
 upstream_answer="$(dig +short +tries=1 +time=3 @127.0.0.1 blocked.zorva.test)"
@@ -695,25 +702,25 @@ fi
 dig +tries=1 +time=3 @127.0.0.53 blocked.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
 echo "  System DNS answered and blocked fixture queries through the unified filter."
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test)" == "192.0.2.44" ]]
-URL_RULE="$(sudo mdm protect rules block url http://url-rule.zorva.test/download --json | jq -er '.id')"
+URL_RULE="$(sudo zorva-cli protect rules block url http://url-rule.zorva.test/download --json | jq -er '.id')"
 sudo resolvectl flush-caches
 dig +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
-ALLOW_RULE="$(sudo mdm protect rules allow fqdn url-rule.zorva.test --json | jq -er 'select(.action == "allow") | .id')"
+ALLOW_RULE="$(sudo zorva-cli protect rules allow fqdn url-rule.zorva.test --json | jq -er 'select(.action == "allow") | .id')"
 sudo resolvectl flush-caches
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test)" == "192.0.2.44" ]]
-sudo mdm protect rules remove "$ALLOW_RULE" >/dev/null
+sudo zorva-cli protect rules remove "$ALLOW_RULE" >/dev/null
 sudo resolvectl flush-caches
 dig +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
-sudo mdm protect rules remove "$URL_RULE" >/dev/null
+sudo zorva-cli protect rules remove "$URL_RULE" >/dev/null
 sudo resolvectl flush-caches
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 url-rule.zorva.test)" == "192.0.2.44" ]]
 echo "  The packaged CLI applied and removed DNS block and allow rules while standalone."
 
-if mdm protect scan /etc/os-release >/dev/null 2>&1; then
+if zorva-cli protect scan /etc/os-release >/dev/null 2>&1; then
     echo "error: protection scan accepted an unprivileged Unix peer" >&2
     exit 1
 fi
-sudo mdm protect scan /etc/os-release --json | jq -e '.verdict == "clean"' >/dev/null
+sudo zorva-cli protect scan /etc/os-release --json | jq -e '.verdict == "clean"' >/dev/null
 # Queue a watcher event while standalone using a harmless hash-rule fixture.
 WATCH_DIR=/var/lib/mdm-service/downloads
 FIXTURE="$WATCH_DIR/protection-event-fixture.txt"
@@ -724,8 +731,8 @@ for _ in $(seq 1 20); do
     fi
     sleep 1
 done
-mdm protect status --json | jq -e '.engine_health.watched_dirs == []' >/dev/null
-sudo mdm protect status --json | jq -e --arg dir "$WATCH_DIR" \
+zorva-cli protect status --json | jq -e '.engine_health.watched_dirs == []' >/dev/null
+sudo zorva-cli protect status --json | jq -e --arg dir "$WATCH_DIR" \
     '.engine_health.download_watcher_active and (.engine_health.watched_dirs | index($dir) != null)' >/dev/null
 DIGEST="$(printf '%s\n' 'Zorva QA protection event fixture' | sha256sum | cut -d ' ' -f 1)"
 jq -n --arg digest "$DIGEST" '{kind:"sha256", value:$digest, action:"block"}' |
@@ -738,19 +745,19 @@ for _ in $(seq 1 20); do
     sleep 1
 done
 [[ ! -e "$FIXTURE" ]]
-if mdm protect quarantine list >/dev/null 2>&1; then
+if zorva-cli protect quarantine list >/dev/null 2>&1; then
     echo "error: quarantine list accepted an unprivileged Unix peer" >&2
     exit 1
 fi
-QUARANTINE_ID="$(sudo mdm protect quarantine list --json |
+QUARANTINE_ID="$(sudo zorva-cli protect quarantine list --json |
     jq -er --arg path "$FIXTURE" '.[] | select(.original_path == $path) | .id')"
-sudo mdm protect quarantine restore "$QUARANTINE_ID" --allowlist-hash --json |
+sudo zorva-cli protect quarantine restore "$QUARANTINE_ID" --allowlist-hash --json |
     jq -e --arg id "$QUARANTINE_ID" '.id == $id' >/dev/null
 [[ "$(sudo cat "$FIXTURE")" == "Zorva QA protection event fixture" ]]
-sudo mdm protect quarantine list --json |
+sudo zorva-cli protect quarantine list --json |
     jq -e --arg id "$QUARANTINE_ID" 'all(.[]; .id != $id)' >/dev/null
 echo "  The packaged standalone CLI listed and restored a quarantined file."
-mdm protect status --json | jq -e '
+zorva-cli protect status --json | jq -e '
     .engine_health.fanotify_active and .engine_health.persistence_auditor_active' >/dev/null
 
 # The download watcher is nonrecursive. Exercise the execution guard separately.
@@ -767,23 +774,23 @@ if sudo "$EXEC_FIXTURE"; then
     echo "error: execution guard allowed the blocked fixture" >&2
     exit 1
 fi
-sudo mdm protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
+sudo zorva-cli protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
     any(.[]; .kind == "execution_blocked" and .target == $file)' >/dev/null
 echo "  Execution guard blocked the fixture while standalone."
 
 for _ in $(seq 1 20); do
-    if sudo mdm protect persistence --json | jq -e 'length > 0' >/dev/null; then
+    if sudo zorva-cli protect persistence --json | jq -e 'length > 0' >/dev/null; then
         break
     fi
     sleep 1
 done
-sudo mdm protect persistence --json | jq -e 'length > 0' >/dev/null
+sudo zorva-cli protect persistence --json | jq -e 'length > 0' >/dev/null
 sudo mkdir -p /etc/xdg/autostart
 printf '[Desktop Entry]\nType=Application\nHidden=true\nExec=/usr/bin/true zorva-audit-fixture\n' |
     sudo tee /etc/xdg/autostart/zorva-audit-fixture.desktop >/dev/null
 found_audit=false
 for _ in $(seq 1 20); do
-    if sudo mdm protect events --json | jq -e 'any(.[]; .kind == "persistence_changed" and
+    if sudo zorva-cli protect events --json | jq -e 'any(.[]; .kind == "persistence_changed" and
         .target == "/etc/xdg/autostart/zorva-audit-fixture.desktop" and
         (.summary | contains("Exec=/usr/bin/true zorva-audit-fixture")))' >/dev/null; then
         found_audit=true
@@ -792,9 +799,9 @@ for _ in $(seq 1 20); do
     sleep 1
 done
 [[ "$found_audit" == true ]]
-sudo mdm protect persistence --json | jq -e 'any(.[]; .vector == "user_autostart" and
+sudo zorva-cli protect persistence --json | jq -e 'any(.[]; .vector == "user_autostart" and
     .path == "/etc/xdg/autostart/zorva-audit-fixture.desktop")' >/dev/null
-if mdm protect persistence --json; then
+if zorva-cli protect persistence --json; then
     echo "error: unprivileged user read the startup configuration baseline" >&2
     exit 1
 fi
@@ -808,22 +815,22 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/bin/mdm enroll --api-url https://management.zorva.test:8080 && sudo /usr/bin/mdm sync"
+    "sudo MDM_ENROLLMENT_TOKEN=${ENROLL_TOKEN} /usr/bin/zorva-cli enroll --api-url https://management.zorva.test:8080 && sudo /usr/bin/zorva-cli sync"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    'mdm status --json' | jq -e '.device | .enrollment == "enrolled" and
+    'zorva-cli status --json' | jq -e '.device | .enrollment == "enrolled" and
         all(.spec.checks[]; .check_id != "updates.reboot_pending")' >/dev/null
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_ISOLATION'
 set -euo pipefail
 SOCKET=/run/mdm-serviced/ipc.sock
-if denied="$(mdm protect isolate --json 2>&1)"; then
+if denied="$(zorva-cli protect isolate --json 2>&1)"; then
     echo "error: unprivileged user could isolate the host" >&2
     exit 1
 fi
 [[ "$denied" == *'HTTP 403'* ]]
 # The live SSH session resumes after local release. Always try to release on failure.
-trap 'sudo mdm protect unisolate >/dev/null' EXIT
-sudo mdm protect isolate --json | jq -e '.protection_status == "isolated"' >/dev/null
+trap 'sudo zorva-cli unisolate >/dev/null' EXIT
+sudo zorva-cli isolate --json | jq -e '.protection_status == "isolated"' >/dev/null
 if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null; then
     echo "error: isolated host reached a non-management endpoint" >&2
     exit 1
@@ -837,43 +844,43 @@ DNS_RULE="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application
     http://localhost/v1/protect/rules | jq -er '.id')"
 sudo resolvectl flush-caches
 dig +tries=1 +time=3 @127.0.0.53 management.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
-sudo mdm protect isolate --json | jq -e '.protection_status == "isolated"' >/dev/null
-if sudo mdm enroll --api-url https://10.42.0.11:8080; then
+sudo zorva-cli protect isolate --json | jq -e '.protection_status == "isolated"' >/dev/null
+if sudo zorva-cli enroll --api-url https://10.42.0.11:8080; then
     echo "error: management endpoint changed during isolation" >&2
     exit 1
 fi
-sudo mdm sync | grep -F 'Synced: true (Enrolled)'
-sudo mdm protect unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
+sudo zorva-cli sync | grep -F 'Synced: true (Enrolled)'
+sudo zorva-cli unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
 echo "  Host isolation kept authenticated hostname-based sync available without DNS."
 sudo jq -e '.last_management_peer == "10.42.0.10:8080"' /var/lib/mdm-service/state.json >/dev/null
 sudo systemctl restart mdm-serviced
 for _ in $(seq 1 30); do
-    if mdm protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null; then
+    if zorva-cli protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null; then
         break
     fi
     sleep 1
 done
 sudo resolvectl flush-caches
 dig +tries=1 +time=3 @127.0.0.53 management.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
-mdm protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null
+zorva-cli protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null
 shopt -s nullglob
 CANARIES=(/var/lib/mdm-service/canaries/.eep-canary-*)
 [[ "${#CANARIES[@]}" -gt 0 ]]
 # Touch only the disposable QA decoy, with no simulated malware.
 sudo mv -- "${CANARIES[0]}" "${CANARIES[0]}.moved"
 for _ in $(seq 1 20); do
-    if mdm protect status --json | jq -e '.protection_status == "isolated"' >/dev/null; then
+    if zorva-cli protect status --json | jq -e '.protection_status == "isolated"' >/dev/null; then
         break
     fi
     sleep 1
 done
-mdm protect status --json | jq -e '.protection_status == "isolated"' >/dev/null
+zorva-cli protect status --json | jq -e '.protection_status == "isolated"' >/dev/null
 if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null; then
     echo "error: automatic isolation did not block the fixture endpoint" >&2
     exit 1
 fi
-sudo mdm sync | grep -F 'Synced: true (Enrolled)'
-sudo mdm protect unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
+sudo zorva-cli sync | grep -F 'Synced: true (Enrolled)'
+sudo zorva-cli protect unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
 sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$DNS_RULE" >/dev/null
 sudo resolvectl flush-caches
 trap - EXIT
@@ -908,8 +915,8 @@ admin_get() {
 MESH_ADDRESS="$(admin_get '/api/v1/mesh/nodes' | jq -er '.[0].ipv4_cgnat')"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_ADDRESS" <<'REMOTE_MESH'
 set -euo pipefail
-MESH_STATUS="$(mdm net status --json)"
-mdm cert status --json | jq -e '.within_validity_period and (.serial_hex | length > 0)' >/dev/null
+MESH_STATUS="$(zorva-cli net status --json)"
+zorva-cli cert status --json | jq -e '.within_validity_period and (.serial_hex | length > 0)' >/dev/null
 if ! jq -e --arg address "$1" '.compliant and .ipv4_cgnat == $address' <<<"$MESH_STATUS" >/dev/null; then
     echo "$MESH_STATUS" >&2
     exit 1
@@ -934,7 +941,7 @@ jq -n '{checks: [{
 
 # The first sync fetches and evaluates signed policy. The next sends its results.
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    'sudo mdm sync && sudo mdm sync'
+    'sudo zorva-cli sync && sudo zorva-cli sync'
 
 DEVICES_JSON="$(admin_get "/api/v1/devices?needs_security_patches=true")"
 DEVICE_ID="$(echo "$DEVICES_JSON" | jq -r '.devices[0].id')"
@@ -968,7 +975,7 @@ echo "  Detected advisory: $ADV_ID ($ADV_CVE)"
 
 echo "  Applying security patch inside Client VM and re-syncing..."
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    "sudo dnf5 upgrade -y --nogpgcheck hatos-test-pkg && sudo mdm sync && sudo mdm sync"
+    "sudo dnf5 upgrade -y --nogpgcheck hatos-test-pkg && sudo zorva-cli sync && sudo zorva-cli sync"
 
 AFTER_JSON="$(admin_get "/api/v1/devices/${DEVICE_ID}")"
 AFTER_SEC="$(echo "$AFTER_JSON" | jq -r '.status.package_summary.security_updates_count')"
@@ -1113,7 +1120,7 @@ bundle = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)
 bundle["ca_fingerprint_sha256"] = "00" * 32
 print("mdm-enroll:" + base64.urlsafe_b64encode(json.dumps(bundle).encode()).decode().rstrip("="))
 PYTHON
-if ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo mdm enroll -' \
+if ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli enroll -' \
     < "$RUN_DIR/peer-enrollment-bad.code" > "$RUN_DIR/peer-enrollment-bad.log" 2>&1; then
     echo "error: packaged agent accepted the wrong enrollment CA fingerprint" >&2
     exit 1
@@ -1126,7 +1133,7 @@ ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s -- peer-enro
     < "$ROOT_DIR/tests/e2e/qemu/desktop-smoke.sh"
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl restart mdm-serviced &&
      for attempt in $(seq 1 20); do
-         if mdm status --json >/dev/null 2>&1; then exec sudo mdm sync --json; fi
+         if zorva-cli status --json >/dev/null 2>&1; then exec sudo zorva-cli sync --json; fi
          sleep 1
      done
      exit 1' |
@@ -1151,8 +1158,8 @@ jq -n '{grant_id:"vm-http",name:"Private web service",destination_resources:["vm
     ports:["tcp:8081","tcp:8443"],posture:{require_checks:["updates.security_pending"]}}' |
     mesh_admin grants --data-binary @-
 sync_mesh_peers() {
-    ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'
-    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'
+    ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync'
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync'
 }
 sync_mesh_peers
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 sudo bash -s \
@@ -1163,13 +1170,13 @@ TLS_DIR="$(mktemp -d /run/zorva-mesh-tls.XXXXXX)"
 openssl genpkey -algorithm ED25519 -out "$TLS_DIR/key.pem"
 # The Ed25519 SPKI contains a fixed prefix followed by the 32-byte public key.
 KEY_B64="$(openssl pkey -in "$TLS_DIR/key.pem" -pubout -outform DER | tail -c 32 | base64 -w0)"
-if denied="$(runuser -u fedora -- mdm cert issue mesh-peer.mesh.internal \
+if denied="$(runuser -u fedora -- zorva-cli cert issue mesh-peer.mesh.internal \
     --public-key-b64 "$KEY_B64" --ttl-hours 1 --json 2>&1)"; then
     echo "error: an unprivileged user could issue a mesh certificate" >&2
     exit 1
 fi
 [[ "$denied" == *'HTTP 403'* ]]
-mdm cert issue mesh-peer.mesh.internal --public-key-b64 "$KEY_B64" --ttl-hours 1 --json \
+zorva-cli cert issue mesh-peer.mesh.internal --public-key-b64 "$KEY_B64" --ttl-hours 1 --json \
     >"$TLS_DIR/certificate.json"
 jq -er '.cert_pem' "$TLS_DIR/certificate.json" >"$TLS_DIR/cert.pem"
 jq -er '.ca_pem' "$TLS_DIR/certificate.json" >/run/zorva-mesh-ca.pem
@@ -1194,7 +1201,7 @@ RULES_URL=http://localhost/v1/protect/rules
 RULE_ID="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
     --data '{"kind":"ip","value":"192.0.2.42","action":"block"}' "$RULES_URL" | jq -er '.id')"
 sudo nft list chain inet zorva output_wg >/dev/null
-sudo mdm sync >/dev/null
+sudo zorva-cli sync >/dev/null
 sudo nft list set inet zorva blocked_ipv4 | grep -F '192.0.2.42' >/dev/null
 sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "$RULES_URL/$RULE_ID" >/dev/null
 echo "  Protection and mesh updates preserved each other's firewall rules."
@@ -1292,15 +1299,15 @@ for pack in essentials recommended strict; do
     expected="$(jq -Ser --arg pack "$pack" 'select(.pack_id == $pack) | .resolved_checks |
         select(length > 0 and all(.[]; .auto_confirm == false and .confirmed == false)) |
         sort_by(.check_id)' <<<"$assignment")"
-    if ! ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'; then
+    if ! ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync'; then
         ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
             'sudo journalctl -u mdm-serviced --no-pager -n 25'
         exit 1
     fi
-    actual="$(ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'mdm status --json' |
+    actual="$(ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'zorva-cli status --json' |
         jq -Ser '.device.spec.checks | sort_by(.check_id)')"
     [[ "$actual" == "$expected" ]]
-    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm checks run --json' |
+    ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli checks run --json' |
         jq -e 'any(.results[]; .check_id == "firewall.enabled" and .status == "fail" and
             (.enforcement.previewed.changes | length > 0))' >/dev/null
     ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
@@ -1324,18 +1331,18 @@ confirm_firewall_enforcement() {
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'sudo systemctl mask --runtime firewalld'
 confirm_firewall_enforcement
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync && mdm status --json' |
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync && zorva-cli status --json' |
     sed -n '/^{/,$p' | jq -e '.device.spec.checks | any(.check_id == "firewall.enabled" and .confirmed)' >/dev/null
 echo "  Firewall enforcement confirmation arrived over signed sync."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_BREAKER'
 set -euo pipefail
 for attempt in 1 2 3; do
-    result="$(sudo mdm checks run --json)"
+    result="$(sudo zorva-cli checks run --json)"
 done
 jq -e 'any(.results[]; .check_id == "firewall.enabled" and .enforcement == "suspended")' <<<"$result"
 sudo systemctl unmask --runtime firewalld
-sudo mdm checks run --json |
+sudo zorva-cli checks run --json |
     jq -e 'any(.results[]; .check_id == "firewall.enabled" and .enforcement == "suspended")'
 ! systemctl is-active --quiet firewalld
 REMOTE_BREAKER
@@ -1344,11 +1351,11 @@ api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
     -X PUT -H 'Content-Type: application/json' --data '{"pack_id":"essentials"}' \
     "$API_URL/api/v1/devices/$DEVICE_ID/assignment" >/dev/null
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    'sudo mdm sync >&2 && sudo mdm checks run --json' |
+    'sudo zorva-cli sync >&2 && sudo zorva-cli checks run --json' |
     jq -e 'any(.results[]; .check_id == "firewall.enabled" and .enforcement.previewed)' >/dev/null
 confirm_firewall_enforcement
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    'sudo mdm sync && systemctl is-active --quiet firewalld && sudo systemctl stop firewalld'
+    'sudo zorva-cli sync && systemctl is-active --quiet firewalld && sudo systemctl stop firewalld'
 echo "  Firewall enforcement stayed suspended until a new pack was previewed and confirmed."
 
 api_curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL/api/v1/fleet/compliance" |
@@ -1384,7 +1391,7 @@ api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" -X PUT 
     -H 'Content-Type: application/json' --data '{"pack_id":"vm-custom"}' \
     "$API_URL/api/v1/devices/$DEVICE_ID/assignment" |
     jq -e '.pack_version == "1.1.0"' >/dev/null
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync >&2 && mdm status --json' |
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync >&2 && zorva-cli status --json' |
     jq -e '.device.spec.checks | length == 1 and .[0].check_id == "firewall.enabled" and .[0].mode == "report"' >/dev/null
 echo "  A custom pack was copied, validated, updated, and delivered over signed sync."
 
@@ -1458,39 +1465,39 @@ update_protection_spec() {
         -H 'Content-Type: application/json' -X PUT --data-binary @- "$spec_url" >/dev/null
 }
 jq '.protection = {dns_bypass:true,report_events:false}' "$RUN_DIR/pre-protection-spec.json" | update_protection_spec
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync && mdm protect status --json' |
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync && zorva-cli protect status --json' |
     sed -n '/^{/,$p' | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl stop mdm-api'
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_CACHED_PROTECTION'
 set -euo pipefail
 sudo systemctl restart mdm-serviced
 for attempt in $(seq 1 30); do
-    if mdm protect status --json 2>/dev/null | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null; then
+    if zorva-cli protect status --json 2>/dev/null | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null; then
         break
     fi
     sleep 1
 done
-mdm protect status --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
-mdm status --json | jq -e '.device.spec.protection.report_events == false' >/dev/null
-if sudo mdm protect dns-bypass disable; then
+zorva-cli protect status --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+zorva-cli status --json | jq -e '.device.spec.protection.report_events == false' >/dev/null
+if sudo zorva-cli protect dns-bypass disable; then
     echo "error: CLI overrode cached DNS bypass policy" >&2
     exit 1
 fi
-sudo mdm protect rules block fqdn policy-offline.zorva.test >/dev/null
+sudo zorva-cli protect rules block fqdn policy-offline.zorva.test >/dev/null
 dig +tries=1 +time=3 @127.0.0.55 policy-offline.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
-sudo mdm protect events --json | jq -e 'any(.[]; .target == "policy-offline.zorva.test")' >/dev/null
+sudo zorva-cli protect events --json | jq -e 'any(.[]; .target == "policy-offline.zorva.test")' >/dev/null
 REMOTE_CACHED_PROTECTION
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl start mdm-api'
 for attempt in $(seq 1 30); do
     if api_curl -fsS "$API_URL/readyz" >/dev/null 2>&1; then break; fi
     sleep 1
 done
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync'
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e 'all(.[]; .target != "policy-offline.zorva.test")' >/dev/null
 update_protection_spec < "$RUN_DIR/pre-protection-spec.json"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    'sudo mdm sync && sudo mdm sync && mdm protect status --json' |
+    'sudo zorva-cli sync && sudo zorva-cli sync && zorva-cli protect status --json' |
     sed -n '/^{/,$p' | jq -e '.engine_health.dns_bypass_protection_active == false' >/dev/null
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e '[.[] | select(.target == "policy-offline.zorva.test")] | length == 1' >/dev/null
@@ -1505,6 +1512,8 @@ if rpm -q zorva-agent || systemctl is-active --quiet mdm-serviced; then
 fi
 test ! -e /usr/share/applications/org.openhatos.zorva.desktop
 test ! -x /usr/bin/mdm-gui
+test ! -e /usr/bin/zorva-cli
+test ! -L /usr/bin/mdm
 sudo test -s /var/lib/mdm-service/state.json
 if sudo test -f /sys/kernel/tracing/instances/eep/tracing_on; then
     [[ "$(sudo cat /sys/kernel/tracing/instances/eep/tracing_on)" == 0 ]]

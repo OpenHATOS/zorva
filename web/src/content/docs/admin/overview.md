@@ -15,13 +15,13 @@ and `systemd-rpm-macros`. Run these commands from the repository root.
 
 ```sh
 cargo build --manifest-path client/Cargo.toml --release --locked \
-  --target-dir target -p mdm-service -p mdm-cli -p mdm-gui
+  --target-dir target -p mdm-service -p zorva-cli -p mdm-gui
 bash scripts/package-fedora-rpm.sh agent target/release target/rpm
 ```
 
 Install the resulting `zorva-agent` RPM on a Fedora device with
 `sudo dnf install /path/to/zorva-agent.rpm`. Start the agent with
-`sudo systemctl enable --now mdm-serviced`. Run `mdm status` to check
+`sudo systemctl enable --now mdm-serviced`. Run `zorva-cli status` to check
 that the agent responds. The same RPM adds **Zorva** to the application
 menu on a Fedora desktop.
 
@@ -207,14 +207,14 @@ The agent needs read and write access to these directories. For paths
 outside the service's writable directories, adjust the systemd sandbox
 to allow access to each selected directory. The supplied unit hides home
 directories with `ProtectHome=yes`. Restart the agent after changes and
-run `sudo mdm protect status --json` to see the configured watch paths.
+run `sudo zorva-cli protect status --json` to see the configured watch paths.
 
 ### Manage local protection rules
 
-Use `sudo mdm protect rules list` to see the rules and their IDs.
-Use `sudo mdm protect rules block fqdn example.org` to block a domain.
-Use `sudo mdm protect rules allow fqdn example.org` to add an allowlist entry.
-Use `sudo mdm protect rules remove <id>` to remove a rule. The block and allow
+Use `sudo zorva-cli protect rules list` to see the rules and their IDs.
+Use `sudo zorva-cli protect rules block fqdn example.org` to block a domain.
+Use `sudo zorva-cli protect rules allow fqdn example.org` to add an allowlist entry.
+Use `sudo zorva-cli protect rules remove <id>` to remove a rule. The block and allow
 commands accept `ip`, `fqdn`, `url`, or `sha256` as the indicator kind.
 Add `--reason` to record why a rule exists or `--json` for structured output.
 
@@ -225,7 +225,7 @@ agent's systemd drop-in. The agent enforces IP and CIDR block rules for
 outbound connections in the agent’s `inet zorva` table. This table also holds
 the mesh access rules when the mesh is active. The agent can apply these
 rules before enrolment. Check `engine_health.nftables_active` in
-`mdm protect status --json` after restarting the agent.
+`zorva-cli protect status --json` after restarting the agent.
 
 The agent replaces its table when the rules change and removes it at
 shutdown. Other nftables tables are preserved.
@@ -233,10 +233,10 @@ shutdown. Other nftables tables are preserved.
 ### Isolate a device locally
 
 Enable `ZORVA_PROTECTION_IP_FILTER=true` first. Use
-`sudo mdm protect isolate` to isolate the device. Use
-`sudo mdm protect unisolate` to release isolation. Use a local console for these
+`sudo zorva-cli isolate` to isolate the device. Use
+`sudo zorva-cli unisolate` to release isolation. Use a local console for these
 operations because isolation can disconnect SSH. The desktop app and
-`mdm protect status` show when the host is isolated. The agent keeps loopback,
+`zorva-cli protect status` show when the host is isolated. The agent keeps loopback,
 the mesh interface, and its current management IP and TCP port available.
 The agent resolves the management hostname before isolation and uses those
 addresses until release. HTTPS continues to verify the original hostname.
@@ -263,7 +263,7 @@ service environment to the device’s reachable UDP address and port,
 such as `192.0.2.20:51820`. Restart the service. On a successful HTTPS
 sync, the agent registers its public key, verifies the signed map, and
 configures `wg-mdm0`. The private key remains in the agent’s state directory.
-Use `mdm net status` to see the local mesh address, configured peers, and
+Use `zorva-cli net status` to see the local mesh address, configured peers, and
 grant rules. Add `--json` for structured output. The status reports applied
 configuration. Test a private service to verify its connectivity.
 
@@ -293,11 +293,11 @@ A mesh node can request a short-lived TLS certificate for its own
 Ed25519 service public key. Keep the service private key on the node.
 
 ```sh
-sudo mdm cert issue node.mesh.internal --public-key-b64 "$SERVICE_PUBLIC_KEY_B64" --json
+sudo zorva-cli cert issue node.mesh.internal --public-key-b64 "$SERVICE_PUBLIC_KEY_B64" --json
 ```
 
 The local agent authenticates the request with its enrolled device identity.
-Use `mdm cert status` to see the local device certificate serial and expiry.
+Use `zorva-cli cert status` to see the local device certificate serial and expiry.
 The JSON output contains `cert_pem`, `ca_pem`, and `expires_at`. Without
 `--json`, the command writes the service certificate in PEM format. Use
 `--ttl-hours` to request a validity period from 1 to 168 hours. The default
@@ -309,23 +309,23 @@ the destination to start a connection to the source.
 
 ### View local protection events
 
-Use `sudo mdm protect events` to view recent events on the device. Use
+Use `sudo zorva-cli protect events` to view recent events on the device. Use
 `--limit` to set the number of events and `--json` for structured output.
 This command works before enrolment and when the device is offline.
 
 ### Inspect and restore quarantined files
 
-Run `sudo mdm protect quarantine list` to see quarantined files and their
-IDs. Use `sudo mdm protect quarantine restore ID` to return a file to its
+Run `sudo zorva-cli protect quarantine list` to see quarantined files and their
+IDs. Use `sudo zorva-cli protect quarantine restore ID` to return a file to its
 original path. Add `--allowlist-hash` only after confirming the file is safe.
 This option allows that exact file hash so the download watcher does not
 quarantine it again. Both commands support `--json`.
 
 ### Block DNS bypass
 
-With the protection firewall enabled, use `sudo mdm protect dns-bypass enable`
+With the protection firewall enabled, use `sudo zorva-cli protect dns-bypass enable`
 to block direct DNS and known encrypted DNS resolvers. Use
-`sudo mdm protect dns-bypass disable` to turn off that restriction.
+`sudo zorva-cli protect dns-bypass disable` to turn off that restriction.
 The command changes the running agent. The agent uses its configuration
 again after a restart.
 
@@ -361,9 +361,9 @@ Install `btrfs-progs` and restart the agent. If either path is outside
 the agent’s writable state directory, add the necessary systemd path
 access before restarting.
 
-Create a snapshot with `sudo mdm protect rollback create --reason "Before updates"`.
-Use `sudo mdm protect rollback list` to find the snapshot ID.
-Restore a file with `sudo mdm protect rollback restore SNAPSHOT_ID /absolute/path/to/file`.
+Create a snapshot with `sudo zorva-cli protect rollback create --reason "Before updates"`.
+Use `sudo zorva-cli protect rollback list` to find the snapshot ID.
+Restore a file with `sudo zorva-cli protect rollback restore SNAPSHOT_ID /absolute/path/to/file`.
 Use a file path within the source subvolume. The restore replaces the file at
 that path. These commands also work on standalone devices.
 
@@ -410,7 +410,7 @@ resolver, for example `192.0.2.53:53`. Restart the agent. It listens on
 `127.0.0.55:53`, forwards permitted queries to that resolver, and returns
 `NXDOMAIN` for names matched by local rules or threat feeds. This works
 without enrolment. Check `engine_health.dns_filter_active` in
-`mdm protect status --json`.
+`zorva-cli protect status --json`.
 
 Configure applications to send their DNS queries to `127.0.0.55`, or set
 `ZORVA_PROTECTION_MANAGE_RESOLVED=true` on a packaged Fedora agent. This
@@ -435,13 +435,13 @@ files. The packaged unit hides home directories with `ProtectHome=yes`, so
 the auditor checks system-wide files with the default unit.
 
 Both features work before enrolment. Restart the agent after configuration
-and use `mdm protect status --json` to check which engines are active.
+and use `zorva-cli protect status --json` to check which engines are active.
 Read local event details as root through `GET /v1/protect/events` on the
 agent socket. When reporting is enabled, the server receives the affected
 path and a general description of a startup configuration change. The
 audited file content stays on the device.
 
-Use `sudo mdm protect persistence` to list the startup and scheduled
+Use `sudo zorva-cli protect persistence` to list the startup and scheduled
 configuration entries that the auditor has recorded. Add `--json` to
 include the time the auditor recorded each entry.
 
@@ -454,10 +454,10 @@ Restart `mdm-serviced` to load the key.
 Apply the signed bundle on the device:
 
 ```sh
-sudo mdm protect feeds apply signed-feed.json
+sudo zorva-cli protect feeds apply signed-feed.json
 ```
 
-Use `sudo mdm protect feeds update` to refresh the configured local threat
+Use `sudo zorva-cli protect feeds update` to refresh the configured local threat
 indicators. Add `--json` to either command to see the indicator counts.
 
 The bundle file contains `payload`, the feed JSON as a string, and `signature`,
@@ -505,9 +505,9 @@ For example, this policy adds a report-only check for security updates.
 }
 ```
 
-Run `mdm status --json` to see the policy in `device.spec`.
+Run `zorva-cli status --json` to see the policy in `device.spec`.
 
-Use `mdm checks list --json` to see the enforcement state of each check. The agent
+Use `zorva-cli checks list --json` to see the enforcement state of each check. The agent
 suspends automatic remediation for a check after three consecutive failures
 under the same settings. A confirmed policy with the same settings keeps
 that check suspended. A change to effective check parameters starts a new
@@ -572,8 +572,8 @@ On a device without a desktop session, save the code in a private file
 and run these commands.
 
 ```sh
-sudo mdm enroll - < /secure/path/enrollment.code
-sudo mdm sync
+sudo zorva-cli enroll - < /secure/path/enrollment.code
+sudo zorva-cli sync
 ```
 
 The agent checks the device CA fingerprint before it sends the code. After
@@ -595,9 +595,9 @@ To enrol a Fedora device with the packaged agent:
 4. In the same drop-in, set `MDM_POLICY_TRUSTED_KEYS` to the comma-separated `key_id:public_key_b64` pairs.
 5. Reload systemd with `sudo systemctl daemon-reload`.
 6. Restart the agent with `sudo systemctl restart mdm-serviced`.
-7. Run `sudo mdm enroll --api-url https://zorva.example.org:8080` with your server URL.
-8. Run `sudo mdm sync`.
-9. Use `mdm status` to make sure that the device shows `Enrolled`.
+7. Run `sudo zorva-cli enroll --api-url https://zorva.example.org:8080` with your server URL.
+8. Run `sudo zorva-cli sync`.
+9. Use `zorva-cli status` to make sure that the device shows `Enrolled`.
 
 If the server requires an enrolment token, supply it to the enrol command
 through the `MDM_ENROLLMENT_TOKEN` environment variable.

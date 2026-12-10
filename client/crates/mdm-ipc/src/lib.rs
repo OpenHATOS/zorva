@@ -123,7 +123,7 @@ pub enum IpcError {
     },
 }
 
-/// Async client used by `mdm-cli` and `mdm-gui` to talk to `mdm-service`.
+/// Async client used by `zorva-cli` and `mdm-gui` to talk to `mdm-service`.
 #[derive(Debug, Clone)]
 pub struct LocalServiceClient {
     base_url: String,
