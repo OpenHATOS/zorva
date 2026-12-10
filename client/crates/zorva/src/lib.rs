@@ -10,6 +10,11 @@ use zorva_ipc::{
     LocalServiceStatus, SyncOutcome, zorva_core,
 };
 
+mod protection;
+
+use protection::ProtectionDetails;
+pub use protection::ProtectionView;
+
 const ENROLLMENT_CODE_INPUT_ID: &str = "enrollment-code";
 
 /// Enrollment code entered by the device user.
@@ -32,6 +37,7 @@ pub struct App {
     status: Option<LocalServiceStatus>,
     health: Option<LocalChecksResponse>,
     protection: Option<Result<zorva_core::protection::ServiceStatus, String>>,
+    protection_details: ProtectionDetails,
     banner: String,
     busy: bool,
 }
@@ -45,6 +51,12 @@ pub enum Message {
     StatusLoaded(Result<Box<LocalServiceStatus>, String>),
     /// Local endpoint protection status loaded.
     ProtectionLoaded(Result<Box<zorva_core::protection::ServiceStatus>, String>),
+    /// Open a protection detail view.
+    OpenProtection(ProtectionView),
+    /// Protection details loaded or authorization failed.
+    ProtectionDetailsLoaded(ProtectionView, Result<Vec<String>, String>),
+    /// Close the protection detail view and clear its data.
+    CloseProtection,
     /// Cached device health checks loaded.
     ChecksLoaded(Result<Box<LocalChecksResponse>, String>),
     /// User clicked "Re-run Checks".
@@ -76,6 +88,7 @@ impl App {
             status: None,
             health: None,
             protection: None,
+            protection_details: ProtectionDetails::default(),
             banner: "Connecting to local zorvad...".to_owned(),
             busy: true,
         };
@@ -99,6 +112,21 @@ impl App {
             }
             Message::ProtectionLoaded(status) => {
                 self.protection = Some(status.map(|status| *status));
+                Task::none()
+            }
+            Message::OpenProtection(view) => {
+                self.protection_details = ProtectionDetails::Loading(view);
+                Task::perform(
+                    protection::fetch(self.service_url.clone(), view),
+                    move |result| Message::ProtectionDetailsLoaded(view, result),
+                )
+            }
+            Message::ProtectionDetailsLoaded(view, result) => {
+                self.protection_details = ProtectionDetails::Loaded(view, result);
+                Task::none()
+            }
+            Message::CloseProtection => {
+                self.protection_details = ProtectionDetails::Closed;
                 Task::none()
             }
             Message::ChecksLoaded(Ok(health)) => {
@@ -351,6 +379,7 @@ impl App {
             self.code_controls(),
             device_summary,
             text(protection_summary),
+            self.protection_details.view(),
             health_summary,
             controls,
         ]
@@ -497,6 +526,7 @@ mod tests {
             status: None,
             health: None,
             protection: None,
+            protection_details: ProtectionDetails::default(),
             banner: String::new(),
             busy: false,
         };
@@ -517,6 +547,7 @@ mod tests {
             status: None,
             health: None,
             protection: None,
+            protection_details: ProtectionDetails::default(),
             banner: String::new(),
             busy: true,
         };

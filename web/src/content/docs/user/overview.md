@@ -40,8 +40,11 @@ To quarantine the file if the scan finds a threat, add `--quarantine`.
 
 ## View protection details
 
+Open **Zorva** and select **Recent events**, **Quarantine**, or
+**Custom rules**. Close the view when you finish.
+
 On an active desktop session, the local agent can request administrator
-authentication when a command lists protection events, quarantined files,
+authentication when the app or a command lists protection events, quarantined files,
 or custom rules. These details are available through the local Unix socket.
 
 ## Local agent connection errors
