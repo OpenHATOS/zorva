@@ -90,6 +90,8 @@ SSH_OPTS=(
     -o StrictHostKeyChecking=no
     -o UserKnownHostsFile=/dev/null
     -o ConnectTimeout=3
+    -o ServerAliveInterval=10
+    -o ServerAliveCountMax=6
     -p "${SSH_PORT}"
 )
 

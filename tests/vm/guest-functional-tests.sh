@@ -268,7 +268,7 @@ echo "=== [12/13] Verify Linux persistence foothold auditing ==="
 sudo mkdir -p /etc/systemd/system/eep-service.service.d
 printf '[Service]\nEnvironment=EEP_PERSISTENCE_INTERVAL_SECS=2\n' | sudo tee /etc/systemd/system/eep-service.service.d/persistence-fast.conf >/dev/null
 sudo systemctl daemon-reload
-sudo systemctl restart eep-service.service
+sudo timeout 30 systemctl restart eep-service.service
 for _ in $(seq 1 30); do
     if [[ -S /run/eep/eep.sock ]] && eep-cli status --json >/dev/null 2>&1; then
         break
@@ -361,7 +361,7 @@ if [[ "${FOUND_BLOCKED_EXEC}" -ne 1 ]]; then
 fi
 
 echo "=== [14/14] Verify clean service teardown (nftables + systemd-resolved) ==="
-sudo systemctl stop eep-service.service
+sudo timeout 30 systemctl stop eep-service.service
 sleep 0.5
 if sudo nft list table inet eep >/dev/null 2>&1; then
     echo "FAIL: nftables table inet eep still present after service stop" >&2

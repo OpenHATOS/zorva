@@ -185,10 +185,17 @@ pub async fn teardown_systemd_resolved() {
                 .status()
                 .await;
         }
-        let _ = Command::new("systemctl")
-            .args(["restart", "systemd-resolved"])
+        // The service is ordered after the resolver. During service shutdown,
+        // the resolver restart can wait for this service to finish stopping.
+        match Command::new("systemctl")
+            .args(["--no-block", "restart", "systemd-resolved"])
             .status()
-            .await;
+            .await
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => warn!(%status, "failed to queue systemd-resolved restart"),
+            Err(error) => warn!(%error, "failed to queue systemd-resolved restart"),
+        }
     }
 }
 
