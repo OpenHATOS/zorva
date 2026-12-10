@@ -65,6 +65,23 @@ Run `just ci` from the repository root. It checks the workflows and
 builds the documentation. You can run these checks separately with
 `just workflows` and `just docs`.
 
+### External analysis
+
+The [External analysis workflow](https://github.com/OpenHATOS/zorva/actions/workflows/external-analysis.yml)
+runs SonarQube Cloud and Snyk from `main`. Set repository secrets before
+adding the variables that enable each scan.
+
+- For SonarQube Cloud, set the `SONAR_TOKEN` secret and the
+  `SONAR_ORGANIZATION` and `SONAR_PROJECT_KEY` variables for the Zorva
+  project.
+- For Snyk, set the `SNYK_TOKEN` secret and the `SNYK_ORG` variable. Use
+  an organization with Snyk Code and Cargo SBOM scanning enabled.
+
+A push to `main` starts each scan when its project or organization
+variable is set. Start the workflow manually on `main` to check both
+service configurations. The Snyk job checks application code, npm
+lockfiles, Cargo SBOMs and the rendered Helm chart.
+
 ### Rust workspaces
 
 The Rust checks start when `client/Cargo.toml` or `server/Cargo.toml`

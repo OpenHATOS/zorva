@@ -1,0 +1,86 @@
+name: External analysis
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  sonar:
+    name: SonarQube Cloud
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.SONAR_PROJECT_KEY != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check Sonar configuration
+        env:
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          for name in SONAR_ORGANIZATION SONAR_PROJECT_KEY SONAR_TOKEN; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Configure $name before running Sonar analysis."
+              exit 1
+            fi
+          done
+
+      - uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.host.url=https://sonarcloud.io
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+
+  snyk:
+    name: Snyk
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.SNYK_ORG != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Snyk configuration
+        env:
+          SNYK_ORG: ${{ vars.SNYK_ORG }}
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          for name in SNYK_ORG SNYK_TOKEN; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Configure $name before running Snyk analysis."
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-cyclonedx@0.5.10
+
+      - name: Install Snyk CLI # zizmor: ignore[adhoc-packages]
+        run: npm install --global snyk@1.1309.1
+
+      - name: Scan source, dependencies and deployment manifests
+        env:
+          SNYK_ORG: ${{ vars.SNYK_ORG }}
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: bash scripts/snyk-scan.sh
