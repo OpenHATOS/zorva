@@ -5,7 +5,7 @@
 # - Never runs sudo, never installs host packages, never modifies host systemd/network.
 # - Uses read-only cached Fedora 45 Cloud Base image + disposable CoW qcow2 overlays.
 # - Server VM (PostgreSQL + mdm-api + synthetic DNF repo + Nuxt static UI) and
-#   Client VM (Fedora 45 + mdm-serviced + mdm CLI) talk over a private QEMU socket LAN.
+#   Client VM (Fedora 45 + zorvad + zorva-cli) talk over a private QEMU socket LAN.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -411,7 +411,7 @@ echo "  Administrator console and JavaScript served over HTTPS by the packaged A
 TRUSTED_POLICY_KEYS="$(api_curl -fsS "$API_URL/api/v1/policy-keys" | jq -r '[.keys[] | "\(.key_id):\(.public_key_b64)"] | join(",")')"
 [[ -n "$TRUSTED_POLICY_KEYS" ]]
 
-echo "==> [5/6] Provisioning Fedora 45 Client VM (mdm-serviced + mdm + vulnerable test pkg)"
+echo "==> [5/6] Provisioning Fedora 45 Client VM (zorvad + zorva-cli + vulnerable test pkg)"
 scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
     "$AGENT_RPM" \
     "$RUN_DIR/https-ca.pem" \
@@ -433,14 +433,14 @@ sudo btrfs subvolume create /var/lib/mdm-service/rollback-vm/documents
 if ! mountpoint -q /sys/kernel/tracing; then
     sudo mount -t tracefs tracefs /sys/kernel/tracing
 fi
-sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
+sudo mkdir -p /etc/systemd/system/zorvad.service.d
 sudo tee /etc/mdm-e2e-local-policy.json >/dev/null <<'POLICY'
 {"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}], "protection": {"dns_bypass":true}}
 POLICY
 openssl genpkey -algorithm ED25519 -out "$HOME/vm-feed.key"
 FEED_PUBLIC_KEY="$(openssl pkey -in "$HOME/vm-feed.key" -pubout -outform DER |
     tail -c 32 | od -An -v -tx1 | tr -d '[:space:]')"
-sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null <<EOF
+sudo tee /etc/systemd/system/zorvad.service.d/policy-keys.conf >/dev/null <<EOF
 [Service]
 Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
 Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
@@ -487,7 +487,9 @@ sudo systemd-run --unit=zorva-test-dns -- /usr/sbin/dnsmasq --keep-in-foreground
 sudo install -d /etc/systemd/resolved.conf.d
 printf '[Resolve]\nCache=yes\n' | sudo tee /etc/systemd/resolved.conf.d/40-vm-unrelated.conf >/dev/null
 sudo nft add table inet vm_unrelated
-sudo systemctl enable --now mdm-serviced
+sudo systemctl enable --now zorvad
+[[ "$(readlink /usr/bin/mdm-serviced)" == zorvad ]]
+[[ "$(systemctl show --property=Id --value mdm-serviced.service)" == zorvad.service ]]
 for _ in $(seq 1 30); do
     if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
         break
@@ -495,7 +497,7 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" != "ok" ]]; then
-    sudo journalctl -u mdm-serviced --no-pager -n 40
+    sudo journalctl -u zorvad --no-pager -n 40
     exit 1
 fi
 REMOTE_CLIENT
@@ -548,7 +550,7 @@ if sudo zorva-cli protect dns-bypass disable; then
 fi
 jq 'del(.protection)' /etc/mdm-e2e-local-policy.json | sudo tee /etc/mdm-e2e-local-policy.json.next >/dev/null
 sudo mv /etc/mdm-e2e-local-policy.json.next /etc/mdm-e2e-local-policy.json
-sudo systemctl restart mdm-serviced
+sudo systemctl restart zorvad
 for attempt in $(seq 1 30); do
     if zorva-cli protect status --json 2>/dev/null |
         jq -e '.engine_health.nftables_active and (.engine_health.dns_bypass_protection_active | not)' >/dev/null; then
@@ -603,7 +605,7 @@ sudo zorva-cli protect rollback restore "$SNAPSHOT_ID" "$RECOVERY_FILE" --json |
 echo "  The packaged standalone CLI created, listed, and restored from a Btrfs snapshot."
 
 if ! zorva-cli protect status --json | jq -e '.engine_health.process_monitor_active' >/dev/null; then
-    sudo journalctl -u mdm-serviced --no-pager -n 30
+    sudo journalctl -u zorvad --no-pager -n 30
     exit 1
 fi
 PROC_FIXTURE="$(mktemp /dev/shm/zproc.XXXXXX)"
@@ -630,7 +632,7 @@ if ! sudo zorva-cli protect events --limit 50 --json |
         and ((.process.lineage // "") | contains($file)))' >/dev/null; then
     sudo zorva-cli protect events --limit 20 --json |
         jq -c 'map({kind, rule_name, target, fixture_lineage: .process.lineage})'
-    sudo journalctl -u mdm-serviced --no-pager -n 20
+    sudo journalctl -u zorvad --no-pager -n 20
     exit 1
 fi
 sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/processes?limit=10' |
@@ -657,7 +659,7 @@ sudo zorva-cli protect rules list --json | jq -e --arg id "$RULE_ID" 'all(.[]; .
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
 echo "  Unified firewall blocked and restored a fixture connection while standalone."
 if ! zorva-cli protect status --json | jq -e '.engine_health.dns_filter_active' >/dev/null; then
-    sudo journalctl -u mdm-serviced --no-pager -n 20
+    sudo journalctl -u zorvad --no-pager -n 20
     exit 1
 fi
 BYPASS_URL=http://localhost/v1/protect/network/dns-bypass
@@ -695,7 +697,7 @@ dig +tries=1 +time=3 @127.0.0.55 blocked.zorva.test | grep -F 'status: NXDOMAIN'
 echo "  Local DNS filter forwarded an allowed query and blocked a configured name while standalone."
 if ! sudo test -f /run/systemd/resolved.conf.d/80-zorva.conf ||
     ! resolvectl dns | grep -F 'Global: 127.0.0.55' >/dev/null; then
-    sudo journalctl -u mdm-serviced -u systemd-resolved --no-pager -n 30
+    sudo journalctl -u zorvad -u systemd-resolved --no-pager -n 30
     exit 1
 fi
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 system.zorva.test)" == "192.0.2.44" ]]
@@ -725,7 +727,7 @@ sudo zorva-cli protect scan /etc/os-release --json | jq -e '.verdict == "clean"'
 WATCH_DIR=/var/lib/mdm-service/downloads
 FIXTURE="$WATCH_DIR/protection-event-fixture.txt"
 for _ in $(seq 1 20); do
-    if sudo journalctl -u mdm-serviced --no-pager -n 30 |
+    if sudo journalctl -u zorvad --no-pager -n 30 |
         grep -F 'watching directory for downloaded files' >/dev/null; then
         break
     fi
@@ -853,7 +855,7 @@ sudo zorva-cli sync | grep -F 'Synced: true (Enrolled)'
 sudo zorva-cli unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
 echo "  Host isolation kept authenticated hostname-based sync available without DNS."
 sudo jq -e '.last_management_peer == "10.42.0.10:8080"' /var/lib/mdm-service/state.json >/dev/null
-sudo systemctl restart mdm-serviced
+sudo systemctl restart zorvad
 for _ in $(seq 1 30); do
     if zorva-cli protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null; then
         break
@@ -956,9 +958,9 @@ if [[ "$SEC_COUNT" != "1" ]]; then
     echo "--- Diagnostics: client dnf5 advisory info --security --available --json ---"
     ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
         "sudo dnf5 advisory info --security --available --json || true"
-    echo "--- Diagnostics: client mdm-serviced logs ---"
+    echo "--- Diagnostics: client zorvad logs ---"
     ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-        "sudo journalctl -u mdm-serviced --no-pager -n 30 || true"
+        "sudo journalctl -u zorvad --no-pager -n 30 || true"
     exit 1
 fi
 [[ -n "$DEVICE_ID" && "$DEVICE_ID" != "null" ]]
@@ -1076,16 +1078,22 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
 echo "  Signed administrator commands isolated and released the client over authenticated sync."
 
 # The server guest also runs an enrolled agent to serve the private HTTP fixture.
-scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$AGENT_RPM" "$RUN_DIR/https-ca.pem" fedora@127.0.0.1:/tmp/
+PEER_INITIAL_RPM="${ZORVA_TEST_PREVIOUS_AGENT_RPM:-$AGENT_RPM}"
+PEER_UNIT=zorvad
+if [[ -n "${ZORVA_TEST_PREVIOUS_AGENT_RPM:-}" ]]; then
+    PEER_UNIT=mdm-serviced
+fi
+scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$PEER_INITIAL_RPM" "$RUN_DIR/https-ca.pem" fedora@127.0.0.1:/tmp/
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
-    "${AGENT_RPM##*/}" <<'REMOTE_MESH_PEER'
+    "${PEER_INITIAL_RPM##*/}" "$PEER_UNIT" "$TRUSTED_POLICY_KEYS" <<'REMOTE_MESH_PEER'
 set -euo pipefail
 sudo dnf5 -y install "/tmp/$1" wireguard-tools nftables \
     xorg-x11-server-Xvfb xdotool xclip glib2 dejavu-sans-fonts
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 echo '10.42.0.10 management.zorva.test' | sudo tee -a /etc/hosts >/dev/null
-sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
-sudo tee /etc/systemd/system/mdm-serviced.service.d/mesh.conf >/dev/null <<EOF
+peer_drop_in="/etc/systemd/system/$2.service.d"
+sudo mkdir -p "$peer_drop_in"
+sudo tee "$peer_drop_in/mesh.conf" >/dev/null <<EOF
 [Service]
 Environment=MDM_HOSTNAME=mesh-peer
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
@@ -1093,13 +1101,22 @@ Environment=ZORVA_MESH_ENDPOINT=10.42.0.10:51820
 Environment=MDM_COLLECT_PACKAGES=false
 EOF
 sudo systemctl daemon-reload
-sudo systemctl start mdm-serviced
+if [[ "$2" == mdm-serviced ]]; then
+    printf '[Service]\nEnvironment=MDM_POLICY_TRUSTED_KEYS=%s\n' "$3" |
+        sudo tee "$peer_drop_in/policy-keys.conf" >/dev/null
+fi
+sudo systemctl enable --now "$2"
 for _ in $(seq 1 20); do
     if [[ -S /run/mdm-serviced/ipc.sock ]]; then break; fi
     sleep 1
 done
 REMOTE_MESH_PEER
 
+if [[ -n "${ZORVA_TEST_PREVIOUS_AGENT_RPM:-}" ]]; then
+    scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$AGENT_RPM" fedora@127.0.0.1:/tmp/
+    ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s -- \
+        "${AGENT_RPM##*/}" "$ENROLL_TOKEN" < "$ROOT_DIR/tests/e2e/qemu/agent-upgrade.sh"
+else
 # The peer trusts the policy keys from the code, without a local signing-key drop-in.
 create_peer_code() {
     api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
@@ -1131,17 +1148,20 @@ scp "${SSH_OPTS[@]}" -p -P "$SERVER_SSH_PORT" "$RUN_DIR/peer-enrollment.code" \
     fedora@127.0.0.1:peer-enrollment.code
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s -- peer-enrollment.code \
     < "$ROOT_DIR/tests/e2e/qemu/desktop-smoke.sh"
-ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl restart mdm-serviced &&
+fi
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl restart zorvad &&
      for attempt in $(seq 1 20); do
          if zorva-cli status --json >/dev/null 2>&1; then exec sudo zorva-cli sync --json; fi
          sleep 1
      done
      exit 1' |
     jq -e '.remote_synced' >/dev/null
-code_id="$(jq -er '.code_id' "$RUN_DIR/peer-enrollment.json")"
-admin_get /api/v1/enrollment-codes |
-    jq -e --arg id "$code_id" 'any(.[]; .code_id == $id and .used_count == 1 and .compact_code == null)' >/dev/null
-echo "  The packaged mesh peer rejected a mismatched CA and enrolled with a single-use code."
+if [[ -z "${ZORVA_TEST_PREVIOUS_AGENT_RPM:-}" ]]; then
+    code_id="$(jq -er '.code_id' "$RUN_DIR/peer-enrollment.json")"
+    admin_get /api/v1/enrollment-codes |
+        jq -e --arg id "$code_id" 'any(.[]; .code_id == $id and .used_count == 1 and .compact_code == null)' >/dev/null
+    echo "  The packaged mesh peer rejected a mismatched CA and enrolled with a single-use code."
+fi
 
 NODES="$(admin_get '/api/v1/mesh/nodes')"
 MESH_TARGET="$(jq -er '.[] | select(.magic_dns_label == "mesh-peer").device_id' <<<"$NODES")"
@@ -1244,7 +1264,7 @@ REMOTE_RELAY
     for port in "$SERVER_SSH_PORT" "$CLIENT_SSH_PORT"; do
         ssh "${SSH_OPTS[@]}" -p "$port" fedora@127.0.0.1 sudo bash -s <<'REMOTE_RELAY_AGENT'
 set -euo pipefail
-cat >/etc/systemd/system/mdm-serviced.service.d/relay.conf <<'RELAY_CONFIG'
+cat >/etc/systemd/system/zorvad.service.d/relay.conf <<'RELAY_CONFIG'
 [Service]
 Environment=ZORVA_MESH_RELAY_URL=https://management.zorva.test:9443
 RELAY_CONFIG
@@ -1252,7 +1272,7 @@ nft add table inet zorva_test_no_direct
 nft 'add chain inet zorva_test_no_direct output { type filter hook output priority -10; policy accept; }'
 nft add rule inet zorva_test_no_direct output ip daddr 10.42.0.0/24 udp dport 51820 drop
 systemctl daemon-reload
-systemctl restart mdm-serviced
+systemctl restart zorvad
 for _ in $(seq 1 20); do
     if [[ -S /run/mdm-serviced/ipc.sock ]]; then break; fi
     sleep 1
@@ -1281,7 +1301,7 @@ if curl -fsS --max-time 2 "http://$1:8081/repodata/repomd.xml" -o /dev/null; the
 fi
 REMOTE_MESH_REVOKED
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
-    'test -z "$(sudo wg show wg-mdm0 peers)" && sudo systemctl stop zorva-test-mesh-tls mdm-serviced'
+    'test -z "$(sudo wg show wg-mdm0 peers)" && sudo systemctl stop zorva-test-mesh-tls zorvad'
 echo "  Two enrolled peers passed private HTTP and verified HTTPS through MagicDNS and removed access and the DNS name after grant revocation."
 
 # Exercise the built-in baselines after the mesh and remediation scenarios.
@@ -1301,7 +1321,7 @@ for pack in essentials recommended strict; do
         sort_by(.check_id)' <<<"$assignment")"
     if ! ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync'; then
         ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-            'sudo journalctl -u mdm-serviced --no-pager -n 25'
+            'sudo journalctl -u zorvad --no-pager -n 25'
         exit 1
     fi
     actual="$(ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'zorva-cli status --json' |
@@ -1470,7 +1490,7 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl stop mdm-api'
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_CACHED_PROTECTION'
 set -euo pipefail
-sudo systemctl restart mdm-serviced
+sudo systemctl restart zorvad
 for attempt in $(seq 1 30); do
     if zorva-cli protect status --json 2>/dev/null | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null; then
         break
@@ -1506,12 +1526,16 @@ echo "  The signed protection policy survived an offline restart and queued even
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-agent
-if rpm -q zorva-agent || systemctl is-active --quiet mdm-serviced; then
+if rpm -q zorva-agent || systemctl is-active --quiet zorvad; then
     echo "error: agent package or running service remains after removal" >&2
     exit 1
 fi
 test ! -e /usr/share/applications/org.openhatos.zorva.desktop
 test ! -x /usr/bin/mdm-gui
+test ! -e /usr/bin/zorvad
+test ! -L /usr/bin/mdm-serviced
+test ! -L /usr/lib/systemd/system/mdm-serviced.service
+test ! -e /usr/lib/systemd/system/zorvad.service
 test ! -e /usr/bin/zorva-cli
 test ! -L /usr/bin/mdm
 sudo test -s /var/lib/mdm-service/state.json
@@ -1527,7 +1551,7 @@ if sudo test -e /run/systemd/resolved.conf.d/80-zorva.conf || resolvectl dns | g
     echo "error: unified resolver setting remains after agent removal" >&2
     sudo ls -l /run/systemd/resolved.conf.d
     resolvectl dns
-    sudo journalctl -u mdm-serviced -u systemd-resolved --no-pager -n 24
+    sudo journalctl -u zorvad -u systemd-resolved --no-pager -n 24
     exit 1
 fi
 sudo test -f /etc/systemd/resolved.conf.d/40-vm-unrelated.conf

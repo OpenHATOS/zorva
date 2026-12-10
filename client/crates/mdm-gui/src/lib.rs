@@ -1,6 +1,6 @@
 //! Zorva desktop application built with Iced.
 //!
-//! Communicates asynchronously with the local `mdm-serviced` daemon via [`LocalServiceClient`]
+//! Communicates asynchronously with the local `zorvad` daemon via [`LocalServiceClient`]
 //! so network and IPC I/O never blocks the UI thread.
 
 use iced::widget::{button, column, container, operation, row, scrollable, text, text_input};
@@ -39,7 +39,7 @@ pub struct App {
 /// Messages processed by the Elm-style update loop.
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// Request a fresh status snapshot from `mdm-serviced`.
+    /// Request a fresh status snapshot from `zorvad`.
     RefreshStatus,
     /// Status fetch completed.
     StatusLoaded(Result<Box<LocalServiceStatus>, String>),
@@ -59,7 +59,7 @@ pub enum Message {
     EnrollWithCode,
     /// Enrollment code redemption completed.
     CodeEnrolled(Result<Box<LocalServiceStatus>, String>),
-    /// Trigger an immediate sync via `mdm-serviced`.
+    /// Trigger an immediate sync via `zorvad`.
     SyncNow,
     /// Sync request completed.
     SyncFinished(Result<SyncOutcome, String>),
@@ -76,7 +76,7 @@ impl App {
             status: None,
             health: None,
             protection: None,
-            banner: "Connecting to local mdm-serviced...".to_owned(),
+            banner: "Connecting to local zorvad...".to_owned(),
             busy: true,
         };
         let task = app.refresh();

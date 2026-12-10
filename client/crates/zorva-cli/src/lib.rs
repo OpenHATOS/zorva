@@ -1,6 +1,6 @@
 //! Zorva command-line interface (`zorva-cli`).
 //!
-//! Communicates with the local `mdm-serviced` daemon over IPC.
+//! Communicates with the local `zorvad` daemon over IPC.
 
 use clap::{Parser, Subcommand, ValueEnum};
 use mdm_ipc::{
@@ -18,7 +18,7 @@ use std::path::PathBuf;
     about = "Zorva device management and endpoint protection"
 )]
 pub struct Cli {
-    /// Base URL of the local `mdm-serviced` IPC endpoint.
+    /// Base URL of the local `zorvad` IPC endpoint.
     #[arg(long, env = "MDM_SERVICE_URL", default_value = DEFAULT_SERVICE_URL)]
     pub service_url: String,
 

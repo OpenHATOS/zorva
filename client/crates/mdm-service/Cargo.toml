@@ -10,7 +10,7 @@ repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "mdm-serviced"
+name = "zorvad"
 path = "src/main.rs"
 
 [lints]

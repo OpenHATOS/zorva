@@ -1,4 +1,4 @@
-//! Local `OpenHATOS` MDM daemon (`mdm-serviced`).
+//! Zorva device daemon (`zorvad`).
 //!
 //! Exposes a localhost IPC HTTP API for `zorva-cli` and `mdm-gui`, manages local device
 //! state and read-only Fedora `dnf5`/`rpm` package inventory, and optionally syncs with
@@ -700,7 +700,7 @@ fn build_initial_facts(
     client_cert: Option<&ClientCertBundle>,
 ) -> BTreeMap<String, String> {
     let mut facts = BTreeMap::from([
-        ("agent".to_owned(), "mdm-serviced".to_owned()),
+        ("agent".to_owned(), "zorvad".to_owned()),
         (
             "tpm_backed".to_owned(),
             identity_key.is_tpm_backed().to_string(),
@@ -1160,7 +1160,7 @@ async fn serve_ipc(config: ServiceConfig, app: Router) -> std::io::Result<()> {
         tracing::info!(
             socket_path = %socket_path.display(),
             api_url = ?config.api_url,
-            "starting mdm-serviced on Unix domain socket"
+            "starting zorvad on Unix domain socket"
         );
         return axum::serve(
             listener,
@@ -1170,7 +1170,7 @@ async fn serve_ipc(config: ServiceConfig, app: Router) -> std::io::Result<()> {
         .await;
     }
 
-    tracing::info!(%bind_addr, api_url = ?config.api_url, "starting mdm-serviced on TCP");
+    tracing::info!(%bind_addr, api_url = ?config.api_url, "starting zorvad on TCP");
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     axum::serve(
         listener,
@@ -2314,7 +2314,7 @@ mod tests {
 
         let valid_spec = DeviceSpec {
             target_os_version: None,
-            policies: BTreeMap::from([("agent".to_owned(), "mdm-serviced".to_owned())]),
+            policies: BTreeMap::from([("agent".to_owned(), "zorvad".to_owned())]),
             packages: Vec::new(),
             managed_repos: Vec::new(),
             flatpak: None,

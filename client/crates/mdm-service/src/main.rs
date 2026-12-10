@@ -1,4 +1,4 @@
-//! Entry point for `mdm-serviced`.
+//! Entry point for `zorvad`.
 
 use mdm_core::TrustedPolicyKey;
 use mdm_ipc::DEFAULT_SERVICE_SOCKET;

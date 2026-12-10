@@ -151,7 +151,7 @@ pub fn collect_facts(
     probe: &dyn FactsProbe,
     categories: Option<&BTreeSet<String>>,
 ) -> BTreeMap<String, String> {
-    let mut facts = BTreeMap::from([("agent".to_owned(), "mdm-serviced".to_owned())]);
+    let mut facts = BTreeMap::from([("agent".to_owned(), "zorvad".to_owned())]);
     let enabled = |cat: &str| categories.is_none_or(|set| set.contains(cat));
 
     if enabled("hardware") {

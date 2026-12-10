@@ -1,11 +1,11 @@
 [Unit]
-Description=OpenHATOS MDM Local Device Service
+Description=Zorva Device Agent
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/mdm-serviced
+ExecStart=/usr/bin/zorvad
 Environment=MDM_SERVICE_SOCKET=/run/mdm-serviced/ipc.sock
 Environment=MDM_STATE_PATH=/var/lib/mdm-service/state.json
 Environment=ZORVA_PROTECTION_DATA_DIR=/var/lib/mdm-service/protection
@@ -26,3 +26,4 @@ PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target
+Alias=mdm-serviced.service

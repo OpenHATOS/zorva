@@ -21,9 +21,11 @@ bash scripts/package-fedora-rpm.sh agent target/release target/rpm
 
 Install the resulting `zorva-agent` RPM on a Fedora device with
 `sudo dnf install /path/to/zorva-agent.rpm`. Start the agent with
-`sudo systemctl enable --now mdm-serviced`. Run `zorva-cli status` to check
-that the agent responds. The same RPM adds **Zorva** to the application
-menu on a Fedora desktop.
+`sudo systemctl enable --now zorvad`. Run `zorva-cli status` to check
+that the agent responds. An upgrade from RPM release `0.1.0-1` keeps the
+device identity, stored policy, and existing `mdm-serviced.service.d`
+drop-ins. Use `zorvad.service` for new service settings. The same RPM adds
+**Zorva** to the application menu on a Fedora desktop.
 
 To remove the package, run `sudo dnf remove zorva-agent`. Removal stops the
 service and retains device state in `/var/lib/mdm-service`.
@@ -182,6 +184,10 @@ Pass a new output directory as the recipe argument for another build.
 
 To retest an existing pair of RPMs, run
 `ZORVA_TEST_RELAY=1 ZORVA_TEST_RPM_DIR=/path/to/rpms just vm-mdm`.
+
+To test an upgrade, set `ZORVA_TEST_PREVIOUS_AGENT_RPM` to the path of a
+verified previous Fedora agent RPM. The test enrols the mesh peer with that
+RPM, upgrades the agent, and checks its service settings and device identity.
 The directory must contain
 one agent RPM and one server RPM. The harness copies the inputs before
 boot and installs those copies in the guests.
@@ -449,7 +455,7 @@ include the time the auditor recorded each entry.
 
 Set `ZORVA_PROTECTION_FEED_PUBLIC_KEY` in the agent's systemd service drop-in
 to the 64-character hexadecimal Ed25519 public key of your feed signer.
-Restart `mdm-serviced` to load the key.
+Restart `zorvad` to load the key.
 
 Apply the signed bundle on the device:
 
@@ -590,11 +596,11 @@ authority key. Keep that key across server restarts.
 To enrol a Fedora device with the packaged agent:
 
 1. For a server certificate from a private CA, copy the CA certificate to the device.
-2. In a systemd drop-in for `mdm-serviced`, set `ZORVA_TLS_CA_PATH` to that certificate path if applicable.
+2. In a systemd drop-in for `zorvad`, set `ZORVA_TLS_CA_PATH` to that certificate path if applicable.
 3. Get the public policy keys from the trusted HTTPS endpoint `/api/v1/policy-keys`.
 4. In the same drop-in, set `MDM_POLICY_TRUSTED_KEYS` to the comma-separated `key_id:public_key_b64` pairs.
 5. Reload systemd with `sudo systemctl daemon-reload`.
-6. Restart the agent with `sudo systemctl restart mdm-serviced`.
+6. Restart the agent with `sudo systemctl restart zorvad`.
 7. Run `sudo zorva-cli enroll --api-url https://zorva.example.org:8080` with your server URL.
 8. Run `sudo zorva-cli sync`.
 9. Use `zorva-cli status` to make sure that the device shows `Enrolled`.

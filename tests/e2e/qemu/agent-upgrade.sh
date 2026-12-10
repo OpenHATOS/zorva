@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run inside the disposable server guest after the previous RPM and its drop-ins are installed.
+set -eEuo pipefail
+trap 'echo "Upgrade assertion failed at line $LINENO: $BASH_COMMAND" >&2
+      systemctl show -p Id -p ActiveState -p UnitFileState -p MainPID -p DropInPaths zorvad.service >&2 || true' ERR
+
+sudo MDM_ENROLLMENT_TOKEN="$2" mdm enroll --api-url https://management.zorva.test:8080
+sudo mdm sync
+original_id="$(mdm status --json | jq -er '.device | select(.enrollment == "enrolled") | .id')"
+original_cert="$(sudo jq -er '.serial_hex' /var/lib/mdm-service/client-cert.json)"
+original_sequence="$(sudo jq -er '.last_policy_sequence | select(. > 0)' /var/lib/mdm-service/state.json)"
+
+sudo dnf5 -y upgrade "/tmp/$1"
+[[ "$(rpm -q --qf '%{VERSION}-%{RELEASE}' zorva-agent)" == "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "/tmp/$1")" ]]
+
+for _ in $(seq 1 30); do
+    pid="$(systemctl show --property=MainPID --value zorvad.service)"
+    if [[ "$pid" != 0 && "$(sudo readlink "/proc/$pid/exe" 2>/dev/null || true)" == /usr/bin/zorvad ]]; then
+        break
+    fi
+    sleep 1
+done
+
+systemctl is-active --quiet zorvad.service
+systemctl is-enabled --quiet zorvad.service
+[[ "$(systemctl show --property=Id --value mdm-serviced.service)" == zorvad.service ]]
+[[ "$(sudo readlink "/proc/$pid/exe")" == /usr/bin/zorvad ]]
+[[ "$(systemctl show --property=DropInPaths --value zorvad.service)" == *mdm-serviced.service.d/mesh.conf* ]]
+[[ "$(zorva-cli cert status --json | jq -er '.serial_hex')" == "$original_cert" ]]
+zorva-cli status --json | jq -e --arg id "$original_id" --argjson sequence "$original_sequence" '
+    .device | .id == $id and .hostname == "mesh-peer" and .status.applied_policy_sequence >= $sequence
+' >/dev/null
+sudo zorva-cli sync --json | jq -e '.remote_synced and .enrollment == "enrolled"' >/dev/null
+echo "  RPM upgrade kept the device ID, certificate, cached policy, and service drop-in."

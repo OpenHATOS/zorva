@@ -52,5 +52,5 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 cat "$desktop_dir/zorva.log" >&2
-sudo journalctl -u mdm-serviced --no-pager -n 20
+sudo journalctl -u zorvad --no-pager -n 20
 exit 1
