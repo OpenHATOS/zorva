@@ -59,8 +59,7 @@
     </p>
 
     <p v-else-if="filteredDevices.length === 0" class="empty">
-      No matching devices found. Start <code>mdm-serviced</code> and enroll via
-      <code>mdm enroll --api-url {{ baseUrl }}</code>.
+      No matching devices found. Create an enrollment code in <NuxtLink to="/fleet">Fleet Operations</NuxtLink>.
     </p>
 
     <table v-else class="device-table">

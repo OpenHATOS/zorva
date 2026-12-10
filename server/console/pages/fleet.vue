@@ -32,6 +32,7 @@ const { data: enrollmentCodes, refresh: refreshCodes } = await useAsyncData('fle
 const { data: packs } = await useAsyncData('fleet-packs', listPacks)
 
 const latestCompactCode = ref('')
+const latestCodeId = ref('')
 const enrollMaxUses = ref(1)
 const enrollHours = ref(24)
 const enrollPack = ref('recommended')
@@ -138,20 +139,29 @@ async function onTestAlertChannel(id: string) {
   statusMessage.value = 'Test alert dispatched.'
 }
 
+function selectEnrollmentCode(event: FocusEvent) {
+  if (event.currentTarget instanceof HTMLInputElement) event.currentTarget.select()
+}
+
 async function onCreateEnrollmentCode() {
   const created = await createEnrollmentCode({
     max_uses: enrollMaxUses.value,
     expires_in_hours: enrollHours.value,
     default_pack_id: enrollPack.value || null,
-    api_url: baseUrl,
+    api_url: new URL(baseUrl || '/', window.location.origin).origin,
   })
   latestCompactCode.value = created.compact_code || ''
+  latestCodeId.value = created.code_id
   statusMessage.value = 'Enrollment code created.'
   await Promise.all([refreshCodes(), refreshAudit()])
 }
 
 async function onRevokeEnrollmentCode(id: string) {
   await revokeEnrollmentCode(id)
+  if (id === latestCodeId.value) {
+    latestCompactCode.value = ''
+    latestCodeId.value = ''
+  }
   statusMessage.value = 'Enrollment code revoked.'
   await Promise.all([refreshCodes(), refreshAudit()])
 }
@@ -271,9 +281,10 @@ async function onRevokeEnrollmentCode(id: string) {
         </select>
         <button type="submit">Generate Enrollment Code</button>
       </form>
-      <p v-if="latestCompactCode">
-        Run on Fedora workstation: <code>sudo dnf install openhatos-mdm && mdm enroll {{ latestCompactCode }}</code>
-      </p>
+      <div v-if="latestCompactCode">
+        <p>Share the code with the intended device user. They can paste it into the Zorva desktop app.</p>
+        <input :value="latestCompactCode" aria-label="Enrollment code" readonly @focus="selectEnrollmentCode">
+      </div>
       <ul v-if="enrollmentCodes?.length">
         <li v-for="c in enrollmentCodes" :key="c.code_id">
           <code>{{ c.code_id }}</code> — {{ c.used_count }}/{{ c.max_uses }} uses (expires {{ c.expires_at }})

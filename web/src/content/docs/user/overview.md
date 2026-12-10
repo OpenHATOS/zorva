@@ -22,6 +22,13 @@ When an administrator configures download directories,
 the agent scans files as their downloads complete and quarantines files
 that match a blocking rule.
 
+## Enrol your device
+
+If your administrator gives you an enrolment code, open **Zorva**. Paste
+the code into **Enrolment code** and select **Enrol with code**. Follow the
+desktop authorization prompt if it appears. The app shows when enrolment
+is complete.
+
 ## Scan a file
 
 Run `sudo mdm protect scan /path/to/file` to scan a file. Read the result in

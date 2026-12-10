@@ -3,18 +3,32 @@
 //! Communicates asynchronously with the local `mdm-serviced` daemon via [`LocalServiceClient`]
 //! so network and IPC I/O never blocks the UI thread.
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, operation, row, scrollable, text, text_input};
 use iced::{Element, Length, Task};
 use mdm_ipc::{
     DEFAULT_SERVICE_URL, EnrollRequest, LocalChecksResponse, LocalServiceClient,
     LocalServiceStatus, SyncOutcome, mdm_core,
 };
 
+const ENROLLMENT_CODE_INPUT_ID: &str = "enrollment-code";
+
+/// Enrollment code entered by the device user.
+#[derive(Clone, Default)]
+pub struct EnrollmentCodeInput(String);
+
+impl std::fmt::Debug for EnrollmentCodeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnrollmentCodeInput(REDACTED)")
+    }
+}
+
 /// Top-level GUI state model.
 #[derive(Debug, Clone)]
 pub struct App {
     service_url: String,
     api_url_input: String,
+    enrollment_code: EnrollmentCodeInput,
+    enrolling_with_code: bool,
     status: Option<LocalServiceStatus>,
     health: Option<LocalChecksResponse>,
     protection: Option<Result<eep_core::ServiceStatus, String>>,
@@ -39,6 +53,12 @@ pub enum Message {
     ApiUrlChanged(String),
     /// Submit enrollment with the entered API URL.
     Enroll,
+    /// User edited the masked enrollment code.
+    EnrollmentCodeChanged(EnrollmentCodeInput),
+    /// Redeem the entered enrollment code.
+    EnrollWithCode,
+    /// Enrollment code redemption completed.
+    CodeEnrolled(Result<Box<LocalServiceStatus>, String>),
     /// Trigger an immediate sync via `mdm-serviced`.
     SyncNow,
     /// Sync request completed.
@@ -49,19 +69,17 @@ impl App {
     /// Initializes the GUI state and kicks off an initial status fetch.
     pub fn new(service_url: String) -> (Self, Task<Message>) {
         let app = Self {
-            service_url: service_url.clone(),
+            service_url,
             api_url_input: String::new(),
+            enrollment_code: EnrollmentCodeInput::default(),
+            enrolling_with_code: false,
             status: None,
             health: None,
             protection: None,
             banner: "Connecting to local mdm-serviced...".to_owned(),
             busy: true,
         };
-        let task = Task::batch([
-            Task::perform(fetch_status(service_url.clone()), Message::StatusLoaded),
-            Task::perform(fetch_checks(service_url.clone()), Message::ChecksLoaded),
-            Task::perform(fetch_protection(service_url), Message::ProtectionLoaded),
-        ]);
+        let task = app.refresh();
         (app, task)
     }
 
@@ -77,20 +95,7 @@ impl App {
             Message::RefreshStatus => {
                 self.busy = true;
                 "Refreshing status...".clone_into(&mut self.banner);
-                Task::batch([
-                    Task::perform(
-                        fetch_status(self.service_url.clone()),
-                        Message::StatusLoaded,
-                    ),
-                    Task::perform(
-                        fetch_checks(self.service_url.clone()),
-                        Message::ChecksLoaded,
-                    ),
-                    Task::perform(
-                        fetch_protection(self.service_url.clone()),
-                        Message::ProtectionLoaded,
-                    ),
-                ])
+                self.refresh()
             }
             Message::ProtectionLoaded(status) => {
                 self.protection = Some(status.map(|status| *status));
@@ -120,8 +125,13 @@ impl App {
                     self.api_url_input.clone_from(url);
                 }
                 "Connected to local MDM service.".clone_into(&mut self.banner);
+                let standalone = status.api_url.is_none();
                 self.status = Some(*status);
-                Task::none()
+                if standalone {
+                    operation::focus(ENROLLMENT_CODE_INPUT_ID)
+                } else {
+                    Task::none()
+                }
             }
             Message::StatusLoaded(Err(err)) => {
                 self.busy = false;
@@ -140,6 +150,12 @@ impl App {
                     Message::StatusLoaded,
                 )
             }
+            Message::EnrollmentCodeChanged(value) => {
+                self.enrollment_code = value;
+                Task::none()
+            }
+            Message::EnrollWithCode => self.redeem_code(),
+            Message::CodeEnrolled(result) => self.finish_code_enrollment(result),
             Message::SyncNow => {
                 self.busy = true;
                 "Syncing with remote API...".clone_into(&mut self.banner);
@@ -159,6 +175,86 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    fn redeem_code(&mut self) -> Task<Message> {
+        if self.enrolling_with_code || self.enrollment_code.0.trim().is_empty() {
+            return Task::none();
+        }
+        let code = std::mem::take(&mut self.enrollment_code);
+        let Ok(bundle) = mdm_core::EnrollmentCodeBundle::decode_compact(&code.0) else {
+            "Invalid enrolment code. Paste the complete code from your administrator."
+                .clone_into(&mut self.banner);
+            return Task::none();
+        };
+        self.enrolling_with_code = true;
+        "Enrolling device…".clone_into(&mut self.banner);
+        Task::perform(
+            enroll_with_code(self.service_url.clone(), bundle),
+            Message::CodeEnrolled,
+        )
+    }
+
+    fn finish_code_enrollment(
+        &mut self,
+        result: Result<Box<LocalServiceStatus>, String>,
+    ) -> Task<Message> {
+        self.enrolling_with_code = false;
+        match result {
+            Ok(status) => {
+                self.busy = false;
+                if let Some(url) = &status.api_url {
+                    self.api_url_input.clone_from(url);
+                }
+                self.status = Some(*status);
+                "Device enrolled.".clone_into(&mut self.banner);
+                Task::none()
+            }
+            Err(err) => {
+                self.banner = format!("Enrolment failed: {err}");
+                operation::focus(ENROLLMENT_CODE_INPUT_ID)
+            }
+        }
+    }
+
+    fn refresh(&self) -> Task<Message> {
+        Task::batch([
+            Task::perform(
+                fetch_status(self.service_url.clone()),
+                Message::StatusLoaded,
+            ),
+            Task::perform(
+                fetch_checks(self.service_url.clone()),
+                Message::ChecksLoaded,
+            ),
+            Task::perform(
+                fetch_protection(self.service_url.clone()),
+                Message::ProtectionLoaded,
+            ),
+        ])
+    }
+
+    fn code_controls(&self) -> Option<iced::widget::Row<'_, Message>> {
+        self.status
+            .as_ref()
+            .filter(|status| status.api_url.is_none())
+            .map(|_| {
+                let enabled =
+                    !self.enrolling_with_code && !self.enrollment_code.0.trim().is_empty();
+                row![
+                    text_input("Enrolment code", &self.enrollment_code.0)
+                        .id(ENROLLMENT_CODE_INPUT_ID)
+                        .secure(true)
+                        .on_input_maybe((!self.enrolling_with_code).then_some(|value| {
+                            Message::EnrollmentCodeChanged(EnrollmentCodeInput(value))
+                        }))
+                        .on_submit_maybe(enabled.then_some(Message::EnrollWithCode))
+                        .width(Length::Fill),
+                    button("Enrol with code")
+                        .on_press_maybe(enabled.then_some(Message::EnrollWithCode)),
+                ]
+                .spacing(8)
+            })
     }
 
     /// Renders the declarative GUI view.
@@ -196,7 +292,7 @@ impl App {
             text_input("https://mdm.example.com", &self.api_url_input)
                 .on_input(Message::ApiUrlChanged)
                 .width(Length::Fill),
-            button("Enroll").on_press(Message::Enroll),
+            button("Set server URL").on_press(Message::Enroll),
             button("Sync").on_press(Message::SyncNow),
             button("Re-run Checks").on_press(Message::RunChecks),
             button("Refresh").on_press(Message::RefreshStatus),
@@ -251,6 +347,7 @@ impl App {
         let content = column![
             text("Zorva").size(24),
             text(&self.banner),
+            self.code_controls(),
             device_summary,
             text(protection_summary),
             health_summary,
@@ -294,6 +391,18 @@ async fn enroll_device(
         .await
         .map(Box::new)
         .map_err(|e| e.to_string())
+}
+
+async fn enroll_with_code(
+    service_url: String,
+    bundle: mdm_core::EnrollmentCodeBundle,
+) -> Result<Box<LocalServiceStatus>, String> {
+    let client = LocalServiceClient::new(service_url).map_err(|err| err.to_string())?;
+    client
+        .enroll_with_code(&bundle)
+        .await
+        .map(Box::new)
+        .map_err(|err| err.to_string())
 }
 
 async fn sync_device(service_url: String) -> Result<SyncOutcome, String> {
@@ -361,10 +470,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enrollment_code_is_redacted_and_cleared_after_invalid_submission() {
+        let (mut app, _) = App::new(DEFAULT_SERVICE_URL.to_owned());
+        let input = EnrollmentCodeInput("example-secret".to_owned());
+        assert!(!format!("{input:?}").contains("example-secret"));
+
+        let _ = app.update(Message::EnrollmentCodeChanged(input));
+        let _ = app.update(Message::EnrollWithCode);
+
+        assert_eq!(app.enrollment_code.0, "");
+        assert!(!app.enrolling_with_code);
+        assert!(app.banner.contains("Invalid enrolment code"));
+        assert!(!app.banner.contains("example-secret"));
+    }
+
+    #[test]
     fn api_url_changed_updates_input_state() {
         let mut app = App {
             service_url: DEFAULT_SERVICE_URL.to_owned(),
             api_url_input: String::new(),
+            enrollment_code: EnrollmentCodeInput::default(),
+            enrolling_with_code: false,
             status: None,
             health: None,
             protection: None,
@@ -383,6 +509,8 @@ mod tests {
         let mut app = App {
             service_url: DEFAULT_SERVICE_URL.to_owned(),
             api_url_input: String::new(),
+            enrollment_code: EnrollmentCodeInput::default(),
+            enrolling_with_code: false,
             status: None,
             health: None,
             protection: None,

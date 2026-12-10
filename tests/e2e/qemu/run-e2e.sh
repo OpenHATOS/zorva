@@ -803,29 +803,8 @@ echo "  Startup configuration audit recorded the local change and exposed it to 
 REMOTE_PROTECTION
 
 echo "  Opening the installed Zorva desktop app as the device user..."
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_DESKTOP'
-set -euo pipefail
-desktop_dir="$(mktemp -d)"
-Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp \
-    3>"$desktop_dir/display" >"$desktop_dir/xvfb.log" 2>&1 &
-xvfb_pid=$!
-trap 'kill "$xvfb_pid" 2>/dev/null || true; rm -rf "$desktop_dir"' EXIT
-for _ in $(seq 1 20); do
-    [[ -s "$desktop_dir/display" ]] && break
-    sleep 0.2
-done
-if [[ ! -s "$desktop_dir/display" ]]; then
-    cat "$desktop_dir/xvfb.log" >&2
-    exit 1
-fi
-export DISPLAY=":$(cat "$desktop_dir/display")"
-gio launch /usr/share/applications/org.openhatos.zorva.desktop >"$desktop_dir/zorva.log" 2>&1
-if ! timeout 20 xdotool search --sync --onlyvisible --name '^Zorva$' >/dev/null; then
-    cat "$desktop_dir/zorva.log" >&2
-    exit 1
-fi
-echo "  The Fedora desktop launcher opened the Zorva window before enrolment."
-REMOTE_DESKTOP
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
+    < "$ROOT_DIR/tests/e2e/qemu/desktop-smoke.sh"
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
@@ -1094,7 +1073,8 @@ scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$AGENT_RPM" "$RUN_DIR/https-ca.pem" 
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
     "${AGENT_RPM##*/}" <<'REMOTE_MESH_PEER'
 set -euo pipefail
-sudo dnf5 -y install "/tmp/$1" wireguard-tools nftables
+sudo dnf5 -y install "/tmp/$1" wireguard-tools nftables \
+    xorg-x11-server-Xvfb xdotool xclip glib2 dejavu-sans-fonts
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 echo '10.42.0.10 management.zorva.test' | sudo tee -a /etc/hosts >/dev/null
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
@@ -1139,8 +1119,11 @@ if ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo mdm enroll 
     exit 1
 fi
 grep -F 'CA fingerprint does not match' "$RUN_DIR/peer-enrollment-bad.log" >/dev/null
-ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo mdm enroll - --json' \
-    < "$RUN_DIR/peer-enrollment.code" | jq -e '.device.enrollment == "enrolled"' >/dev/null
+chmod 600 "$RUN_DIR/peer-enrollment.code"
+scp "${SSH_OPTS[@]}" -p -P "$SERVER_SSH_PORT" "$RUN_DIR/peer-enrollment.code" \
+    fedora@127.0.0.1:peer-enrollment.code
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s -- peer-enrollment.code \
+    < "$ROOT_DIR/tests/e2e/qemu/desktop-smoke.sh"
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl restart mdm-serviced &&
      for attempt in $(seq 1 20); do
          if mdm status --json >/dev/null 2>&1; then exec sudo mdm sync --json; fi

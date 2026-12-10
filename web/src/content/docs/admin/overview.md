@@ -557,14 +557,19 @@ transition record.
 
 ## Enrol with a CA-pinned code
 
-Use an administrator session to create a code with
-`POST /api/v1/enrollment-codes`. Set `api_url` to the reachable HTTPS origin.
+Create a code in **Fleet Operations** in the administrator console. You
+can also create a code with `POST /api/v1/enrollment-codes`. Set `api_url`
+to the reachable HTTPS origin when you use the API.
 Set `max_uses` and `expires_in_hours` to limit where the code can be used.
 Optionally include `default_pack_id` to apply a pack at enrolment.
 
 On the unenrolled device, the HTTPS server certificate must be trusted by
-the system or by the agent's configured `ZORVA_TLS_CA_PATH`. Save the code
-in a private file and run these commands.
+the system or by the agent's configured `ZORVA_TLS_CA_PATH`. Open
+**Zorva**, paste the code into **Enrolment code**, and select **Enrol with
+code**. Approve the operation if the desktop asks for administrator access.
+
+On a device without a desktop session, save the code in a private file
+and run these commands.
 
 ```sh
 sudo mdm enroll - < /secure/path/enrollment.code
