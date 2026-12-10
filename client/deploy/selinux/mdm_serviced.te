@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.2.0)
+policy_module(mdm_serviced, 1.3.0)
 
 ########################################
 #
@@ -12,6 +12,7 @@ init_daemon_domain(mdm_serviced_t, mdm_serviced_exec_t)
 gen_require(`
     type init_t;
     type fs_t;
+    type hostname_etc_t;
 ')
 
 # Permit systemd to enter this domain with NoNewPrivileges enabled.
@@ -72,6 +73,9 @@ optional_policy(`
 optional_policy(`
     systemd_read_unit_files(mdm_serviced_t)
 ')
+
+# The agent reads /etc/hostname when it initializes the device identity.
+allow mdm_serviced_t hostname_etc_t:file { getattr open read };
 
 # System and network access for package inventory, Polkit, and HTTPS sync.
 corenet_tcp_connect_http_port(mdm_serviced_t)
