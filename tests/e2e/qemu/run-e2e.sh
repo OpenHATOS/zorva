@@ -7,6 +7,7 @@
 # - Server VM (PostgreSQL + mdm-api + synthetic DNF repo + Nuxt static UI) and
 #   Client VM (Fedora 45 + zorvad + zorva-cli) talk over a private QEMU socket LAN.
 set -euo pipefail
+trap 'printf "error: Fedora VM harness failed at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 CACHE_DIR="${QEMU_CACHE_DIR:-$ROOT_DIR/target/qemu-cache}"
@@ -1646,8 +1647,10 @@ for attempt in $(seq 1 30); do
     sleep 1
 done
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync'
+echo "  Checking that the server did not receive the offline protection event while reporting was disabled."
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e 'all(.[]; .target != "policy-offline.zorva.test")' >/dev/null
+echo "  Restoring the previous protection policy and syncing the device."
 update_protection_spec < "$RUN_DIR/pre-protection-spec.json"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'sudo zorva-cli sync && sudo zorva-cli sync && zorva-cli protect status --json' |
