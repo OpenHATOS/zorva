@@ -90,7 +90,7 @@ pub(super) async fn process(
         }
 
         let Some(receipt) = &last else { break };
-        let Ok(client) = device_http_client(state, api_url, Some(cert)).await else {
+        let Ok(client) = device_http_client(state, Some(cert)).await else {
             break;
         };
         let endpoint = format!("{api_url}/api/v1/devices/{device_id}/commands/{id}/result");

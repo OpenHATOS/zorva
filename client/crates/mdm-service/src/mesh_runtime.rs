@@ -125,7 +125,7 @@ pub(super) async fn issue_certificate(
         let cert = guard.client_cert.as_ref().ok_or(StatusCode::CONFLICT)?;
         (url.clone(), cert.clone())
     };
-    let response = device_http_client(&state, &url, Some(&cert))
+    let response = device_http_client(&state, Some(&cert))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?
         .post(format!("{url}/api/v1/mesh/certs"))
@@ -174,7 +174,7 @@ async fn sync(
     let public_key = tokio::task::spawn_blocking(move || public_key(&path))
         .await
         .map_err(|err| err.to_string())??;
-    let http = device_http_client(state, url, Some(cert))
+    let http = device_http_client(state, Some(cert))
         .await
         .map_err(|err| err.to_string())?;
     let endpoint = format!("{url}/api/v1/mesh");

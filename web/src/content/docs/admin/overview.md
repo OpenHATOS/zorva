@@ -595,6 +595,9 @@ Device sync and certificate renewal require HTTPS with an enrolled client
 certificate. Use the enrolment token only to enrol a new device. To renew
 a device certificate, the agent must present its current valid certificate.
 Device enrolment and the administrator console use the same HTTPS address.
+If an agent still has an HTTP server URL, configure the HTTPS URL to resume
+sync. The agent continues local protection and enforces the last verified
+policy while the server is unavailable.
 
 ## Protection event reports
 

@@ -1333,12 +1333,12 @@ async fn enroll(
     }
 
     let trimmed = req.api_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    if !is_https_management_url(trimmed) {
         let problem = ProblemDetails::new(
             "https://openhatos.org/problems/invalid-api-url",
             "Invalid API URL",
             StatusCode::BAD_REQUEST.as_u16(),
-            "api_url must not be empty",
+            "Enter an HTTPS management server URL.",
         );
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!(problem))).into_response();
     }
@@ -1522,9 +1522,21 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
     )
 }
 
+fn is_https_management_url(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        value.starts_with("https://")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
 fn management_http_builder(ca: Option<&Certificate>) -> ClientBuilder {
     let builder = Client::builder()
         .use_rustls_tls()
+        .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20));
     if let Some(ca) = ca {
@@ -1536,11 +1548,9 @@ fn management_http_builder(ca: Option<&Certificate>) -> ClientBuilder {
 
 async fn device_http_client(
     state: &ServiceState,
-    api_url: &str,
     certificate: Option<&ClientCertBundle>,
 ) -> Result<Client, reqwest::Error> {
     let pin = state.inner.read().await.management_pin.clone();
-    let certificate = certificate.filter(|_| api_url.starts_with("https://"));
     if certificate.is_none() && pin.is_none() {
         return Ok(state.http.clone());
     }
@@ -1552,9 +1562,7 @@ async fn device_http_client(
     }
     if let Some(cert) = certificate {
         let pem = format!("{}\n{}", cert.cert_pem, state.identity_key.pkcs8_pem());
-        builder = builder
-            .identity(Identity::from_pem(pem.as_bytes())?)
-            .https_only(true);
+        builder = builder.identity(Identity::from_pem(pem.as_bytes())?);
     }
     builder.build()
 }
@@ -1563,42 +1571,26 @@ async fn sync_request(
     state: &ServiceState,
     endpoint: &str,
     payload: &SyncRequest,
-    cert: Option<&ClientCertBundle>,
-    token: Option<&str>,
+    cert: &ClientCertBundle,
 ) -> Result<reqwest::RequestBuilder, (StatusCode, ProblemDetails)> {
-    let http = device_http_client(state, endpoint, cert)
-        .await
-        .map_err(|err| {
-            tracing::warn!(%err, "failed to initialize device TLS identity");
-            (
-                StatusCode::BAD_GATEWAY,
-                ProblemDetails::new(
-                    "https://openhatos.org/problems/device-tls",
-                    "Bad Gateway",
-                    StatusCode::BAD_GATEWAY.as_u16(),
-                    "Unable to initialize the device TLS identity.",
-                ),
-            )
-        })?;
-    let mut request = http.post(endpoint).json(payload);
-    if !endpoint.starts_with("https://") {
-        if let Some(cert) = cert {
-            request = request.header(
-                "x-client-cert-fingerprint",
-                cert.fingerprint_sha256.as_str(),
-            );
-        } else if let Some(tok) = token {
-            request = request.header("x-enrollment-token", tok);
-        }
-    }
-
-    Ok(request)
+    let http = device_http_client(state, Some(cert)).await.map_err(|err| {
+        tracing::warn!(%err, "failed to initialize device TLS identity");
+        (
+            StatusCode::BAD_GATEWAY,
+            ProblemDetails::new(
+                "https://openhatos.org/problems/device-tls",
+                "Bad Gateway",
+                StatusCode::BAD_GATEWAY.as_u16(),
+                "Unable to initialize the device TLS identity.",
+            ),
+        )
+    })?;
+    Ok(http.post(endpoint).json(payload))
 }
 
 async fn pending_protection_events(
     state: &ServiceState,
     api_url: &str,
-    has_certificate: bool,
 ) -> Option<mdm_core::ProtectionEventPage> {
     let protection = state
         .protection
@@ -1615,9 +1607,6 @@ async fn pending_protection_events(
         .and_then(|policy| policy.report_events)
         == Some(false)
     {
-        return None;
-    }
-    if !api_url.starts_with("https://") || !has_certificate {
         return None;
     }
     match protection.pending_event_page(api_url, mdm_core::MAX_SYNC_PROTECTION_EVENTS) {
@@ -1654,7 +1643,7 @@ async fn apply_successful_sync(
     last_seq: u64,
     mut response: SyncResponse,
     verified_peer: Option<SocketAddr>,
-    certificate: Option<&ClientCertBundle>,
+    certificate: &ClientCertBundle,
 ) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     let ack = response.protection_events_ack;
     let commands = std::mem::take(&mut response.pending_commands);
@@ -1679,12 +1668,10 @@ async fn apply_successful_sync(
     {
         tracing::warn!(%err, "failed to save acknowledged protection cursor");
     }
-    if let Some(cert) = certificate.filter(|_| api_url.starts_with("https://")) {
-        if !commands.is_empty() {
-            isolation_commands::process(state, api_url, payload.device_id, cert, commands).await;
-        }
-        mesh_runtime::refresh(state, api_url, payload.device_id, cert).await;
+    if !commands.is_empty() {
+        isolation_commands::process(state, api_url, payload.device_id, certificate, commands).await;
     }
+    mesh_runtime::refresh(state, api_url, payload.device_id, certificate).await;
     Ok(result)
 }
 
@@ -1712,6 +1699,12 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
         )
     };
 
+    if !is_https_management_url(&api_url) {
+        return Err(
+            management_unavailable(state, "Configure an HTTPS management server URL.").await,
+        );
+    }
+
     if existing_cert.is_none() {
         ensure_csr_enrolled(state, &api_url, token.as_deref()).await;
     } else if let Some(ref cert) = existing_cert
@@ -1721,18 +1714,21 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     }
 
     let (mut payload, last_seq, cert) = build_sync_payload(state).await;
-    payload.protection_events = pending_protection_events(state, &api_url, cert.is_some()).await;
+    let Some(cert) = cert else {
+        return Err(
+            management_unavailable(state, "No enrolled device certificate is available.").await,
+        );
+    };
+    payload.protection_events = pending_protection_events(state, &api_url).await;
 
     let endpoint = format!("{api_url}/api/v1/sync");
-    let request = sync_request(state, &endpoint, &payload, cert.as_ref(), token.as_deref()).await?;
+    let request = sync_request(state, &endpoint, &payload, &cert).await?;
 
     match request.send().await {
         Ok(resp) if resp.status().is_success() => {
-            let verified_peer = resp.remote_addr().filter(|peer| {
-                cert.is_some()
-                    && api_url.starts_with("https://")
-                    && resp.url().port_or_known_default() == Some(peer.port())
-            });
+            let verified_peer = resp
+                .remote_addr()
+                .filter(|peer| resp.url().port_or_known_default() == Some(peer.port()));
             match resp.json::<SyncResponse>().await {
                 Ok(sync_resp) => {
                     apply_successful_sync(
@@ -1742,7 +1738,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
                         last_seq,
                         sync_resp,
                         verified_peer,
-                        cert.as_ref(),
+                        &cert,
                     )
                     .await
                 }
@@ -1779,18 +1775,25 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
         }
         Err(err) => {
             tracing::warn!(%err, %endpoint, "failed to reach remote MDM API");
-            let _ = state.reconcile_now().await;
-            Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                ProblemDetails::new(
-                    "https://openhatos.org/problems/upstream-unreachable",
-                    "Service Unavailable",
-                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                    "Remote MDM API is unreachable.",
-                ),
-            ))
+            Err(management_unavailable(state, "Remote MDM API is unreachable.").await)
         }
     }
+}
+
+async fn management_unavailable(
+    state: &ServiceState,
+    detail: &str,
+) -> (StatusCode, ProblemDetails) {
+    let _ = state.reconcile_now().await;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        ProblemDetails::new(
+            "https://openhatos.org/problems/upstream-unreachable",
+            "Service Unavailable",
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            detail,
+        ),
+    )
 }
 
 async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<ClientCertBundle>) {
@@ -1831,7 +1834,7 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
         form_factor,
         csr: state.identity_key.sign_csr(device_id),
     };
-    let Ok(http) = device_http_client(state, api_url, None).await else {
+    let Ok(http) = device_http_client(state, None).await else {
         return;
     };
     let mut req = http
@@ -1849,7 +1852,7 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
 }
 
 async fn renew_client_cert(state: &ServiceState, api_url: &str, cert: &ClientCertBundle) {
-    let http = match device_http_client(state, api_url, Some(cert)).await {
+    let http = match device_http_client(state, Some(cert)).await {
         Ok(http) => http,
         Err(err) => {
             tracing::warn!(%err, "failed to initialize TLS for certificate renewal");
@@ -2065,6 +2068,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_http_management_url_cannot_send_device_data() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind HTTP fixture");
+        let url = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let state = ServiceState::new(&ServiceConfig {
+            api_url: Some(url.clone()),
+            enrollment_token: Some("test-token".to_owned()),
+            ..ServiceConfig::default()
+        });
+
+        let (status, problem) = perform_sync(&state).await.expect_err("HTTP sync must fail");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.detail, "Configure an HTTPS management server URL.");
+        assert_eq!(
+            state.inner.read().await.api_url.as_deref(),
+            Some(url.as_str())
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn packages_endpoint_returns_inventory() {
         let state = ServiceState::new(&ServiceConfig::default());
         let app = build_router(state);
@@ -2087,9 +2116,107 @@ mod tests {
         assert_eq!(inv.summary.installed_count, 0);
     }
 
+    struct TestTlsListener {
+        tcp: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    }
+
+    impl axum::serve::Listener for TestTlsListener {
+        type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+        type Addr = SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            loop {
+                let (stream, address) = axum::serve::Listener::accept(&mut self.tcp).await;
+                if let Ok(tls) = self.acceptor.accept(stream).await {
+                    return (tls, address);
+                }
+            }
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            self.tcp.local_addr()
+        }
+    }
+
+    async fn spawn_https_mock(
+        app: Router,
+        ca: &mdm_core::DeviceCa,
+    ) -> (String, Certificate, tokio::task::JoinHandle<()>) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use tokio_rustls::rustls::{
+            self,
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        };
+
+        let identity = DeviceIdentityKey::generate(false).expect("server identity");
+        let public_key = STANDARD
+            .decode(identity.public_key_b64())
+            .expect("public key");
+        let leaf = ca
+            .issue_localhost_server_cert(&public_key)
+            .expect("server certificate");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+            .expect("client CA");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .allow_unauthenticated()
+        .build()
+        .expect("test client verifier");
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(leaf.as_bytes()).expect("leaf PEM")],
+                PrivateKeyDer::from_pem_slice(identity.pkcs8_pem().as_bytes()).expect("key PEM"),
+            )
+            .expect("test TLS config");
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock TLS");
+        let port = tcp.local_addr().expect("mock address").port();
+        let listener = TestTlsListener {
+            tcp,
+            acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve mock HTTPS");
+        });
+        (
+            format!("https://127.0.0.1:{port}"),
+            Certificate::from_pem(ca.ca_cert_pem().as_bytes()).expect("trusted CA"),
+            server,
+        )
+    }
+
+    fn mock_csr_route(ca: Arc<mdm_core::DeviceCa>) -> axum::routing::MethodRouter {
+        post(move |Json(req): Json<CsrEnrollRequest>| {
+            let ca = Arc::clone(&ca);
+            async move {
+                let pubkey = mdm_core::verify_device_csr(&req.csr).expect("verify csr");
+                let cert = ca
+                    .issue_client_cert(req.csr.device_id, &pubkey, 3600)
+                    .expect("issue cert");
+                (
+                    StatusCode::CREATED,
+                    Json(CsrEnrollResponse {
+                        enrollment: EnrollmentState::Enrolled,
+                        certificate: cert,
+                    }),
+                )
+            }
+        })
+    }
+
     async fn spawn_mock_sync_server(
         responses: Vec<SyncResponse>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> (String, Certificate, tokio::task::JoinHandle<()>) {
         let queue = Arc::new(tokio::sync::Mutex::new(std::collections::VecDeque::from(
             responses,
         )));
@@ -2111,20 +2238,15 @@ mod tests {
             }),
         );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let addr = listener.local_addr().expect("local addr");
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        (format!("http://{addr}"), handle)
+        let ca = Arc::new(mdm_core::DeviceCa::generate().expect("mock CA"));
+        let app = app.route("/api/v1/enroll/csr", mock_csr_route(Arc::clone(&ca)));
+        spawn_https_mock(app, &ca).await
     }
 
     #[tokio::test]
     async fn rejects_unsigned_policy_bundle_from_remote_api() {
         let signing_key = mdm_core::PolicySigningKey::generate("k1").expect("generate key");
-        let (api_url, _server) = spawn_mock_sync_server(vec![SyncResponse {
+        let (api_url, management_ca, _server) = spawn_mock_sync_server(vec![SyncResponse {
             enrollment: EnrollmentState::Enrolled,
             spec: DeviceSpec::default(),
             synced_at: Utc::now(),
@@ -2136,6 +2258,7 @@ mod tests {
 
         let state = ServiceState::new(&ServiceConfig {
             api_url: Some(api_url),
+            management_ca: Some(management_ca),
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
         });
@@ -2222,7 +2345,7 @@ mod tests {
             },
         );
 
-        let (api_url, _server) = spawn_mock_sync_server(vec![
+        let (api_url, management_ca, _server) = spawn_mock_sync_server(vec![
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
                 spec: valid_spec.clone(),
@@ -2252,6 +2375,7 @@ mod tests {
 
         let state = ServiceState::new(&ServiceConfig {
             api_url: Some(api_url),
+            management_ca: Some(management_ca),
             state_path: Some(state_path.clone()),
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
@@ -2337,7 +2461,7 @@ mod tests {
             })
             .expect("sign bundle");
 
-        let (api_url, server_handle) = spawn_mock_sync_server(vec![SyncResponse {
+        let (api_url, management_ca, server_handle) = spawn_mock_sync_server(vec![SyncResponse {
             enrollment: EnrollmentState::Enrolled,
             spec: drifted_spec,
             synced_at: Utc::now(),
@@ -2349,6 +2473,7 @@ mod tests {
 
         let state = ServiceState::new(&ServiceConfig {
             api_url: Some(api_url),
+            management_ca: Some(management_ca),
             state_path: Some(state_path),
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
@@ -2508,16 +2633,12 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock api");
-        let addr = listener.local_addr().expect("local addr");
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, mock_app).await;
-        });
+        let ca = mdm_core::DeviceCa::generate().expect("CA");
+        let (api_url, management_ca, server) = spawn_https_mock(mock_app, &ca).await;
 
         let state = ServiceState::new(&ServiceConfig {
-            api_url: Some(format!("http://{addr}")),
+            api_url: Some(api_url),
+            management_ca: Some(management_ca),
             ..ServiceConfig::default()
         })
         .with_authorizer(Arc::new(auth::AllowAllAuthorizer));
@@ -2581,50 +2702,35 @@ mod tests {
         server.abort();
     }
 
-    async fn spawn_mock_csr_api() -> (String, tokio::task::JoinHandle<()>) {
+    async fn spawn_mock_csr_api() -> (String, Certificate, tokio::task::JoinHandle<()>) {
         let ca = Arc::new(mdm_core::DeviceCa::generate().expect("ca"));
         let mock_app = Router::new()
+            .route("/api/v1/enroll/csr", mock_csr_route(Arc::clone(&ca)))
             .route(
-                "/api/v1/enroll/csr",
+                "/api/v1/enroll/renew",
                 post({
                     let ca = Arc::clone(&ca);
-                    move |Json(req): Json<CsrEnrollRequest>| {
+                    move |Json(req): Json<CertRenewRequest>| {
                         let ca = Arc::clone(&ca);
                         async move {
                             let pubkey = mdm_core::verify_device_csr(&req.csr).expect("verify csr");
                             let cert = ca
-                                .issue_client_cert(req.csr.device_id, &pubkey, 120)
-                                .expect("issue cert");
-                            (
-                                StatusCode::CREATED,
-                                Json(CsrEnrollResponse {
-                                    enrollment: EnrollmentState::Enrolled,
-                                    certificate: cert,
-                                }),
-                            )
+                                .issue_client_cert(req.csr.device_id, &pubkey, 3600)
+                                .expect("issue rotated cert");
+                            Json(CertRenewResponse {
+                                enrollment: EnrollmentState::Enrolled,
+                                certificate: cert,
+                            })
                         }
                     }
-                }),
-            )
-            .route(
-                "/api/v1/enroll/renew",
-                post(move |Json(req): Json<CertRenewRequest>| async move {
-                    let ca = mdm_core::DeviceCa::generate().expect("ca2");
-                    let pubkey = mdm_core::verify_device_csr(&req.csr).expect("verify csr");
-                    let cert = ca
-                        .issue_client_cert(req.csr.device_id, &pubkey, 3600)
-                        .expect("issue rotated cert");
-                    Json(CertRenewResponse {
-                        enrollment: EnrollmentState::Enrolled,
-                        certificate: cert,
-                    })
                 }),
             )
             .route(
                 "/api/v1/sync",
                 post(
                     move |headers: axum::http::HeaderMap, Json(req): Json<SyncRequest>| async move {
-                        assert!(headers.get("x-client-cert-fingerprint").is_some());
+                        assert!(headers.get("x-client-cert-fingerprint").is_none());
+                        assert!(headers.get("x-enrollment-token").is_none());
                         let key = mdm_core::PolicySigningKey::from_seed_bytes("k1", &[42u8; 32])
                             .expect("deterministic key");
                         let bundle = key
@@ -2649,14 +2755,7 @@ mod tests {
                 ),
             );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock api");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, mock_app).await;
-        });
-        (format!("http://{addr}"), server)
+        spawn_https_mock(mock_app, &ca).await
     }
 
     #[tokio::test]
@@ -2665,10 +2764,11 @@ mod tests {
         let state_path = dir.join("state.json");
         let signing_key =
             mdm_core::PolicySigningKey::from_seed_bytes("k1", &[42u8; 32]).expect("key");
-        let (api_url, server) = spawn_mock_csr_api().await;
+        let (api_url, management_ca, server) = spawn_mock_csr_api().await;
 
         let state = ServiceState::new(&ServiceConfig {
             api_url: Some(api_url),
+            management_ca: Some(management_ca),
             state_path: Some(state_path),
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
