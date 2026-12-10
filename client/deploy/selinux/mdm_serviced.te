@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.11.0)
+policy_module(mdm_serviced, 1.12.0)
 
 ########################################
 #
@@ -17,6 +17,9 @@ corecmd_executable_file(mdm_serviced_pkcheck_exec_t)
 
 type mdm_serviced_wg_exec_t;
 corecmd_executable_file(mdm_serviced_wg_exec_t)
+
+type mdm_serviced_firewall_cmd_exec_t;
+corecmd_executable_file(mdm_serviced_firewall_cmd_exec_t)
 
 gen_require(`
     attribute userdomain;
@@ -101,6 +104,23 @@ corenet_udp_bind_generic_node(mdm_serviced_t)
 allow mdm_serviced_t self:netlink_netfilter_socket create_socket_perms;
 optional_policy(`
     iptables_exec(mdm_serviced_t)
+')
+
+# Check and apply firewalld policy through the packaged helper and its D-Bus API.
+optional_policy(`
+    gen_require(`
+        type bin_t, firewalld_t, firewalld_etc_rw_t, firewalld_unit_file_t;
+        class dbus send_msg;
+    ')
+    can_exec(mdm_serviced_t, mdm_serviced_firewall_cmd_exec_t)
+    # The kernel opens the Python interpreter for the labeled firewall-cmd script.
+    # Direct execution still requires execute_no_trans or a transition.
+    allow mdm_serviced_t bin_t:file { execute map };
+    allow mdm_serviced_t firewalld_t:dbus send_msg;
+    allow firewalld_t mdm_serviced_t:dbus send_msg;
+    read_files_pattern(mdm_serviced_t, firewalld_etc_rw_t, firewalld_etc_rw_t)
+    read_lnk_files_pattern(mdm_serviced_t, firewalld_etc_rw_t, firewalld_etc_rw_t)
+    allow mdm_serviced_t firewalld_unit_file_t:service { enable start status };
 ')
 
 # Label Zorva's resolver drop-in at creation and preserve the label on rename.

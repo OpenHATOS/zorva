@@ -5,6 +5,7 @@
 /usr/bin/btrfs                  --  gen_context(system_u:object_r:mdm_serviced_btrfs_exec_t,s0)
 /usr/bin/pkcheck                --  gen_context(system_u:object_r:mdm_serviced_pkcheck_exec_t,s0)
 /usr/bin/wg                     --  gen_context(system_u:object_r:mdm_serviced_wg_exec_t,s0)
+/usr/bin/firewall-cmd           --  gen_context(system_u:object_r:mdm_serviced_firewall_cmd_exec_t,s0)
 /var/lib/mdm-service(/.*)?          gen_context(system_u:object_r:mdm_serviced_var_lib_t,s0)
 /var/lib/zorva(/.*)?          gen_context(system_u:object_r:mdm_serviced_var_lib_t,s0)
 /run/mdm-serviced(/.*)?             gen_context(system_u:object_r:mdm_serviced_var_run_t,s0)

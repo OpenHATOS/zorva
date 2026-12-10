@@ -216,7 +216,7 @@ impl CheckProvider for FirewallCheckProvider {
                 "firewall.enabled" => Ok(PreviewAction {
                     summary: "Enable firewalld and set non-trusted default zone".to_owned(),
                     planned_changes: vec![
-                        "systemctl enable --now firewalld".to_owned(),
+                        "systemctl enable --no-reload --now firewalld".to_owned(),
                         "firewall-cmd --set-default-zone=public".to_owned(),
                     ],
                 }),
@@ -249,9 +249,10 @@ impl CheckProvider for FirewallCheckProvider {
                     apply_with_connectivity_rollback(
                         &watched,
                         || {
-                            let (c1, _, e1) = ctx
-                                .cmd
-                                .run("systemctl", &["enable", "--now", "firewalld"])?;
+                            let (c1, _, e1) = ctx.cmd.run(
+                                "systemctl",
+                                &["enable", "--no-reload", "--now", "firewalld"],
+                            )?;
                             if c1 != 0 {
                                 return Err(format!("enable firewalld failed: {e1}"));
                             }
@@ -353,7 +354,7 @@ mod tests {
                     Ok((0, String::new(), String::new()))
                 }
                 ("firewall-cmd", ["--check-config" | "--reload" | "--set-default-zone=public"])
-                | ("systemctl", ["enable", "--now", "firewalld"]) => {
+                | ("systemctl", ["enable", "--no-reload", "--now", "firewalld"]) => {
                     Ok((0, String::new(), String::new()))
                 }
                 ("firewall-cmd", ["--permanent", _]) => Ok((0, String::new(), String::new())),

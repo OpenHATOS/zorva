@@ -483,10 +483,11 @@ if [[ "$3" == 1 ]]; then
     if [[ "$5" != 1 ]]; then
         sudo semanage permissive -a mdm_serviced_t
     fi
-    sudo restorecon -v /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg
+    sudo restorecon -v /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd
     [[ "$(stat -c %C /usr/bin/btrfs)" == *:mdm_serviced_btrfs_exec_t:* ]]
     [[ "$(stat -c %C /usr/bin/pkcheck)" == *:mdm_serviced_pkcheck_exec_t:* ]]
     [[ "$(stat -c %C /usr/bin/wg)" == *:mdm_serviced_wg_exec_t:* ]]
+    [[ "$(stat -c %C /usr/bin/firewall-cmd)" == *:mdm_serviced_firewall_cmd_exec_t:* ]]
 fi
 desktop-file-validate /usr/share/applications/org.openhatos.zorva.desktop
 for action in enroll sync unenroll checks.read checks.run checks.confirm protection.read; do
@@ -1537,8 +1538,17 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'sudo zorva-cli sync >&2 && sudo zorva-cli checks run --json' |
     jq -e 'any(.results[]; .check_id == "firewall.enabled" and .enforcement.previewed)' >/dev/null
 confirm_firewall_enforcement
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
-    'sudo zorva-cli sync && systemctl is-active --quiet firewalld && sudo systemctl stop firewalld'
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_FIREWALL_CONFIRMED'
+set -euo pipefail
+sudo zorva-cli sync
+if ! systemctl is-active --quiet firewalld; then
+    sudo zorva-cli checks list --json |
+        jq '.results[] | select(.check_id == "firewall.enabled")' >&2
+    sudo systemctl status --no-pager firewalld >&2 || true
+    exit 1
+fi
+sudo systemctl stop firewalld
+REMOTE_FIREWALL_CONFIRMED
 echo "  Firewall enforcement stayed suspended until a new pack was previewed and confirmed."
 
 api_curl -fsS -H "@$RUN_DIR/admin.header" "$API_URL/api/v1/fleet/compliance" |
