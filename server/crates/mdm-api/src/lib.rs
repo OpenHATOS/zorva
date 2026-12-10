@@ -72,7 +72,7 @@ pub struct ApiConfig {
     pub database_url: Option<String>,
     /// Allowed CORS origins for browser clients (e.g., the static Nuxt UI).
     pub cors_origins: Vec<String>,
-    /// Optional shared enrollment token required on `POST /api/v1/sync`.
+    /// Optional shared bootstrap token for CSR enrollment.
     pub enrollment_token: Option<String>,
     /// Optional Ed25519 signing key used to sign policy bundles (ephemeral if omitted).
     pub policy_signing_key: Option<Arc<PolicySigningKey>>,
@@ -1325,39 +1325,11 @@ async fn get_recovery_key_audit(
 )]
 async fn sync_device(
     State(state): State<AppState>,
-    headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
-    let has_tls_identity = peer.is_some();
-    let cert_fingerprint = if let Some(Extension(ConnectInfo(peer))) = peer {
-        Some(peer.fingerprint.ok_or_else(|| {
-            ApiError::Unauthorized("device sync requires a TLS client certificate".to_owned())
-        })?)
-    } else {
-        headers
-            .get("x-client-cert-fingerprint")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-
-    if let Some(ref fp) = cert_fingerprint {
-        verify_active_client_cert(&state.store, req.device_id, fp).await?;
-    } else if let Some(expected) = &state.enrollment_token {
-        let provided = headers
-            .get("x-enrollment-token")
-            .and_then(|v| v.to_str().ok());
-        if provided != Some(expected.as_str()) {
-            return Err(ApiError::Unauthorized(
-                "missing or invalid enrollment token or client certificate".to_owned(),
-            ));
-        }
-    }
-
-    ensure_device_not_revoked(&state.store, req.device_id).await?;
-    protection_events::validate_page(req.protection_events.as_ref(), has_tls_identity)?;
+    require_device_tls_identity(&state.store, req.device_id, peer).await?;
+    protection_events::validate_page(req.protection_events.as_ref())?;
 
     let hostname = validate_hostname(&req.hostname)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?
@@ -2019,62 +1991,7 @@ async fn enroll_csr(
         ));
     }
 
-    let hostname = validate_hostname(&req.hostname)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?
-        .to_owned();
-    let pubkey = verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-
-    ensure_device_not_revoked(&state.store, req.csr.device_id).await?;
-
-    let now = Utc::now();
-    let status = DeviceStatus {
-        os_version: "unknown".to_owned(),
-        compliant: true,
-        last_seen: now,
-        package_summary: mdm_core::PackageSummary::default(),
-        facts: std::collections::BTreeMap::from([(
-            "tpm_backed".to_owned(),
-            req.csr.tpm_backed.to_string(),
-        )]),
-        policy_statuses: Vec::new(),
-        applied_policy_sequence: None,
-        tamper_events: Vec::new(),
-        reboot_required: false,
-        repo_audit: None,
-        flatpak_summary: None,
-        firmware_summary: None,
-        disk_encryption: None,
-        check_results: Vec::new(),
-        state: mdm_core::DeviceState::Stale,
-    };
-
-    let (enrollment, _, _) = upsert_synced_device(
-        &state.store,
-        req.csr.device_id,
-        hostname,
-        req.platform,
-        req.form_factor,
-        status,
-        None,
-        None,
-        None,
-        now,
-    )
-    .await?;
-
-    let cert = state
-        .device_ca
-        .issue_client_cert(req.csr.device_id, &pubkey, 86_400)
-        .map_err(|_| ApiError::Internal)?;
-    store_device_cert(&state.store, req.csr.device_id, &cert, req.csr.tpm_backed).await?;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(CsrEnrollResponse {
-            enrollment,
-            certificate: cert,
-        }),
-    ))
+    enrollment::enroll_bootstrap_csr(&state, req).await
 }
 
 async fn renew_cert(
@@ -2085,8 +2002,10 @@ async fn renew_cert(
     let pubkey = verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     ensure_device_not_revoked(&state.store, req.csr.device_id).await?;
     let claimed_fingerprint = req.current_fingerprint_sha256.trim();
-    if let Some(Extension(ConnectInfo(peer))) = peer
-        && peer.fingerprint.as_deref() != Some(claimed_fingerprint)
+    if peer
+        .as_ref()
+        .and_then(|Extension(ConnectInfo(peer))| peer.fingerprint.as_deref())
+        != Some(claimed_fingerprint)
     {
         return Err(ApiError::Unauthorized(
             "certificate renewal requires the current TLS client certificate".to_owned(),
@@ -2434,6 +2353,7 @@ mod tests {
             }],
         );
 
+        let peer = enroll_test_peer(&app, device_id, "fedora45-ws-01").await;
         let mut sync_req = build_test_sync_req(device_id, "fedora45-ws-01");
         sync_req.packages = Some(inv);
         sync_req.status.check_results.push(mdm_core::CheckResult {
@@ -2448,20 +2368,7 @@ mod tests {
             duration_ms: 2,
         });
 
-        let sync_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::to_vec(&sync_req).expect("serialize sync request"),
-                    ))
-                    .expect("build request"),
-            )
-            .await
-            .expect("sync call");
+        let sync_resp = test_sync(&app, peer, &sync_req).await;
         assert_eq!(sync_resp.status(), StatusCode::OK);
 
         // Device should be marked non-compliant due to unapplied security advisory.
@@ -2508,52 +2415,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_rejects_missing_enrollment_token_when_configured() {
-        let app = build_router(AppState::in_memory(Some("secret-token".to_owned())), &[]);
-        let sync_req = SyncRequest {
-            device_id: DeviceId::new(),
-            hostname: "fedora45-ws-01".to_owned(),
-            platform: Platform::Fedora,
-            form_factor: FormFactor::Desktop,
-            status: DeviceStatus {
-                os_version: "45".to_owned(),
-                compliant: true,
-                last_seen: Utc::now(),
-                package_summary: PackageSummary::default(),
-                facts: BTreeMap::new(),
-                policy_statuses: Vec::new(),
-                applied_policy_sequence: None,
-                tamper_events: Vec::new(),
-                reboot_required: false,
-                repo_audit: None,
-                flatpak_summary: None,
-                firmware_summary: None,
-                disk_encryption: None,
-                check_results: Vec::new(),
-                state: mdm_core::DeviceState::Stale,
-            },
-            packages: None,
-            tamper_events: Vec::new(),
-            flatpak: None,
-            firmware: None,
-            check_catalog: Vec::new(),
-            protection_events: None,
-        };
-
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::to_vec(&sync_req).expect("serialize sync request"),
-                    ))
-                    .expect("build request"),
+    async fn sync_requires_tls_identity_even_with_legacy_headers() {
+        let state = AppState::default();
+        let app = build_router(state, &[]);
+        let device_id = DeviceId::new();
+        let sync_req = build_test_sync_req(device_id, "fedora45-ws-01");
+        let peer = enroll_test_peer(&app, device_id, &sync_req.hostname).await;
+        let request = Request::post("/api/v1/sync")
+            .header("content-type", "application/json")
+            .header("x-enrollment-token", "legacy-token")
+            .header(
+                "x-client-cert-fingerprint",
+                peer.0.fingerprint.expect("fingerprint"),
             )
-            .await
-            .expect("sync call");
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            .body(Body::from(
+                serde_json::to_vec(&sync_req).expect("sync JSON"),
+            ))
+            .expect("request");
+        let response = app.oneshot(request).await.expect("sync response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -2563,6 +2443,7 @@ mod tests {
         let state = AppState::in_memory_with_signing_key(None, signing_key);
         let app = build_router(state, &[]);
         let device_id = DeviceId::new();
+        let peer = enroll_test_peer(&app, device_id, "fedora45-ws-02").await;
 
         let keys_resp = app
             .clone()
@@ -2614,20 +2495,7 @@ mod tests {
                 check_catalog: Vec::new(),
                 protection_events: None,
             };
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/v1/sync")
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&sync_req).expect("serialize sync request"),
-                        ))
-                        .expect("build sync request"),
-                )
-                .await
-                .expect("call sync");
+            let resp = test_sync(&app, peer.clone(), &sync_req).await;
             assert_eq!(resp.status(), StatusCode::OK);
             let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
                 .await
@@ -2705,19 +2573,8 @@ mod tests {
             check_catalog: Vec::new(),
             protection_events: None,
         };
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::to_vec(&sync_req).expect("serialize sync"),
-                    ))
-                    .expect("build sync"),
-            )
-            .await
-            .expect("call sync");
+        let peer = enroll_test_peer(&app, device_id, &sync_req.hostname).await;
+        let resp = test_sync(&app, peer, &sync_req).await;
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
             .await
             .expect("read sync");
@@ -2762,23 +2619,54 @@ mod tests {
         }
     }
 
-    pub(crate) async fn register_test_device(app: &Router, device_id: DeviceId, hostname: &str) {
-        let sync_req = build_test_sync_req(device_id, hostname);
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::to_vec(&sync_req).expect("serialize"),
-                    ))
-                    .expect("build sync"),
-            )
+    async fn enroll_test_peer(
+        app: &Router,
+        device_id: DeviceId,
+        hostname: &str,
+    ) -> ConnectInfo<tls::TlsPeer> {
+        let identity = mdm_core::DeviceIdentityKey::generate(false).expect("test identity");
+        let response = post_json(
+            app,
+            "/api/v1/enroll/csr",
+            &CsrEnrollRequest {
+                hostname: hostname.to_owned(),
+                platform: Platform::Fedora,
+                form_factor: FormFactor::Desktop,
+                csr: identity.sign_csr(device_id),
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
-            .expect("sync");
+            .expect("enrollment body");
+        let enrolled: CsrEnrollResponse = serde_json::from_slice(&body).expect("enrollment");
+        test_tls_peer(enrolled.certificate.fingerprint_sha256)
+    }
+
+    fn test_tls_peer(fingerprint: String) -> ConnectInfo<tls::TlsPeer> {
+        ConnectInfo(tls::TlsPeer {
+            fingerprint: Some(fingerprint),
+        })
+    }
+
+    pub(crate) async fn test_sync(
+        app: &Router,
+        peer: ConnectInfo<tls::TlsPeer>,
+        req: &SyncRequest,
+    ) -> Response {
+        post_json_with_peer(app, "/api/v1/sync", req, Some(peer)).await
+    }
+
+    pub(crate) async fn register_test_device(
+        app: &Router,
+        device_id: DeviceId,
+        hostname: &str,
+    ) -> ConnectInfo<tls::TlsPeer> {
+        let peer = enroll_test_peer(app, device_id, hostname).await;
+        let resp = test_sync(app, peer.clone(), &build_test_sync_req(device_id, hostname)).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        peer
     }
 
     #[tokio::test]
@@ -2902,17 +2790,23 @@ mod tests {
     }
 
     async fn post_json<T: serde::Serialize>(app: &Router, uri: &str, body: &T) -> Response {
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(body).expect("serialize")))
-                    .expect("build request"),
-            )
-            .await
-            .expect("call router")
+        post_json_with_peer(app, uri, body, None).await
+    }
+
+    async fn post_json_with_peer<T: serde::Serialize>(
+        app: &Router,
+        uri: &str,
+        body: &T,
+        peer: Option<ConnectInfo<tls::TlsPeer>>,
+    ) -> Response {
+        let mut request = Request::post(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(body).expect("serialize")))
+            .expect("build request");
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(peer);
+        }
+        app.clone().oneshot(request).await.expect("call router")
     }
 
     #[tokio::test]
@@ -2923,27 +2817,26 @@ mod tests {
         let device_id = DeviceId::new();
         let identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate key");
 
+        let enroll_request = |key: &mdm_core::DeviceIdentityKey| {
+            Request::post("/api/v1/enroll/csr")
+                .header("content-type", "application/json")
+                .header("x-enrollment-token", "bootstrap-tok")
+                .body(Body::from(
+                    serde_json::to_vec(&CsrEnrollRequest {
+                        hostname: "fedora45-tpm-01".to_owned(),
+                        platform: Platform::Fedora,
+                        form_factor: FormFactor::Desktop,
+                        csr: key.sign_csr(device_id),
+                    })
+                    .expect("serialize csr"),
+                ))
+                .expect("build csr request")
+        };
         let enroll_resp = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/enroll/csr")
-                    .header("content-type", "application/json")
-                    .header("x-enrollment-token", "bootstrap-tok")
-                    .body(Body::from(
-                        serde_json::to_vec(&CsrEnrollRequest {
-                            hostname: "fedora45-tpm-01".to_owned(),
-                            platform: Platform::Fedora,
-                            form_factor: FormFactor::Desktop,
-                            csr: identity.sign_csr(device_id),
-                        })
-                        .expect("serialize csr"),
-                    ))
-                    .expect("build csr request"),
-            )
+            .oneshot(enroll_request(&identity))
             .await
-            .expect("call enroll/csr");
+            .expect("enroll");
         assert_eq!(enroll_resp.status(), StatusCode::CREATED);
         let enroll_bytes = axum::body::to_bytes(enroll_resp.into_body(), 1024 * 64)
             .await
@@ -2954,13 +2847,23 @@ mod tests {
 
         // Rotate cert via /api/v1/enroll/renew
         let new_identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate rotated");
-        let renew_resp = post_json(
+        let duplicate = app
+            .clone()
+            .oneshot(enroll_request(&new_identity))
+            .await
+            .expect("duplicate enrollment");
+        assert_eq!(duplicate.status(), StatusCode::FORBIDDEN);
+        let renewal = CertRenewRequest {
+            current_fingerprint_sha256: enrolled.certificate.fingerprint_sha256.clone(),
+            csr: new_identity.sign_csr(device_id),
+        };
+        let unauthenticated = post_json(&app, "/api/v1/enroll/renew", &renewal).await;
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let renew_resp = post_json_with_peer(
             &app,
             "/api/v1/enroll/renew",
-            &CertRenewRequest {
-                current_fingerprint_sha256: enrolled.certificate.fingerprint_sha256.clone(),
-                csr: new_identity.sign_csr(device_id),
-            },
+            &renewal,
+            Some(test_tls_peer(enrolled.certificate.fingerprint_sha256)),
         )
         .await;
         assert_eq!(renew_resp.status(), StatusCode::OK);
@@ -2971,24 +2874,8 @@ mod tests {
 
         // Sync with rotated cert fingerprint succeeds
         let sync_req = build_test_sync_req(device_id, "fedora45-tpm-01");
-        let sync_ok = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sync")
-                    .header("content-type", "application/json")
-                    .header(
-                        "x-client-cert-fingerprint",
-                        &renewed.certificate.fingerprint_sha256,
-                    )
-                    .body(Body::from(
-                        serde_json::to_vec(&sync_req).expect("serialize"),
-                    ))
-                    .expect("build sync"),
-            )
-            .await
-            .expect("call sync");
+        let peer = test_tls_peer(renewed.certificate.fingerprint_sha256);
+        let sync_ok = test_sync(&app, peer.clone(), &sync_req).await;
         assert_eq!(sync_ok.status(), StatusCode::OK);
 
         // Revoke device -> subsequent sync must fail with 403 Forbidden
@@ -3007,23 +2894,7 @@ mod tests {
             .expect("call revoke");
         assert_eq!(revoke_resp.status(), StatusCode::OK);
 
-        let sync_revoked = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sync")
-                    .header("content-type", "application/json")
-                    .header(
-                        "x-client-cert-fingerprint",
-                        &renewed.certificate.fingerprint_sha256,
-                    )
-                    .body(Body::from(
-                        serde_json::to_vec(&sync_req).expect("serialize"),
-                    ))
-                    .expect("build sync"),
-            )
-            .await
-            .expect("call sync revoked");
+        let sync_revoked = test_sync(&app, peer, &sync_req).await;
         assert_eq!(sync_revoked.status(), StatusCode::FORBIDDEN);
     }
 
@@ -3709,6 +3580,7 @@ mod tests {
         let device_id = DeviceId::new();
         let check_id = mdm_core::CheckId::parse("disk.luks_enabled").expect("id");
 
+        let peer = enroll_test_peer(&app, device_id, "fedora45-checks-01").await;
         for status in [
             mdm_core::CheckStatus::Fail,
             mdm_core::CheckStatus::Fail,
@@ -3726,18 +3598,7 @@ mod tests {
                 evaluated_at: Utc::now(),
                 duration_ms: 1,
             }];
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/v1/sync")
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
-                        .expect("req"),
-                )
-                .await
-                .expect("call");
+            let resp = test_sync(&app, peer.clone(), &sync_req).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
 
@@ -3819,18 +3680,8 @@ mod tests {
                     duration_ms: 1,
                 })
                 .collect();
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/v1/sync")
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
-                        .expect("req"),
-                )
-                .await
-                .expect("call");
+            let peer = enroll_test_peer(&app, device_id, &sync_req.hostname).await;
+            let resp = test_sync(&app, peer, &sync_req).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
 
@@ -3933,7 +3784,7 @@ mod tests {
         let app = build_router(state.clone(), &[]);
         let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
-        register_test_device(&app, device_id, "pack-host-01").await;
+        let peer = register_test_device(&app, device_id, "pack-host-01").await;
 
         let bad_assign = app
             .clone()
@@ -3997,18 +3848,7 @@ mod tests {
         assert_eq!(ok_assign.status(), StatusCode::OK);
 
         let sync_req = build_test_sync_req(device_id, "pack-host-01");
-        let sync_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&sync_req).expect("json")))
-                    .expect("req"),
-            )
-            .await
-            .expect("call");
+        let sync_resp = test_sync(&app, peer, &sync_req).await;
         assert_eq!(sync_resp.status(), StatusCode::OK);
         let parsed_sync: SyncResponse = serde_json::from_slice(
             &axum::body::to_bytes(sync_resp.into_body(), 64 * 1024)

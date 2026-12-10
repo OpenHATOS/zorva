@@ -999,7 +999,7 @@ mod tests {
         let second = DeviceId::new();
         let first_label = format!("mesh-{first}");
         let second_label = format!("mesh-{second}");
-        crate::tests::register_test_device(&app, first, &first_label).await;
+        let peer = crate::tests::register_test_device(&app, first, &first_label).await;
         crate::tests::register_test_device(&app, second, &second_label).await;
         let DeviceStore::Postgres(pool) = &state.store else {
             panic!("PostgreSQL store required");
@@ -1117,18 +1117,7 @@ mod tests {
                 evaluated_at: now,
                 duration_ms: 0,
             }];
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::post("/api/v1/sync")
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&sync).expect("serialize sync"),
-                        ))
-                        .expect("sync request"),
-                )
-                .await
-                .expect("sync response");
+            let response = crate::tests::test_sync(&app, peer.clone(), &sync).await;
             assert_eq!(response.status(), StatusCode::OK);
             let map = compile_postgres_network_map(&state.store, pool, first, now)
                 .await

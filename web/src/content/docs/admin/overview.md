@@ -591,7 +591,9 @@ To enrol a Fedora device with the packaged agent:
 If the server requires an enrolment token, supply it to the enrol command
 through the `MDM_ENROLLMENT_TOKEN` environment variable.
 
-The HTTPS listener verifies a device certificate on sync and renewal requests.
+Device sync and certificate renewal require HTTPS with an enrolled client
+certificate. Use the enrolment token only to enrol a new device. To renew
+a device certificate, the agent must present its current valid certificate.
 Device enrolment and the administrator console use the same HTTPS address.
 
 ## Protection event reports

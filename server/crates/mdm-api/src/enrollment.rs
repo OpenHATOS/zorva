@@ -217,6 +217,78 @@ pub(crate) async fn enroll_code_csr(
     req: mdm_core::CsrEnrollRequest,
 ) -> Result<(StatusCode, Json<mdm_core::CsrEnrollResponse>), ApiError> {
     verify_ca_pin_sha256(state.device_ca.ca_cert_der(), pin).map_err(ApiError::Forbidden)?;
+    let (record, cert) = prepare_csr_enrollment(state, &req)?;
+    let record = redeem_code(
+        &state.store,
+        token,
+        record,
+        Some((&cert, req.csr.tpm_backed)),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(mdm_core::CsrEnrollResponse {
+            enrollment: record.enrollment,
+            certificate: cert,
+        }),
+    ))
+}
+
+pub(crate) async fn enroll_bootstrap_csr(
+    state: &AppState,
+    req: mdm_core::CsrEnrollRequest,
+) -> Result<(StatusCode, Json<mdm_core::CsrEnrollResponse>), ApiError> {
+    let (mut record, cert) = prepare_csr_enrollment(state, &req)?;
+    record.status.state = DeviceState::Stale;
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if guard.devices.contains_key(&record.id) {
+                return Err(ApiError::Forbidden(
+                    "device ID already registered".to_owned(),
+                ));
+            }
+            guard.certificates.insert(
+                cert.fingerprint_sha256.clone(),
+                crate::StoredDeviceCert {
+                    device_id: record.id,
+                    fingerprint_sha256: cert.fingerprint_sha256.clone(),
+                    not_after: cert.not_after,
+                    revoked_at: None,
+                },
+            );
+            guard.devices.insert(
+                record.id,
+                StoredDevice {
+                    record,
+                    policy_sequence: 0,
+                    packages: None,
+                    flatpak: None,
+                    firmware: None,
+                },
+            );
+        }
+        DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            insert_postgres_device(&mut tx, &record).await?;
+            crate::store_postgres_device_cert(&mut tx, record.id, &cert, req.csr.tpm_backed)
+                .await?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
+        }
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(mdm_core::CsrEnrollResponse {
+            enrollment: EnrollmentState::Enrolled,
+            certificate: cert,
+        }),
+    ))
+}
+
+fn prepare_csr_enrollment(
+    state: &AppState,
+    req: &mdm_core::CsrEnrollRequest,
+) -> Result<(DeviceRecord, mdm_core::ClientCertBundle), ApiError> {
     let hostname =
         validate_hostname(&req.hostname).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let pubkey =
@@ -234,20 +306,7 @@ pub(crate) async fn enroll_code_csr(
         .status
         .facts
         .insert("tpm_backed".to_owned(), req.csr.tpm_backed.to_string());
-    let record = redeem_code(
-        &state.store,
-        token,
-        record,
-        Some((&cert, req.csr.tpm_backed)),
-    )
-    .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(mdm_core::CsrEnrollResponse {
-            enrollment: record.enrollment,
-            certificate: cert,
-        }),
-    ))
+    Ok((record, cert))
 }
 
 fn check_code_availability(
@@ -358,26 +417,7 @@ async fn redeem_postgres_code(
     let now = record.status.last_seen;
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
     let pack_id = claim_postgres_code(&mut tx, hash, now).await?;
-    let inserted = sqlx::query(
-        "INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(record.id.as_uuid())
-    .bind(&record.hostname)
-    .bind(crate::serialize_enum(&record.platform)?)
-    .bind(crate::serialize_enum(&record.form_factor)?)
-    .bind(crate::serialize_enum(&record.enrollment)?)
-    .bind(sqlx::types::Json(&record.spec))
-    .bind(sqlx::types::Json(&record.status))
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| ApiError::Internal)?;
-    if inserted.rows_affected() == 0 {
-        return Err(ApiError::Forbidden(
-            "device ID already registered".to_owned(),
-        ));
-    }
+    insert_postgres_device(&mut tx, record).await?;
     if let Some(pack_id) = pack_id {
         let assignment = crate::packs::assign_postgres_pack_on(
             &mut tx,
@@ -396,6 +436,34 @@ async fn redeem_postgres_code(
         crate::store_postgres_device_cert(&mut tx, record.id, cert, tpm_backed).await?;
     }
     tx.commit().await.map_err(|_| ApiError::Internal)?;
+    Ok(())
+}
+
+async fn insert_postgres_device(
+    connection: &mut sqlx::PgConnection,
+    record: &DeviceRecord,
+) -> Result<(), ApiError> {
+    let now = record.status.last_seen;
+    let inserted = sqlx::query(
+        "INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(record.id.as_uuid())
+    .bind(&record.hostname)
+    .bind(crate::serialize_enum(&record.platform)?)
+    .bind(crate::serialize_enum(&record.form_factor)?)
+    .bind(crate::serialize_enum(&record.enrollment)?)
+    .bind(sqlx::types::Json(&record.spec))
+    .bind(sqlx::types::Json(&record.status))
+    .bind(now)
+    .execute(connection)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    if inserted.rows_affected() == 0 {
+        return Err(ApiError::Forbidden(
+            "device ID already registered".to_owned(),
+        ));
+    }
     Ok(())
 }
 

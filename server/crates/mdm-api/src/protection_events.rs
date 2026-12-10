@@ -9,24 +9,15 @@ use crate::{ApiError, AppState, DeviceStore, get_device};
 
 const RECENT_EVENT_LIMIT: u16 = 100;
 
-pub(crate) fn validate_page(
-    page: Option<&ProtectionEventPage>,
-    has_tls_identity: bool,
-) -> Result<(), ApiError> {
-    if let Some(page) = page {
-        if !has_tls_identity {
-            return Err(ApiError::Unauthorized(
-                "protection event reporting requires a TLS client certificate".to_owned(),
-            ));
-        }
-        if page.events.is_empty()
+pub(crate) fn validate_page(page: Option<&ProtectionEventPage>) -> Result<(), ApiError> {
+    if page.is_some_and(|page| {
+        page.events.is_empty()
             || page.events.len() > MAX_SYNC_PROTECTION_EVENTS
             || page.next_cursor == 0
-        {
-            return Err(ApiError::BadRequest(
-                "invalid protection event page".to_owned(),
-            ));
-        }
+    }) {
+        return Err(ApiError::BadRequest(
+            "invalid protection event page".to_owned(),
+        ));
     }
     Ok(())
 }

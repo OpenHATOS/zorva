@@ -402,7 +402,7 @@ mod tests {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
         let device_id = DeviceId::new();
-        crate::tests::register_test_device(&app, device_id, "cmd-host-01").await;
+        let peer = crate::tests::register_test_device(&app, device_id, "cmd-host-01").await;
 
         // 1. Unauthenticated request must return 401.
         let unauth_req = EnqueueCommandRequest {
@@ -573,18 +573,7 @@ mod tests {
         assert!(cmd.payload.issued_by_admin_id.is_some());
 
         let sync_req = crate::tests::build_test_sync_req(device_id, "cmd-host-01");
-        let sync_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&sync_req).expect("ser")))
-                    .expect("req"),
-            )
-            .await
-            .expect("sync");
+        let sync_resp = crate::tests::test_sync(&app, peer, &sync_req).await;
         assert_eq!(sync_resp.status(), StatusCode::OK);
         let parsed_sync: SyncResponse = serde_json::from_slice(
             &axum::body::to_bytes(sync_resp.into_body(), 64 * 1024)
