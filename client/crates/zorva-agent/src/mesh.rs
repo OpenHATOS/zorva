@@ -8,7 +8,7 @@ use zorva_core::{
 /// Default Linux kernel `WireGuard` interface managed by `mdm-serviced`.
 pub const MESH_INTERFACE_NAME: &str = "wg-mdm0";
 /// Zorva's shared `nftables` table, separate from `firewalld` tables.
-pub const MESH_NFT_TABLE: &str = eep_service::network::nftables::FirewallTable::Zorva.name();
+pub const MESH_NFT_TABLE: &str = zorva_protect::network::nftables::FirewallTable::Zorva.name();
 
 pub(crate) fn clear_mesh_chains() -> String {
     let mut script = format!("table inet {MESH_NFT_TABLE}\ndestroy table inet mdm_mesh\n");
@@ -259,7 +259,7 @@ mod tests {
     #[test]
     #[ignore = "run in a disposable Linux user and network namespace with ip, wg, and nft"]
     fn reconciles_wireguard_and_nftables_in_a_network_namespace() {
-        use eep_service::network::nftables::{FirewallTable, IsolationMode, render_ruleset};
+        use zorva_protect::network::nftables::{FirewallTable, IsolationMode, render_ruleset};
 
         assert_ne!(
             std::path::PathBuf::from(

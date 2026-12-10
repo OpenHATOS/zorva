@@ -17,7 +17,7 @@ impl MeshDnsAnswers {
     }
 }
 
-impl eep_service::network::dns::LocalDnsAnswers for MeshDnsAnswers {
+impl zorva_protect::network::dns::LocalDnsAnswers for MeshDnsAnswers {
     fn answer(&self, name: &str, packet: &[u8]) -> Option<Vec<u8>> {
         if name != "mesh.internal" && !name.ends_with(".mesh.internal") {
             return None;
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn exposes_only_the_mesh_zone_and_removes_revoked_records() {
-        use eep_service::network::dns::LocalDnsAnswers as _;
+        use zorva_protect::network::dns::LocalDnsAnswers as _;
 
         let answers = MeshDnsAnswers::default();
         let name = "peer.mesh.internal";

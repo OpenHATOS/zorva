@@ -1,4 +1,4 @@
-//! Local endpoint protection service daemon (`eep-service`).
+//! Endpoint protection engines shared by the Zorva agent and standalone EEP.
 //!
 //! Runs locally on Fedora Workstation (no cloud API required), exposing a Unix domain socket
 //! control API for `eep-cli` and `eep-gui`, while enforcing:
@@ -29,6 +29,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use clap::Parser;
+#[cfg(feature = "standalone")]
 use eep_client::ApiClient;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -41,12 +42,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use zorva_core::protection::{
     AlertSeverity, CreateRuleRequest, CreateSnapshotRequest, DEFAULT_DATA_DIR,
-    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest,
-    EndpointHeartbeat, EngineHealth, EventKind, EventPage, FeedStats, IsolationRequest,
-    PersistenceEntry, PolicyRule, ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry,
-    RestoreRequest, RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind,
-    ScanReport, ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
-    SnapshotRecord,
+    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest, EngineHealth,
+    EventKind, EventPage, FeedStats, IsolationRequest, PersistenceEntry, PolicyRule,
+    ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry, RestoreRequest,
+    RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, ScanRequest,
+    ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest, SnapshotRecord,
 };
 
 use crate::auth::{AuthPolicy, PeerCreds, PolkitAction};
@@ -290,6 +290,7 @@ pub struct ServiceState {
     automatic_isolation: Option<Arc<dyn AutomaticIsolation>>,
     local_dns_answers: Option<Arc<dyn dns::LocalDnsAnswers>>,
     online_feeds_enabled: bool,
+    #[cfg(feature = "standalone")]
     api_client: Option<ApiClient>,
     api_url: Option<String>,
 }
@@ -315,15 +316,26 @@ impl ServiceState {
     ///
     /// Returns an error if the database cannot be opened or `api_url` is invalid.
     pub fn from_config(config: &ServiceConfig) -> Result<Self, Box<dyn std::error::Error>> {
-        let api_client = match &config.api_url {
-            Some(url) if !url.trim().is_empty() => Some(ApiClient::new(url)?),
-            _ => None,
-        };
+        #[cfg(feature = "standalone")]
+        let api_client = config
+            .api_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .map(ApiClient::new)
+            .transpose()?;
 
         let db_path = config.data_dir.join("eep.db");
         let quarantine_dir = config.data_dir.join("quarantine");
         let store = Store::open(&db_path)?;
-        Self::build(config, store, quarantine_dir, api_client)
+        let state = Self::build(config, store, quarantine_dir)?;
+
+        #[cfg(feature = "standalone")]
+        let state = Self {
+            api_client,
+            ..state
+        };
+
+        Ok(state)
     }
 
     /// Installs the unified daemon's automatic isolation handler.
@@ -367,14 +379,13 @@ impl ServiceState {
         quarantine_dir: PathBuf,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let store = Store::open_in_memory()?;
-        Self::build(config, store, quarantine_dir, None)
+        Self::build(config, store, quarantine_dir)
     }
 
     fn build(
         config: &ServiceConfig,
         store: Store,
         quarantine_dir: PathBuf,
-        api_client: Option<ApiClient>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let hostname = config
             .hostname
@@ -464,7 +475,8 @@ impl ServiceState {
             automatic_isolation: None,
             local_dns_answers: None,
             online_feeds_enabled: config.enable_online_feeds,
-            api_client,
+            #[cfg(feature = "standalone")]
+            api_client: None,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
         })
     }
@@ -613,6 +625,7 @@ impl ServiceState {
     }
 
     /// Sends a heartbeat to the configured upstream Web API, if any.
+    #[cfg(feature = "standalone")]
     pub async fn sync_once(&self) -> ServiceStatus {
         let Some(client) = &self.api_client else {
             return self.status().await;
@@ -620,7 +633,7 @@ impl ServiceState {
 
         let heartbeat = {
             let guard = self.inner.read().await;
-            EndpointHeartbeat {
+            zorva_core::protection::EndpointHeartbeat {
                 endpoint_id: guard.endpoint_id,
                 hostname: guard.hostname.clone(),
                 os: guard.os.clone(),
@@ -802,16 +815,17 @@ const fn default_event_limit() -> usize {
 
 /// Builds the Axum router for the local service daemon.
 pub fn build_router(state: ServiceState) -> Router {
+    let routes = protection_routes()
+        .route("/status", get(get_status))
+        .route("/isolation", post(post_isolation))
+        .route("/network/dns-bypass", post(post_dns_bypass));
+    #[cfg(feature = "standalone")]
+    let routes = routes.route("/sync", post(post_sync));
+
     with_protection_limits(
-        Router::new().route("/healthz", get(healthz)).nest(
-            "/api/v1",
-            protection_routes()
-                .route("/status", get(get_status))
-                .route("/sync", post(post_sync))
-                .route("/isolation", post(post_isolation))
-                .route("/network/dns-bypass", post(post_dns_bypass))
-                .with_state(state),
-        ),
+        Router::new()
+            .route("/healthz", get(healthz))
+            .nest("/api/v1", routes.with_state(state)),
     )
 }
 
@@ -896,6 +910,7 @@ async fn get_status(State(state): State<ServiceState>) -> Json<ServiceStatus> {
     Json(state.status().await)
 }
 
+#[cfg(feature = "standalone")]
 async fn post_sync(
     State(state): State<ServiceState>,
     creds: Option<Extension<ConnectInfo<PeerCreds>>>,
@@ -1440,6 +1455,7 @@ impl ProtectionRuntime {
         start_persistence_auditor(config, state, &shutdown_rx, &mut bg_tasks).await;
 
         // 5. Optional upstream API heartbeat loop (omitted in local-only mode).
+        #[cfg(feature = "standalone")]
         start_upstream_sync_loop(config, state, shutdown_rx, &mut bg_tasks);
 
         Self {
@@ -1600,6 +1616,7 @@ async fn start_process_monitor(
     }
 }
 
+#[cfg(feature = "standalone")]
 fn start_upstream_sync_loop(
     config: &ServiceConfig,
     state: &ServiceState,

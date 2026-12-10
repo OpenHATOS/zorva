@@ -81,8 +81,8 @@ pub(super) fn validate_config(config: &crate::ServiceConfig) -> std::io::Result<
 
 pub(super) async fn attach_dns(
     state: &ServiceState,
-    protection: eep_service::ServiceState,
-) -> eep_service::ServiceState {
+    protection: zorva_protect::ServiceState,
+) -> zorva_protect::ServiceState {
     match &state.mesh {
         Some(mesh) => protection.with_local_dns_answers(mesh.lock().await.dns.clone()),
         None => protection,

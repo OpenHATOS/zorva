@@ -1,6 +1,6 @@
 [package]
-name = "eep-service"
-description = "Local endpoint protection service daemon for OpenHATOS EEP"
+name = "zorva-protect"
+description = "Endpoint protection engines for the Zorva device agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,13 +8,21 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+standalone = ["dep:eep-client", "dep:tracing-subscriber"]
+
+[[bin]]
+name = "eep-service"
+path = "src/main.rs"
+required-features = ["standalone"]
+
 [lints]
 workspace = true
 
 [dependencies]
 axum.workspace = true
 clap.workspace = true
-eep-client.workspace = true
+eep-client = { workspace = true, optional = true }
 zorva-core.workspace = true
 flate2.workspace = true
 hex.workspace = true
@@ -31,7 +39,7 @@ tokio.workspace = true
 tower.workspace = true
 tower-http = { version = "0.7", features = ["compression-gzip", "cors", "limit", "timeout", "trace"] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true
 

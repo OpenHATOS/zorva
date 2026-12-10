@@ -29,7 +29,7 @@ fi
 
 echo "Building EEP binaries (eep-service, eep-cli, eep-gui)..."
 CCACHE_DISABLE=1 cargo build --manifest-path "${REPO_ROOT}/client/Cargo.toml" \
-    --target-dir "${TARGET_DIR}" --locked -p eep-service -p eep-cli -p eep-gui
+    --target-dir "${TARGET_DIR}" --locked -p zorva-protect --features zorva-protect/standalone -p eep-cli -p eep-gui
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/eep-vm-XXXXXX")"
 QEMU_PID=""

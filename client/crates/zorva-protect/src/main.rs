@@ -1,8 +1,8 @@
 //! Binary entry point for `eep-service`.
 
 use clap::Parser;
-use eep_service::ServiceConfig;
 use tracing_subscriber::EnvFilter;
+use zorva_protect::ServiceConfig;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -14,5 +14,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = ServiceConfig::parse();
-    eep_service::run(config).await
+    zorva_protect::run(config).await
 }

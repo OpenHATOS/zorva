@@ -223,7 +223,7 @@ pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
     http: Client,
     management_ca: Option<Certificate>,
-    protection: Option<eep_service::ServiceState>,
+    protection: Option<zorva_protect::ServiceState>,
     protection_event_sync: bool,
     mesh: Option<Arc<tokio::sync::Mutex<mesh_runtime::MeshRuntime>>>,
     isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -835,9 +835,9 @@ pub fn build_router(state: ServiceState) -> Router {
 fn embedded_protection_config(
     config: &ServiceConfig,
     data_dir: &Path,
-) -> eep_service::ServiceConfig {
+) -> zorva_protect::ServiceConfig {
     let mut protection =
-        eep_service::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
+        zorva_protect::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
     protection.enable_process_monitor = config.protection_process_monitor;
     protection.block_dns_bypass = config.protection_block_dns_bypass;
     protection
@@ -892,7 +892,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         protection_config
             .canary_dirs
             .clone_from(&config.protection_canary_dirs);
-        let protection_state = eep_service::ServiceState::from_config(&protection_config)
+        let protection_state = zorva_protect::ServiceState::from_config(&protection_config)
             .map_err(|err| std::io::Error::other(err.to_string()))?
             .with_automatic_isolation(Arc::new(ProtectionIsolation(Arc::clone(&state.inner))));
         let protection_state = mesh_runtime::attach_dns(&state, protection_state).await;
@@ -941,8 +941,8 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     let mut app = build_router(state);
     let protection = if let Some((protection_config, protection_state)) = protection {
         let runtime =
-            eep_service::ProtectionRuntime::start(&protection_config, &protection_state).await;
-        let protection_routes = eep_service::embedded_router(protection_state.clone())
+            zorva_protect::ProtectionRuntime::start(&protection_config, &protection_state).await;
+        let protection_routes = zorva_protect::embedded_router(protection_state.clone())
             .merge(
                 Router::new()
                     .route("/isolation", post(update_unified_isolation))
@@ -964,7 +964,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
 
 async fn shutdown_runtime(
     state: &ServiceState,
-    protection: Option<eep_service::ProtectionRuntime>,
+    protection: Option<zorva_protect::ProtectionRuntime>,
     mesh_owns_teardown: bool,
 ) {
     mesh_runtime::clear(state, true).await;
@@ -972,7 +972,7 @@ async fn shutdown_runtime(
         runtime.shutdown().await;
     }
     if mesh_owns_teardown {
-        use eep_service::network::nftables::{FirewallTable, teardown};
+        use zorva_protect::network::nftables::{FirewallTable, teardown};
         if let Err(error) = teardown(FirewallTable::Zorva).await {
             tracing::warn!(%error, "failed to tear down mesh firewall table");
         }
@@ -980,11 +980,11 @@ async fn shutdown_runtime(
 }
 
 async fn update_unified_isolation(
-    State((management, protection)): State<(ServiceState, eep_service::ServiceState)>,
-    peer: Option<Extension<axum::extract::ConnectInfo<eep_service::auth::PeerCreds>>>,
+    State((management, protection)): State<(ServiceState, zorva_protect::ServiceState)>,
+    peer: Option<Extension<axum::extract::ConnectInfo<zorva_protect::auth::PeerCreds>>>,
     Json(request): Json<zorva_core::ProtectionIsolationRequest>,
-) -> Result<Json<zorva_core::ProtectionServiceStatus>, eep_service::ServiceError> {
-    use eep_service::ServiceError;
+) -> Result<Json<zorva_core::ProtectionServiceStatus>, zorva_protect::ServiceError> {
+    use zorva_protect::ServiceError;
 
     if peer.is_none_or(|Extension(peer)| peer.0.uid != 0) {
         return Err(ServiceError::Forbidden(
@@ -999,11 +999,11 @@ async fn update_unified_isolation(
 #[derive(Debug)]
 struct ProtectionIsolation(Arc<RwLock<InnerState>>);
 
-impl eep_service::AutomaticIsolation for ProtectionIsolation {
+impl zorva_protect::AutomaticIsolation for ProtectionIsolation {
     fn isolate<'a>(
         &'a self,
-        protection: &'a eep_service::ServiceState,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), eep_service::ServiceError>> + Send + 'a>>
+        protection: &'a zorva_protect::ServiceState,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), zorva_protect::ServiceError>> + Send + 'a>>
     {
         Box::pin(async move {
             set_protection_isolation(&self.0, protection, true, None)
@@ -1015,11 +1015,11 @@ impl eep_service::AutomaticIsolation for ProtectionIsolation {
 
 async fn set_protection_isolation(
     management: &RwLock<InnerState>,
-    protection: &eep_service::ServiceState,
+    protection: &zorva_protect::ServiceState,
     isolated: bool,
     expected_api_url: Option<&str>,
-) -> Result<zorva_core::ProtectionServiceStatus, eep_service::ServiceError> {
-    use eep_service::ServiceError;
+) -> Result<zorva_core::ProtectionServiceStatus, zorva_protect::ServiceError> {
+    use zorva_protect::ServiceError;
     let (api_url, existing_pin, verified_peer) = {
         let guard = management.read().await;
         (
@@ -1063,8 +1063,8 @@ async fn set_protection_isolation(
 async fn resolve_management_pin(
     raw: &str,
     verified_peer: Option<SocketAddr>,
-) -> Result<ManagementPin, eep_service::ServiceError> {
-    use eep_service::ServiceError;
+) -> Result<ManagementPin, zorva_protect::ServiceError> {
+    use zorva_protect::ServiceError;
     let url = reqwest::Url::parse(raw)
         .map_err(|err| ServiceError::BadRequest(format!("invalid management URL: {err}")))?;
     let host = url
@@ -1136,7 +1136,7 @@ async fn attach_protection_peer(
     if let Some(peer) = peer {
         request
             .extensions_mut()
-            .insert(ConnectInfo(eep_service::auth::PeerCreds {
+            .insert(ConnectInfo(zorva_protect::auth::PeerCreds {
                 uid: peer.uid,
                 gid: peer.gid,
                 pid: peer.pid,

@@ -861,36 +861,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eep-service"
-version = "0.1.0"
-dependencies = [
- "axum",
- "clap",
- "eep-client",
- "flate2",
- "hex",
- "ipnet",
- "jiff",
- "nix",
- "notify",
- "reqwest 0.13.5",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "zorva-core",
-]
-
-[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4754,7 +4724,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
- "eep-service",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4768,6 +4737,7 @@ dependencies = [
  "uuid",
  "zorva-core",
  "zorva-ipc",
+ "zorva-protect",
 ]
 
 [[package]]
@@ -4807,6 +4777,36 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "thiserror 2.0.21",
+ "uuid",
+ "zorva-core",
+]
+
+[[package]]
+name = "zorva-protect"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "eep-client",
+ "flate2",
+ "hex",
+ "ipnet",
+ "jiff",
+ "nix",
+ "notify",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "url",
  "uuid",
  "zorva-core",
 ]
