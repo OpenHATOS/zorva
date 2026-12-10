@@ -24,9 +24,6 @@ pub mod identity;
 pub mod integrity_provider;
 mod isolation_commands;
 pub mod logging_time_provider;
-pub mod magicdns;
-pub mod mesh;
-mod mesh_relay;
 mod mesh_runtime;
 pub mod network_provider;
 pub mod package_remediation;
@@ -1184,7 +1181,9 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn get_mesh_status(State(state): State<ServiceState>) -> Json<mesh::MeshDataplaneStatus> {
+async fn get_mesh_status(
+    State(state): State<ServiceState>,
+) -> Json<zorva_core::MeshDataplaneStatus> {
     Json(mesh_runtime::status(&state).await)
 }
 

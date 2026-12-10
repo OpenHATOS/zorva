@@ -1,5 +1,11 @@
+//! Linux mesh configuration, local DNS, and relay transport for Zorva.
+
+pub mod magicdns;
+pub mod relay;
+
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use zorva_core::{
     CompiledPacketRule, MeshIngressRule, MeshNodeConfig, NetworkMapPayload, parse_mesh_cidr,
@@ -10,7 +16,7 @@ pub const MESH_INTERFACE_NAME: &str = "wg-mdm0";
 /// Zorva's shared `nftables` table, separate from `firewalld` tables.
 pub const MESH_NFT_TABLE: &str = zorva_protect::network::nftables::FirewallTable::Zorva.name();
 
-pub(crate) fn clear_mesh_chains() -> String {
+fn clear_mesh_chains() -> String {
     let mut script = format!("table inet {MESH_NFT_TABLE}\ndestroy table inet mdm_mesh\n");
     // Remove the hooks before the chains they reference.
     for chain in ["output_wg", "input_wg", "forward_wg", "grants", "ingress"] {
@@ -19,7 +25,9 @@ pub(crate) fn clear_mesh_chains() -> String {
     script
 }
 
-pub use zorva_core::MeshDataplaneStatus;
+use zorva_core::MeshDataplaneStatus;
+
+const OWNER: &str = "zorva-managed-mesh";
 
 /// Trait abstracting `WireGuard` (`wg-mdm0`) and `nftables` grant rule application.
 pub trait MeshDataplaneExecutor: Send + Sync {
@@ -183,6 +191,208 @@ fn apply_map(exec: &dyn MeshDataplaneExecutor, map: &NetworkMapPayload) -> Resul
     exec.apply_nftables(&grants)
 }
 
+/// Loads or creates the interface key and returns its public key.
+///
+/// # Errors
+/// Returns an error if key storage or the `WireGuard` command fails.
+#[cfg(unix)]
+pub fn wireguard_public_key(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !path.exists() {
+        let key = run(Command::new("wg").arg("genkey"))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut file| file.write_all(&key))
+            .map_err(|err| err.to_string())?;
+    }
+    let key = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let output = run(Command::new("wg").arg("pubkey").stdin(Stdio::from(key)))?;
+    String::from_utf8(output)
+        .map(|key| key.trim().to_owned())
+        .map_err(|err| err.to_string())
+}
+
+/// Returns an error when the platform cannot manage WireGuard.
+///
+/// # Errors
+/// Returns an error on platforms without Unix key storage.
+#[cfg(not(unix))]
+pub fn wireguard_public_key(_path: &Path) -> Result<String, String> {
+    Err("the mesh requires Linux".to_owned())
+}
+
+fn interface_alias() -> std::io::Result<String> {
+    std::fs::read_to_string(format!("/sys/class/net/{MESH_INTERFACE_NAME}/ifalias"))
+}
+
+/// Creates or updates the agent-owned interface and applies a verified network map.
+///
+/// # Errors
+/// Returns an error if interface ownership or configuration fails.
+pub fn apply_network_map(
+    key: &Path,
+    port: u16,
+    map: &NetworkMapPayload,
+) -> Result<MeshDataplaneStatus, String> {
+    match interface_alias() {
+        Ok(alias) if alias.trim() == OWNER => {}
+        Ok(_) => return Err("the mesh interface name is already in use".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ip(&[
+                "link",
+                "add",
+                "dev",
+                MESH_INTERFACE_NAME,
+                "type",
+                "wireguard",
+            ])?;
+            if let Err(error) = ip(&["link", "set", "dev", MESH_INTERFACE_NAME, "alias", OWNER]) {
+                let _ = ip(&["link", "delete", "dev", MESH_INTERFACE_NAME]);
+                return Err(error);
+            }
+        }
+        Err(err) => return Err(err.to_string()),
+    }
+    match configure(key, port, map) {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            if let Err(cleanup) = remove_owned_interface() {
+                tracing::warn!(%cleanup, "mesh cleanup after configuration failure failed");
+            }
+            Err(error)
+        }
+    }
+}
+
+fn configure(
+    key: &Path,
+    port: u16,
+    map: &NetworkMapPayload,
+) -> Result<MeshDataplaneStatus, String> {
+    let status = reconcile_mesh_dataplane(&SystemMeshDataplaneExecutor, map);
+    if !status.compliant {
+        return Err(status.notes.join("; "));
+    }
+    // setconf replaces interface settings as well as peers, so restore the local identity.
+    run(Command::new("wg")
+        .args([
+            "set",
+            MESH_INTERFACE_NAME,
+            "listen-port",
+            &port.to_string(),
+            "private-key",
+        ])
+        .arg(key))?;
+    ip(&["link", "set", "dev", MESH_INTERFACE_NAME, "up"])?;
+    for family in ["-4", "-6"] {
+        ip(&[
+            family,
+            "address",
+            "flush",
+            "dev",
+            MESH_INTERFACE_NAME,
+            "scope",
+            "global",
+        ])?;
+        let routes = run(Command::new("ip").args([
+            family,
+            "route",
+            "show",
+            "dev",
+            MESH_INTERFACE_NAME,
+            "proto",
+            "99",
+        ]))?;
+        if !routes.is_empty() {
+            ip(&[
+                family,
+                "route",
+                "flush",
+                "dev",
+                MESH_INTERFACE_NAME,
+                "proto",
+                "99",
+            ])?;
+        }
+    }
+    ip(&[
+        "address",
+        "add",
+        &format!("{}/32", map.self_node.ipv4_cgnat),
+        "dev",
+        MESH_INTERFACE_NAME,
+    ])?;
+    if let Some(ipv6) = map.self_node.ipv6_ula {
+        ip(&[
+            "address",
+            "add",
+            &format!("{ipv6}/128"),
+            "dev",
+            MESH_INTERFACE_NAME,
+            "nodad",
+        ])?;
+    }
+    for peer in &map.peers {
+        add_route(&format!("{}/32", peer.ipv4_cgnat))?;
+        if let Some(ipv6) = peer.ipv6_ula {
+            add_route(&format!("{ipv6}/128"))?;
+        }
+        for subnet in &peer.advertised_subnets {
+            add_route(subnet)?;
+        }
+    }
+    Ok(status)
+}
+
+fn add_route(destination: &str) -> Result<(), String> {
+    ip(&[
+        "route",
+        "add",
+        destination,
+        "dev",
+        MESH_INTERFACE_NAME,
+        "proto",
+        "99",
+    ])
+}
+
+/// Removes the agent-owned interface and its firewall chains.
+///
+/// # Errors
+/// Returns an error if the kernel rejects cleanup.
+pub fn remove_owned_interface() -> Result<(), String> {
+    match interface_alias() {
+        Ok(alias) if alias.trim() == OWNER => {
+            ip(&["link", "delete", "dev", MESH_INTERFACE_NAME])?;
+            SystemMeshDataplaneExecutor.apply_nftables(&clear_mesh_chains())?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    Ok(())
+}
+
+fn ip(args: &[&str]) -> Result<(), String> {
+    run(Command::new("ip").args(args)).map(|_| ())
+}
+
+fn run(command: &mut Command) -> Result<Vec<u8>, String> {
+    let output = command.output().map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(format!(
+            "{} failed: {}",
+            command.get_program().to_string_lossy(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,8 +504,7 @@ mod tests {
         SystemMeshDataplaneExecutor
             .apply_nftables(&protection_rules)
             .expect("apply protection rules before mesh starts");
-        let status =
-            crate::mesh_runtime::configure(&key_path, 51820, &map).expect("configure mesh");
+        let status = configure(&key_path, 51820, &map).expect("configure mesh");
         assert!(status.compliant, "{:?}", status.notes);
         let port = Command::new("wg")
             .args(["show", MESH_INTERFACE_NAME, "listen-port"])
@@ -325,7 +534,7 @@ mod tests {
         );
         map.peers.clear();
         map.packet_rules.clear();
-        let status = crate::mesh_runtime::configure(&key_path, 51820, &map).expect("clear peers");
+        let status = configure(&key_path, 51820, &map).expect("clear peers");
         assert!(status.compliant, "{:?}", status.notes);
         let result = Command::new("wg")
             .args(["show", MESH_INTERFACE_NAME, "peers"])

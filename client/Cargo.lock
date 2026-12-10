@@ -4737,6 +4737,7 @@ dependencies = [
  "uuid",
  "zorva-core",
  "zorva-ipc",
+ "zorva-mesh",
  "zorva-protect",
 ]
 
@@ -4779,6 +4780,19 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "zorva-core",
+]
+
+[[package]]
+name = "zorva-mesh"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "reqwest 0.12.28",
+ "tokio",
+ "tracing",
+ "zorva-core",
+ "zorva-protect",
 ]
 
 [[package]]

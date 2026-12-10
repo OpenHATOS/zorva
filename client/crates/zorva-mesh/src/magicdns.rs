@@ -1,3 +1,5 @@
+//! Local answers for names in the private mesh.
+
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
@@ -5,10 +7,11 @@ use zorva_core::DnsRecord;
 
 /// Shares the last applied mesh DNS records with the protection DNS listener.
 #[derive(Debug, Default)]
-pub(crate) struct MeshDnsAnswers(std::sync::RwLock<MagicDnsResolver>);
+pub struct MeshDnsAnswers(std::sync::RwLock<MagicDnsResolver>);
 
 impl MeshDnsAnswers {
-    pub(crate) fn replace(&self, records: &[DnsRecord]) {
+    /// Replaces the answers with the records from a verified map.
+    pub fn replace(&self, records: &[DnsRecord]) {
         *self
             .0
             .write()

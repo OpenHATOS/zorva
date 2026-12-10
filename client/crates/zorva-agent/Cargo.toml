@@ -23,6 +23,7 @@ chrono.workspace = true
 zorva-protect.workspace = true
 zorva-core.workspace = true
 zorva-ipc.workspace = true
+zorva-mesh.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

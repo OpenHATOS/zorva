@@ -2,7 +2,6 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use crate::auth::PeerConnectInfo;
 use axum::{
@@ -12,27 +11,24 @@ use axum::{
 };
 use zorva_core::{EnrollmentState, MeshCertRequest, MeshCertResponse};
 
-use zorva_core::{
-    ClientCertBundle, DeviceId, MeshRegisterRequest, NetworkMapPayload, SignedNetworkMap,
-};
+use zorva_core::{ClientCertBundle, DeviceId, MeshRegisterRequest, SignedNetworkMap};
 
-use crate::mesh::{
-    MESH_INTERFACE_NAME, MeshDataplaneExecutor, MeshDataplaneStatus, SystemMeshDataplaneExecutor,
-    clear_mesh_chains, reconcile_mesh_dataplane,
-};
 use crate::{ServiceState, device_http_client};
-
-const OWNER: &str = "zorva-managed-mesh";
+use zorva_core::MeshDataplaneStatus;
+use zorva_mesh::{
+    apply_network_map, magicdns::MeshDnsAnswers, relay::MeshRelay, remove_owned_interface,
+    wireguard_public_key,
+};
 
 #[derive(Debug)]
 pub(super) struct MeshRuntime {
     endpoint: SocketAddr,
     relay_url: Option<reqwest::Url>,
-    relay: Option<crate::mesh_relay::MeshRelay>,
+    relay: Option<MeshRelay>,
     key: PathBuf,
     stopped: bool,
     status: MeshDataplaneStatus,
-    pub(super) dns: std::sync::Arc<crate::magicdns::MeshDnsAnswers>,
+    pub(super) dns: std::sync::Arc<MeshDnsAnswers>,
 }
 
 impl MeshRuntime {
@@ -171,7 +167,7 @@ async fn sync(
     mesh: &mut MeshRuntime,
 ) -> Result<(), String> {
     let path = mesh.key.clone();
-    let public_key = tokio::task::spawn_blocking(move || public_key(&path))
+    let wireguard_public_key = tokio::task::spawn_blocking(move || wireguard_public_key(&path))
         .await
         .map_err(|err| err.to_string())??;
     let http = device_http_client(state, Some(cert))
@@ -180,7 +176,7 @@ async fn sync(
     let endpoint = format!("{url}/api/v1/mesh");
     let request = MeshRegisterRequest {
         device_id: device,
-        wireguard_pubkey: public_key.clone(),
+        wireguard_pubkey: wireguard_public_key.clone(),
         endpoints: vec![mesh.endpoint.to_string()],
         advertised_subnets: Vec::new(),
         magic_dns_label: None,
@@ -203,7 +199,7 @@ async fn sync(
     zorva_core::verify_network_map(&state.effective_policy_keyring().await, &map)
         .map_err(|err| err.to_string())?;
     if map.payload.self_node.device_id != device
-        || map.payload.self_node.wireguard_pubkey != public_key
+        || map.payload.self_node.wireguard_pubkey != wireguard_public_key
     {
         return Err("signed mesh map has a different local identity".to_owned());
     }
@@ -219,12 +215,12 @@ async fn sync(
             .map_err(|err| err.to_string())?;
         mesh.relay = None;
         Some(
-            crate::mesh_relay::MeshRelay::start(
+            MeshRelay::start(
                 relay,
                 origin,
                 http,
                 format!("{endpoint}/relay-ticket/{device}"),
-                public_key,
+                wireguard_public_key,
                 mesh.endpoint.port(),
                 &mut map.payload.peers,
             )
@@ -245,7 +241,7 @@ async fn sync(
     let key = mesh.key.clone();
     let port = mesh.endpoint.port();
     let records = std::mem::take(&mut map.payload.dns_records);
-    let applied = tokio::task::spawn_blocking(move || apply(&key, port, &map.payload))
+    let applied = tokio::task::spawn_blocking(move || apply_network_map(&key, port, &map.payload))
         .await
         .map_err(|err| err.to_string())?;
     drop(current);
@@ -273,189 +269,6 @@ pub(super) async fn clear(state: &ServiceState, stop: bool) {
         Ok(Ok(())) => mesh.status = MeshDataplaneStatus::default(),
         Ok(Err(error)) => tracing::warn!(%error, "could not remove mesh interface"),
         Err(error) => tracing::warn!(%error, "mesh cleanup task failed"),
-    }
-}
-
-#[cfg(unix)]
-fn public_key(path: &Path) -> Result<String, String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    if !path.exists() {
-        let key = run(Command::new("wg").arg("genkey"))?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .and_then(|mut file| file.write_all(&key))
-            .map_err(|err| err.to_string())?;
-    }
-    let key = std::fs::File::open(path).map_err(|err| err.to_string())?;
-    let output = run(Command::new("wg").arg("pubkey").stdin(Stdio::from(key)))?;
-    String::from_utf8(output)
-        .map(|key| key.trim().to_owned())
-        .map_err(|err| err.to_string())
-}
-
-#[cfg(not(unix))]
-fn public_key(_path: &Path) -> Result<String, String> {
-    Err("the mesh requires Linux".to_owned())
-}
-
-fn interface_alias() -> std::io::Result<String> {
-    std::fs::read_to_string(format!("/sys/class/net/{MESH_INTERFACE_NAME}/ifalias"))
-}
-
-fn apply(key: &Path, port: u16, map: &NetworkMapPayload) -> Result<MeshDataplaneStatus, String> {
-    match interface_alias() {
-        Ok(alias) if alias.trim() == OWNER => {}
-        Ok(_) => return Err("the mesh interface name is already in use".to_owned()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            ip(&[
-                "link",
-                "add",
-                "dev",
-                MESH_INTERFACE_NAME,
-                "type",
-                "wireguard",
-            ])?;
-            if let Err(error) = ip(&["link", "set", "dev", MESH_INTERFACE_NAME, "alias", OWNER]) {
-                let _ = ip(&["link", "delete", "dev", MESH_INTERFACE_NAME]);
-                return Err(error);
-            }
-        }
-        Err(err) => return Err(err.to_string()),
-    }
-    match configure(key, port, map) {
-        Ok(status) => Ok(status),
-        Err(error) => {
-            if let Err(cleanup) = remove_owned_interface() {
-                tracing::warn!(%cleanup, "mesh cleanup after configuration failure failed");
-            }
-            Err(error)
-        }
-    }
-}
-
-pub(super) fn configure(
-    key: &Path,
-    port: u16,
-    map: &NetworkMapPayload,
-) -> Result<MeshDataplaneStatus, String> {
-    let status = reconcile_mesh_dataplane(&SystemMeshDataplaneExecutor, map);
-    if !status.compliant {
-        return Err(status.notes.join("; "));
-    }
-    // setconf replaces interface settings as well as peers, so restore the local identity.
-    run(Command::new("wg")
-        .args([
-            "set",
-            MESH_INTERFACE_NAME,
-            "listen-port",
-            &port.to_string(),
-            "private-key",
-        ])
-        .arg(key))?;
-    ip(&["link", "set", "dev", MESH_INTERFACE_NAME, "up"])?;
-    for family in ["-4", "-6"] {
-        ip(&[
-            family,
-            "address",
-            "flush",
-            "dev",
-            MESH_INTERFACE_NAME,
-            "scope",
-            "global",
-        ])?;
-        let routes = run(Command::new("ip").args([
-            family,
-            "route",
-            "show",
-            "dev",
-            MESH_INTERFACE_NAME,
-            "proto",
-            "99",
-        ]))?;
-        if !routes.is_empty() {
-            ip(&[
-                family,
-                "route",
-                "flush",
-                "dev",
-                MESH_INTERFACE_NAME,
-                "proto",
-                "99",
-            ])?;
-        }
-    }
-    ip(&[
-        "address",
-        "add",
-        &format!("{}/32", map.self_node.ipv4_cgnat),
-        "dev",
-        MESH_INTERFACE_NAME,
-    ])?;
-    if let Some(ipv6) = map.self_node.ipv6_ula {
-        ip(&[
-            "address",
-            "add",
-            &format!("{ipv6}/128"),
-            "dev",
-            MESH_INTERFACE_NAME,
-            "nodad",
-        ])?;
-    }
-    for peer in &map.peers {
-        add_route(&format!("{}/32", peer.ipv4_cgnat))?;
-        if let Some(ipv6) = peer.ipv6_ula {
-            add_route(&format!("{ipv6}/128"))?;
-        }
-        for subnet in &peer.advertised_subnets {
-            add_route(subnet)?;
-        }
-    }
-    Ok(status)
-}
-
-fn add_route(destination: &str) -> Result<(), String> {
-    ip(&[
-        "route",
-        "add",
-        destination,
-        "dev",
-        MESH_INTERFACE_NAME,
-        "proto",
-        "99",
-    ])
-}
-
-fn remove_owned_interface() -> Result<(), String> {
-    match interface_alias() {
-        Ok(alias) if alias.trim() == OWNER => {
-            ip(&["link", "delete", "dev", MESH_INTERFACE_NAME])?;
-            SystemMeshDataplaneExecutor.apply_nftables(&clear_mesh_chains())?;
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.to_string()),
-    }
-    Ok(())
-}
-
-fn ip(args: &[&str]) -> Result<(), String> {
-    run(Command::new("ip").args(args)).map(|_| ())
-}
-
-fn run(command: &mut Command) -> Result<Vec<u8>, String> {
-    let output = command.output().map_err(|err| err.to_string())?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(format!(
-            "{} failed: {}",
-            command.get_program().to_string_lossy(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
     }
 }
 

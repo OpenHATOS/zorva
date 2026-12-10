@@ -12,13 +12,18 @@ use zorva_core::{
     relay::{RelayFrame, RelayRegisterRequest, RelayTicket, valid_relay_payload},
 };
 
+/// Owns the local UDP relay tasks for the applied peer map.
 #[derive(Debug)]
-pub(super) struct MeshRelay {
+pub struct MeshRelay {
     tasks: JoinSet<()>,
 }
 
 impl MeshRelay {
-    pub(super) async fn start(
+    /// Registers the relay mailbox and assigns loopback endpoints to peers.
+    ///
+    /// # Errors
+    /// Returns an error if registration or local UDP setup fails.
+    pub async fn start(
         relay: Client,
         origin: &Url,
         management: Client,
