@@ -507,7 +507,7 @@ if [[ "$3" == 1 ]]; then
         if [[ "$5" != 1 ]]; then
             sudo semanage permissive -a mdm_serviced_t
         fi
-        sudo restorecon -v /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd
+        sudo restorecon -v /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd /usr/bin/ausearch
     fi
     [[ "$(stat -c %C /usr/bin/btrfs)" == *:mdm_serviced_btrfs_exec_t:* ]]
     [[ "$(stat -c %C /usr/bin/pkcheck)" == *:mdm_serviced_pkcheck_exec_t:* ]]
@@ -638,7 +638,7 @@ if [[ -f /tmp/zorva-policy-upgrade.rpm ]]; then
         --unix-socket /run/zorva/zorva.sock http://localhost/v1/health | grep -Fx ok
     echo "  The policy RPM upgraded and restarted the agent in the enforcing domain."
 fi
-if [[ "$3" == 1 && "$5" != 1 ]]; then
+if [[ "$3" == 1 ]]; then
     sudo zorva-cli checks run --json |
         jq -e '.results | any(.check_id == "selinux.recent_denials" and .status == "fail"
               and .mode == "report" and (.summary | test("^[1-9][0-9]* SELinux denial events"))

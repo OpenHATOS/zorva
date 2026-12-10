@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.12.0)
+policy_module(mdm_serviced, 1.13.0)
 
 ########################################
 #
@@ -20,6 +20,9 @@ corecmd_executable_file(mdm_serviced_wg_exec_t)
 
 type mdm_serviced_firewall_cmd_exec_t;
 corecmd_executable_file(mdm_serviced_firewall_cmd_exec_t)
+
+type mdm_serviced_ausearch_exec_t;
+corecmd_executable_file(mdm_serviced_ausearch_exec_t)
 
 gen_require(`
     attribute userdomain;
@@ -142,6 +145,17 @@ seutil_read_file_contexts(mdm_serviced_t)
 # Persistence auditing reads unit files and drop-ins for its local baseline.
 optional_policy(`
     systemd_read_unit_files(mdm_serviced_t)
+')
+
+# The SELinux posture check reads local audit records to report a denial count.
+optional_policy(`
+    gen_require(`type auditd_etc_t, auditd_log_t;')
+    can_exec(mdm_serviced_t, mdm_serviced_ausearch_exec_t)
+    read_files_pattern(mdm_serviced_t, auditd_etc_t, auditd_etc_t)
+    list_dirs_pattern(mdm_serviced_t, auditd_log_t, auditd_log_t)
+    read_files_pattern(mdm_serviced_t, auditd_log_t, auditd_log_t)
+    allow mdm_serviced_t { auditd_etc_t auditd_log_t }:file map;
+    auth_read_passwd(mdm_serviced_t)
 ')
 
 # The agent reads /etc/hostname when it initializes the device identity.

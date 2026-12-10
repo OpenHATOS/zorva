@@ -1,6 +1,6 @@
 Name:           zorva-agent-selinux
 Version:        %{zorva_version}
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Optional SELinux policy for the Zorva device agent
 License:        MIT OR Apache-2.0
 URL:            https://github.com/OpenHATOS/zorva
@@ -9,6 +9,7 @@ BuildRequires:  make
 BuildRequires:  selinux-policy-devel
 Requires:       zorva-agent = %{version}
 Requires:       selinux-policy-targeted
+Recommends:     audit
 Requires(posttrans): policycoreutils
 Requires(postun): policycoreutils
 Requires(posttrans): systemd
@@ -32,7 +33,7 @@ install -D -m 0644 "%{zorva_workspace}/LICENSE-APACHE" "%{buildroot}%{_licensedi
 
 %posttrans
 if /usr/sbin/selinuxenabled; then
-    /usr/sbin/restorecon -Ri /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd \
+    /usr/sbin/restorecon -Ri /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd /usr/bin/ausearch \
         /etc/zorva /etc/mdm-service /var/lib/zorva /var/lib/mdm-service /run/zorva /run/mdm-serviced \
         /run/systemd/resolved.conf.d/80-zorva.conf /run/systemd/resolved.conf.d/.80-zorva.conf.new || :
     /usr/bin/systemctl try-restart zorvad.service || :
@@ -41,7 +42,7 @@ fi
 %postun
 %selinux_modules_uninstall -s targeted mdm_serviced
 if [ "$1" -eq 0 ] && /usr/sbin/selinuxenabled; then
-    /usr/sbin/restorecon -Ri /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd \
+    /usr/sbin/restorecon -Ri /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd /usr/bin/ausearch \
         /etc/zorva /etc/mdm-service /var/lib/zorva /var/lib/mdm-service /run/zorva /run/mdm-serviced \
         /run/systemd/resolved.conf.d/80-zorva.conf /run/systemd/resolved.conf.d/.80-zorva.conf.new || :
     /usr/bin/systemctl try-restart zorvad.service || :
