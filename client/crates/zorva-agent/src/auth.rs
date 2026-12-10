@@ -16,6 +16,8 @@ pub struct PeerCredentials {
     pub gid: u32,
     /// Process ID of the peer process, when reported by the kernel.
     pub pid: Option<i32>,
+    /// Process start time in clock ticks since boot.
+    pub start_time: Option<u64>,
 }
 
 /// Axum connection metadata carrying optional [`PeerCredentials`].
@@ -32,9 +34,28 @@ impl Connected<IncomingStream<'_, UnixListener>> for PeerConnectInfo {
             uid: cred.uid(),
             gid: cred.gid(),
             pid: cred.pid(),
+            start_time: cred
+                .pid()
+                .filter(|_| cred.uid() != 0)
+                .and_then(process_start_time),
         });
         Self { peer }
     }
+}
+
+#[cfg(unix)]
+fn process_start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_process_start_time(&stat)
+}
+
+#[cfg(unix)]
+fn parse_process_start_time(stat: &[u8]) -> Option<u64> {
+    // The command name can contain spaces and parentheses. Field 22 is
+    // the twentieth field after the closing parenthesis.
+    let command_end = stat.iter().rposition(|&byte| byte == b')')?;
+    let fields = std::str::from_utf8(&stat[command_end + 1..]).ok()?;
+    fields.split_ascii_whitespace().nth(19)?.parse().ok()
 }
 
 impl Connected<IncomingStream<'_, TcpListener>> for PeerConnectInfo {
@@ -102,17 +123,17 @@ impl LocalAuthorizer for PolkitAuthorizer {
             return Ok(());
         }
 
-        let Some(pid) = creds.pid else {
-            return Err("peer PID unavailable for Polkit authorization".to_owned());
+        let (Some(pid), Some(start_time)) = (creds.pid, creds.start_time) else {
+            return Err("peer process identity unavailable for Polkit authorization".to_owned());
         };
 
-        let pid_str = pid.to_string();
+        let subject = format!("{pid},{start_time},{}", creds.uid);
         let output = Command::new("pkcheck")
             .args([
                 "--action-id",
                 action.action_id(),
                 "--process",
-                &pid_str,
+                &subject,
                 "--allow-user-interaction",
             ])
             .output()
@@ -182,11 +203,21 @@ mod tests {
                     uid: 0,
                     gid: 0,
                     pid: Some(1),
+                    start_time: None,
                 }),
                 PolkitAction::Sync
             )
             .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_stat_parser_handles_parentheses_in_command_name() {
+        let stat =
+            b"42 (command ) with spaces\xff) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 1234";
+        assert_eq!(parse_process_start_time(stat), Some(1234));
+        assert_eq!(parse_process_start_time(b"42 (incomplete) S"), None);
     }
 
     #[test]
