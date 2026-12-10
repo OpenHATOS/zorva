@@ -1618,6 +1618,24 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e '[.[] | select(.target == "policy-offline.zorva.test")] | length == 1' >/dev/null
 echo "  The signed protection policy survived an offline restart and queued events until reporting resumed."
 
+last_seen="$(admin_get "/api/v1/devices/$DEVICE_ID" | jq -er '.status.last_seen')"
+api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+    -X POST "$API_URL/api/v1/devices/$DEVICE_ID/revoke" |
+    jq -e --arg id "$DEVICE_ID" '.device_id == $id and .enrollment == "revoked"' >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REVOKED'
+set -euo pipefail
+if result="$(sudo zorva-cli sync 2>&1)"; then
+    echo "error: revoked device synced with the server" >&2
+    exit 1
+fi
+printf '%s\n' "$result" | grep -F 'Remote MDM API returned HTTP 403.' >/dev/null
+zorva-cli status --json | jq -e '.device.enrollment == "revoked"' >/dev/null
+dig +tries=1 +time=3 @127.0.0.55 policy-offline.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
+REMOTE_REVOKED
+admin_get "/api/v1/devices/$DEVICE_ID" |
+    jq -e --arg last_seen "$last_seen" '.enrollment == "revoked" and .status.last_seen == $last_seen' >/dev/null
+echo "  Revocation rejected authenticated sync and local DNS protection stayed active."
+
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-agent
