@@ -450,6 +450,9 @@ agent socket. When reporting is enabled, the server receives the affected
 path and a general description of a startup configuration change. The
 audited file content stays on the device.
 
+Use `sudo zorva-cli protect processes --limit 25` to list recently observed
+processes and their parent IDs. Add `--json` for machine-readable output.
+
 Use `sudo zorva-cli protect persistence` to list the startup and scheduled
 configuration entries that the auditor has recorded. Add `--json` to
 include the time the auditor recorded each entry.

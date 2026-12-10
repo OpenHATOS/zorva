@@ -3,12 +3,12 @@
 //! Communicates with the local `zorvad` daemon over IPC.
 
 use clap::{Parser, Subcommand, ValueEnum};
-use mdm_ipc::{
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use zorva_ipc::{
     DEFAULT_SERVICE_URL, EnrollRequest, LocalServiceClient, Oo7SecretServiceStore, UnenrollRequest,
     UserSecretStore as _,
 };
-use std::fmt::Write as _;
-use std::path::PathBuf;
 
 /// Command-line interface for managing a device via the local `OpenHATOS` MDM service.
 #[derive(Debug, Parser)]
@@ -185,6 +185,12 @@ pub enum ProtectionCommand {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
+    /// List processes recently observed by endpoint protection.
+    Processes {
+        /// Maximum number of processes to return.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
     /// Manage local threat feeds.
     Feeds {
         /// Threat feed action.
@@ -328,7 +334,7 @@ pub enum QuarantineCommand {
 pub enum CliError {
     /// Local service IPC call failed.
     #[error(transparent)]
-    Ipc(#[from] mdm_ipc::IpcError),
+    Ipc(#[from] zorva_ipc::IpcError),
 
     /// Invalid enrollment code or arguments.
     #[error("{0}")]
@@ -394,6 +400,22 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     Ok(serde_json::to_string_pretty(&events)?)
                 } else {
                     Ok(format_protection_events(&events))
+                }
+            }
+            ProtectionCommand::Processes { limit } => {
+                let processes = client.protection_processes(limit).await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&processes)?)
+                } else if processes.is_empty() {
+                    Ok("No processes recorded.".to_owned())
+                } else {
+                    Ok(processes
+                        .iter()
+                        .map(|process| {
+                            format!("PID {} PPID {} {}", process.pid, process.ppid, process.comm)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
                 }
             }
             ProtectionCommand::Feeds { action } => {
@@ -669,7 +691,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
 
 /// Formats local check results with failing checks sorted first.
 #[must_use]
-pub fn format_checks_list(checks: &mdm_ipc::LocalChecksResponse) -> String {
+pub fn format_checks_list(checks: &zorva_ipc::LocalChecksResponse) -> String {
     let mut out = format!(
         "Device Health: {:?} (score {}%)\n",
         checks.state, checks.score
@@ -707,7 +729,7 @@ pub fn format_checks_list(checks: &mdm_ipc::LocalChecksResponse) -> String {
 ///
 /// Returns [`CliError::InvalidArgs`] if `check_id` is not present in local results or catalog.
 pub fn format_check_detail(
-    checks: &mdm_ipc::LocalChecksResponse,
+    checks: &zorva_ipc::LocalChecksResponse,
     check_id: &str,
 ) -> Result<String, CliError> {
     let def = checks.catalog.iter().find(|d| d.id.as_str() == check_id);
@@ -984,7 +1006,7 @@ fn format_packages_output(inv: &mdm_core::PackageInventory) -> String {
     out.trim_end().to_owned()
 }
 
-fn format_status_output(status: &mdm_ipc::LocalServiceStatus) -> String {
+fn format_status_output(status: &zorva_ipc::LocalServiceStatus) -> String {
     let api = status.api_url.as_deref().unwrap_or("(standalone)");
     let pkg = &status.device.status.package_summary;
     let mut out = format!(
@@ -1118,7 +1140,7 @@ mod tests {
         let now = std::time::SystemTime::now().into();
         let pass_id = mdm_core::CheckId::parse("firewall.enabled").expect("id");
         let fail_id = mdm_core::CheckId::parse("boot.secure_boot").expect("id");
-        let resp = mdm_ipc::LocalChecksResponse {
+        let resp = zorva_ipc::LocalChecksResponse {
             state: mdm_core::DeviceState::NonCompliant,
             score: 50,
             results: vec![

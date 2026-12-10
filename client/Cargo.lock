@@ -2003,19 +2003,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mdm-ipc"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "eep-core",
- "mdm-core",
- "reqwest 0.12.28",
- "serde",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4783,7 +4770,7 @@ version = "0.1.0"
 dependencies = [
  "eep-core",
  "iced",
- "mdm-ipc",
+ "zorva-ipc",
 ]
 
 [[package]]
@@ -4795,7 +4782,6 @@ dependencies = [
  "chrono",
  "eep-service",
  "mdm-core",
- "mdm-ipc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4807,6 +4793,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zorva-ipc",
 ]
 
 [[package]]
@@ -4816,10 +4803,23 @@ dependencies = [
  "clap",
  "eep-core",
  "mdm-core",
- "mdm-ipc",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
+ "zorva-ipc",
+]
+
+[[package]]
+name = "zorva-ipc"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "eep-core",
+ "mdm-core",
+ "reqwest 0.12.28",
+ "serde",
+ "thiserror 2.0.21",
  "uuid",
 ]
 

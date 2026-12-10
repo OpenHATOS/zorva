@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
     "crates/mdm-core",
-    "crates/mdm-ipc",
+    "crates/zorva-ipc",
     "crates/zorva-agent",
     "crates/zorva-cli",
     "crates/zorva",
@@ -38,7 +38,7 @@ undocumented_unsafe_blocks = "warn"
 [workspace.dependencies]
 # Internal workspace crates
 mdm-core = { version = "0.1.0", path = "crates/mdm-core" }
-mdm-ipc = { version = "0.1.0", path = "crates/mdm-ipc" }
+zorva-ipc = { version = "0.1.0", path = "crates/zorva-ipc" }
 
 # Async & HTTP
 axum = "0.8"

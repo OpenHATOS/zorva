@@ -315,6 +315,19 @@ impl LocalServiceClient {
         parse_json_response(resp).await
     }
 
+    /// Lists processes recently observed by the local protection agent.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent denies access or the request fails.
+    pub async fn protection_processes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<eep_core::ProcessNode>, IpcError> {
+        let url = format!("{}/v1/protect/processes", self.base_url);
+        let resp = self.http.get(url).query(&[("limit", limit)]).send().await?;
+        parse_json_response(resp).await
+    }
+
     /// Refreshes the threat indicators configured on the local agent.
     ///
     /// # Errors

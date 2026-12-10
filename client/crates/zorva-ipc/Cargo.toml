@@ -1,6 +1,6 @@
 [package]
-name = "mdm-ipc"
-description = "Shared IPC types and client for communicating with the local OpenHATOS MDM service"
+name = "zorva-ipc"
+description = "Shared IPC types and client for the Zorva device agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

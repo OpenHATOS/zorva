@@ -60,7 +60,6 @@ use mdm_core::{
     SyncRequest, SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey,
     UnenrollVerifyRequest, compute_device_state,
 };
-use mdm_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome, UnenrollOutcome, UnenrollRequest};
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
 use reqwest::{Certificate, Client, ClientBuilder, Identity};
 use secrets::{DaemonSecretStore, SystemdCredsSecretStore};
@@ -75,6 +74,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
+use zorva_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome, UnenrollOutcome, UnenrollRequest};
 
 /// Configuration for the local MDM service.
 #[derive(Debug, Clone)]
@@ -1190,14 +1190,14 @@ async fn get_mesh_status(State(state): State<ServiceState>) -> Json<mesh::MeshDa
 
 async fn get_device_certificate_status(
     State(state): State<ServiceState>,
-) -> Json<Option<mdm_ipc::DeviceCertificateStatus>> {
+) -> Json<Option<zorva_ipc::DeviceCertificateStatus>> {
     let guard = state.inner.read().await;
     let now = Utc::now();
     Json(
         guard
             .client_cert
             .as_ref()
-            .map(|certificate| mdm_ipc::DeviceCertificateStatus {
+            .map(|certificate| zorva_ipc::DeviceCertificateStatus {
                 serial_hex: certificate.serial_hex.clone(),
                 expires_at: certificate.not_after,
                 within_validity_period: certificate.not_before <= now
@@ -1252,7 +1252,7 @@ async fn get_checks_catalog(State(state): State<ServiceState>) -> Json<Vec<Check
     Json(state.check_engine.catalog().to_vec())
 }
 
-async fn build_local_checks_response(state: &ServiceState) -> mdm_ipc::LocalChecksResponse {
+async fn build_local_checks_response(state: &ServiceState) -> zorva_ipc::LocalChecksResponse {
     let catalog = state.check_engine.catalog().to_vec();
     let severities: BTreeMap<mdm_core::CheckId, mdm_core::Severity> =
         catalog.iter().map(|d| (d.id.clone(), d.severity)).collect();
@@ -1266,7 +1266,7 @@ async fn build_local_checks_response(state: &ServiceState) -> mdm_ipc::LocalChec
         Utc::now(),
         7,
     );
-    mdm_ipc::LocalChecksResponse {
+    zorva_ipc::LocalChecksResponse {
         state: computed_state,
         score,
         results,
@@ -1274,14 +1274,16 @@ async fn build_local_checks_response(state: &ServiceState) -> mdm_ipc::LocalChec
     }
 }
 
-async fn get_local_checks(State(state): State<ServiceState>) -> Json<mdm_ipc::LocalChecksResponse> {
+async fn get_local_checks(
+    State(state): State<ServiceState>,
+) -> Json<zorva_ipc::LocalChecksResponse> {
     Json(build_local_checks_response(&state).await)
 }
 
 async fn run_local_checks(
     State(state): State<ServiceState>,
     connect_info: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
-) -> Result<Json<mdm_ipc::LocalChecksResponse>, (StatusCode, Json<ProblemDetails>)> {
+) -> Result<Json<zorva_ipc::LocalChecksResponse>, (StatusCode, Json<ProblemDetails>)> {
     authorize_mutation(&state, connect_info, PolkitAction::ChecksRun).await?;
     let _ = state.reconcile_now().await;
     Ok(Json(build_local_checks_response(&state).await))
@@ -2538,7 +2540,7 @@ mod tests {
             .await;
         });
 
-        let client = mdm_ipc::LocalServiceClient::new(format!("unix://{}", sock_path.display()))
+        let client = zorva_ipc::LocalServiceClient::new(format!("unix://{}", sock_path.display()))
             .expect("build uds client");
 
         let status = client.status().await.expect("unprivileged status");
@@ -2555,13 +2557,13 @@ mod tests {
             .expect_err("deny enroll");
         assert!(matches!(
             enroll_err,
-            mdm_ipc::IpcError::ServiceRejected { status: 403, .. }
+            zorva_ipc::IpcError::ServiceRejected { status: 403, .. }
         ));
 
         let sync_err = client.sync().await.expect_err("deny sync");
         assert!(matches!(
             sync_err,
-            mdm_ipc::IpcError::ServiceRejected { status: 403, .. }
+            zorva_ipc::IpcError::ServiceRejected { status: 403, .. }
         ));
 
         server.abort();
@@ -2964,7 +2966,7 @@ mod tests {
         let bytes = axum::body::to_bytes(read_resp.into_body(), 1024 * 64)
             .await
             .expect("bytes");
-        let checks: mdm_ipc::LocalChecksResponse = serde_json::from_slice(&bytes).expect("json");
+        let checks: zorva_ipc::LocalChecksResponse = serde_json::from_slice(&bytes).expect("json");
         assert_ne!(checks.catalog.len(), 0);
 
         let run_resp = app

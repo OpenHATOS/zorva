@@ -635,8 +635,12 @@ if ! sudo zorva-cli protect events --limit 50 --json |
     sudo journalctl -u zorvad --no-pager -n 20
     exit 1
 fi
-sudo curl -fsS --unix-socket "$SOCKET" 'http://localhost/v1/protect/processes?limit=10' |
-    jq -e 'length > 0' >/dev/null
+sudo zorva-cli protect processes --limit 10 --json |
+    jq -e 'length > 0 and length <= 10 and all(.[]; .pid > 0 and (.comm | length > 0))' >/dev/null
+if zorva-cli protect processes --json; then
+    echo "An unprivileged user could list protected process records." >&2
+    exit 1
+fi
 echo "  The packaged standalone agent recorded kernel process execution and lineage."
 sudo zorva-cli protect events --limit 1 --json | jq -e 'length == 1' >/dev/null
 sudo nft list table inet zorva >/dev/null

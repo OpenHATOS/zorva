@@ -5,7 +5,7 @@
 
 use iced::widget::{button, column, container, operation, row, scrollable, text, text_input};
 use iced::{Element, Length, Task};
-use mdm_ipc::{
+use zorva_ipc::{
     DEFAULT_SERVICE_URL, EnrollRequest, LocalChecksResponse, LocalServiceClient,
     LocalServiceStatus, SyncOutcome, mdm_core,
 };

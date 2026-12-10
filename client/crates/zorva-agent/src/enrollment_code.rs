@@ -9,7 +9,7 @@ use mdm_core::{
     ClientCertBundle, CsrEnrollRequest, CsrEnrollResponse, EnrollmentCodeBundle, PolicyKeyRing,
     ProblemDetails, verify_ca_pin_sha256,
 };
-use mdm_ipc::LocalServiceStatus;
+use zorva_ipc::LocalServiceStatus;
 
 use crate::{PeerConnectInfo, PolkitAction, ServiceState, authorize_mutation};
 
