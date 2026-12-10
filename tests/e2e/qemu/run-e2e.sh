@@ -27,7 +27,20 @@ SERVER_PID=""
 CLIENT_PID=""
 
 cleanup() {
+    local result=$?
     set +e
+    if [[ "$result" != 0 && -n "$CLIENT_PID" && -v SSH_OPTS ]]; then
+        timeout 15s ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
+            > "$RUN_DIR/client-failure.log" 2>&1 <<'REMOTE_FAILURE'
+echo "==> Agent service state"
+systemctl show zorvad.service -p ActiveState -p SubState -p Result -p MainPID -p NRestarts
+echo "==> Local IPC socket"
+sudo stat /run/zorva/zorva.sock
+sudo ss -xlpn | grep -F /run/zorva/zorva.sock
+echo "==> Agent journal"
+sudo journalctl -u zorvad.service -b --no-pager -n 160
+REMOTE_FAILURE
+    fi
     if [[ "$SELINUX_AUDIT" == 1 && -n "$CLIENT_PID" ]]; then
         timeout 15s ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
             > "$RUN_DIR/selinux-avc.log" 2> "$RUN_DIR/selinux-audit-errors.log" <<'REMOTE_AUDIT'
@@ -297,7 +310,7 @@ wait_for_ssh() {
     local name="$1"
     local port="$2"
     echo "Waiting for SSH on $name (127.0.0.1:$port)..."
-    for _ in $(seq 1 90); do
+    for _ in $(seq 1 "${E2E_SSH_ATTEMPTS:-90}"); do
         if ssh "${SSH_OPTS[@]}" -p "$port" fedora@127.0.0.1 "true" 2>/dev/null; then
             echo "  $name SSH is ready."
             return 0
