@@ -22,6 +22,7 @@ SERVER_WEB_PORT="${E2E_SERVER_WEB_PORT:-13000}"
 VLAN_PORT="${E2E_VLAN_PORT:-24420}"
 ENROLL_TOKEN="e2e-secret-token"
 SELINUX_AUDIT="${ZORVA_TEST_SELINUX_AUDIT:-0}"
+DIAGNOSTIC_TIMEOUT="${E2E_DIAGNOSTIC_TIMEOUT:-60s}"
 
 RELEASE_STAGE=""
 SERVER_PID=""
@@ -31,7 +32,7 @@ cleanup() {
     local result=$?
     set +e
     if [[ "$result" != 0 && -n "$CLIENT_PID" && -v SSH_OPTS ]]; then
-        timeout 15s ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
+        timeout --verbose "$DIAGNOSTIC_TIMEOUT" ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
             > "$RUN_DIR/client-failure.log" 2>&1 <<'REMOTE_FAILURE'
 echo "==> Agent service state"
 systemctl show zorvad.service -p ActiveState -p SubState -p Result -p MainPID -p NRestarts
@@ -43,7 +44,7 @@ sudo journalctl -u zorvad.service -b --no-pager -n 160
 REMOTE_FAILURE
     fi
     if [[ "$result" != 0 && -n "$SERVER_PID" && -v SSH_OPTS ]]; then
-        timeout 15s ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
+        timeout --verbose "$DIAGNOSTIC_TIMEOUT" ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
             > "$RUN_DIR/server-failure.log" 2>&1 <<'REMOTE_SERVER_FAILURE'
 echo "==> Server service state"
 systemctl show mdm-api.service postgresql.service -p Id -p ActiveState -p SubState -p Result -p MainPID -p NRestarts
@@ -56,7 +57,7 @@ sudo journalctl -k -b --no-pager -n 30 --grep 'watchdog|blocked for|audit_lost|O
 REMOTE_SERVER_FAILURE
     fi
     if [[ "$SELINUX_AUDIT" == 1 && -n "$CLIENT_PID" ]]; then
-        timeout 15s ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
+        timeout --verbose "$DIAGNOSTIC_TIMEOUT" ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
             > "$RUN_DIR/selinux-avc.log" 2> "$RUN_DIR/selinux-audit-errors.log" <<'REMOTE_AUDIT'
 sudo ausearch --input-logs -m AVC,USER_AVC |
     awk 'BEGIN { RS = "----\n" } /:mdm_serviced_t:/ { printf "----\n%s", $0 }'
