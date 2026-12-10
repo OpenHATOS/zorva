@@ -30,6 +30,10 @@ open the app from a terminal. The agent listens on `/run/zorva/zorva.sock`.
 For the default socket configuration, tools can still connect through
 `/run/mdm-serviced/ipc.sock`.
 
+The packaged agent stores DNF query metadata and logs in
+`/var/lib/zorva/dnf-query`. It reads the configured Fedora repositories
+and installed RPM database for inventory and security update reports.
+
 The packaged agent uses the `org.openhatos.zorva.*` Polkit action names.
 Update custom Polkit rules for enrolment, sync, unenrolment, and check
 actions to match the new prefix before upgrading. During a rolling

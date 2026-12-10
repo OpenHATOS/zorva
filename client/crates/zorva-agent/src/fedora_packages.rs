@@ -3,6 +3,8 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::Command;
 use zorva_core::{
     AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageInventory, SecurityAdvisory,
@@ -11,6 +13,10 @@ use zorva_core::{
 /// Errors that can occur while collecting Fedora package inventory.
 #[derive(Debug, thiserror::Error)]
 pub enum CollectorError {
+    /// Failed to prepare the agent's private DNF query directory.
+    #[error("failed to prepare the DNF query directory: {0}")]
+    DnfQueryDirectory(#[source] std::io::Error),
+
     /// Failed to spawn an external package-query tool (`rpm` or `dnf5`).
     #[error("failed to execute '{program}': {source}")]
     Spawn {
@@ -103,11 +109,32 @@ fn query_installed_rpms() -> Result<Vec<InstalledPackage>, CollectorError> {
     Ok(parse_rpm_qa(&stdout))
 }
 
+fn dnf5_query_command() -> Result<Command, CollectorError> {
+    let mut command = Command::new("dnf5");
+    if let Some(directory) = std::env::var_os("ZORVA_DNF_QUERY_DIR").filter(|path| !path.is_empty())
+    {
+        let directory = PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).map_err(CollectorError::DnfQueryDirectory)?;
+        for option in [
+            "--setopt=system_cachedir=",
+            "--setopt=cachedir=",
+            "--setopt=logdir=",
+        ] {
+            let mut argument = OsString::from(option);
+            argument.push(&directory);
+            command.arg(argument);
+        }
+    } else {
+        command.arg("--setopt=logdir=/tmp");
+    }
+    Ok(command)
+}
+
 fn query_dnf5_check_upgrade(
     installed_map: &HashMap<(&str, &str), String>,
 ) -> Result<Vec<AvailableUpdate>, CollectorError> {
-    let output = Command::new("dnf5")
-        .args(["check-upgrade", "-q", "--setopt=logdir=/tmp"])
+    let output = dnf5_query_command()?
+        .args(["check-upgrade", "-q"])
         .output()
         .map_err(|source| CollectorError::Spawn {
             program: "dnf5",
@@ -129,15 +156,8 @@ fn query_dnf5_check_upgrade(
 }
 
 fn query_dnf5_security_advisories() -> Result<Vec<SecurityAdvisory>, CollectorError> {
-    let output = Command::new("dnf5")
-        .args([
-            "advisory",
-            "info",
-            "--security",
-            "--available",
-            "--json",
-            "--setopt=logdir=/tmp",
-        ])
+    let output = dnf5_query_command()?
+        .args(["advisory", "info", "--security", "--available", "--json"])
         .output()
         .map_err(|source| CollectorError::Spawn {
             program: "dnf5",

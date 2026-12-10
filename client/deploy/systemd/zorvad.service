@@ -12,6 +12,7 @@ ExecStart=/usr/bin/zorvad
 Environment=MDM_SERVICE_SOCKET=/run/zorva/zorva.sock
 Environment=MDM_STATE_PATH=/var/lib/zorva/state.json
 Environment=ZORVA_PROTECTION_DATA_DIR=/var/lib/zorva/protection
+Environment=ZORVA_DNF_QUERY_DIR=/var/lib/zorva/dnf-query
 Environment=MDM_SYNC_INTERVAL_SECS=300
 Environment=RUST_LOG=info
 EnvironmentFile=-/etc/zorva/agent.env

@@ -405,7 +405,7 @@ Description=Synthetic DNF Test Repo HTTP Server
 After=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 -m http.server 8081 --bind 0.0.0.0 --directory /srv/hatos-test-repo
+ExecStart=/usr/bin/python3 -m http.server 80 --bind 0.0.0.0 --directory /srv/hatos-test-repo
 Restart=on-failure
 
 [Install]
@@ -545,14 +545,14 @@ sudo mv /etc/dnf/repos.d/*.repo /etc/dnf/repos.d.disabled/ 2>/dev/null || true
 sudo tee /etc/yum.repos.d/hatos-test.repo >/dev/null <<'REPO'
 [hatos-test]
 name=OpenHATOS E2E Synthetic Repo
-baseurl=http://10.42.0.10:8081/
+baseurl=http://10.42.0.10:80/
 enabled=1
 gpgcheck=0
 pkg_gpgcheck=0
 repo_gpgcheck=0
 REPO
 
-sudo rpm -ivh --nosignature http://10.42.0.10:8081/hatos-test-pkg-1.0.0-1.fc45.noarch.rpm
+sudo rpm -ivh --nosignature http://10.42.0.10:80/hatos-test-pkg-1.0.0-1.fc45.noarch.rpm
 sudo dnf5 makecache --refresh
 
 sudo systemctl daemon-reload
@@ -754,7 +754,7 @@ fi
 echo "  The packaged standalone agent recorded kernel process execution and lineage."
 sudo zorva-cli protect events --limit 1 --json | jq -e 'length == 1' >/dev/null
 sudo nft list table inet zorva >/dev/null
-TEST_REPO=http://10.42.0.11:8081/repodata/repomd.xml
+TEST_REPO=http://10.42.0.11:80/repodata/repomd.xml
 curl -fsS --connect-timeout 3 "$TEST_REPO" -o /dev/null
 if zorva-cli protect rules block ip 10.42.0.11; then
     echo "error: an unprivileged CLI request added a protection rule" >&2
@@ -951,11 +951,11 @@ fi
 # The live SSH session resumes after local release. Always try to release on failure.
 trap 'sudo zorva-cli unisolate >/dev/null' EXIT
 sudo zorva-cli isolate --json | jq -e '.protection_status == "isolated"' >/dev/null
-if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null; then
+if curl -fsS --connect-timeout 3 http://10.42.0.11:80/repodata/repomd.xml -o /dev/null; then
     echo "error: isolated host reached a non-management endpoint" >&2
     exit 1
 fi
-if curl -fsS --connect-timeout 3 http://10.42.0.10:8081/repodata/repomd.xml -o /dev/null; then
+if curl -fsS --connect-timeout 3 http://10.42.0.10:80/repodata/repomd.xml -o /dev/null; then
     echo "error: isolated host reached a different port on the management server" >&2
     exit 1
 fi
@@ -996,7 +996,7 @@ for _ in $(seq 1 20); do
     sleep 1
 done
 zorva-cli protect status --json | jq -e '.protection_status == "isolated"' >/dev/null
-if curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null; then
+if curl -fsS --connect-timeout 3 http://10.42.0.11:80/repodata/repomd.xml -o /dev/null; then
     echo "error: automatic isolation did not block the fixture endpoint" >&2
     exit 1
 fi
@@ -1005,7 +1005,7 @@ sudo zorva-cli protect unisolate --json | jq -e '.protection_status == "protecte
 sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "http://localhost/v1/protect/rules/$DNS_RULE" >/dev/null
 sudo resolvectl flush-caches
 trap - EXIT
-curl -fsS --connect-timeout 3 http://10.42.0.11:8081/repodata/repomd.xml -o /dev/null
+curl -fsS --connect-timeout 3 http://10.42.0.11:80/repodata/repomd.xml -o /dev/null
 echo "  The guard isolated the host and synced using its saved management address after restart."
 REMOTE_ISOLATION
 
@@ -1196,7 +1196,7 @@ wait_for_status() {
     return 1
 }
 
-fixture=http://10.42.0.11:8081/repodata/repomd.xml
+fixture=http://10.42.0.11:80/repodata/repomd.xml
 wait_for_status isolated
 if curl -fsS --max-time 3 "$fixture" -o /dev/null; then
     echo "Remote isolation did not block the fixture endpoint" >&2
@@ -1334,7 +1334,7 @@ mesh_admin() {
 jq -n --arg target "$MESH_TARGET" '{resource_id:"vm-http",name:"Private fixture",kind:"node",target:$target}' |
     mesh_admin resources --data-binary @-
 jq -n '{grant_id:"vm-http",name:"Private web service",destination_resources:["vm-http"],
-    ports:["tcp:8081","tcp:8443"],posture:{require_checks:["updates.security_pending"]}}' |
+    ports:["tcp:80","tcp:8443"],posture:{require_checks:["updates.security_pending"]}}' |
     mesh_admin grants --data-binary @-
 sync_mesh_peers() {
     ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync'
@@ -1385,7 +1385,7 @@ sudo nft list set inet zorva blocked_ipv4 | grep -F '192.0.2.42' >/dev/null
 sudo curl -fsS --unix-socket "$SOCKET" -X DELETE "$RULES_URL/$RULE_ID" >/dev/null
 echo "  Protection and mesh updates preserved each other's firewall rules."
 [[ "$(dig +short +tries=1 +time=3 @127.0.0.53 mesh-peer.mesh.internal A)" == "$1" ]]
-curl -fsS --retry 3 --retry-all-errors --max-time 4 http://mesh-peer.mesh.internal:8081/repodata/repomd.xml -o /dev/null
+curl -fsS --retry 3 --retry-all-errors --max-time 4 http://mesh-peer.mesh.internal:80/repodata/repomd.xml -o /dev/null
 curl -fsS --cacert /tmp/e2e-mesh-ca.pem --retry 3 --retry-all-errors --max-time 4 \
     https://mesh-peer.mesh.internal:8443/repodata/repomd.xml -o /dev/null
 if curl -fsS --cacert /tmp/e2e-mesh-ca.pem --resolve "wrong.mesh.internal:8443:$1" \
@@ -1459,7 +1459,7 @@ set -euo pipefail
 [[ -z "$(sudo wg show wg-mdm0 peers)" ]]
 dig +tries=1 +time=3 @127.0.0.53 mesh-peer.mesh.internal A |
     grep -F 'status: NXDOMAIN'
-if curl -fsS --max-time 2 "http://$1:8081/repodata/repomd.xml" -o /dev/null; then
+if curl -fsS --max-time 2 "http://$1:80/repodata/repomd.xml" -o /dev/null; then
     echo "The revoked grant still allowed HTTP traffic" >&2
     exit 1
 fi
