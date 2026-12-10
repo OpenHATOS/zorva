@@ -553,6 +553,8 @@ mod tests {
                 evaluated_at: now,
                 duration_ms: 4,
             }],
+            protection_state: None,
+            mesh_state: None,
             state: DeviceState::Compliant,
         };
         assert!(grant.posture.matches_at(&status, &BTreeSet::new(), now));

@@ -23,7 +23,7 @@
           >
             {{ device.status.package_summary.security_updates_count }} Unapplied Security Patch(es)
           </span>
-          <span v-else class="badge badge-ok">Compliant / Up to Date</span>
+          <span v-else class="badge badge-ok">No pending security patches</span>
         </div>
 
         <dl>
@@ -40,6 +40,10 @@
             {{ device.status.package_summary.installed_count }} installed,
             {{ device.status.package_summary.updates_available_count }} updates available
           </dd>
+          <dt>Endpoint protection</dt>
+          <dd>{{ device.status.protection_state ? protectionLabels[device.status.protection_state] : 'Not reported' }}</dd>
+          <dt>Private mesh</dt>
+          <dd>{{ device.status.mesh_state ? meshLabels[device.status.mesh_state] : 'Not reported' }}</dd>
           <dt>Last Seen</dt>
           <dd>{{ device.status.last_seen }}</dd>
         </dl>
@@ -388,6 +392,9 @@ const {
   assignDevicePack,
 } = useMdmApi()
 
+const protectionLabels = { protected: 'Protected', degraded: 'Degraded', isolated: 'Isolated' }
+const meshLabels = { disabled: 'Disabled', pending: 'Awaiting configuration', configured: 'Configured', error: 'Configuration failed' }
+
 const searchQuery = ref('')
 const viewMode = ref<'updates' | 'security' | 'installed'>('updates')
 
@@ -529,6 +536,7 @@ const filteredInstalled = computed(() => {
 
 .title-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;

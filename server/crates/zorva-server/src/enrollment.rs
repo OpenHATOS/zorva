@@ -527,6 +527,8 @@ fn build_enrolled_device_record(
             firmware_summary: None,
             disk_encryption: None,
             check_results: Vec::new(),
+            protection_state: None,
+            mesh_state: None,
             state: DeviceState::Compliant,
         },
     }

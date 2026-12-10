@@ -340,6 +340,8 @@ impl ServiceState {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
+                protection_state: None,
+                mesh_state: None,
                 state: DeviceState::Stale,
             },
         };
@@ -1798,13 +1800,22 @@ async fn management_unavailable(
 }
 
 async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<ClientCertBundle>) {
+    let protection_state = match &state.protection {
+        Some(protection) => Some(protection.status().await.protection_status),
+        None => None,
+    };
+    let mesh_state = mesh_runtime::configuration_state(state).await;
     let guard = state.inner.read().await;
     let payload = SyncRequest {
         device_id: guard.device.id,
         hostname: guard.device.hostname.clone(),
         platform: guard.device.platform,
         form_factor: guard.device.form_factor,
-        status: guard.device.status.clone(),
+        status: DeviceStatus {
+            protection_state,
+            mesh_state: Some(mesh_state),
+            ..guard.device.status.clone()
+        },
         check_catalog: state.check_engine.catalog().to_vec(),
         packages: guard.packages.clone(),
         tamper_events: guard.device.status.tamper_events.clone(),

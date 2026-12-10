@@ -138,6 +138,8 @@ export interface DeviceStatus {
   os_version: string
   compliant: boolean
   state?: 'compliant' | 'at_risk' | 'non_compliant' | 'stale'
+  protection_state?: 'protected' | 'degraded' | 'isolated'
+  mesh_state?: 'disabled' | 'pending' | 'configured' | 'error'
   last_seen: string
   package_summary: PackageSummary
   facts: Record<string, string>

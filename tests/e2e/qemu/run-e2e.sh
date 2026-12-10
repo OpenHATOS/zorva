@@ -1052,6 +1052,8 @@ wait_for_status() {
             jq -e '.remote_synced' >/dev/null
         if curl -fsS --unix-socket /run/zorva/zorva.sock http://localhost/v1/protect/status |
             jq -e --arg status "$1" '.protection_status == $status' >/dev/null; then
+            curl -fsS --unix-socket /run/zorva/zorva.sock -X POST http://localhost/v1/sync |
+                jq -e '.remote_synced' >/dev/null
             return 0
         fi
         sleep 1
@@ -1079,10 +1081,17 @@ ANONYMOUS_RESULT="$(api_curl -sS -o /dev/null -w '%{http_code}' \
     "$API_URL$COMMANDS_PATH/$ISOLATE_ID/result")"
 [[ "$ANONYMOUS_RESULT" == "401" ]]
 wait_for_command "$ISOLATE_ID"
+for _ in $(seq 1 20); do
+    if admin_get "/api/v1/devices/$DEVICE_ID" |
+        jq -e '.status.protection_state == "isolated"' >/dev/null; then break; fi
+    sleep 1
+done
+admin_get "/api/v1/devices/$DEVICE_ID" | jq -e '.status.protection_state == "isolated"' >/dev/null
 wait_for_command "$(queue_isolation_command release_isolation)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
     'for _ in $(seq 1 10); do test ! -f /run/zorva-remote-command-test.passed || exit 0; sleep 1; done
      sudo journalctl -u zorva-remote-command-test --no-pager; exit 1'
+admin_get "/api/v1/devices/$DEVICE_ID" | jq -e '.status.protection_state == "protected"' >/dev/null
 echo "  Signed administrator commands isolated and released the client over authenticated sync."
 
 # The server guest also runs an enrolled agent to serve the private HTTP fixture.
@@ -1300,6 +1309,10 @@ curl -fsS --cacert /tmp/e2e-mesh-ca.pem --retry 3 --retry-all-errors --max-time 
 REMOTE_RELAY_TRAFFIC
     echo "  Verified private HTTPS through the authenticated relay with direct WireGuard UDP blocked."
 fi
+# The next sync reports the mesh configuration applied during the previous sync.
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync'
+admin_get "/api/v1/devices/$DEVICE_ID" |
+    jq -e '.status.mesh_state == "configured" and .status.protection_state == "protected"' >/dev/null
 mesh_admin grants/vm-http -X DELETE
 sync_mesh_peers
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$MESH_TARGET_ADDR" <<'REMOTE_MESH_REVOKED'

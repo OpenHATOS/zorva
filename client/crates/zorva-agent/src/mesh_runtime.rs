@@ -92,6 +92,23 @@ pub(super) async fn status(state: &ServiceState) -> MeshDataplaneStatus {
     }
 }
 
+pub(super) async fn configuration_state(
+    state: &ServiceState,
+) -> zorva_core::MeshConfigurationState {
+    use zorva_core::MeshConfigurationState;
+    if state.mesh.is_none() {
+        return MeshConfigurationState::Disabled;
+    }
+    let status = status(state).await;
+    if status.compliant {
+        MeshConfigurationState::Configured
+    } else if status.notes.is_empty() {
+        MeshConfigurationState::Pending
+    } else {
+        MeshConfigurationState::Error
+    }
+}
+
 pub(super) async fn issue_certificate(
     State(state): State<ServiceState>,
     peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,

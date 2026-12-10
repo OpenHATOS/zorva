@@ -392,9 +392,29 @@ pub struct DeviceStatus {
     /// Per-check evaluation results reported by `mdm-serviced` (`RFC-0002`).
     #[serde(default)]
     pub check_results: Vec<CheckResult>,
+    /// Last endpoint protection posture reported by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_state: Option<crate::protection::ProtectionStatus>,
+    /// Last mesh configuration state reported by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_state: Option<MeshConfigurationState>,
     /// Aggregate compliance state computed from active check results.
     #[serde(default)]
     pub state: DeviceState,
+}
+
+/// Whether the agent applied its private mesh configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshConfigurationState {
+    /// The mesh is disabled on this device.
+    Disabled,
+    /// The agent has not applied a network map yet.
+    Pending,
+    /// The agent applied the network map and grant rules.
+    Configured,
+    /// The agent could not reconcile the network map.
+    Error,
 }
 
 /// Full managed device record exposed by the Web API and local service.
@@ -658,6 +678,8 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
+                protection_state: None,
+                mesh_state: None,
                 state: DeviceState::Stale,
             },
         };
