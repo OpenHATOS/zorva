@@ -144,7 +144,7 @@ else
         cargo build --release --locked --target-dir "$TARGET_DIR" \
             --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api -p mdm-relay
         cargo build --release --locked --target-dir "$TARGET_DIR" \
-            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p zorva-cli -p mdm-gui
+            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p zorva-cli -p zorva
     else
         echo "==> [1/6] Using prebuilt Zorva release binaries"
     fi
@@ -1532,7 +1532,8 @@ if rpm -q zorva-agent || systemctl is-active --quiet zorvad; then
     exit 1
 fi
 test ! -e /usr/share/applications/org.openhatos.zorva.desktop
-test ! -x /usr/bin/mdm-gui
+test ! -x /usr/bin/zorva
+test ! -L /usr/bin/mdm-gui
 test ! -e /usr/bin/zorvad
 test ! -L /usr/bin/mdm-serviced
 test ! -L /usr/lib/systemd/system/mdm-serviced.service

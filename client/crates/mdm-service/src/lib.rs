@@ -1,6 +1,6 @@
 //! Zorva device daemon (`zorvad`).
 //!
-//! Exposes a localhost IPC HTTP API for `zorva-cli` and `mdm-gui`, manages local device
+//! Exposes a localhost IPC HTTP API for `zorva-cli` and `zorva`, manages local device
 //! state and read-only Fedora `dnf5`/`rpm` package inventory, and optionally syncs with
 //! a remote `mdm-api` server when configured.
 

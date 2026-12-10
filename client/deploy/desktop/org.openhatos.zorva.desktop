@@ -2,8 +2,8 @@
 Type=Application
 Name=Zorva
 Comment=View device management and endpoint protection status
-Exec=mdm-gui
-TryExec=mdm-gui
+Exec=zorva
+TryExec=zorva
 Icon=security-high
 Terminal=false
 Categories=System;Security;

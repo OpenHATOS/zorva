@@ -1,6 +1,6 @@
 [package]
-name = "mdm-gui"
-description = "Desktop GUI for OpenHATOS MDM communicating with the local service"
+name = "zorva"
+description = "Zorva desktop application for device management and endpoint protection"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "mdm-gui"
+name = "zorva"
 path = "src/main.rs"
 
 [lints]

@@ -14,6 +14,7 @@ if [[ ! -s "$desktop_dir/display" ]]; then
     exit 1
 fi
 export DISPLAY=":$(cat "$desktop_dir/display")"
+test "$(readlink -f /usr/bin/mdm-gui)" = /usr/bin/zorva
 gio launch /usr/share/applications/org.openhatos.zorva.desktop >"$desktop_dir/zorva.log" 2>&1
 if ! window="$(timeout 20 xdotool search --sync --onlyvisible --name '^Zorva$')"; then
     cat "$desktop_dir/zorva.log" >&2

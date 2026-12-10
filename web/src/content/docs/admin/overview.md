@@ -15,7 +15,7 @@ and `systemd-rpm-macros`. Run these commands from the repository root.
 
 ```sh
 cargo build --manifest-path client/Cargo.toml --release --locked \
-  --target-dir target -p mdm-service -p zorva-cli -p mdm-gui
+  --target-dir target -p mdm-service -p zorva-cli -p zorva
 bash scripts/package-fedora-rpm.sh agent target/release target/rpm
 ```
 
@@ -25,7 +25,8 @@ Install the resulting `zorva-agent` RPM on a Fedora device with
 that the agent responds. An upgrade from RPM release `0.1.0-1` keeps the
 device identity, stored policy, and existing `mdm-serviced.service.d`
 drop-ins. Use `zorvad.service` for new service settings. The same RPM adds
-**Zorva** to the application menu on a Fedora desktop.
+**Zorva** to the application menu on a Fedora desktop. Run `zorva` to
+open the app from a terminal.
 
 To remove the package, run `sudo dnf remove zorva-agent`. Removal stops the
 service and retains device state in `/var/lib/mdm-service`.

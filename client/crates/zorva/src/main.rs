@@ -1,6 +1,6 @@
-//! Entry point for the `mdm-gui` desktop application.
+//! Entry point for the `zorva` desktop application.
 
-use mdm_gui::{App, resolve_service_url};
+use zorva::{App, resolve_service_url};
 
 fn main() -> iced::Result {
     let service_url = resolve_service_url();
