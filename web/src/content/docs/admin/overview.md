@@ -30,6 +30,11 @@ open the app from a terminal. The agent listens on `/run/zorva/zorva.sock`.
 For the default socket configuration, tools can still connect through
 `/run/mdm-serviced/ipc.sock`.
 
+The packaged agent uses the `org.openhatos.zorva.*` Polkit action names.
+Update custom Polkit rules for enrolment, sync, unenrolment, and check
+actions to match the new prefix before upgrading. During a rolling
+upgrade, rules can match both prefixes for the same action.
+
 To remove the package, run `sudo dnf remove zorva-agent`. Removal stops the
 service and retains device state in `/var/lib/zorva` and configuration in
 `/etc/zorva`. On upgrade, the service

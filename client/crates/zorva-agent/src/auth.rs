@@ -46,15 +46,15 @@ impl Connected<IncomingStream<'_, TcpListener>> for PeerConnectInfo {
 /// Mutating local IPC actions guarded by Polkit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolkitAction {
-    /// Enroll or reconfigure the remote `mdm-api` endpoint (`org.openhatos.mdm.enroll`).
+    /// Enroll or reconfigure the remote `zorva-server` endpoint (`org.openhatos.zorva.enroll`).
     Enroll,
-    /// Trigger an immediate sync with `mdm-api` (`org.openhatos.mdm.sync`).
+    /// Trigger an immediate sync with `zorva-server` (`org.openhatos.zorva.sync`).
     Sync,
-    /// Unenroll the device using a server-issued, time-bound token (`org.openhatos.mdm.unenroll`).
+    /// Unenroll the device using a server-issued, time-bound token (`org.openhatos.zorva.unenroll`).
     Unenroll,
-    /// Trigger an immediate local check re-evaluation (`org.openhatos.mdm.checks.run`).
+    /// Trigger an immediate local check re-evaluation (`org.openhatos.zorva.checks.run`).
     ChecksRun,
-    /// Confirm check enforcement remediation (`org.openhatos.mdm.checks.confirm`).
+    /// Confirm check enforcement remediation (`org.openhatos.zorva.checks.confirm`).
     ChecksConfirm,
 }
 
@@ -63,11 +63,11 @@ impl PolkitAction {
     #[must_use]
     pub const fn action_id(self) -> &'static str {
         match self {
-            Self::Enroll => "org.openhatos.mdm.enroll",
-            Self::Sync => "org.openhatos.mdm.sync",
-            Self::Unenroll => "org.openhatos.mdm.unenroll",
-            Self::ChecksRun => "org.openhatos.mdm.checks.run",
-            Self::ChecksConfirm => "org.openhatos.mdm.checks.confirm",
+            Self::Enroll => "org.openhatos.zorva.enroll",
+            Self::Sync => "org.openhatos.zorva.sync",
+            Self::Unenroll => "org.openhatos.zorva.unenroll",
+            Self::ChecksRun => "org.openhatos.zorva.checks.run",
+            Self::ChecksConfirm => "org.openhatos.zorva.checks.confirm",
         }
     }
 }

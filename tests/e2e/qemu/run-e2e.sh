@@ -428,6 +428,13 @@ sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs
     desktop-file-utils xorg-x11-server-Xvfb xdotool glib2 dejavu-sans-fonts
 rpm -q zorva-agent
 desktop-file-validate /usr/share/applications/org.openhatos.zorva.desktop
+for action in enroll sync unenroll checks.read checks.run checks.confirm; do
+    pkaction | grep -Fx "org.openhatos.zorva.$action" >/dev/null
+done
+if pkaction | grep '^org\.openhatos\.mdm\.' >/dev/null; then
+    echo "error: the new RPM installed obsolete MDM Polkit actions" >&2
+    exit 1
+fi
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 sudo install -d /var/lib/zorva/rollback-vm
 sudo truncate -s 512M /var/lib/zorva/rollback-vm.img
@@ -1557,6 +1564,7 @@ if rpm -q zorva-agent || systemctl is-active --quiet zorvad; then
     exit 1
 fi
 test ! -e /usr/share/applications/org.openhatos.zorva.desktop
+test ! -e /usr/share/polkit-1/actions/org.openhatos.zorva.policy
 test ! -x /usr/bin/zorva
 test ! -L /usr/bin/mdm-gui
 test ! -e /usr/bin/zorvad

@@ -32,16 +32,16 @@ rule=/etc/polkit-1/rules.d/49-zorva-vm-enrolment.rules
 trap 'sudo rm -f "$rule"; rm -f "$code_file"; kill "$xvfb_pid" 2>/dev/null || true; rm -rf "$desktop_dir"' EXIT
 sudo tee "$rule" >/dev/null <<'RULE'
 polkit.addRule(function(action, subject) {
-    if (action.id === "org.openhatos.mdm.enroll" && subject.user === "fedora") {
+    if (action.id === "org.openhatos.zorva.enroll" && subject.user === "fedora") {
         return polkit.Result.YES;
     }
 });
 RULE
 for _ in $(seq 1 20); do
-    if pkcheck --action-id org.openhatos.mdm.enroll --process "$$"; then break; fi
+    if pkcheck --action-id org.openhatos.zorva.enroll --process "$$"; then break; fi
     sleep 0.2
 done
-pkcheck --action-id org.openhatos.mdm.enroll --process "$$"
+pkcheck --action-id org.openhatos.zorva.enroll --process "$$"
 xdotool windowfocus --sync "$window"
 xclip -selection clipboard "$code_file" >"$desktop_dir/clipboard.log" 2>&1
 xdotool key --clearmodifiers --delay 250 ctrl+v Return

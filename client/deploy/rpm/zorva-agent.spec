@@ -1,6 +1,6 @@
 Name:           zorva-agent
 Version:        %{zorva_version}
-Release:        6%{?dist}
+Release:        7%{?dist}
 Summary:        Zorva device management and endpoint protection agent
 License:        MIT OR Apache-2.0
 URL:            https://github.com/OpenHATOS/zorva
@@ -39,8 +39,8 @@ install -D -m 0644 "%{zorva_workspace}/deploy/desktop/org.openhatos.zorva.deskto
 install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorvad.service" \
     "%{buildroot}%{_unitdir}/zorvad.service"
 ln -s zorvad.service "%{buildroot}%{_unitdir}/mdm-serviced.service"
-install -D -m 0644 "%{zorva_workspace}/deploy/polkit/org.openhatos.mdm.policy" \
-    "%{buildroot}%{_datadir}/polkit-1/actions/org.openhatos.mdm.policy"
+install -D -m 0644 "%{zorva_workspace}/deploy/polkit/org.openhatos.zorva.policy" \
+    "%{buildroot}%{_datadir}/polkit-1/actions/org.openhatos.zorva.policy"
 install -D -m 0644 "%{zorva_workspace}/LICENSE-MIT" "%{buildroot}%{_licensedir}/%{name}/LICENSE-MIT"
 install -D -m 0644 "%{zorva_workspace}/deploy/tmpfiles/zorva-resolved.conf" \
     "%{buildroot}%{_prefix}/lib/tmpfiles.d/zorva-resolved.conf"
@@ -80,4 +80,4 @@ fi
 %{_unitdir}/mdm-serviced.service
 %{_unitdir}/zorvad.service
 %{_prefix}/lib/tmpfiles.d/zorva-resolved.conf
-%{_datadir}/polkit-1/actions/org.openhatos.mdm.policy
+%{_datadir}/polkit-1/actions/org.openhatos.zorva.policy
