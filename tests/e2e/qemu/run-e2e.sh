@@ -279,7 +279,11 @@ qemu-system-x86_64 \
     -device "virtio-net-pci,netdev=lan0,mac=52:54:00:42:00:20" &
 CLIENT_PID=$!
 
-SSH_OPTS=(-i "$RUN_DIR/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR)
+SSH_OPTS=(
+    -i "$RUN_DIR/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR
+    -o ControlMaster=auto -o "ControlPath=$RUN_DIR/ssh-%p" -o ControlPersist=60
+)
 
 wait_for_ssh() {
     local name="$1"
