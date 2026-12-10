@@ -896,14 +896,19 @@ mod tests {
             Some("/usr/lib64/firefox/firefox"),
             None,
         ));
-        cache.on_fork(1000, 2000, "sh".to_owned());
+        // A PID outside the Linux range exercises the cache fallback without consulting a host process.
+        let child_pid = u32::MAX;
+        cache.on_fork(1000, child_pid, "sh".to_owned());
         cache.on_exit(1000);
-        let ctx = cache.on_exec(2000, Some("/usr/bin/bash"), Some("bash"));
+        let ctx = cache.on_exec(child_pid, Some("/usr/bin/bash"), Some("bash"));
 
         assert_eq!(ctx.ancestors.len(), 2);
         assert_eq!(ctx.ancestors[0].comm, "systemd");
         assert_eq!(ctx.ancestors[1].comm, "firefox");
-        assert_eq!(ctx.lineage, "systemd (1) -> firefox (1000) -> bash (2000)");
+        assert_eq!(
+            ctx.lineage,
+            format!("systemd (1) -> firefox (1000) -> bash ({child_pid})")
+        );
     }
 
     #[test]
