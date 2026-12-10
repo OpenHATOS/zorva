@@ -34,6 +34,13 @@ The packaged agent stores DNF query metadata and logs in
 `/var/lib/zorva/dnf-query`. It reads the configured Fedora repositories
 and installed RPM database for inventory and security update reports.
 
+On Fedora with the targeted SELinux policy, you can install the matching
+`zorva-agent-selinux` RPM to confine the agent. If you previously installed
+the `mdm_serviced` module by hand, remove that copy before installing the
+RPM so the packaged module takes effect. The package loads the module
+and applies the file labels on installation and upgrade. Removing the
+package removes its module and restores the default file labels.
+
 The packaged agent uses the `org.openhatos.zorva.*` Polkit action names.
 Update custom Polkit rules for enrolment, sync, unenrolment, and check
 actions to match the new prefix before upgrading. During a rolling

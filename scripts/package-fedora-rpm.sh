@@ -3,12 +3,12 @@
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
-    echo "Usage: $0 {agent|server} RELEASE_BIN_DIR OUTPUT_DIR" >&2
+    echo "Usage: $0 {agent|agent-selinux|server} RELEASE_BIN_DIR OUTPUT_DIR" >&2
     exit 2
 fi
 
 case "$1" in
-    agent) workspace=client; crate=zorva-agent ;;
+    agent|agent-selinux) workspace=client; crate=zorva-agent ;;
     server) workspace=server; crate=zorva-server ;;
     *) echo "error: unknown package '$1'" >&2; exit 2 ;;
 esac

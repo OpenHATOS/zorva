@@ -23,6 +23,14 @@ VLAN_PORT="${E2E_VLAN_PORT:-24420}"
 ENROLL_TOKEN="e2e-secret-token"
 SELINUX_AUDIT="${ZORVA_TEST_SELINUX_AUDIT:-0}"
 SELINUX_ENFORCING="${ZORVA_TEST_SELINUX_ENFORCING:-0}"
+POLICY_RPM="${ZORVA_TEST_POLICY_RPM:-}"
+POLICY_UPGRADE_RPM="${ZORVA_TEST_POLICY_UPGRADE_RPM:-}"
+if [[ -n "$POLICY_RPM$POLICY_UPGRADE_RPM" ]]; then
+    [[ "$SELINUX_ENFORCING" == 1 && -f "$POLICY_RPM" && -f "$POLICY_UPGRADE_RPM" ]] || {
+        echo "error: the packaged policy test needs enforcing mode and both policy RPMs" >&2
+        exit 2
+    }
+fi
 if [[ "$SELINUX_ENFORCING" == 1 ]]; then
     SELINUX_AUDIT=1
 fi
@@ -461,7 +469,10 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
     "$RUN_DIR/https-ca.pem" \
     fedora@127.0.0.1:/tmp/
 
-if [[ "$SELINUX_AUDIT" == 1 ]]; then
+if [[ -n "$POLICY_RPM" ]]; then
+    scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" "$POLICY_RPM" fedora@127.0.0.1:/tmp/zorva-policy-install.rpm
+    scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" "$POLICY_UPGRADE_RPM" fedora@127.0.0.1:/tmp/zorva-policy-upgrade.rpm
+elif [[ "$SELINUX_AUDIT" == 1 ]]; then
     scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
         "$ROOT_DIR"/client/deploy/selinux/mdm_serviced.{te,fc,if} fedora@127.0.0.1:/tmp/
 fi
@@ -476,14 +487,20 @@ sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs
 rpm -q zorva-agent
 if [[ "$3" == 1 ]]; then
     [[ "$(getenforce)" == Enforcing ]]
-    sudo dnf5 -y install make selinux-policy-devel policycoreutils-python-utils audit
+    sudo dnf5 -y install policycoreutils-python-utils audit
     sudo systemctl start auditd
-    make -C /tmp -f /usr/share/selinux/devel/Makefile mdm_serviced.pp
-    sudo semodule -i /tmp/mdm_serviced.pp
-    if [[ "$5" != 1 ]]; then
-        sudo semanage permissive -a mdm_serviced_t
+    if [[ -f /tmp/zorva-policy-install.rpm ]]; then
+        sudo dnf5 -y install /tmp/zorva-policy-install.rpm
+        sudo semodule --list-modules=full | awk '$2 == "mdm_serviced" && $1 == 200 { found=1 } END { exit !found }'
+    else
+        sudo dnf5 -y install make selinux-policy-devel
+        make -C /tmp -f /usr/share/selinux/devel/Makefile mdm_serviced.pp
+        sudo semodule -i /tmp/mdm_serviced.pp
+        if [[ "$5" != 1 ]]; then
+            sudo semanage permissive -a mdm_serviced_t
+        fi
+        sudo restorecon -v /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd
     fi
-    sudo restorecon -v /usr/bin/zorvad /usr/bin/btrfs /usr/bin/pkcheck /usr/bin/wg /usr/bin/firewall-cmd
     [[ "$(stat -c %C /usr/bin/btrfs)" == *:mdm_serviced_btrfs_exec_t:* ]]
     [[ "$(stat -c %C /usr/bin/pkcheck)" == *:mdm_serviced_pkcheck_exec_t:* ]]
     [[ "$(stat -c %C /usr/bin/wg)" == *:mdm_serviced_wg_exec_t:* ]]
@@ -601,6 +618,17 @@ if [[ "$ready" != true ]]; then
     systemctl show zorvad -p ActiveState -p SubState -p Result -p NRestarts >&2
     sudo journalctl -u zorvad --no-pager -n 40
     exit 1
+fi
+if [[ -f /tmp/zorva-policy-upgrade.rpm ]]; then
+    old_pid="$(systemctl show --property=MainPID --value zorvad)"
+    sudo dnf5 -y upgrade /tmp/zorva-policy-upgrade.rpm
+    [[ "$(rpm -q zorva-agent-selinux)" == "$(rpm -qp /tmp/zorva-policy-upgrade.rpm)" ]]
+    pid="$(systemctl show --property=MainPID --value zorvad)"
+    [[ "$pid" != "$old_pid" && "$pid" != 0 ]]
+    sudo grep -q ':mdm_serviced_t:' "/proc/$pid/attr/current"
+    curl -fsS --retry 20 --retry-all-errors --retry-delay 1 --max-time 3 \
+        --unix-socket /run/zorva/zorva.sock http://localhost/v1/health | grep -Fx ok
+    echo "  The policy RPM upgraded and restarted the agent in the enforcing domain."
 fi
 if [[ "$3" == 1 && "$5" != 1 ]]; then
     sudo zorva-cli checks run --json |
@@ -1721,6 +1749,14 @@ echo "  Revocation rejected authenticated sync and local DNS protection stayed a
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail
+if rpm -q zorva-agent-selinux; then
+    sudo dnf5 -y remove zorva-agent-selinux
+    sudo semodule --list-modules=full | awk '$2 == "mdm_serviced" { found=1 } END { exit found }'
+    [[ "$(stat -c %C /usr/bin/zorvad)" != *:mdm_serviced_exec_t:* ]]
+    curl -fsS --retry 20 --retry-all-errors --retry-delay 1 --max-time 3 \
+        --unix-socket /run/zorva/zorva.sock http://localhost/v1/health | grep -Fx ok
+    echo "  Policy RPM removal unloaded the module and restored the agent file label."
+fi
 sudo dnf5 -y remove zorva-agent
 if rpm -q zorva-agent || systemctl is-active --quiet zorvad; then
     echo "error: agent package or running service remains after removal" >&2
