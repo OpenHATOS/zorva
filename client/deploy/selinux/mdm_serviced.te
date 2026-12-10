@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.9.0)
+policy_module(mdm_serviced, 1.10.0)
 
 ########################################
 #
@@ -12,7 +12,11 @@ init_daemon_domain(mdm_serviced_t, mdm_serviced_exec_t)
 type mdm_serviced_btrfs_exec_t;
 corecmd_executable_file(mdm_serviced_btrfs_exec_t)
 
+type mdm_serviced_pkcheck_exec_t;
+corecmd_executable_file(mdm_serviced_pkcheck_exec_t)
+
 gen_require(`
+    attribute userdomain;
     type cgroup_t;
     type init_t;
     type fs_t;
@@ -124,7 +128,14 @@ kernel_read_system_state(mdm_serviced_t)
 miscfiles_read_localization(mdm_serviced_t)
 miscfiles_read_generic_certs(mdm_serviced_t)
 
+# The Unix peer's /proc/PID/stat supplies the start time for pkcheck.
+kernel_search_proc(mdm_serviced_t)
+allow mdm_serviced_t userdomain:dir search;
+allow mdm_serviced_t userdomain:file { getattr open read };
+can_exec(mdm_serviced_t, mdm_serviced_pkcheck_exec_t)
+
 optional_policy(`
+    dbus_system_bus_client(mdm_serviced_t)
     policykit_domtrans_auth(mdm_serviced_t)
     policykit_dbus_chat(mdm_serviced_t)
 ')
