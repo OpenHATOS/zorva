@@ -210,12 +210,9 @@ pub fn format_rfc5425_syslog(event: &FleetAuditEvent) -> String {
 /// Evaluates whether a rollout should halt based on `failed_count / evaluated_count`.
 #[must_use]
 pub fn should_halt_rollout(ring: &RolloutRing) -> bool {
-    if ring.evaluated_count == 0 {
-        return false;
-    }
-    let failure_pct =
-        u64::from(ring.failed_count).saturating_mul(100) / u64::from(ring.evaluated_count);
-    failure_pct > u64::from(ring.failure_threshold_percent)
+    ring.evaluated_count > 0
+        && u64::from(ring.failed_count) * 100
+            > u64::from(ring.evaluated_count) * u64::from(ring.failure_threshold_percent)
 }
 
 /// Deterministic pack + check override resolution across ordered groups and per-device overrides.
@@ -403,12 +400,18 @@ mod tests {
             from_pack_version: Some(3),
             to_pack_version: Some(4),
             stage: RolloutStage::Canary,
-            failure_threshold_percent: 10,
-            evaluated_count: 20,
-            failed_count: 3, // 15% > 10%
+            failure_threshold_percent: 33,
+            evaluated_count: 3,
+            failed_count: 1, // One third exceeds 33%.
             updated_at: Utc::now(),
         };
         assert!(should_halt_rollout(&ring));
+        let equal = RolloutRing {
+            evaluated_count: 100,
+            failed_count: 33,
+            ..ring
+        };
+        assert!(!should_halt_rollout(&equal));
     }
 
     #[test]

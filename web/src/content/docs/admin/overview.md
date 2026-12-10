@@ -491,6 +491,20 @@ Use `format=pdf` for a one-page fleet summary. The insurance questionnaire at
 `GET /api/v1/reports/questionnaire` uses reported check passes to answer its
 questions.
 
+## Review a staged rollout
+
+Use `POST /api/v1/rollouts` with a device `group_id` and a
+`failure_threshold_percent` to start a canary ring. Use
+`POST /api/v1/rollouts/{id}/advance` to evaluate the group and record the
+next stage. A device counts as failed if a reported check has an error
+or an automatic fix failed. The ring halts if the failure percentage
+exceeds the threshold. A group without reported results cannot advance.
+
+Apply the desired check pack to each cohort through the assignment API.
+The rollout stage records the health decision. Use `GET /api/v1/rollouts`
+to see the stage and device counts, and `GET /api/v1/audit` for the
+transition record.
+
 ## Enrol with a CA-pinned code
 
 Use an administrator session to create a code with

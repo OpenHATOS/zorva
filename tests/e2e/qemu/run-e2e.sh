@@ -1325,6 +1325,37 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync >&2 &
     jq -e '.device.spec.checks | length == 1 and .[0].check_id == "firewall.enabled" and .[0].mode == "report"' >/dev/null
 echo "  A custom pack was copied, validated, updated, and delivered over signed sync."
 
+rollout_post() {
+    api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+        -H 'Content-Type: application/json' -X POST "$@"
+}
+rollout_group="$(jq -n --arg device "$DEVICE_ID" '{name:"VM rollout group",spec:{},device_ids:[$device]}' |
+    rollout_post --data-binary @- "$API_URL/api/v1/groups" | jq -er '.group_id')"
+create_rollout_fixture() {
+    jq -n --arg group "$rollout_group" --argjson threshold "$1" \
+        '{name:"VM rollout fixture",group_id:$group,failure_threshold_percent:$threshold}' |
+        rollout_post --data-binary @- "$API_URL/api/v1/rollouts" | jq -er '.rollout_id'
+}
+pilot_rollout="$(create_rollout_fixture 100)"
+rollout_post "$API_URL/api/v1/rollouts/$pilot_rollout/advance" > "$RUN_DIR/rollout-pilot.json"
+jq -e '.stage == "pilot" and .evaluated_count == 1' "$RUN_DIR/rollout-pilot.json" >/dev/null
+
+# Inject one deterministic error into the actual PostgreSQL-backed test fleet.
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 \
+    sudo -u postgres psql -d mdm -q -v ON_ERROR_STOP=1 -v "device_id=$DEVICE_ID" <<'ROLLOUT_RESULT'
+INSERT INTO check_results
+    (device_id, check_id, status, mode, enforcement_json, summary, evaluated_at, duration_ms)
+VALUES (:'device_id', 'fixture.rollout_error', 'error', 'report', '"not_attempted"', 'VM fixture', now(), 0);
+ROLLOUT_RESULT
+halted_rollout="$(create_rollout_fixture 10)"
+rollout_post "$API_URL/api/v1/rollouts/$halted_rollout/advance" > "$RUN_DIR/rollout-halted.json"
+jq -e '.stage == "halted" and .evaluated_count == 1 and .failed_count == 1' "$RUN_DIR/rollout-halted.json" >/dev/null
+admin_get /api/v1/rollouts |
+    jq -e --arg id "$halted_rollout" 'any(.[]; .rollout_id == $id and .stage == "halted" and .failed_count == 1)' >/dev/null
+admin_get /api/v1/audit |
+    jq -e --arg id "$halted_rollout" 'any(.[]; .category == "rollout" and (.summary | contains($id) and contains("Halted")))' >/dev/null
+echo "  PostgreSQL rollout health promoted a ring to pilot and recorded an audited halt after a fixture error."
+
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 sudo bash -s <<'REMOTE_BACKUP'
 set -euo pipefail
 work="$(mktemp -d)"

@@ -469,36 +469,8 @@ pub(crate) async fn list_rollouts(
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
-            rows.into_iter()
-                .map(|r| -> Result<RolloutRing, ApiError> {
-                    let stage_str: String = r.try_get("stage").map_err(|_| ApiError::Internal)?;
-                    let thresh: i16 = r
-                        .try_get("failure_threshold_percent")
-                        .map_err(|_| ApiError::Internal)?;
-                    let eval: i32 = r
-                        .try_get("evaluated_count")
-                        .map_err(|_| ApiError::Internal)?;
-                    let fail: i32 = r.try_get("failed_count").map_err(|_| ApiError::Internal)?;
-                    let from_v: Option<i32> = r
-                        .try_get("from_pack_version")
-                        .map_err(|_| ApiError::Internal)?;
-                    let to_v: Option<i32> = r
-                        .try_get("to_pack_version")
-                        .map_err(|_| ApiError::Internal)?;
-                    Ok(RolloutRing {
-                        rollout_id: r.try_get("rollout_id").map_err(|_| ApiError::Internal)?,
-                        name: r.try_get("name").map_err(|_| ApiError::Internal)?,
-                        group_id: r.try_get("group_id").map_err(|_| ApiError::Internal)?,
-                        pack_id: r.try_get("pack_id").map_err(|_| ApiError::Internal)?,
-                        from_pack_version: from_v.and_then(|v| u32::try_from(v).ok()),
-                        to_pack_version: to_v.and_then(|v| u32::try_from(v).ok()),
-                        stage: str_to_stage(&stage_str),
-                        failure_threshold_percent: u8::try_from(thresh).unwrap_or(10),
-                        evaluated_count: u32::try_from(eval).unwrap_or(0),
-                        failed_count: u32::try_from(fail).unwrap_or(0),
-                        updated_at: r.try_get("updated_at").map_err(|_| ApiError::Internal)?,
-                    })
-                })
+            rows.iter()
+                .map(decode_rollout)
                 .collect::<Result<Vec<_>, _>>()?
         }
         DeviceStore::Memory(mem) => {
@@ -509,15 +481,41 @@ pub(crate) async fn list_rollouts(
     Ok(Json(list))
 }
 
+fn decode_rollout(r: &sqlx::postgres::PgRow) -> Result<RolloutRing, ApiError> {
+    let stage_str: String = r.try_get("stage").map_err(|_| ApiError::Internal)?;
+    let thresh: i16 = r
+        .try_get("failure_threshold_percent")
+        .map_err(|_| ApiError::Internal)?;
+    let eval: i32 = r
+        .try_get("evaluated_count")
+        .map_err(|_| ApiError::Internal)?;
+    let fail: i32 = r.try_get("failed_count").map_err(|_| ApiError::Internal)?;
+    let from_v: Option<i32> = r
+        .try_get("from_pack_version")
+        .map_err(|_| ApiError::Internal)?;
+    let to_v: Option<i32> = r
+        .try_get("to_pack_version")
+        .map_err(|_| ApiError::Internal)?;
+    Ok(RolloutRing {
+        rollout_id: r.try_get("rollout_id").map_err(|_| ApiError::Internal)?,
+        name: r.try_get("name").map_err(|_| ApiError::Internal)?,
+        group_id: r.try_get("group_id").map_err(|_| ApiError::Internal)?,
+        pack_id: r.try_get("pack_id").map_err(|_| ApiError::Internal)?,
+        from_pack_version: from_v.and_then(|v| u32::try_from(v).ok()),
+        to_pack_version: to_v.and_then(|v| u32::try_from(v).ok()),
+        stage: str_to_stage(&stage_str),
+        failure_threshold_percent: u8::try_from(thresh).unwrap_or(10),
+        evaluated_count: u32::try_from(eval).unwrap_or(0),
+        failed_count: u32::try_from(fail).unwrap_or(0),
+        updated_at: r.try_get("updated_at").map_err(|_| ApiError::Internal)?,
+    })
+}
+
 /// Evaluates group check health (`Error` and `FixFailed` count as errors) and advances or halts a rollout ring.
 ///
 /// # Errors
 ///
 /// Returns [`ApiError`] if the rollout does not exist or persistence fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Evaluates both memory and Postgres rollout state transitions in one handler"
-)]
 pub(crate) async fn advance_rollout(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -557,73 +555,14 @@ pub(crate) async fn advance_rollout(
                 }
             }
 
-            let mut next_ring = ring;
-            next_ring.evaluated_count = evaluated;
-            next_ring.failed_count = failed;
-            next_ring.updated_at = now;
-            next_ring.stage = if should_halt_rollout(&next_ring) {
-                RolloutStage::Halted
-            } else {
-                advance_stage(next_ring.stage)
-            };
+            let next_ring = evaluate_rollout(ring, evaluated, failed, now)?;
             guard
                 .fleet
                 .rollouts
                 .insert(rollout_id.clone(), next_ring.clone());
             next_ring
         }
-        DeviceStore::Postgres(pool) => {
-            let row = sqlx::query(
-                "SELECT rollout_id, name, group_id, pack_id, from_pack_version, to_pack_version, stage, failure_threshold_percent, evaluated_count, failed_count, updated_at FROM rollout_rings WHERE rollout_id = $1",
-            )
-            .bind(&rollout_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
-            let Some(r) = row else {
-                return Err(ApiError::NotFound(format!(
-                    "rollout {rollout_id} not found"
-                )));
-            };
-            let stage_str: String = r.try_get("stage").map_err(|_| ApiError::Internal)?;
-            let thresh: i16 = r
-                .try_get("failure_threshold_percent")
-                .map_err(|_| ApiError::Internal)?;
-            let from_v: Option<i32> = r
-                .try_get("from_pack_version")
-                .map_err(|_| ApiError::Internal)?;
-            let to_v: Option<i32> = r
-                .try_get("to_pack_version")
-                .map_err(|_| ApiError::Internal)?;
-            let mut ring = RolloutRing {
-                rollout_id: r.try_get("rollout_id").map_err(|_| ApiError::Internal)?,
-                name: r.try_get("name").map_err(|_| ApiError::Internal)?,
-                group_id: r.try_get("group_id").map_err(|_| ApiError::Internal)?,
-                pack_id: r.try_get("pack_id").map_err(|_| ApiError::Internal)?,
-                from_pack_version: from_v.and_then(|v| u32::try_from(v).ok()),
-                to_pack_version: to_v.and_then(|v| u32::try_from(v).ok()),
-                stage: str_to_stage(&stage_str),
-                failure_threshold_percent: u8::try_from(thresh).unwrap_or(10),
-                evaluated_count: 0,
-                failed_count: 0,
-                updated_at: now,
-            };
-            ring.stage = if should_halt_rollout(&ring) {
-                RolloutStage::Halted
-            } else {
-                advance_stage(ring.stage)
-            };
-            sqlx::query(
-                "UPDATE rollout_rings SET stage = $2, updated_at = $3 WHERE rollout_id = $1",
-            )
-            .bind(&rollout_id)
-            .bind(stage_as_str(ring.stage))
-            .bind(now)
-            .execute(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
-            ring
-        }
+        DeviceStore::Postgres(pool) => advance_postgres_rollout(pool, &rollout_id, now).await?,
     };
 
     record_fleet_audit(
@@ -639,6 +578,88 @@ pub(crate) async fn advance_rollout(
     .await;
 
     Ok(Json(updated))
+}
+
+async fn advance_postgres_rollout(
+    pool: &sqlx::PgPool,
+    rollout_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<RolloutRing, ApiError> {
+    let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+    let row = sqlx::query("SELECT * FROM rollout_rings WHERE rollout_id = $1 FOR UPDATE")
+        .bind(rollout_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .ok_or_else(|| ApiError::NotFound(format!("rollout {rollout_id} not found")))?;
+    let ring = decode_rollout(&row)?;
+    if matches!(ring.stage, RolloutStage::Halted | RolloutStage::Completed) {
+        return Ok(ring);
+    }
+    let (evaluated, failed) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT count(*), count(*) FILTER (WHERE failed)
+         FROM (
+             SELECT r.device_id, bool_or(r.status = ($2::jsonb #>> '{}') OR r.enforcement_json = $3) AS failed
+             FROM device_group_members m JOIN check_results r USING (device_id)
+             WHERE m.group_id = $1 GROUP BY r.device_id
+         ) AS device_health",
+    )
+    .bind(&ring.group_id)
+    .bind(sqlx::types::Json(CheckStatus::Error))
+    .bind(sqlx::types::Json(EnforcementOutcome::Failed))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|err| {
+        tracing::warn!(%err, "failed to evaluate PostgreSQL rollout health");
+        ApiError::Internal
+    })?;
+    let evaluated = i32::try_from(evaluated).map_err(|_| ApiError::Internal)?;
+    let failed = i32::try_from(failed).map_err(|_| ApiError::Internal)?;
+    let ring = evaluate_rollout(
+        ring,
+        u32::try_from(evaluated).map_err(|_| ApiError::Internal)?,
+        u32::try_from(failed).map_err(|_| ApiError::Internal)?,
+        now,
+    )?;
+    sqlx::query(
+        "UPDATE rollout_rings SET stage = $2, evaluated_count = $3, failed_count = $4,
+             updated_at = $5 WHERE rollout_id = $1",
+    )
+    .bind(rollout_id)
+    .bind(stage_as_str(ring.stage))
+    .bind(evaluated)
+    .bind(failed)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    tx.commit().await.map_err(|_| ApiError::Internal)?;
+    Ok(ring)
+}
+
+fn evaluate_rollout(
+    mut ring: RolloutRing,
+    evaluated: u32,
+    failed: u32,
+    now: chrono::DateTime<Utc>,
+) -> Result<RolloutRing, ApiError> {
+    if matches!(ring.stage, RolloutStage::Halted | RolloutStage::Completed) {
+        return Ok(ring);
+    }
+    if evaluated == 0 {
+        return Err(ApiError::Unprocessable(
+            "the rollout group has no reported check results".to_owned(),
+        ));
+    }
+    ring.evaluated_count = evaluated;
+    ring.failed_count = failed;
+    ring.updated_at = now;
+    ring.stage = if should_halt_rollout(&ring) {
+        RolloutStage::Halted
+    } else {
+        advance_stage(ring.stage)
+    };
+    Ok(ring)
 }
 
 /// Lists append-only fleet audit events (admin-only).
@@ -875,7 +896,7 @@ fn str_to_stage(s: &str) -> RolloutStage {
 
 #[cfg(test)]
 mod tests {
-    use crate::{AppState, DeviceStore, build_router};
+    use crate::{AppState, build_router, checks_store::persist_check_results};
     use axum::{
         body::Body,
         http::{Request, StatusCode, header},
@@ -886,16 +907,38 @@ mod tests {
         DeviceSpec, EnforcementOutcome, FleetAuditEvent, RolloutRing, RolloutStage,
         UpsertGroupRequest,
     };
-    use std::collections::BTreeMap;
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn groups_rollout_auto_halts_on_error_and_records_audit_events() {
+        verify_group_rollout(
+            AppState::default(),
+            CheckStatus::Fail,
+            EnforcementOutcome::Failed,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_groups_rollout_auto_halts_and_persists_counts() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .expect("migrated test database");
+        verify_group_rollout(state.clone(), CheckStatus::Fail, EnforcementOutcome::Failed).await;
+        verify_group_rollout(state, CheckStatus::Error, EnforcementOutcome::NotAttempted).await;
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "Tests group CRUD, rollout auto-halt on FixFailed/Error, and audit trail"
+        reason = "Tests group creation, rollout health, persistence, and the audit trail through HTTP"
     )]
-    async fn groups_rollout_auto_halts_on_error_and_records_audit_events() {
-        let state = AppState::default();
+    async fn verify_group_rollout(
+        state: AppState,
+        failure_status: CheckStatus,
+        failure_outcome: EnforcementOutcome,
+    ) {
         let app = build_router(state.clone(), &[]);
         let (cookie, csrf) =
             crate::tests::create_test_admin_session(&state, AdminRole::Owner).await;
@@ -936,40 +979,6 @@ mod tests {
         )
         .expect("parse");
 
-        // Inject a Failed enforcement result on d1 (50% error rate > 10% threshold).
-        if let DeviceStore::Memory(mem) = &state.store {
-            let mut guard = mem.write().await;
-            let fw_id = CheckId::parse("firewall.enabled").expect("id");
-            guard.checks.latest.insert(
-                (d1, fw_id.clone()),
-                CheckResult {
-                    check_id: fw_id.clone(),
-                    status: CheckStatus::Fail,
-                    mode: CheckMode::Enforce,
-                    enforcement: EnforcementOutcome::Failed,
-                    summary: "firewalld stopped".to_owned(),
-                    details: None,
-                    remediation_hint: Some("systemctl enable --now firewalld".to_owned()),
-                    evaluated_at: Utc::now(),
-                    duration_ms: 12,
-                },
-            );
-            guard.checks.latest.insert(
-                (d2, fw_id.clone()),
-                CheckResult {
-                    check_id: fw_id,
-                    status: CheckStatus::Pass,
-                    mode: CheckMode::Enforce,
-                    enforcement: EnforcementOutcome::NotAttempted,
-                    summary: "ok".to_owned(),
-                    details: None,
-                    remediation_hint: None,
-                    evaluated_at: Utc::now(),
-                    duration_ms: 5,
-                },
-            );
-        }
-
         let rollout_req = CreateRolloutRequest {
             name: "Recommended v3 -> v4".to_owned(),
             group_id: group.group_id,
@@ -1000,6 +1009,48 @@ mod tests {
         )
         .expect("parse");
 
+        let pending = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/rollouts/{}/advance", ring.rollout_id))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("advance without results");
+        assert_eq!(pending.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Either a check error or an unsuccessful automatic fix counts as a failure.
+        let check = CheckId::parse("firewall.enabled").expect("id");
+        let now = Utc::now();
+        for (device, status, enforcement) in [
+            (d1, failure_status, failure_outcome),
+            (d2, CheckStatus::Pass, EnforcementOutcome::NotAttempted),
+        ] {
+            persist_check_results(
+                &state.store,
+                device,
+                &[CheckResult {
+                    check_id: check.clone(),
+                    status,
+                    mode: CheckMode::Enforce,
+                    enforcement,
+                    summary: "rollout fixture".to_owned(),
+                    details: None,
+                    remediation_hint: None,
+                    evaluated_at: now,
+                    duration_ms: 0,
+                }],
+                now,
+            )
+            .await
+            .expect("persist result");
+        }
+
         let adv_resp = app
             .clone()
             .oneshot(
@@ -1024,6 +1075,32 @@ mod tests {
         assert_eq!(halted.evaluated_count, 2);
         assert_eq!(halted.failed_count, 1);
 
+        let listed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/rollouts")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("list rollouts");
+        assert_eq!(listed.status(), StatusCode::OK);
+        let rings: Vec<RolloutRing> = serde_json::from_slice(
+            &axum::body::to_bytes(listed.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("parse rings");
+        let persisted = rings
+            .iter()
+            .find(|candidate| candidate.rollout_id == ring.rollout_id)
+            .expect("saved rollout");
+        assert_eq!(persisted.stage, halted.stage);
+        assert_eq!(persisted.evaluated_count, halted.evaluated_count);
+        assert_eq!(persisted.failed_count, halted.failed_count);
+
         let audit_resp = app
             .clone()
             .oneshot(
@@ -1043,7 +1120,8 @@ mod tests {
                 .expect("body"),
         )
         .expect("parse");
-        assert!(events.len() >= 3);
-        let _ = BTreeMap::<String, String>::new();
+        assert!(events.iter().any(|event| event.category == "rollout"
+            && event.summary.contains(&ring.rollout_id)
+            && event.summary.contains("Halted")));
     }
 }
