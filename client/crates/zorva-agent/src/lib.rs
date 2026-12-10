@@ -388,6 +388,7 @@ impl ServiceState {
                 check_results: cached_checks
                     .map_or_else(Vec::new, |snapshot| snapshot.results.clone()),
                 protection_state: None,
+                protection_summary: None,
                 mesh_state: None,
                 state: DeviceState::Stale,
             },
@@ -1941,9 +1942,18 @@ async fn management_unavailable(
 }
 
 async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<ClientCertBundle>) {
-    let protection_state = match &state.protection {
-        Some(protection) => Some(protection.status().await.protection_status),
-        None => None,
+    let (protection_state, protection_summary) = match &state.protection {
+        Some(protection) => {
+            let status = protection.status().await;
+            (
+                Some(status.protection_status),
+                Some(zorva_core::ProtectionSummary {
+                    quarantined_count: status.quarantined_count,
+                    signed_feed_version: status.feed_stats.signed_feed_version,
+                }),
+            )
+        }
+        None => (None, None),
     };
     let mesh_state = mesh_runtime::configuration_state(state).await;
     let guard = state.inner.read().await;
@@ -1954,6 +1964,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         form_factor: guard.device.form_factor,
         status: DeviceStatus {
             protection_state,
+            protection_summary,
             mesh_state: Some(mesh_state),
             check_results: if guard.check_results_fresh
                 && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks)

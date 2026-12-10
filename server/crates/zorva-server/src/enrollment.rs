@@ -528,6 +528,7 @@ fn build_enrolled_device_record(
             disk_encryption: None,
             check_results: Vec::new(),
             protection_state: None,
+            protection_summary: None,
             mesh_state: None,
             state: DeviceState::Compliant,
         },

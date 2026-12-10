@@ -476,6 +476,7 @@ fn build_index_from_bundle(bundle: &FeedBundle, custom_rules: &[PolicyRule]) -> 
         let _ = index.insert_hash(&item.sha256, &item.rule_name);
     }
     index.apply_custom_rules(custom_rules);
+    index.set_signed_feed_version(bundle.version);
     index
 }
 
@@ -538,6 +539,7 @@ mod tests {
             .apply_signed_bundle(&v1_bytes, &v1_sig, &mut index, &[], &store)
             .expect("v1 bundle applied");
         assert_eq!(meta1.active_version, 1);
+        assert_eq!(index.stats().signed_feed_version, Some(1));
         assert!(index.match_blocked_fqdn("c2-v1.eep.example").is_some());
         assert!(index.match_blocked_fqdn("stage1.eep.example").is_some());
 

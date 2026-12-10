@@ -395,12 +395,25 @@ pub struct DeviceStatus {
     /// Last endpoint protection posture reported by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_state: Option<crate::protection::ProtectionStatus>,
+    /// Last aggregate quarantine and threat feed information reported by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_summary: Option<ProtectionSummary>,
     /// Last mesh configuration state reported by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_state: Option<MeshConfigurationState>,
     /// Aggregate compliance state computed from active check results.
     #[serde(default)]
     pub state: DeviceState,
+}
+
+/// Aggregate endpoint protection data reported to the management server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectionSummary {
+    /// Number of files currently held in quarantine.
+    pub quarantined_count: usize,
+    /// Version of the active signed threat feed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_feed_version: Option<u64>,
 }
 
 /// Whether the agent applied its private mesh configuration.
@@ -679,6 +692,7 @@ mod tests {
                 disk_encryption: None,
                 check_results: Vec::new(),
                 protection_state: None,
+                protection_summary: None,
                 mesh_state: None,
                 state: DeviceState::Stale,
             },

@@ -73,6 +73,7 @@ pub struct ThreatIndex {
     custom_allow_hashes: HashSet<String>,
 
     last_updated_at: Option<Timestamp>,
+    signed_feed_version: Option<u64>,
 }
 
 impl ThreatIndex {
@@ -437,6 +438,10 @@ impl ThreatIndex {
         self.feed_hashes.get(&digest).cloned()
     }
 
+    pub(crate) const fn set_signed_feed_version(&mut self, version: u64) {
+        self.signed_feed_version = Some(version);
+    }
+
     /// Returns aggregate indicator counts.
     #[must_use]
     pub fn stats(&self) -> FeedStats {
@@ -457,6 +462,7 @@ impl ThreatIndex {
                 .collect::<HashSet<_>>()
                 .len(),
             last_updated_at: self.last_updated_at,
+            signed_feed_version: self.signed_feed_version,
         }
     }
 }

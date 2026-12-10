@@ -648,6 +648,10 @@ mesh state. These states come from the last authenticated device sync.
 Mesh configuration status shows whether the agent applied its network map.
 The page shows **Not reported** when a device has yet to send a state.
 
+The protection panel also shows the number of files held in quarantine and
+the active signed feed version. The fleet list shows the protection state
+and flags devices with files in quarantine.
+
 Set `ZORVA_SYNC_PROTECTION_EVENTS=true` on a managed device to send local
 protection events over authenticated HTTPS sync. Reports include event
 descriptions, rule names, and targets such as file paths. Process command

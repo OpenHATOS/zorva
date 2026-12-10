@@ -139,6 +139,7 @@ export interface DeviceStatus {
   compliant: boolean
   state?: 'compliant' | 'at_risk' | 'non_compliant' | 'stale'
   protection_state?: 'protected' | 'degraded' | 'isolated'
+  protection_summary?: { quarantined_count: number; signed_feed_version?: number }
   mesh_state?: 'disabled' | 'pending' | 'configured' | 'error'
   last_seen: string
   package_summary: PackageSummary

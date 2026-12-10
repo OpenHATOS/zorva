@@ -1026,6 +1026,30 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
         and (.target | contains("zproc.")))' >/dev/null
 echo "  Queued protection event delivered once over authenticated sync."
 
+admin_get "/api/v1/devices/$DEVICE_ID" |
+    jq -e '.status.protection_summary == {signed_feed_version:1, quarantined_count:0}' >/dev/null
+REPORT_QUARANTINE_ID="$(ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_QUARANTINE_REPORT'
+set -euo pipefail
+fixture=/var/lib/zorva/report-quarantine-eicar.com
+printf 'X5O!P%%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' | sudo tee "$fixture" >/dev/null
+id="$(sudo zorva-cli protect scan "$fixture" --quarantine --json | jq -er '.quarantined_id')"
+sudo zorva-cli sync >/dev/null
+printf '%s\n' "$id"
+REMOTE_QUARANTINE_REPORT
+)"
+admin_get "/api/v1/devices/$DEVICE_ID" |
+    jq -e '.status.protection_summary == {signed_feed_version:1, quarantined_count:1}' >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$REPORT_QUARANTINE_ID" <<'REMOTE_QUARANTINE_RESTORE'
+set -euo pipefail
+sudo zorva-cli protect quarantine restore "$1" >/dev/null
+sudo rm -- /var/lib/zorva/report-quarantine-eicar.com
+sudo zorva-cli sync >/dev/null
+REMOTE_QUARANTINE_RESTORE
+admin_get "/api/v1/devices/$DEVICE_ID" |
+    jq -e '.status.protection_summary == {signed_feed_version:1, quarantined_count:0}' >/dev/null
+echo "  Authenticated sync reported the signed feed version and updated the quarantine count after restore."
+
+
 COMMANDS_PATH="/api/v1/devices/$DEVICE_ID/commands"
 queue_isolation_command() {
     jq -n --arg kind "$1" '{kind: $kind}' |

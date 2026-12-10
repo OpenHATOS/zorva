@@ -554,6 +554,7 @@ mod tests {
                 duration_ms: 4,
             }],
             protection_state: None,
+            protection_summary: None,
             mesh_state: None,
             state: DeviceState::Compliant,
         };

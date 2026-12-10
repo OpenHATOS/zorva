@@ -97,6 +97,9 @@ pub struct FeedStats {
     pub blocked_hashes: usize,
     /// Timestamp of the most recent threat feed refresh.
     pub last_updated_at: Option<Timestamp>,
+    /// Version of the signed feed bundle loaded into the indicator index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_feed_version: Option<u64>,
 }
 
 /// Summary of an alert detected on an endpoint.
@@ -593,6 +596,7 @@ mod tests {
                 blocked_fqdns: 500,
                 blocked_hashes: 250,
                 last_updated_at: Some(Timestamp::now()),
+                signed_feed_version: None,
             },
             quarantined_count: 1,
             api_connected: false,

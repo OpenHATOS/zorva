@@ -421,6 +421,16 @@ impl Store {
         Ok(())
     }
 
+    /// Counts files held in quarantine without loading their paths or other metadata.
+    ///
+    /// # Errors
+    /// Returns an error if the count cannot be read.
+    pub fn quarantined_count(&self) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM quarantine", [], |row| row.get(0))?;
+        usize::try_from(count).map_err(|error| StoreError::CorruptRecord(error.to_string()))
+    }
+
     /// Lists all quarantine records ordered newest first.
     ///
     /// # Errors

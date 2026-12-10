@@ -56,6 +56,15 @@
             Refresh events
           </button>
         </div>
+        <dl v-if="device.status.protection_summary">
+          <dt>Files in quarantine</dt>
+          <dd>{{ device.status.protection_summary.quarantined_count }}</dd>
+          <dt>Signed threat feed</dt>
+          <dd v-if="device.status.protection_summary.signed_feed_version !== undefined">
+            Version {{ device.status.protection_summary.signed_feed_version }}
+          </dd>
+          <dd v-else>No signed feed loaded</dd>
+        </dl>
         <p v-if="protectionPending" role="status">Loading protection events…</p>
         <p v-else-if="protectionError" class="error" role="alert">
           Could not load protection events. Refresh to try again.

@@ -89,6 +89,12 @@
             <span class="badge" :class="device.status.state === 'compliant' ? 'badge-ok' : 'sev-important'">
               {{ device.status.state ?? (device.status.compliant ? 'compliant' : 'at_risk') }}
             </span>
+            <div v-if="device.status.protection_state">
+              <small class="muted">Protection: {{ device.status.protection_state }}</small>
+            </div>
+            <div v-if="device.status.protection_summary?.quarantined_count">
+              <small class="muted">{{ device.status.protection_summary.quarantined_count }} in quarantine</small>
+            </div>
           </td>
           <td>
             <div>{{ device.status.os_version }}</div>

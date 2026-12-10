@@ -604,6 +604,7 @@ mod tests {
                 blocked_fqdns: 2,
                 blocked_hashes: 1,
                 last_updated_at: None,
+                signed_feed_version: None,
             },
             quarantined_count: 0,
             api_connected: false,

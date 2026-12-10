@@ -507,10 +507,7 @@ impl ServiceState {
     pub async fn status(&self) -> ServiceStatus {
         let guard = self.inner.read().await;
         let feed_stats = self.threats.read().await.stats();
-        let quarantined_count = self
-            .store
-            .list_quarantine()
-            .map_or(0, |entries| entries.len());
+        let quarantined_count = self.store.quarantined_count().unwrap_or_default();
 
         let mut engine_health = guard.engine_health.clone();
         engine_health.fanotify_active = self.fanotify_active.load(Ordering::Relaxed);
