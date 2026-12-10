@@ -9,7 +9,7 @@ fi
 
 case "$1" in
     agent) workspace=client; crate=zorva-agent ;;
-    server) workspace=server; crate=mdm-api ;;
+    server) workspace=server; crate=zorva-server ;;
     *) echo "error: unknown package '$1'" >&2; exit 2 ;;
 esac
 package="$1"

@@ -165,7 +165,7 @@ jobs:
 
       - name: Check pack assignment, mesh registration, and posture on PostgreSQL
         if: steps.detect.outputs.present == 'true' && matrix.workspace == 'server'
-        run: cargo test --manifest-path server/Cargo.toml --locked -p mdm-api --lib postgres_ -- --ignored
+        run: cargo test --manifest-path server/Cargo.toml --locked -p zorva-server --lib postgres_ -- --ignored
         env:
           ZORVA_TEST_DATABASE_URL: postgres://zorva_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/zorva_test
 

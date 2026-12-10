@@ -6,7 +6,7 @@ After=network-online.target postgresql.service
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/usr/bin/mdm-api
+ExecStart=/usr/bin/zorva-server
 Environment=MDM_API_BIND=127.0.0.1:8080
 Environment=ZORVA_CONSOLE_DIR=/usr/share/zorva/console
 EnvironmentFile=/etc/zorva/server.env

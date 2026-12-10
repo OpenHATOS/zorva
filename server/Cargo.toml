@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/mdm-api",
-    "crates/mdm-relay",
+    "crates/zorva-server",
+    "crates/zorva-relay",
 ]
 
 [workspace.package]

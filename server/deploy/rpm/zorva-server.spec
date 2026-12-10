@@ -1,6 +1,6 @@
 Name:           zorva-server
 Version:        %{zorva_version}
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Self-hosted Zorva management server
 License:        AGPL-3.0-only
 URL:            https://github.com/OpenHATOS/zorva
@@ -15,8 +15,10 @@ relay. The API uses a separately configured PostgreSQL database and TLS
 credentials.
 
 %install
-install -D -m 0755 "%{zorva_binaries}/mdm-api" "%{buildroot}%{_bindir}/mdm-api"
-install -D -m 0755 "%{zorva_binaries}/mdm-relay" "%{buildroot}%{_bindir}/mdm-relay"
+install -D -m 0755 "%{zorva_binaries}/zorva-server" "%{buildroot}%{_bindir}/zorva-server"
+ln -s zorva-server "%{buildroot}%{_bindir}/mdm-api"
+install -D -m 0755 "%{zorva_binaries}/zorva-relay" "%{buildroot}%{_bindir}/zorva-relay"
+ln -s zorva-relay "%{buildroot}%{_bindir}/mdm-relay"
 install -D -m 0644 "%{zorva_workspace}/deploy/systemd/mdm-api.service" \
     "%{buildroot}%{_unitdir}/mdm-api.service"
 install -D -m 0644 "%{zorva_workspace}/deploy/systemd/mdm-relay.service" \
@@ -38,7 +40,9 @@ cp -R "%{zorva_console}/." "%{buildroot}%{_datadir}/zorva/console/"
 %files
 %license %{_licensedir}/%{name}/LICENSE
 %dir %attr(0700,root,root) %{_sysconfdir}/zorva
+%{_bindir}/zorva-server
 %{_bindir}/mdm-api
+%{_bindir}/zorva-relay
 %{_bindir}/mdm-relay
 %{_unitdir}/mdm-api.service
 %{_unitdir}/mdm-relay.service

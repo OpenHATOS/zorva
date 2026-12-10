@@ -1,6 +1,6 @@
 [package]
-name = "mdm-relay"
-description = "Stateless Rust encrypted WireGuard relay and STUN server for OpenHATOS MDM"
+name = "zorva-relay"
+description = "Stateless WireGuard relay and STUN server for Zorva"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "mdm-relay"
+name = "zorva-relay"
 path = "src/main.rs"
 
 [lints]

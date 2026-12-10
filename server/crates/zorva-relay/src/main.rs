@@ -1,7 +1,7 @@
-//! Binary entrypoint for `mdm-relay`.
+//! Binary entrypoint for `zorva-relay`.
 
-use mdm_relay::{RelayState, build_relay_router};
 use std::net::SocketAddr;
+use zorva_relay::{RelayState, build_relay_router};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,7 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
     let app = build_relay_router(RelayState::new(Some(signer)));
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!(%bind, "mdm-relay listening");
+    tracing::info!(%bind, "zorva-relay listening");
     axum::serve(listener, app).await?;
     Ok(())
 }

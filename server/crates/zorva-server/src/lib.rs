@@ -1,4 +1,4 @@
-//! `OpenHATOS` MDM HTTP Web API (`mdm-api`).
+//! `OpenHATOS` MDM HTTP Web API (`zorva-server`).
 //!
 //! Backed by PostgreSQL via `sqlx` (with an in-memory backend for isolated unit tests),
 //! serving device fleet and package/security advisory data to the static Nuxt Web UI
@@ -63,7 +63,7 @@ use zorva_core::{
     verify_device_csr,
 };
 
-/// Configuration for the `mdm-api` HTTP server.
+/// Configuration for the `zorva-server` HTTP server.
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
     /// Socket address to listen on.
@@ -784,7 +784,7 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
     if let Some(directory) = &config.console_dir {
         app = with_console(app, directory);
     }
-    tracing::info!(bind_addr = %config.bind_addr, "starting mdm-api");
+    tracing::info!(bind_addr = %config.bind_addr, "starting zorva-server");
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     if let Some(tls_config) = tls_config {
         let listener = tls::TlsListener::new(listener, tls_config);

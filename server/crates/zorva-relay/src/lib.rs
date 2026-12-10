@@ -1,4 +1,4 @@
-//! Stateless Rust encrypted `WireGuard` relay and STUN service (`mdm-relay`).
+//! Stateless Rust encrypted `WireGuard` relay and STUN service (`zorva-relay`).
 
 use axum::{
     Json, Router,
@@ -46,7 +46,7 @@ impl RelayState {
     }
 }
 
-/// Builds the `mdm-relay` HTTP relay router.
+/// Builds the `zorva-relay` HTTP relay router.
 pub fn build_relay_router(state: RelayState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))

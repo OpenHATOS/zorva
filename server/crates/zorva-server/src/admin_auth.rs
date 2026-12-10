@@ -25,7 +25,7 @@ const SESSION_IDLE_MINUTES: i64 = 30;
 /// Bootstrap setup token lifetime (1 hour).
 const BOOTSTRAP_TTL_HOURS: i64 = 1;
 
-/// Classification of every route in `mdm-api` for deny-by-default router auditing.
+/// Classification of every route in `zorva-server` for deny-by-default router auditing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteZone {
     /// Health, public CA/keys, or device-credential routes (mTLS / enrollment token).
@@ -1169,7 +1169,7 @@ pub(crate) async fn record_admin_audit(
     }
 }
 
-/// Returns the explicit route classification table for every HTTP route in `mdm-api`.
+/// Returns the explicit route classification table for every HTTP route in `zorva-server`.
 #[must_use]
 pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
     &[

@@ -2,7 +2,7 @@
   <section class="auth-card">
     <h1>Initial Admin Bootstrap</h1>
     <p class="subtitle">
-      Enter the one-time setup token printed in <code>mdm-api</code> startup logs to create the first Owner account.
+      Enter the one-time setup token printed in <code>zorva-server</code> startup logs to create the first Owner account.
     </p>
 
     <p v-if="errorMessage" class="error">

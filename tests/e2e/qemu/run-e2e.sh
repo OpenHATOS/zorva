@@ -142,7 +142,7 @@ else
     if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
         echo "==> [1/6] Building Zorva server, relay, agent, CLI and desktop app"
         cargo build --release --locked --target-dir "$TARGET_DIR" \
-            --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api -p mdm-relay
+            --manifest-path "$ROOT_DIR/server/Cargo.toml" -p zorva-server -p zorva-relay
         cargo build --release --locked --target-dir "$TARGET_DIR" \
             --manifest-path "$ROOT_DIR/client/Cargo.toml" -p zorva-agent -p zorva-cli -p zorva
     else
@@ -383,6 +383,10 @@ MDM_ESCROW_MASTER_KEY=$(openssl rand -hex 32)
 EOF
 
 sudo systemctl daemon-reload
+test -x /usr/bin/zorva-server
+test -x /usr/bin/zorva-relay
+[[ "$(readlink /usr/bin/mdm-api)" == zorva-server ]]
+[[ "$(readlink /usr/bin/mdm-relay)" == zorva-relay ]]
 sudo systemctl enable --now hatos-test-repo mdm-api
 sudo systemd-run --unit=zorva-bypass-fixture-dns /usr/sbin/dnsmasq \
     --keep-in-foreground --bind-interfaces --no-resolv --listen-address=10.42.0.10 \
@@ -1461,25 +1465,25 @@ trap 'rm -f "$work/zorva.enc" "$work/keys.json"; rmdir "$work"' EXIT
 set -a
 source /etc/zorva/server.env
 set +a
-if env -u MDM_ESCROW_MASTER_KEY mdm-api backup --output "$work/zorva.enc"; then
+if env -u MDM_ESCROW_MASTER_KEY zorva-server backup --output "$work/zorva.enc"; then
     echo "error: server backup accepted a missing encryption key" >&2
     exit 1
 fi
-mdm-api backup --output "$work/zorva.enc"
+zorva-server backup --output "$work/zorva.enc"
 [[ "$(stat -c %a "$work/zorva.enc")" == 600 ]]
-mdm-api restore --input "$work/zorva.enc" --keys-output "$work/keys.json"
+zorva-server restore --input "$work/zorva.enc" --keys-output "$work/keys.json"
 [[ "$(stat -c %a "$work/keys.json")" == 600 ]]
 jq -e '.MDM_CA_KEY == env.MDM_CA_KEY and .MDM_POLICY_SIGNING_KEY == env.MDM_POLICY_SIGNING_KEY' \
     "$work/keys.json" >/dev/null
 sudo -u postgres createdb zorva_restore
 restore_url="${DATABASE_URL%/*}/zorva_restore"
-if mdm-api restore --input "$work/zorva.enc" --database-url "$restore_url"; then
+if zorva-server restore --input "$work/zorva.enc" --database-url "$restore_url"; then
     echo "error: restore reported success despite PostgreSQL permission errors" >&2
     exit 1
 fi
 sudo -u postgres psql -d zorva_restore -Atc "SELECT to_regclass('public.devices') IS NULL" | grep -qx t
 sudo -u postgres psql -c 'ALTER DATABASE zorva_restore OWNER TO mdm'
-mdm-api restore --input "$work/zorva.enc" --database-url "$restore_url"
+zorva-server restore --input "$work/zorva.enc" --database-url "$restore_url"
 sudo -u postgres psql -d zorva_restore -Atc \
     "SELECT EXISTS (SELECT FROM device_assignments WHERE pack_id = 'vm-custom') AND EXISTS (SELECT FROM protection_events)" |
     grep -qx t
@@ -1574,6 +1578,10 @@ echo "  Agent RPM removal stopped the service and preserved device state."
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "${ZORVA_TEST_RELAY:-0}" <<'REMOTE_SERVER_REMOVE'
 set -euo pipefail
 sudo dnf5 -y remove zorva-server
+test ! -e /usr/bin/zorva-server
+test ! -e /usr/bin/zorva-relay
+test ! -L /usr/bin/mdm-api
+test ! -L /usr/bin/mdm-relay
 if rpm -q zorva-server || systemctl is-active --quiet mdm-api mdm-relay; then
     echo "error: server package or running service remains after removal" >&2
     exit 1

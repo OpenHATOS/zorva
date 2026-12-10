@@ -1,6 +1,6 @@
 [package]
-name = "mdm-api"
-description = "HTTP Web API server for OpenHATOS MDM deployed to Kubernetes"
+name = "zorva-server"
+description = "Zorva management API and fleet console server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "mdm-api"
+name = "zorva-server"
 path = "src/main.rs"
 
 [lints]

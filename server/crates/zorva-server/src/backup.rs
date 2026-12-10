@@ -21,7 +21,7 @@ pub fn parse_master_key(raw: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
-/// Versioned encrypted snapshot of `mdm-api` keys, config, and optional PostgreSQL dump.
+/// Versioned encrypted snapshot of `zorva-server` keys, config, and optional PostgreSQL dump.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupBundle {
     /// Snapshot format version.
@@ -56,7 +56,7 @@ pub fn open_backup_bundle(key: &[u8; 32], sealed: &str) -> Result<BackupBundle, 
     serde_json::from_str(&plain).map_err(|e| format!("parse backup JSON: {e}"))
 }
 
-/// Executes `mdm-api backup` writing an encrypted bundle to `output_path`.
+/// Executes `zorva-server backup` writing an encrypted bundle to `output_path`.
 ///
 /// # Errors
 ///
@@ -118,7 +118,7 @@ pub fn run_backup(
     write_private_file(output_path, sealed.as_bytes())
 }
 
-/// Executes `mdm-api restore` reading an encrypted bundle from `input_path`.
+/// Executes `zorva-server restore` reading an encrypted bundle from `input_path`.
 ///
 /// # Errors
 ///

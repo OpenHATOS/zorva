@@ -1,12 +1,12 @@
-//! Entry point for `mdm-api`.
+//! Entry point for `zorva-server`.
 
-use mdm_api::{ApiConfig, TlsFiles, backup, serve};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 use zorva_core::{DeviceCa, PolicySigningKey};
+use zorva_server::{ApiConfig, TlsFiles, backup, serve};
 
 fn parse_options<'a>(
     args: &'a [String],
@@ -40,7 +40,7 @@ fn run_backup_command(sub: &str, args: &[String]) -> Result<(), Box<dyn std::err
         let options = parse_options(args, &["--output", "--database-url"])?;
         let out = options
             .get("--output")
-            .ok_or("usage: mdm-api backup --output <path> [--database-url <url>]")?;
+            .ok_or("usage: zorva-server backup --output <path> [--database-url <url>]")?;
         let db_url = options
             .get("--database-url")
             .map(ToString::to_string)
@@ -57,7 +57,7 @@ fn run_backup_command(sub: &str, args: &[String]) -> Result<(), Box<dyn std::err
     if sub == "restore" {
         let options = parse_options(args, &["--input", "--database-url", "--keys-output"])?;
         let input = options.get("--input").ok_or(
-            "usage: mdm-api restore --input <path> [--database-url <url> | --keys-output <path>]",
+            "usage: zorva-server restore --input <path> [--database-url <url> | --keys-output <path>]",
         )?;
         let key = load_backup_key()?;
         if let Some(output) = options.get("--keys-output") {

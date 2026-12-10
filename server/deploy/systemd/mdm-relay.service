@@ -6,7 +6,7 @@ After=network-online.target
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/usr/bin/mdm-relay
+ExecStart=/usr/bin/zorva-relay
 Environment=MDM_RELAY_LISTEN=127.0.0.1:3478
 EnvironmentFile=/etc/zorva/relay.env
 Restart=on-failure
