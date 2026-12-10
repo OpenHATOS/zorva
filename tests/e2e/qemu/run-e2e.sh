@@ -477,13 +477,21 @@ elif [[ "$SELINUX_AUDIT" == 1 ]]; then
         "$ROOT_DIR"/client/deploy/selinux/mdm_serviced.{te,fc,if} fedora@127.0.0.1:/tmp/
 fi
 
+desktop_views=0
+if [[ "${ZORVA_TEST_DESKTOP_VIEWS:-0}" == 1 ]]; then
+    desktop_views=1
+fi
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
     "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" "$SELINUX_AUDIT" \
-    "${E2E_CLIENT_READY_ATTEMPTS:-60}" "$SELINUX_ENFORCING" <<'REMOTE_CLIENT'
+    "${E2E_CLIENT_READY_ATTEMPTS:-60}" "$SELINUX_ENFORCING" "$desktop_views" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
+desktop_test_packages=()
+if [[ "$6" == 1 ]]; then
+    desktop_test_packages=(ImageMagick tesseract tesseract-langpack-eng)
+fi
 sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld \
-    desktop-file-utils xorg-x11-server-Xvfb xdotool glib2 dbus-daemon dejavu-sans-fonts
+    desktop-file-utils xorg-x11-server-Xvfb xdotool glib2 dbus-daemon dejavu-sans-fonts "${desktop_test_packages[@]}"
 rpm -q zorva-agent
 if [[ "$3" == 1 ]]; then
     [[ "$(getenforce)" == Enforcing ]]
@@ -959,8 +967,13 @@ echo "  Startup configuration audit recorded the local change and exposed it to 
 REMOTE_PROTECTION
 
 echo "  Opening the installed Zorva desktop app as the device user..."
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
-    < "$ROOT_DIR/tests/e2e/qemu/desktop-smoke.sh"
+if ! ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    "ZORVA_TEST_DESKTOP_VIEWS=$desktop_views bash -s" \
+    < "$ROOT_DIR/tests/e2e/qemu/desktop-smoke.sh"; then
+    scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
+        fedora@127.0.0.1:/tmp/zorva-desktop-failure.png "$RUN_DIR/" || true
+    exit 1
+fi
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
