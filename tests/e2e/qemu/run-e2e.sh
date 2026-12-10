@@ -470,6 +470,11 @@ sudo mkdir -p /etc/systemd/system/zorvad.service.d
 sudo tee /etc/zorva/agent-policy.json >/dev/null <<'POLICY'
 {"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}], "protection": {"dns_bypass":true}}
 POLICY
+if [[ "$3" == 1 ]]; then
+    policy="$(sudo jq '.checks += [{"check_id": "selinux.recent_denials", "mode": "report",
+                          "params": {"max_denials": 0}}]' /etc/zorva/agent-policy.json)"
+    printf '%s\n' "$policy" | sudo tee /etc/zorva/agent-policy.json >/dev/null
+fi
 openssl genpkey -algorithm ED25519 -out "$HOME/vm-feed.key"
 FEED_PUBLIC_KEY="$(openssl pkey -in "$HOME/vm-feed.key" -pubout -outform DER |
     tail -c 32 | od -An -v -tx1 | tr -d '[:space:]')"
@@ -543,6 +548,13 @@ done
 if [[ "$(curl -fsS --unix-socket /run/zorva/zorva.sock http://localhost/v1/health 2>/dev/null || true)" != "ok" ]]; then
     sudo journalctl -u zorvad --no-pager -n 40
     exit 1
+fi
+if [[ "$3" == 1 ]]; then
+    sudo zorva-cli checks run --json |
+        jq -e '.results | any(.check_id == "selinux.recent_denials" and .status == "fail"
+              and .mode == "report" and (.summary | test("^[1-9][0-9]* SELinux denial events"))
+              and .details == null)' >/dev/null
+    echo "  The local posture check reported recent SELinux denials."
 fi
 REMOTE_CLIENT
 

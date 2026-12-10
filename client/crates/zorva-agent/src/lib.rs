@@ -32,6 +32,7 @@ pub mod providers;
 pub mod reconciler;
 pub mod repo_audit;
 pub mod secrets;
+mod selinux_audit_provider;
 pub mod ssh_provider;
 pub mod storage;
 pub mod storage_provider;
@@ -412,6 +413,7 @@ impl ServiceState {
             storage_provider::DiskEncryptionCheckProvider::new(Arc::clone(&disk_posture_cache)),
         ));
         check_engine.register(Arc::new(posture_provider::PostureCheckProvider));
+        check_engine.register(Arc::new(selinux_audit_provider::SelinuxAuditCheckProvider));
         check_engine.register(Arc::new(firewall_provider::FirewallCheckProvider));
         check_engine.register(Arc::new(usb_provider::UsbCheckProvider));
         check_engine.register(Arc::new(desktop_provider::DesktopCheckProvider));

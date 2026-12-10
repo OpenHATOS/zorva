@@ -609,6 +609,17 @@ Use `format=pdf` for a one-page fleet summary. The insurance questionnaire at
 `GET /api/v1/reports/questionnaire` uses reported check passes to answer its
 questions.
 
+### Report recent SELinux denials
+
+Add `selinux.recent_denials` in report mode to a standalone policy or a
+custom pack. The check counts distinct SELinux denial events in the preceding
+ten minutes. It fails above `max_denials`, which defaults to 10. Set
+`max_denials` to 0 to flag any denial.
+
+Install Fedora's `audit` package and make sure the agent can read the audit
+log. The check reports an error if the query fails. Only the count and limit
+appear in the check result. Inspect the local audit log for event details.
+
 ### Report network sysctl settings
 
 Use `kernel.hardening_sysctl` in report mode to check specific Linux
