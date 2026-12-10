@@ -22,6 +22,10 @@ SERVER_WEB_PORT="${E2E_SERVER_WEB_PORT:-13000}"
 VLAN_PORT="${E2E_VLAN_PORT:-24420}"
 ENROLL_TOKEN="e2e-secret-token"
 SELINUX_AUDIT="${ZORVA_TEST_SELINUX_AUDIT:-0}"
+SELINUX_ENFORCING="${ZORVA_TEST_SELINUX_ENFORCING:-0}"
+if [[ "$SELINUX_ENFORCING" == 1 ]]; then
+    SELINUX_AUDIT=1
+fi
 DIAGNOSTIC_TIMEOUT="${E2E_DIAGNOSTIC_TIMEOUT:-60s}"
 
 RELEASE_STAGE=""
@@ -464,7 +468,7 @@ fi
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
     "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" "$SELINUX_AUDIT" \
-    "${E2E_CLIENT_READY_ATTEMPTS:-60}" <<'REMOTE_CLIENT'
+    "${E2E_CLIENT_READY_ATTEMPTS:-60}" "$SELINUX_ENFORCING" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
 sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld \
@@ -476,7 +480,9 @@ if [[ "$3" == 1 ]]; then
     sudo systemctl start auditd
     make -C /tmp -f /usr/share/selinux/devel/Makefile mdm_serviced.pp
     sudo semodule -i /tmp/mdm_serviced.pp
-    sudo semanage permissive -a mdm_serviced_t
+    if [[ "$5" != 1 ]]; then
+        sudo semanage permissive -a mdm_serviced_t
+    fi
     sudo restorecon -v /usr/bin/zorvad
 fi
 desktop-file-validate /usr/share/applications/org.openhatos.zorva.desktop
@@ -566,6 +572,15 @@ if [[ "$3" == 1 ]]; then
         exit 1
     fi
     echo "  zorvad entered mdm_serviced_t while the guest remained enforcing."
+    if [[ "$5" == 1 ]]; then
+        [[ "$(getenforce)" == Enforcing ]]
+        permissive_domains="$(sudo semanage permissive -l)"
+        if grep -Eq '^[[:space:]]*mdm_serviced_t[[:space:]]*$' <<<"$permissive_domains"; then
+            echo "error: zorvad is in a permissive SELinux domain" >&2
+            exit 1
+        fi
+        echo "  The agent SELinux domain is enforcing."
+    fi
 fi
 [[ "$(readlink /usr/bin/mdm-serviced)" == zorvad ]]
 [[ "$(systemctl show --property=Id --value mdm-serviced.service)" == zorvad.service ]]
@@ -583,7 +598,7 @@ if [[ "$ready" != true ]]; then
     sudo journalctl -u zorvad --no-pager -n 40
     exit 1
 fi
-if [[ "$3" == 1 ]]; then
+if [[ "$3" == 1 && "$5" != 1 ]]; then
     sudo zorva-cli checks run --json |
         jq -e '.results | any(.check_id == "selinux.recent_denials" and .status == "fail"
               and .mode == "report" and (.summary | test("^[1-9][0-9]* SELinux denial events"))
