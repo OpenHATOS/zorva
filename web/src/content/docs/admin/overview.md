@@ -609,6 +609,35 @@ Use `format=pdf` for a one-page fleet summary. The insurance questionnaire at
 `GET /api/v1/reports/questionnaire` uses reported check passes to answer its
 questions.
 
+### Report network sysctl settings
+
+Use `kernel.hardening_sysctl` in report mode to check specific Linux
+sysctl settings. For example, this policy checks reverse-path filtering,
+IPv4 forwarding, and TCP SYN cookies against the values below.
+
+```json
+{
+  "checks": [
+    {
+      "check_id": "kernel.hardening_sysctl",
+      "mode": "report",
+      "params": {
+        "settings": [
+          "net.ipv4.conf.all.rp_filter=1",
+          "net.ipv4.ip_forward=0",
+          "net.ipv4.tcp_syncookies=1"
+        ]
+      }
+    }
+  ]
+}
+```
+
+The settings list replaces the check's default list. Include the defaults
+in the list if you also want to report them. Use values that match the
+device's role. In particular, a router or mesh gateway can require IPv4
+forwarding.
+
 ## Review a staged rollout
 
 Use `POST /api/v1/rollouts` with a device `group_id` and a
