@@ -421,6 +421,9 @@ Install `btrfs-progs` and restart the agent. If either path is outside
 the agent’s writable state directory, add the necessary systemd path
 access before restarting.
 
+If you use Zorva's optional SELinux policy module, apply its file label to
+the Fedora Btrfs helper with `sudo restorecon -v /usr/bin/btrfs`.
+
 Create a snapshot with `sudo zorva-cli protect rollback create --reason "Before updates"`.
 Use `sudo zorva-cli protect rollback list` to find the snapshot ID.
 Restore a file with `sudo zorva-cli protect rollback restore SNAPSHOT_ID /absolute/path/to/file`.

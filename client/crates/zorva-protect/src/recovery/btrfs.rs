@@ -478,10 +478,18 @@ fn copy_and_apply_metadata(
 
 #[cfg(target_os = "linux")]
 fn btrfs_cli_available() -> bool {
-    Command::new("btrfs")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+    match Command::new("btrfs").arg("--version").output() {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            warn!(status = %output.status, "Btrfs rollback helper version check failed");
+            false
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            warn!(%error, "could not run Btrfs rollback helper");
+            false
+        }
+    }
 }
 
 #[cfg(test)]

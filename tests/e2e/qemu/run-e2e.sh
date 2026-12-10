@@ -483,7 +483,8 @@ if [[ "$3" == 1 ]]; then
     if [[ "$5" != 1 ]]; then
         sudo semanage permissive -a mdm_serviced_t
     fi
-    sudo restorecon -v /usr/bin/zorvad
+    sudo restorecon -v /usr/bin/zorvad /usr/bin/btrfs
+    [[ "$(stat -c %C /usr/bin/btrfs)" == *:mdm_serviced_btrfs_exec_t:* ]]
 fi
 desktop-file-validate /usr/share/applications/org.openhatos.zorva.desktop
 for action in enroll sync unenroll checks.read checks.run checks.confirm protection.read; do

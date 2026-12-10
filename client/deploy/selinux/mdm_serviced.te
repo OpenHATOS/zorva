@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.5.0)
+policy_module(mdm_serviced, 1.6.0)
 
 ########################################
 #
@@ -8,6 +8,9 @@ policy_module(mdm_serviced, 1.5.0)
 type mdm_serviced_t;
 type mdm_serviced_exec_t;
 init_daemon_domain(mdm_serviced_t, mdm_serviced_exec_t)
+
+type mdm_serviced_btrfs_exec_t;
+corecmd_executable_file(mdm_serviced_btrfs_exec_t)
 
 gen_require(`
     type cgroup_t;
@@ -51,6 +54,7 @@ allow mdm_serviced_t mdm_serviced_var_lib_t:file map;
 allow mdm_serviced_t mdm_serviced_var_lib_t:dir { watch_sb watch_with_perm };
 # Btrfs rollback detection also reads the filesystem type.
 allow mdm_serviced_t fs_t:filesystem { getattr watch };
+can_exec(mdm_serviced_t, mdm_serviced_btrfs_exec_t)
 
 # Runtime Unix socket directory (/run/zorva and the legacy path)
 manage_dirs_pattern(mdm_serviced_t, mdm_serviced_var_run_t, mdm_serviced_var_run_t)
