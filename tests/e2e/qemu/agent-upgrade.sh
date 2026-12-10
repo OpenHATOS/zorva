@@ -15,12 +15,14 @@ sudo dnf5 -y upgrade "/tmp/$1"
 
 for _ in $(seq 1 30); do
     pid="$(systemctl show --property=MainPID --value zorvad.service)"
-    if [[ "$pid" != 0 && "$(sudo readlink "/proc/$pid/exe" 2>/dev/null || true)" == /usr/bin/zorvad ]]; then
+    if [[ -S /run/zorva/zorva.sock && "$pid" != 0 && "$(sudo readlink "/proc/$pid/exe" 2>/dev/null || true)" == /usr/bin/zorvad ]]; then
         break
     fi
     sleep 1
 done
 
+[[ "$(readlink /run/mdm-serviced/ipc.sock)" == /run/zorva/zorva.sock ]]
+[[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health)" == ok ]]
 systemctl is-active --quiet zorvad.service
 systemctl is-enabled --quiet zorvad.service
 [[ "$(systemctl show --property=Id --value mdm-serviced.service)" == zorvad.service ]]

@@ -20,10 +20,10 @@ use std::time::Duration;
 const CHECK_OPERATION_TIMEOUT: Duration = Duration::from_secs(65);
 
 /// Default filesystem path where `mdm-serviced` listens on Unix platforms.
-pub const DEFAULT_SERVICE_SOCKET: &str = "/run/mdm-serviced/ipc.sock";
+pub const DEFAULT_SERVICE_SOCKET: &str = "/run/zorva/zorva.sock";
 
 /// Default local endpoint where `mdm-service` listens for CLI and GUI requests.
-pub const DEFAULT_SERVICE_URL: &str = "unix:///run/mdm-serviced/ipc.sock";
+pub const DEFAULT_SERVICE_URL: &str = "unix:///run/zorva/zorva.sock";
 
 /// Offline-capable local check results, score, and catalog returned by `mdm-serviced`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

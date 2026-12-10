@@ -26,7 +26,9 @@ that the agent responds. An upgrade from RPM release `0.1.0-1` keeps the
 device identity, stored policy, and existing `mdm-serviced.service.d`
 drop-ins. Use `zorvad.service` for new service settings. The same RPM adds
 **Zorva** to the application menu on a Fedora desktop. Run `zorva` to
-open the app from a terminal.
+open the app from a terminal. The agent listens on `/run/zorva/zorva.sock`.
+For the default socket configuration, tools can still connect through
+`/run/mdm-serviced/ipc.sock`.
 
 To remove the package, run `sudo dnf remove zorva-agent`. Removal stops the
 service and retains device state in `/var/lib/mdm-service`.

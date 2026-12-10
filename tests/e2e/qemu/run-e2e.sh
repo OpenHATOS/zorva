@@ -491,12 +491,12 @@ sudo systemctl enable --now zorvad
 [[ "$(readlink /usr/bin/mdm-serviced)" == zorvad ]]
 [[ "$(systemctl show --property=Id --value mdm-serviced.service)" == zorvad.service ]]
 for _ in $(seq 1 30); do
-    if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
+    if [[ "$(curl -fsS --unix-socket /run/zorva/zorva.sock http://localhost/v1/health 2>/dev/null || true)" == "ok" ]]; then
         break
     fi
     sleep 1
 done
-if [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health 2>/dev/null || true)" != "ok" ]]; then
+if [[ "$(curl -fsS --unix-socket /run/zorva/zorva.sock http://localhost/v1/health 2>/dev/null || true)" != "ok" ]]; then
     sudo journalctl -u zorvad --no-pager -n 40
     exit 1
 fi
@@ -564,7 +564,7 @@ zorva-cli protect status --json |
 echo "  The standalone agent rejected a tampered feed and restored a verified feed after restart."
 echo "  The packaged agent applied standalone DNS bypass policy from its local file."
 
-SOCKET=/run/mdm-serviced/ipc.sock
+SOCKET=/run/zorva/zorva.sock
 PROTECTION_DATA=/var/lib/mdm-service/protection
 [[ "$(sudo stat -c '%a %U:%G' "$PROTECTION_DATA")" == '700 root:root' ]]
 if ls "$PROTECTION_DATA" >/dev/null 2>&1; then
@@ -690,7 +690,7 @@ if [[ "$upstream_answer" != "192.0.2.44" || "$allowed_answer" != "192.0.2.44" ]]
     sudo journalctl -u zorva-test-dns --no-pager -n 20
     exit 1
 fi
-sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -o /dev/null \
+sudo curl -fsS --unix-socket /run/zorva/zorva.sock -o /dev/null \
     -H 'Content-Type: application/json' --data-binary \
     '{"kind":"fqdn","value":"blocked.zorva.test","action":"block"}' http://localhost/v1/protect/rules
 dig +tries=1 +time=3 @127.0.0.55 blocked.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
@@ -738,7 +738,7 @@ sudo zorva-cli protect status --json | jq -e --arg dir "$WATCH_DIR" \
     '.engine_health.download_watcher_active and (.engine_health.watched_dirs | index($dir) != null)' >/dev/null
 DIGEST="$(printf '%s\n' 'Zorva QA protection event fixture' | sha256sum | cut -d ' ' -f 1)"
 jq -n --arg digest "$DIGEST" '{kind:"sha256", value:$digest, action:"block"}' |
-    sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -o /dev/null \
+    sudo curl -fsS --unix-socket /run/zorva/zorva.sock -o /dev/null \
         -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/protect/rules
 printf '%s\n' 'Zorva QA protection event fixture' | sudo tee "$FIXTURE.part" >/dev/null
 sudo mv "$FIXTURE.part" "$FIXTURE"
@@ -770,7 +770,7 @@ sudo chmod 0755 "$EXEC_FIXTURE"
 sudo "$EXEC_FIXTURE"
 DIGEST="$(sha256sum "$EXEC_FIXTURE" | cut -d ' ' -f 1)"
 jq -n --arg digest "$DIGEST" '{kind:"sha256", value:$digest, action:"block"}' |
-    sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -o /dev/null \
+    sudo curl -fsS --unix-socket /run/zorva/zorva.sock -o /dev/null \
         -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/protect/rules
 if sudo "$EXEC_FIXTURE"; then
     echo "error: execution guard allowed the blocked fixture" >&2
@@ -824,7 +824,7 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_ISOLATION'
 set -euo pipefail
-SOCKET=/run/mdm-serviced/ipc.sock
+SOCKET=/run/zorva/zorva.sock
 if denied="$(zorva-cli protect isolate --json 2>&1)"; then
     echo "error: unprivileged user could isolate the host" >&2
     exit 1
@@ -1036,13 +1036,13 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo bash -s' <<'RE
 set -euo pipefail
 cat >/run/zorva-remote-command-test.sh <<'REMOTE_COMMAND_TEST'
 set -euo pipefail
-trap 'curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -H "Content-Type: application/json" --data-binary "{\"isolated\":false}" http://localhost/v1/protect/isolation >/dev/null' EXIT
+trap 'curl -fsS --unix-socket /run/zorva/zorva.sock -H "Content-Type: application/json" --data-binary "{\"isolated\":false}" http://localhost/v1/protect/isolation >/dev/null' EXIT
 
 wait_for_status() {
     for _ in $(seq 1 45); do
-        curl -fsS --unix-socket /run/mdm-serviced/ipc.sock -X POST http://localhost/v1/sync |
+        curl -fsS --unix-socket /run/zorva/zorva.sock -X POST http://localhost/v1/sync |
             jq -e '.remote_synced' >/dev/null
-        if curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/protect/status |
+        if curl -fsS --unix-socket /run/zorva/zorva.sock http://localhost/v1/protect/status |
             jq -e --arg status "$1" '.protection_status == $status' >/dev/null; then
             return 0
         fi
@@ -1106,10 +1106,13 @@ if [[ "$2" == mdm-serviced ]]; then
         sudo tee "$peer_drop_in/policy-keys.conf" >/dev/null
 fi
 sudo systemctl enable --now "$2"
+peer_socket=/run/zorva/zorva.sock
+if [[ "$2" == mdm-serviced ]]; then peer_socket=/run/mdm-serviced/ipc.sock; fi
 for _ in $(seq 1 20); do
-    if [[ -S /run/mdm-serviced/ipc.sock ]]; then break; fi
+    if [[ -S "$peer_socket" ]]; then break; fi
     sleep 1
 done
+test -S "$peer_socket"
 REMOTE_MESH_PEER
 
 if [[ -n "${ZORVA_TEST_PREVIOUS_AGENT_RPM:-}" ]]; then
@@ -1216,7 +1219,7 @@ if sudo nft list table inet mdm_mesh >/dev/null 2>&1; then
     echo "error: mesh still uses its legacy firewall table" >&2
     exit 1
 fi
-SOCKET=/run/mdm-serviced/ipc.sock
+SOCKET=/run/zorva/zorva.sock
 RULES_URL=http://localhost/v1/protect/rules
 RULE_ID="$(sudo curl -fsS --unix-socket "$SOCKET" -H 'Content-Type: application/json' \
     --data '{"kind":"ip","value":"192.0.2.42","action":"block"}' "$RULES_URL" | jq -er '.id')"
@@ -1275,7 +1278,7 @@ nft add rule inet zorva_test_no_direct output ip daddr 10.42.0.0/24 udp dport 51
 systemctl daemon-reload
 systemctl restart zorvad
 for _ in $(seq 1 20); do
-    if [[ -S /run/mdm-serviced/ipc.sock ]]; then break; fi
+    if [[ -S /run/zorva/zorva.sock ]]; then break; fi
     sleep 1
 done
 REMOTE_RELAY_AGENT
