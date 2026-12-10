@@ -56,6 +56,9 @@ vm-selinux-enforcing:
 fedora-release-candidate output="target/fedora-release-candidate":
     ZORVA_TEST_RELAY=1 SKIP_CARGO_BUILD=0 ZORVA_TEST_RPM_DIR= ZORVA_TESTED_RPM_DIR={{quote(output)}} bash tests/e2e/qemu/run-e2e.sh
 
+fedora-enforcing-release-candidate output="target/fedora-enforcing-release-candidate":
+    ZORVA_TEST_SELINUX_ENFORCING=1 ZORVA_TEST_RELAY=1 SKIP_CARGO_BUILD=0 ZORVA_TEST_RPM_DIR= ZORVA_TESTED_RPM_DIR={{quote(output)}} bash tests/e2e/qemu/run-e2e.sh
+
 # Run the inherited endpoint protection scenarios in a Fedora VM.
 vm-eep:
     bash tests/vm/run-fedora-vm-tests.sh

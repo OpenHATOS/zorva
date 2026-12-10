@@ -116,8 +116,9 @@ read_release_source() {
 }
 if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" ]]; then
     if [[ "${ZORVA_TEST_RELAY:-0}" != 1 || "${SKIP_CARGO_BUILD:-0}" == 1 ||
-          -n "${ZORVA_TEST_RPM_DIR:-}" || -n "${ZORVA_CONSOLE_BUILD_DIR:-}" || "$SELINUX_AUDIT" == 1 ]]; then
-        echo "error: release export requires a source build and the relay test without SELinux audit mode" >&2
+          -n "${ZORVA_TEST_RPM_DIR:-}${ZORVA_CONSOLE_BUILD_DIR:-}$POLICY_RPM" ||
+          ( "$SELINUX_AUDIT" == 1 && "$SELINUX_ENFORCING" != 1 ) ]]; then
+        echo "error: release export requires a source build and the relay test outside permissive audit mode" >&2
         exit 1
     fi
     RELEASE_SOURCE="$(read_release_source)"
@@ -201,8 +202,14 @@ else
     for package in agent server; do
         bash "$ROOT_DIR/scripts/package-fedora-rpm.sh" "$package" "$TARGET_DIR/release" "$RUN_DIR/rpm"
     done
+    if [[ -n "$RELEASE_SOURCE" && "$SELINUX_ENFORCING" == 1 ]]; then
+        bash "$ROOT_DIR/scripts/package-fedora-rpm.sh" agent-selinux "$TARGET_DIR/release" "$rpm_dir"
+        mapfile -d '' -t BUILT_POLICIES < <(find "$rpm_dir" -name 'zorva-agent-selinux-*.rpm' -type f -print0)
+        [[ "${#BUILT_POLICIES[@]}" == 1 ]]
+        POLICY_RPM="${BUILT_POLICIES[0]}"
+    fi
 fi
-mapfile -d '' -t AGENT_RPMS < <(find "$rpm_dir" -name 'zorva-agent-*.rpm' -type f -print0)
+mapfile -d '' -t AGENT_RPMS < <(find "$rpm_dir" -name 'zorva-agent-*.rpm' ! -name 'zorva-agent-selinux-*' -type f -print0)
 mapfile -d '' -t SERVER_RPMS < <(find "$rpm_dir" -name 'zorva-server-*.rpm' -type f -print0)
 if [[ "${#AGENT_RPMS[@]}" != 1 || "${#SERVER_RPMS[@]}" != 1 ]]; then
     echo "error: expected exactly one Zorva agent RPM and one Zorva server RPM" >&2
@@ -471,7 +478,9 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
 
 if [[ -n "$POLICY_RPM" ]]; then
     scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" "$POLICY_RPM" fedora@127.0.0.1:/tmp/zorva-policy-install.rpm
-    scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" "$POLICY_UPGRADE_RPM" fedora@127.0.0.1:/tmp/zorva-policy-upgrade.rpm
+    if [[ -n "$POLICY_UPGRADE_RPM" ]]; then
+        scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" "$POLICY_UPGRADE_RPM" fedora@127.0.0.1:/tmp/zorva-policy-upgrade.rpm
+    fi
 elif [[ "$SELINUX_AUDIT" == 1 ]]; then
     scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
         "$ROOT_DIR"/client/deploy/selinux/mdm_serviced.{te,fc,if} fedora@127.0.0.1:/tmp/
@@ -1842,13 +1851,18 @@ if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" ]]; then
     mkdir -p -- "$release_parent"
     RELEASE_STAGE="$(mktemp -d "$release_parent/.zorva-tested-XXXXXX")"
     cp -- "$AGENT_RPM" "$SERVER_RPM" "$RELEASE_STAGE/"
+    verify_options=()
+    if [[ -n "$POLICY_RPM" ]]; then
+        cp -- "$POLICY_RPM" "$RELEASE_STAGE/"
+        verify_options+=(--with-selinux)
+    fi
     (
         cd "$RELEASE_STAGE"
         printf '%s\n' "$RELEASE_SOURCE" > SOURCE_COMMIT
         sha256sum -- SOURCE_COMMIT ./*.rpm > SHA256SUMS
         sha256sum --check SHA256SUMS
     )
-    bash "$ROOT_DIR/scripts/verify-fedora-release-candidate.sh" "$RELEASE_STAGE" "$RELEASE_SOURCE"
+    bash "$ROOT_DIR/scripts/verify-fedora-release-candidate.sh" "$RELEASE_STAGE" "$RELEASE_SOURCE" "${verify_options[@]}"
     mv -nT -- "$RELEASE_STAGE" "$ZORVA_TESTED_RPM_DIR"
     if [[ -d "$RELEASE_STAGE" ]]; then
         echo "error: release output already exists: $ZORVA_TESTED_RPM_DIR" >&2

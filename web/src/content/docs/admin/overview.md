@@ -245,6 +245,13 @@ On success it saves the tested RPMs, `SOURCE_COMMIT`, and `SHA256SUMS`
 to `target/fedora-release-candidate`. The build and test inputs must match
 the source commit. Verify a candidate before publication with
 `bash scripts/verify-fedora-release-candidate.sh DIRECTORY EXPECTED_COMMIT`.
+
+To include the optional SELinux policy RPM, install the Fedora
+`selinux-policy-devel` build tools and run
+`just fedora-enforcing-release-candidate`. This runs the VM suite with
+the packaged agent domain enforcing. The output in
+`target/fedora-enforcing-release-candidate` contains all three RPMs.
+Add `--with-selinux` to the verification command for this package set.
 Pass a new output directory as the recipe argument for another build.
 
 To retest an existing pair of RPMs, run
