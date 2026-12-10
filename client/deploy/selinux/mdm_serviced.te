@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.1.0)
+policy_module(mdm_serviced, 1.2.0)
 
 ########################################
 #
@@ -66,6 +66,11 @@ corenet_udp_bind_generic_node(mdm_serviced_t)
 allow mdm_serviced_t self:netlink_netfilter_socket create_socket_perms;
 optional_policy(`
     iptables_exec(mdm_serviced_t)
+')
+
+# Persistence auditing reads unit files and drop-ins for its local baseline.
+optional_policy(`
+    systemd_read_unit_files(mdm_serviced_t)
 ')
 
 # System and network access for package inventory, Polkit, and HTTPS sync.
