@@ -1,6 +1,6 @@
 Name:           zorva-agent
 Version:        %{zorva_version}
-Release:        7%{?dist}
+Release:        8%{?dist}
 Summary:        Zorva device management and endpoint protection agent
 License:        MIT OR Apache-2.0
 URL:            https://github.com/OpenHATOS/zorva
@@ -36,6 +36,8 @@ install -D -m 0755 "%{zorva_binaries}/zorva" "%{buildroot}%{_bindir}/zorva"
 ln -s zorva "%{buildroot}%{_bindir}/mdm-gui"
 install -D -m 0644 "%{zorva_workspace}/deploy/desktop/org.openhatos.zorva.desktop" \
     "%{buildroot}%{_datadir}/applications/org.openhatos.zorva.desktop"
+install -D -m 0644 "%{zorva_workspace}/deploy/desktop/org.openhatos.zorva.notifier.desktop" \
+    "%{buildroot}%{_sysconfdir}/xdg/autostart/org.openhatos.zorva.notifier.desktop"
 install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorvad.service" \
     "%{buildroot}%{_unitdir}/zorvad.service"
 ln -s zorvad.service "%{buildroot}%{_unitdir}/mdm-serviced.service"
@@ -77,6 +79,7 @@ fi
 %{_bindir}/zorva
 %{_bindir}/mdm-gui
 %{_datadir}/applications/org.openhatos.zorva.desktop
+%config(noreplace) %{_sysconfdir}/xdg/autostart/org.openhatos.zorva.notifier.desktop
 %{_unitdir}/mdm-serviced.service
 %{_unitdir}/zorvad.service
 %{_prefix}/lib/tmpfiles.d/zorva-resolved.conf

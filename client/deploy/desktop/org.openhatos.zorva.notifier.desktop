@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Zorva Protection Notifications
+Comment=Show local protection notifications for this device
+Exec=/usr/bin/zorva --notifier
+Icon=security-high
+Terminal=false

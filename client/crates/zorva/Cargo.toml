@@ -20,3 +20,7 @@ workspace = true
 zorva-core.workspace = true
 iced.workspace = true
 zorva-ipc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio.workspace = true
+zbus.workspace = true

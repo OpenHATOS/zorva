@@ -47,6 +47,13 @@ On an active desktop session, the local agent can request administrator
 authentication when the app or a command lists protection events, quarantined files,
 or custom rules. These details are available through the local Unix socket.
 
+## Desktop notifications
+
+On Fedora desktops that support session autostart, the Zorva RPM starts
+a notifier when you sign in. It tells you when Zorva isolates the device
+or quarantines a file. On desktops with a compatible tray, the Zorva
+indicator shows protection status. Select the indicator to open Zorva.
+
 ## Local agent connection errors
 
 An IPC connection failure means the app or command could not connect to
