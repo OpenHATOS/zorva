@@ -41,6 +41,19 @@ echo "==> Agent journal"
 sudo journalctl -u zorvad.service -b --no-pager -n 160
 REMOTE_FAILURE
     fi
+    if [[ "$result" != 0 && -n "$SERVER_PID" && -v SSH_OPTS ]]; then
+        timeout 15s ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
+            > "$RUN_DIR/server-failure.log" 2>&1 <<'REMOTE_SERVER_FAILURE'
+echo "==> Server service state"
+systemctl show mdm-api.service postgresql.service -p Id -p ActiveState -p SubState -p Result -p MainPID -p NRestarts
+echo "==> Management listener"
+sudo ss -ltnp 'sport = :8080'
+echo "==> Server journal"
+sudo journalctl -u mdm-api.service -u postgresql.service -b --no-pager -n 160
+echo "==> Kernel stalls"
+sudo journalctl -k -b --no-pager -n 30 --grep 'watchdog|blocked for|audit_lost|Out of memory'
+REMOTE_SERVER_FAILURE
+    fi
     if [[ "$SELINUX_AUDIT" == 1 && -n "$CLIENT_PID" ]]; then
         timeout 15s ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
             > "$RUN_DIR/selinux-avc.log" 2> "$RUN_DIR/selinux-audit-errors.log" <<'REMOTE_AUDIT'

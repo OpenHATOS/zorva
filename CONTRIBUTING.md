@@ -98,7 +98,8 @@ Set `E2E_SSH_ATTEMPTS` to increase the boot wait on a busy VM host. The
 default is 90 attempts with a two-second pause between attempts. Set
 `KEEP_E2E_ARTIFACTS=1` to retain the logs. On failure, look for
 `client-failure.log` in the artifact directory for the agent service state,
-socket status, and journal.
+socket status, and journal. The `server-failure.log` file records server
+service state, the HTTPS listener, and recent journal entries.
 
 Run `just vm-eep` for the inherited protection suite. It uses a separate
 Fedora guest and requires KVM and genisoimage. Set `FEDORA_IMAGE_PATH` to
