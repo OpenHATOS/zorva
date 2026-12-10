@@ -438,7 +438,7 @@ if ! mountpoint -q /sys/kernel/tracing; then
     sudo mount -t tracefs tracefs /sys/kernel/tracing
 fi
 sudo mkdir -p /etc/systemd/system/zorvad.service.d
-sudo tee /etc/mdm-e2e-local-policy.json >/dev/null <<'POLICY'
+sudo tee /etc/zorva/agent-policy.json >/dev/null <<'POLICY'
 {"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}], "protection": {"dns_bypass":true}}
 POLICY
 openssl genpkey -algorithm ED25519 -out "$HOME/vm-feed.key"
@@ -447,7 +447,6 @@ FEED_PUBLIC_KEY="$(openssl pkey -in "$HOME/vm-feed.key" -pubout -outform DER |
 sudo tee /etc/systemd/system/zorvad.service.d/policy-keys.conf >/dev/null <<EOF
 [Service]
 Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
-Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_MESH_ENDPOINT=10.42.0.20:51820
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
@@ -552,8 +551,10 @@ if sudo zorva-cli protect dns-bypass disable; then
     echo "error: CLI overrode standalone DNS bypass policy" >&2
     exit 1
 fi
-jq 'del(.protection)' /etc/mdm-e2e-local-policy.json | sudo tee /etc/mdm-e2e-local-policy.json.next >/dev/null
-sudo mv /etc/mdm-e2e-local-policy.json.next /etc/mdm-e2e-local-policy.json
+sudo jq 'del(.protection)' /etc/zorva/agent-policy.json |
+    sudo tee /etc/zorva/test-override.json >/dev/null
+printf 'ZORVA_LOCAL_POLICY_PATH=/etc/zorva/test-override.json\n' |
+    sudo tee /etc/zorva/agent.env >/dev/null
 sudo systemctl restart zorvad
 for attempt in $(seq 1 30); do
     if zorva-cli protect status --json 2>/dev/null |
@@ -566,7 +567,7 @@ zorva-cli protect status --json |
     jq -e '.engine_health.nftables_active and (.engine_health.dns_bypass_protection_active | not)' >/dev/null
 [[ "$(zorva-cli protect status --json | jq -er '.feed_stats.blocked_fqdns')" == "$((baseline_domains + 1))" ]]
 echo "  The standalone agent rejected a tampered feed and restored a verified feed after restart."
-echo "  The packaged agent applied standalone DNS bypass policy from its local file."
+echo "  The packaged agent applied its default standalone policy and honored the configured override."
 
 SOCKET=/run/zorva/zorva.sock
 PROTECTION_DATA=/var/lib/zorva/protection
@@ -1565,6 +1566,8 @@ test ! -e /usr/lib/systemd/system/zorvad.service
 test ! -e /usr/bin/zorva-cli
 test ! -L /usr/bin/mdm
 sudo test -s /var/lib/zorva/state.json
+sudo test -s /etc/zorva/agent.env
+sudo test -s /etc/zorva/agent-policy.json
 [[ "$(readlink /var/lib/mdm-service)" == /var/lib/zorva ]]
 if sudo test -f /sys/kernel/tracing/instances/eep/tracing_on; then
     [[ "$(sudo cat /sys/kernel/tracing/instances/eep/tracing_on)" == 0 ]]

@@ -1,10 +1,10 @@
 //! Entry point for `zorvad`.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 use zorva_agent::{ServiceConfig, serve};
-use zorva_core::TrustedPolicyKey;
+use zorva_core::{DeviceSpec, TrustedPolicyKey};
 use zorva_ipc::DEFAULT_SERVICE_SOCKET;
 
 #[tokio::main]
@@ -77,20 +77,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     configure_protection(&mut config)?;
-    if let Some(path) = std::env::var_os("ZORVA_LOCAL_POLICY_PATH").filter(|path| !path.is_empty())
-    {
-        let path = PathBuf::from(path);
-        let file = std::fs::File::open(&path).map_err(|err| {
-            std::io::Error::new(
-                err.kind(),
-                format!("local policy {}: {err}", path.display()),
-            )
-        })?;
-        config.local_policy = Some(
-            serde_json::from_reader(std::io::BufReader::new(file))
-                .map_err(|err| format!("invalid local policy {}: {err}", path.display()))?,
-        );
-    }
+    let policy_override = std::env::var_os("ZORVA_LOCAL_POLICY_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    config.local_policy = load_local_policy(policy_override.as_deref())?;
     if let Some(path) = std::env::var_os("ZORVA_TLS_CA_PATH").filter(|path| !path.is_empty()) {
         config.management_ca = Some(reqwest::Certificate::from_pem(&std::fs::read(path)?)?);
     }
@@ -104,6 +94,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     serve(config).await?;
     Ok(())
+}
+
+fn load_local_policy(policy_override: Option<&Path>) -> std::io::Result<Option<DeviceSpec>> {
+    let path = policy_override.unwrap_or_else(|| Path::new("/etc/zorva/agent-policy.json"));
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if policy_override.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("local policy {}: {error}", path.display()),
+            ));
+        }
+    };
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .map(Some)
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid local policy {}: {error}", path.display()),
+            )
+        })
 }
 
 fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::error::Error>> {

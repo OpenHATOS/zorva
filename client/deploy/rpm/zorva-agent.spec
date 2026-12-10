@@ -1,6 +1,6 @@
 Name:           zorva-agent
 Version:        %{zorva_version}
-Release:        5%{?dist}
+Release:        6%{?dist}
 Summary:        Zorva device management and endpoint protection agent
 License:        MIT OR Apache-2.0
 URL:            https://github.com/OpenHATOS/zorva
@@ -25,6 +25,7 @@ It can also enrol with a Zorva management server. This package includes the
 agent, desktop app, command-line interface, systemd unit and Polkit policy.
 
 %install
+install -d -m 0700 "%{buildroot}%{_sysconfdir}/zorva"
 install -D -m 0755 "%{zorva_binaries}/zorvad" "%{buildroot}%{_bindir}/zorvad"
 ln -s zorvad "%{buildroot}%{_bindir}/mdm-serviced"
 install -D -m 0755 "%{zorva_workspace}/deploy/libexec/zorva-migrate-state" \
@@ -65,6 +66,7 @@ fi
 %systemd_postun_with_restart zorvad.service
 
 %files
+%dir %attr(0700,root,root) %{_sysconfdir}/zorva
 %license %{_licensedir}/%{name}/LICENSE-MIT
 %license %{_licensedir}/%{name}/LICENSE-APACHE
 %{_bindir}/mdm-serviced

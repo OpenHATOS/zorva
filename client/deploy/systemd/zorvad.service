@@ -14,6 +14,7 @@ Environment=MDM_STATE_PATH=/var/lib/zorva/state.json
 Environment=ZORVA_PROTECTION_DATA_DIR=/var/lib/zorva/protection
 Environment=MDM_SYNC_INTERVAL_SECS=300
 Environment=RUST_LOG=info
+EnvironmentFile=-/etc/zorva/agent.env
 RuntimeDirectory=zorva mdm-serviced
 RuntimeDirectoryMode=0755
 # Clean up an active resolver drop-in if the agent exits without graceful shutdown.

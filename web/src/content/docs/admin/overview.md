@@ -31,7 +31,8 @@ For the default socket configuration, tools can still connect through
 `/run/mdm-serviced/ipc.sock`.
 
 To remove the package, run `sudo dnf remove zorva-agent`. Removal stops the
-service and retains device state in `/var/lib/zorva`. On upgrade, the service
+service and retains device state in `/var/lib/zorva` and configuration in
+`/etc/zorva`. On upgrade, the service
 moves data from `/var/lib/mdm-service` before it opens its databases. The
 legacy path remains an alias for existing configuration and quarantine files.
 If both directories contain data, the service reports a conflict in the
@@ -510,8 +511,10 @@ after enrolment. It retains its last verified policy while offline.
 
 ## Standalone device policy
 
-Set `ZORVA_LOCAL_POLICY_PATH` to the path of a JSON policy file. Use the
-device spec format for the file. Restart the agent to load the policy.
+Save the device spec as JSON in `/etc/zorva/agent-policy.json`. If you keep
+the policy elsewhere, set `ZORVA_LOCAL_POLICY_PATH` to its path. The packaged
+service reads optional settings from `/etc/zorva/agent.env`. Keep these files
+readable only by root. Restart `zorvad` to load the policy.
 
 For example, this policy adds a report-only check for security updates.
 
