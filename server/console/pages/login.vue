@@ -2,41 +2,48 @@
   <section class="auth-card">
     <h1>Administrator Sign In</h1>
     <p class="subtitle">
-      Authenticate with a registered passkey or your organization's OIDC identity provider.
+      Sign in with the browser you used to set up Zorva, or use your organization’s single sign-on.
     </p>
 
-    <p v-if="errorMessage" class="error">
+    <p v-if="errorMessage" class="error" role="alert">
       {{ errorMessage }}
     </p>
 
     <div class="auth-actions">
+      <button type="button" :disabled="busy" @click="signInWithBrowser">
+        Sign in with this browser
+      </button>
       <button type="button" :disabled="busy" @click="signInWithOidc">
         {{ busy ? 'Redirecting...' : 'Sign in with SSO (OIDC)' }}
       </button>
     </div>
 
-    <form class="passkey-form" @submit.prevent="submitPasskeyAssertion">
-      <h2>Passkey Sign In</h2>
-      <label>
-        Credential ID
-        <input v-model="credentialId" type="text" required placeholder="cred-...">
-      </label>
-      <label>
-        Ed25519 Signature (Base64)
-        <input v-model="signatureB64" type="text" required placeholder="Base64 signature">
-      </label>
-      <button type="submit" :disabled="busy">
-        Verify Passkey
-      </button>
-    </form>
+    <details>
+      <summary>Use an existing sign-in key</summary>
+      <form class="passkey-form" @submit.prevent="submitPasskeyAssertion">
+        <label>
+          Credential ID
+          <input v-model="credentialId" type="text" required placeholder="cred-...">
+        </label>
+        <label>
+          Ed25519 Signature (Base64)
+          <input v-model="signatureB64" type="text" required placeholder="Base64 signature">
+        </label>
+        <button type="submit" :disabled="busy">
+          Verify Passkey
+        </button>
+      </form>
+    </details>
 
     <p class="setup-link">
-      First time deploying Zorva? <NuxtLink to="/setup">Complete initial admin bootstrap</NuxtLink>.
+      First time deploying Zorva? <NuxtLink to="/setup">Create your Owner account</NuxtLink>.
     </p>
   </section>
 </template>
 
 <script setup lang="ts">
+import { loadBrowserSignIn, signBrowserChallenge } from '../utils/browserSignIn'
+
 const { startOidcLogin, startPasskeyLogin, finishPasskeyLogin } = useMdmApi()
 const router = useRouter()
 
@@ -53,6 +60,28 @@ async function signInWithOidc() {
     window.location.href = res.auth_url
   } catch (err: unknown) {
     errorMessage.value = err instanceof Error ? err.message : 'Unable to start OIDC login.'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function signInWithBrowser() {
+  busy.value = true
+  errorMessage.value = null
+  try {
+    const credential = await loadBrowserSignIn()
+    if (!credential) {
+      throw new Error('This browser has no saved sign-in key. Use the browser where you set up your account or choose single sign-on.')
+    }
+    const challenge = await startPasskeyLogin()
+    await finishPasskeyLogin({
+      challenge_id: challenge.challenge_id,
+      credential_id: credential.id,
+      signature_b64: await signBrowserChallenge(credential, challenge.challenge_b64),
+    })
+    await router.push('/')
+  } catch (err: unknown) {
+    errorMessage.value = err instanceof Error ? err.message : 'Unable to sign in with this browser.'
   } finally {
     busy.value = false
   }
@@ -90,6 +119,9 @@ async function submitPasskeyAssertion() {
   margin-bottom: 1rem;
 }
 .auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
   margin-bottom: 1.5rem;
 }
 .passkey-form {

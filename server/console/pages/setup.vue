@@ -1,47 +1,51 @@
 <template>
   <section class="auth-card">
-    <h1>Initial Admin Bootstrap</h1>
+    <h1>Create your Owner account</h1>
     <p class="subtitle">
-      Enter the one-time setup token printed in <code>zorva-server</code> startup logs to create the first Owner account.
+      Use the one-time setup code from your server to finish setting up Zorva.
     </p>
 
-    <p v-if="errorMessage" class="error">
+    <p v-if="errorMessage" class="error" role="alert">
       {{ errorMessage }}
     </p>
 
     <form class="setup-form" @submit.prevent="submitBootstrap">
       <label>
-        Bootstrap Token
+        Setup code
         <input v-model="token" type="password" required autocomplete="one-time-code">
       </label>
       <label>
-        Owner Email
-        <input v-model="email" type="email" required placeholder="admin@example.com">
+        Email address
+        <input v-model="email" type="email" required autocomplete="email">
       </label>
       <label>
-        Display Name
-        <input v-model="displayName" type="text" required placeholder="Fleet Owner">
+        Your name
+        <input v-model="displayName" type="text" required autocomplete="name">
       </label>
-      <label>
-        Passkey Credential ID
-        <input v-model="credentialId" type="text" required placeholder="cred-owner-1">
-      </label>
-      <label>
-        Ed25519 Public Key (Base64)
-        <input v-model="publicKeyB64" type="text" required placeholder="Base64 32-byte key">
-      </label>
-      <label>
-        Passkey Label (optional)
-        <input v-model="label" type="text" placeholder="Workstation Security Key">
-      </label>
+      <p class="subtitle">
+        Use this browser to sign in again. Clearing its site data removes your sign-in key.
+      </p>
+      <details>
+        <summary>Use an existing sign-in key</summary>
+        <label>
+          Credential ID
+          <input v-model="credentialId" type="text">
+        </label>
+        <label>
+          Ed25519 public key (Base64)
+          <input v-model="publicKeyB64" type="text">
+        </label>
+      </details>
       <button type="submit" :disabled="busy">
-        {{ busy ? 'Creating Owner...' : 'Complete Bootstrap' }}
+        {{ busy ? 'Creating account…' : 'Create Owner account' }}
       </button>
     </form>
   </section>
 </template>
 
 <script setup lang="ts">
+import { prepareBrowserSignIn } from '../utils/browserSignIn'
+
 const { completeBootstrap } = useMdmApi()
 const route = useRoute()
 const router = useRouter()
@@ -51,7 +55,6 @@ const email = ref('')
 const displayName = ref('')
 const credentialId = ref('')
 const publicKeyB64 = ref('')
-const label = ref('')
 const busy = ref(false)
 const errorMessage = ref<string | null>(null)
 
@@ -59,13 +62,23 @@ async function submitBootstrap() {
   busy.value = true
   errorMessage.value = null
   try {
+    const id = credentialId.value.trim()
+    const publicKey = publicKeyB64.value.trim()
+    if (Boolean(id) !== Boolean(publicKey)) {
+      throw new Error('Enter both the credential ID and public key to use an existing sign-in key.')
+    }
+    const credential = id
+      ? { id, publicKey }
+      : await prepareBrowserSignIn().catch(() => {
+        throw new Error('This browser could not save a sign-in key. Use a current browser with site storage enabled.')
+      })
     await completeBootstrap({
       token: token.value.trim(),
       email: email.value.trim(),
       display_name: displayName.value.trim(),
-      credential_id: credentialId.value.trim(),
-      public_key_b64: publicKeyB64.value.trim(),
-      label: label.value.trim() || null,
+      credential_id: credential.id,
+      public_key_b64: credential.publicKey,
+      label: id ? null : 'Browser sign-in',
     })
     await router.push('/')
   } catch (err: unknown) {
@@ -99,6 +112,34 @@ async function submitBootstrap() {
   gap: 0.25rem;
   font-weight: 500;
 }
+.setup-form input,
+.setup-form button {
+  border: 1px solid #9ca7b4;
+  border-radius: 0.375rem;
+  font: inherit;
+  padding: 0.625rem 0.75rem;
+}
+
+.setup-form button {
+  background: #18273b;
+  color: white;
+  cursor: pointer;
+}
+
+.setup-form button:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.setup-form summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.setup-form details label {
+  margin-top: 0.75rem;
+}
+
 .error {
   color: #cf222e;
   margin-bottom: 1rem;
