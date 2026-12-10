@@ -233,3 +233,25 @@ to create the Home page first.
 During early development, work and commit directly on `main`. Do not create
 feature branches. This rule will be removed when the project moves to a
 branch and pull request workflow.
+
+### Keep up with remote main
+
+Pull changes from `origin/main` before you start work, regularly during
+long tasks, and before you push. Check for local changes before you pull
+and preserve work in progress. If the histories have diverged, rebase local
+commits that you have not pushed or merge `origin/main` into your branch.
+Run the relevant checks again after you integrate upstream changes.
+
+### Never force push
+
+Never force push. This includes `git push --force`, `git push --force-with-lease`,
+`git push -f`, and any push that rewrites or deletes history on a remote.
+This applies to every remote and every branch, including `main`, feature
+branches, tags, and the wiki repository (`OpenHATOS/zorva.wiki`).
+
+Only a human user can authorize a force push, and only with a clear and
+direct instruction for that specific push. Approval given earlier, approval
+for a different branch, or a general request to "clean up" or "fix the
+history" does not count. If a push is rejected, pull and rebase or merge
+the remote changes. If that is not possible, stop and ask the user. Do not
+work around the rejection with a force push.
