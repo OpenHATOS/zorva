@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.10.0)
+policy_module(mdm_serviced, 1.11.0)
 
 ########################################
 #
@@ -14,6 +14,9 @@ corecmd_executable_file(mdm_serviced_btrfs_exec_t)
 
 type mdm_serviced_pkcheck_exec_t;
 corecmd_executable_file(mdm_serviced_pkcheck_exec_t)
+
+type mdm_serviced_wg_exec_t;
+corecmd_executable_file(mdm_serviced_wg_exec_t)
 
 gen_require(`
     attribute userdomain;
@@ -71,6 +74,15 @@ can_exec(mdm_serviced_t, mdm_serviced_btrfs_exec_t)
 allow mdm_serviced_t tracefs_t:dir { add_name create getattr search write };
 allow mdm_serviced_t tracefs_t:file { create getattr open read write };
 allow mdm_serviced_t tracefs_t:filesystem getattr;
+
+# The mesh applies its owned WireGuard interface through wg and ip.
+can_exec(mdm_serviced_t, mdm_serviced_wg_exec_t)
+allow mdm_serviced_t self:netlink_generic_socket create_socket_perms;
+allow mdm_serviced_t self:netlink_route_socket nlmsg_write;
+optional_policy(`
+    gen_require(`type ifconfig_exec_t;')
+    can_exec(mdm_serviced_t, ifconfig_exec_t)
+')
 
 # Runtime Unix socket directory (/run/zorva and the legacy path)
 manage_dirs_pattern(mdm_serviced_t, mdm_serviced_var_run_t, mdm_serviced_var_run_t)
