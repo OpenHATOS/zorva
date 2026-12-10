@@ -428,7 +428,7 @@ sudo systemd-run --unit=zorva-bypass-fixture-dns /usr/sbin/dnsmasq \
 REMOTE_SERVER
 
 # Verify server health and PostgreSQL readiness via forwarded port
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "${E2E_API_READY_ATTEMPTS:-30}"); do
     if [[ "$(api_curl -fsS "$API_URL/readyz" 2>/dev/null || true)" == "ready" ]]; then
         break
     fi

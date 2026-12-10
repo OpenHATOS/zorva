@@ -96,7 +96,8 @@ workspaces and uses disposable Fedora Cloud VM overlays. Set
 
 Set `E2E_SSH_ATTEMPTS` to increase the boot wait on a busy VM host. The
 default is 90 attempts with a two-second pause between attempts. Set
-`KEEP_E2E_ARTIFACTS=1` to retain the logs. On failure, look for
+`E2E_API_READY_ATTEMPTS` to give initial PostgreSQL migrations more time.
+The default is 30 attempts, one second apart. Set `KEEP_E2E_ARTIFACTS=1` to retain the logs. On failure, look for
 `client-failure.log` in the artifact directory for the agent service state,
 socket status, and journal. The `server-failure.log` file records server
 service state, the HTTPS listener, and recent journal entries.
