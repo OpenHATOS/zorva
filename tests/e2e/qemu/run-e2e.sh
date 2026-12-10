@@ -1209,7 +1209,8 @@ if [[ -n "${ZORVA_TEST_PREVIOUS_AGENT_RPM:-}" ]]; then
 fi
 scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$PEER_INITIAL_RPM" "$RUN_DIR/https-ca.pem" fedora@127.0.0.1:/tmp/
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
-    "${PEER_INITIAL_RPM##*/}" "$PEER_UNIT" "$TRUSTED_POLICY_KEYS" <<'REMOTE_MESH_PEER'
+    "${PEER_INITIAL_RPM##*/}" "$PEER_UNIT" "$TRUSTED_POLICY_KEYS" \
+    "${E2E_PEER_READY_ATTEMPTS:-60}" <<'REMOTE_MESH_PEER'
 set -euo pipefail
 sudo dnf5 -y install "/tmp/$1" wireguard-tools nftables \
     xorg-x11-server-Xvfb xdotool xclip glib2 dejavu-sans-fonts
@@ -1232,11 +1233,14 @@ fi
 sudo systemctl enable --now "$2"
 peer_socket=/run/zorva/zorva.sock
 if [[ "$2" == mdm-serviced ]]; then peer_socket=/run/mdm-serviced/ipc.sock; fi
-for _ in $(seq 1 20); do
-    if [[ -S "$peer_socket" ]]; then break; fi
+for _ in $(seq 1 "$4"); do
+    if [[ -S "$peer_socket" ]] && systemctl is-active --quiet "$2"; then exit 0; fi
     sleep 1
 done
-test -S "$peer_socket"
+echo "error: mesh peer $2 did not open $peer_socket" >&2
+systemctl show "$2" -p ActiveState -p SubState -p Result -p NRestarts >&2
+sudo journalctl -u "$2" -b --no-pager -n 60 >&2
+exit 1
 REMOTE_MESH_PEER
 
 if [[ -n "${ZORVA_TEST_PREVIOUS_AGENT_RPM:-}" ]]; then
