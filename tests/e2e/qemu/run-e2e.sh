@@ -1008,16 +1008,15 @@ echo "  Signed administrator commands isolated and released the client over auth
 # The server guest also runs an enrolled agent to serve the private HTTP fixture.
 scp "${SSH_OPTS[@]}" -P "$SERVER_SSH_PORT" "$AGENT_RPM" "$RUN_DIR/https-ca.pem" fedora@127.0.0.1:/tmp/
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
-    "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" "$ENROLL_TOKEN" <<'REMOTE_MESH_PEER'
+    "${AGENT_RPM##*/}" <<'REMOTE_MESH_PEER'
 set -euo pipefail
-sudo dnf5 -y install "/tmp/$2" wireguard-tools nftables
+sudo dnf5 -y install "/tmp/$1" wireguard-tools nftables
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 echo '10.42.0.10 management.zorva.test' | sudo tee -a /etc/hosts >/dev/null
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
 sudo tee /etc/systemd/system/mdm-serviced.service.d/mesh.conf >/dev/null <<EOF
 [Service]
 Environment=MDM_HOSTNAME=mesh-peer
-Environment=MDM_POLICY_TRUSTED_KEYS=$1
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_MESH_ENDPOINT=10.42.0.10:51820
 Environment=MDM_COLLECT_PACKAGES=false
@@ -1028,9 +1027,47 @@ for _ in $(seq 1 20); do
     if [[ -S /run/mdm-serviced/ipc.sock ]]; then break; fi
     sleep 1
 done
-sudo MDM_ENROLLMENT_TOKEN="$3" mdm enroll --api-url https://management.zorva.test:8080
-sudo mdm sync
 REMOTE_MESH_PEER
+
+# The peer trusts the policy keys from the code, without a local signing-key drop-in.
+create_peer_code() {
+    api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+        -H 'Content-Type: application/json' \
+        --data '{"max_uses":1,"api_url":"https://management.zorva.test:8080","default_pack_id":"essentials"}' \
+        "$API_URL/api/v1/enrollment-codes"
+}
+create_peer_code > "$RUN_DIR/peer-enrollment.json"
+jq -er '.compact_code' "$RUN_DIR/peer-enrollment.json" > "$RUN_DIR/peer-enrollment.code"
+python3 - "$RUN_DIR/peer-enrollment.code" > "$RUN_DIR/peer-enrollment-bad.code" <<'PYTHON'
+import base64
+import json
+import pathlib
+import sys
+
+encoded = pathlib.Path(sys.argv[1]).read_text().strip().split(":", 1)[1]
+bundle = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+bundle["ca_fingerprint_sha256"] = "00" * 32
+print("mdm-enroll:" + base64.urlsafe_b64encode(json.dumps(bundle).encode()).decode().rstrip("="))
+PYTHON
+if ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo mdm enroll -' \
+    < "$RUN_DIR/peer-enrollment-bad.code" > "$RUN_DIR/peer-enrollment-bad.log" 2>&1; then
+    echo "error: packaged agent accepted the wrong enrollment CA fingerprint" >&2
+    exit 1
+fi
+grep -F 'CA fingerprint does not match' "$RUN_DIR/peer-enrollment-bad.log" >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo mdm enroll - --json' \
+    < "$RUN_DIR/peer-enrollment.code" | jq -e '.device.enrollment == "enrolled"' >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl restart mdm-serviced &&
+     for attempt in $(seq 1 20); do
+         if mdm status --json >/dev/null 2>&1; then exec sudo mdm sync --json; fi
+         sleep 1
+     done
+     exit 1' |
+    jq -e '.remote_synced' >/dev/null
+code_id="$(jq -er '.code_id' "$RUN_DIR/peer-enrollment.json")"
+admin_get /api/v1/enrollment-codes |
+    jq -e --arg id "$code_id" 'any(.[]; .code_id == $id and .used_count == 1 and .compact_code == null)' >/dev/null
+echo "  The packaged mesh peer rejected a mismatched CA and enrolled with a single-use code."
 
 NODES="$(admin_get '/api/v1/mesh/nodes')"
 MESH_TARGET="$(jq -er '.[] | select(.magic_dns_label == "mesh-peer").device_id' <<<"$NODES")"

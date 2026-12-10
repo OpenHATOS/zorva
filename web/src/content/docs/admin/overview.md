@@ -491,6 +491,27 @@ Use `format=pdf` for a one-page fleet summary. The insurance questionnaire at
 `GET /api/v1/reports/questionnaire` uses reported check passes to answer its
 questions.
 
+## Enrol with a CA-pinned code
+
+Use an administrator session to create a code with
+`POST /api/v1/enrollment-codes`. Set `api_url` to the reachable HTTPS origin.
+Set `max_uses` and `expires_in_hours` to limit where the code can be used.
+Optionally include `default_pack_id` to apply a pack at enrolment.
+
+On the unenrolled device, the HTTPS server certificate must be trusted by
+the system or by the agent's configured `ZORVA_TLS_CA_PATH`. Save the code
+in a private file and run these commands.
+
+```sh
+sudo mdm enroll - < /secure/path/enrollment.code
+sudo mdm sync
+```
+
+The agent checks the device CA fingerprint before it sends the code. After
+enrolment, it uses the code's signing keys for policy, mesh maps, and remote
+commands. If you set `MDM_POLICY_TRUSTED_KEYS` explicitly, the agent uses
+those configured keys instead. Share codes only with their intended users.
+
 ## HTTPS for device sync
 
 Set `ZORVA_TLS_CERT_PATH` and `ZORVA_TLS_KEY_PATH` on the server to use its

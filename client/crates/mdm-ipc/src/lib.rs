@@ -396,6 +396,18 @@ impl LocalServiceClient {
         parse_json_response(resp).await
     }
 
+    /// Redeems an enrollment code through the local agent.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the code is invalid or the agent cannot enroll.
+    pub async fn enroll_with_code(
+        &self,
+        code: &mdm_core::EnrollmentCodeBundle,
+    ) -> Result<LocalServiceStatus, IpcError> {
+        let url = format!("{}/v1/enroll/code", self.base_url);
+        parse_json_response(self.http.post(url).json(code).send().await?).await
+    }
+
     /// Triggers an immediate sync with the configured remote Web API.
     ///
     /// # Errors

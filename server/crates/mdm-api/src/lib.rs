@@ -2000,15 +2000,23 @@ async fn enroll_csr(
     headers: HeaderMap,
     Json(req): Json<CsrEnrollRequest>,
 ) -> Result<(StatusCode, Json<CsrEnrollResponse>), ApiError> {
-    if let Some(expected) = &state.enrollment_token {
-        let provided = headers
-            .get("x-enrollment-token")
-            .and_then(|v| v.to_str().ok());
-        if provided != Some(expected.as_str()) {
-            return Err(ApiError::Unauthorized(
-                "missing or invalid bootstrap enrollment token".to_owned(),
-            ));
-        }
+    let provided = headers
+        .get("x-enrollment-token")
+        .and_then(|v| v.to_str().ok());
+    if let Some(pin) = headers.get("x-enrollment-ca-pin") {
+        let pin = pin
+            .to_str()
+            .map_err(|_| ApiError::BadRequest("invalid CA fingerprint".to_owned()))?;
+        let token = provided
+            .ok_or_else(|| ApiError::Unauthorized("enrollment code is required".to_owned()))?;
+        return enrollment::enroll_code_csr(&state, token, pin, req).await;
+    }
+    if let Some(expected) = &state.enrollment_token
+        && provided != Some(expected.as_str())
+    {
+        return Err(ApiError::Unauthorized(
+            "missing or invalid bootstrap enrollment token".to_owned(),
+        ));
     }
 
     let hostname = validate_hostname(&req.hostname)
@@ -2157,18 +2165,8 @@ async fn store_device_cert(
 ) -> Result<(), ApiError> {
     match store {
         DeviceStore::Postgres(pool) => {
-            sqlx::query(
-                "INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after, tpm_backed) VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(&cert.serial_hex)
-            .bind(device_id.as_uuid())
-            .bind(&cert.fingerprint_sha256)
-            .bind(cert.not_before)
-            .bind(cert.not_after)
-            .bind(tpm_backed)
-            .execute(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
+            let mut connection = pool.acquire().await.map_err(|_| ApiError::Internal)?;
+            store_postgres_device_cert(&mut connection, device_id, cert, tpm_backed).await?;
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
@@ -2183,6 +2181,27 @@ async fn store_device_cert(
             );
         }
     }
+    Ok(())
+}
+
+async fn store_postgres_device_cert(
+    connection: &mut sqlx::PgConnection,
+    device_id: DeviceId,
+    cert: &mdm_core::ClientCertBundle,
+    tpm_backed: bool,
+) -> Result<(), ApiError> {
+    sqlx::query(
+                "INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after, tpm_backed) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&cert.serial_hex)
+            .bind(device_id.as_uuid())
+            .bind(&cert.fingerprint_sha256)
+            .bind(cert.not_before)
+            .bind(cert.not_after)
+            .bind(tpm_backed)
+            .execute(connection)
+            .await
+            .map_err(|_| ApiError::Internal)?;
     Ok(())
 }
 

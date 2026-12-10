@@ -200,7 +200,8 @@ async fn sync(
         .json()
         .await
         .map_err(|err| err.to_string())?;
-    mdm_core::verify_network_map(&state.policy_keyring, &map).map_err(|err| err.to_string())?;
+    mdm_core::verify_network_map(&state.effective_policy_keyring().await, &map)
+        .map_err(|err| err.to_string())?;
     if map.payload.self_node.device_id != device
         || map.payload.self_node.wireguard_pubkey != public_key
     {

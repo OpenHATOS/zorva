@@ -13,6 +13,7 @@ pub mod commands;
 pub mod crypto_provider;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
+mod enrollment_code;
 pub mod facts;
 pub mod fedora_packages;
 pub mod firewall_provider;
@@ -185,6 +186,8 @@ struct PersistedState {
     last_policy_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_management_peer: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    code_policy_keys: Vec<TrustedPolicyKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +211,7 @@ struct InnerState {
     isolation_active: bool,
     management_pin: Option<ManagementPin>,
     last_management_peer: Option<SocketAddr>,
+    code_policy_keys: Vec<TrustedPolicyKey>,
 }
 
 /// Shared state for the local MDM daemon.
@@ -220,6 +224,7 @@ pub struct ServiceState {
     protection_event_sync: bool,
     mesh: Option<Arc<tokio::sync::Mutex<mesh_runtime::MeshRuntime>>>,
     isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
+    enrollment_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: Option<PathBuf>,
     secret_store: Option<Arc<dyn DaemonSecretStore>>,
     identity_store: Option<DeviceIdentityStore>,
@@ -291,8 +296,18 @@ impl ServiceState {
                 PolicyKeyRing::new()
             });
 
-        let (mut initial_spec, active_bundle, last_policy_sequence) =
-            restore_cached_bundle(&policy_keyring, device_id, persisted.as_ref());
+        let code_policy_keys = persisted
+            .as_ref()
+            .filter(|saved| saved.api_url == api_url)
+            .map_or_else(Vec::new, |saved| saved.code_policy_keys.clone());
+        let code_keyring = PolicyKeyRing::from_keys(&code_policy_keys)
+            .ok()
+            .filter(|_| policy_keyring.is_empty() && !code_policy_keys.is_empty());
+        let (mut initial_spec, active_bundle, last_policy_sequence) = restore_cached_bundle(
+            code_keyring.as_ref().unwrap_or(&policy_keyring),
+            device_id,
+            persisted.as_ref(),
+        );
         if api_url.is_none()
             && active_bundle.is_none()
             && let Some(policy) = &config.local_policy
@@ -377,6 +392,7 @@ impl ServiceState {
                 isolation_active: false,
                 management_pin: None,
                 last_management_peer,
+                code_policy_keys,
             })),
             http,
             management_ca: config.management_ca.clone(),
@@ -393,6 +409,7 @@ impl ServiceState {
                     )))
                 }),
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
+            enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             state_path: config.state_path.clone(),
             secret_store,
             identity_store,
@@ -421,6 +438,17 @@ impl ServiceState {
         }
 
         state
+    }
+
+    async fn effective_policy_keyring(&self) -> PolicyKeyRing {
+        let guard = self.inner.read().await;
+        if !self.policy_keyring.is_empty() || guard.code_policy_keys.is_empty() {
+            return self.policy_keyring.clone();
+        }
+        PolicyKeyRing::from_keys(&guard.code_policy_keys).unwrap_or_else(|err| {
+            tracing::warn!(%err, "invalid policy keys from enrollment code");
+            PolicyKeyRing::new()
+        })
     }
 
     /// Overrides the [`LocalAuthorizer`] used for mutating IPC endpoints (primarily for tests).
@@ -632,6 +660,7 @@ impl ServiceState {
                     active_bundle: guard.active_bundle.clone(),
                     last_policy_sequence: guard.last_policy_sequence,
                     last_management_peer: guard.last_management_peer,
+                    code_policy_keys: guard.code_policy_keys.clone(),
                 },
                 guard.enrollment_token.clone(),
             )
@@ -723,6 +752,7 @@ fn persist_initial_state(
         active_bundle: None,
         last_policy_sequence: 0,
         last_management_peer: None,
+        code_policy_keys: Vec::new(),
     };
     if !path.exists()
         && let Err(err) = save_persisted_state(path, &snapshot)
@@ -771,6 +801,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/checks/run", post(run_local_checks))
         .route("/v1/checks/catalog", get(get_checks_catalog))
         .route("/v1/enroll", post(enroll))
+        .route("/v1/enroll/code", post(enrollment_code::enroll))
         .route("/v1/sync", post(trigger_sync))
         .route("/v1/unenroll", post(unenroll))
         .layer(TimeoutLayer::with_status_code(
@@ -1288,6 +1319,7 @@ async fn enroll(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!(problem))).into_response();
     }
 
+    let _enrollment = state.enrollment_lock.lock().await;
     let (snapshot, endpoint_changed) = {
         let mut guard = state.inner.write().await;
         if guard.isolation_active {
@@ -1295,6 +1327,7 @@ async fn enroll(
         }
         let endpoint_changed = guard.api_url.as_deref() != Some(trimmed);
         if endpoint_changed {
+            guard.code_policy_keys.clear();
             guard.last_management_peer = None;
         }
         guard.api_url = Some(trimmed.to_owned());
@@ -1439,6 +1472,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.api_url = None;
         guard.last_management_peer = None;
         guard.enrollment_token = None;
+        guard.code_policy_keys.clear();
         guard.active_bundle = None;
         guard.client_cert = None;
         guard.device.spec = state.local_policy.clone().unwrap_or_default();
@@ -1849,10 +1883,12 @@ async fn apply_signed_sync_response(
         ));
     };
 
-    let verified = match state
-        .policy_keyring
-        .verify(&bundle, device_id, last_seq, Utc::now())
-    {
+    let verified = match state.effective_policy_keyring().await.verify(
+        &bundle,
+        device_id,
+        last_seq,
+        Utc::now(),
+    ) {
         Ok(v) => v,
         Err(err) => {
             tracing::warn!(%err, %endpoint, "rejected invalid or replayed policy bundle");

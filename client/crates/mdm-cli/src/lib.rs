@@ -50,7 +50,7 @@ pub enum Command {
     Firmware,
     /// Configure the local service to enroll with a remote `mdm-api` server using an enrollment code or `--api-url`.
     Enroll {
-        /// Compact enrollment code (`mdm-enroll:...`) generated from the admin console.
+        /// Compact enrollment code from the admin console. Use `-` to read it from stdin.
         #[arg(value_name = "CODE")]
         code: Option<String>,
         /// Base URL of the remote `mdm-api` server.
@@ -435,32 +435,36 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         }
         Command::Enroll { code, api_url } => {
-            let (resolved_url, enrollment_token) = if let Some(raw_code) = code {
+            let status = if let Some(mut raw_code) = code {
+                if raw_code == "-" {
+                    raw_code.clear();
+                    std::io::stdin().read_line(&mut raw_code).map_err(|err| {
+                        CliError::InvalidArgs(format!("could not read enrollment code: {err}"))
+                    })?;
+                }
                 let bundle = mdm_core::EnrollmentCodeBundle::decode_compact(&raw_code)
                     .map_err(CliError::InvalidArgs)?;
-                (bundle.api_url, Some(bundle.token))
+                client.enroll_with_code(&bundle).await?
             } else {
-                let url = api_url.ok_or_else(|| {
+                let api_url = api_url.ok_or_else(|| {
                     CliError::InvalidArgs(
                         "provide either a compact enrollment <code> or --api-url <URL>".to_owned(),
                     )
                 })?;
-                // Read optional enrollment token from env or oo7 Secret Service rather than CLI args
-                // to avoid leaking secrets in process listings.
-                let tok = std::env::var("MDM_ENROLLMENT_TOKEN").ok().or_else(|| {
+                // Read optional enrollment token from env or oo7 Secret Service rather than CLI args.
+                let enrollment_token = std::env::var("MDM_ENROLLMENT_TOKEN").ok().or_else(|| {
                     Oo7SecretServiceStore
                         .get_secret("enrollment_token")
                         .ok()
                         .flatten()
                 });
-                (url, tok)
+                client
+                    .enroll(&EnrollRequest {
+                        api_url,
+                        enrollment_token,
+                    })
+                    .await?
             };
-            let status = client
-                .enroll(&EnrollRequest {
-                    api_url: resolved_url,
-                    enrollment_token,
-                })
-                .await?;
             if cli.json {
                 Ok(serde_json::to_string_pretty(&status)?)
             } else {

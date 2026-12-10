@@ -88,7 +88,7 @@ async fn load_postgres_pack(
 }
 
 /// Validates entries/overrides against the catalog and resolves `Vec<ResolvedCheck>`.
-fn resolve_checks(
+pub(crate) fn resolve_checks(
     pack: &CheckPack,
     overrides: &[CheckOverride],
     catalog: &BTreeMap<CheckId, CheckDefinition>,
@@ -603,16 +603,27 @@ async fn assign_postgres_pack(
     now: chrono::DateTime<Utc>,
 ) -> Result<DeviceAssignment, ApiError> {
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
-    let pack = load_postgres_pack(&mut tx, &request.pack_id).await?.pack;
-    let mut spec = lock_device_spec(&mut tx, device_id).await?;
-    let catalog = checks_store::postgres_device_catalog(&mut tx, device_id).await?;
+    let assignment = assign_postgres_pack_on(&mut tx, device_id, request, now).await?;
+    tx.commit().await.map_err(|_| ApiError::Internal)?;
+    Ok(assignment)
+}
+
+pub(crate) async fn assign_postgres_pack_on(
+    connection: &mut sqlx::PgConnection,
+    device_id: DeviceId,
+    request: DeviceAssignmentRequest,
+    now: chrono::DateTime<Utc>,
+) -> Result<DeviceAssignment, ApiError> {
+    let pack = load_postgres_pack(connection, &request.pack_id).await?.pack;
+    let mut spec = lock_device_spec(connection, device_id).await?;
+    let catalog = checks_store::postgres_device_catalog(connection, device_id).await?;
     let resolved = resolve_checks(&pack, &request.overrides, &catalog)?;
     spec.checks.clone_from(&resolved);
     if let Some(window) = &request.maintenance_window_utc {
         spec.policies
             .insert("patches.maintenance_window_utc".to_owned(), window.clone());
     }
-    save_device_spec(&mut tx, device_id, spec).await?;
+    save_device_spec(connection, device_id, spec).await?;
     sqlx::query(
         "INSERT INTO device_assignments (device_id, pack_id, pack_version, overrides_json, maintenance_window_utc, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6)
@@ -626,10 +637,9 @@ async fn assign_postgres_pack(
     .bind(sqlx::types::Json(&request.overrides))
     .bind(&request.maintenance_window_utc)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *connection)
     .await
     .map_err(|_| ApiError::Internal)?;
-    tx.commit().await.map_err(|_| ApiError::Internal)?;
     Ok(DeviceAssignment {
         device_id,
         pack_id: pack.id,

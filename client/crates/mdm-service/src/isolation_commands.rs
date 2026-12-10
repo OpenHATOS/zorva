@@ -38,6 +38,7 @@ pub(super) async fn process(
             return;
         }
     };
+    let keyring = state.effective_policy_keyring().await;
     commands.sort_unstable_by_key(|command| command.payload.sequence);
     for command in commands {
         let payload = &command.payload;
@@ -49,7 +50,7 @@ pub(super) async fn process(
         let Ok(id) = payload.command_id.parse::<uuid::Uuid>() else {
             continue;
         };
-        if verify_remote_command(&state.policy_keyring, &command, device_id, Utc::now()).is_err()
+        if verify_remote_command(&keyring, &command, device_id, Utc::now()).is_err()
             || last.as_ref().is_some_and(|receipt| {
                 payload.sequence < receipt.sequence
                     || (payload.sequence == receipt.sequence

@@ -196,120 +196,240 @@ pub(crate) async fn revoke_enrollment_code(
 /// # Errors
 ///
 /// Returns clear RFC 9457 error messages if the code is unknown, expired, exhausted, revoked, or CA pin mismatches.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Handles both memory and Postgres enrollment-code validation and device provisioning"
-)]
 pub(crate) async fn enroll_with_code(
     State(state): State<AppState>,
     Json(req): Json<CodeEnrollRequest>,
 ) -> Result<(StatusCode, Json<DeviceRecord>), ApiError> {
-    validate_hostname(&req.hostname).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let hostname =
+        validate_hostname(&req.hostname).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     if let Some(ref pin) = req.ca_fingerprint_sha256 {
         verify_ca_pin_sha256(state.device_ca.ca_cert_der(), pin).map_err(ApiError::Forbidden)?;
     }
+    let record = build_enrolled_device_record(req.device_id, hostname.to_owned(), Utc::now());
+    let record = redeem_code(&state.store, &req.token, record, None).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
 
-    let now = Utc::now();
-    let token_hash = hash_token_hex(req.token.trim());
+pub(crate) async fn enroll_code_csr(
+    state: &AppState,
+    token: &str,
+    pin: &str,
+    req: mdm_core::CsrEnrollRequest,
+) -> Result<(StatusCode, Json<mdm_core::CsrEnrollResponse>), ApiError> {
+    verify_ca_pin_sha256(state.device_ca.ca_cert_der(), pin).map_err(ApiError::Forbidden)?;
+    let hostname =
+        validate_hostname(&req.hostname).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let pubkey =
+        mdm_core::verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let cert = state
+        .device_ca
+        .issue_client_cert(req.csr.device_id, &pubkey, 86_400)
+        .map_err(|_| ApiError::Internal)?;
+    let mut record =
+        build_enrolled_device_record(req.csr.device_id, hostname.to_owned(), Utc::now());
+    record.form_factor = req.form_factor;
+    record.platform = req.platform;
+    "unknown".clone_into(&mut record.status.os_version);
+    record
+        .status
+        .facts
+        .insert("tpm_backed".to_owned(), req.csr.tpm_backed.to_string());
+    let record = redeem_code(
+        &state.store,
+        token,
+        record,
+        Some((&cert, req.csr.tpm_backed)),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(mdm_core::CsrEnrollResponse {
+            enrollment: record.enrollment,
+            certificate: cert,
+        }),
+    ))
+}
 
-    match &state.store {
+fn check_code_availability(
+    revoked: Option<chrono::DateTime<Utc>>,
+    expires: chrono::DateTime<Utc>,
+    used: u32,
+    max: u32,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), ApiError> {
+    let detail = if revoked.is_some() {
+        "enrollment code has been revoked"
+    } else if expires <= now {
+        "enrollment code has expired"
+    } else if used >= max {
+        "enrollment code usage limit exhausted"
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::Forbidden(detail.to_owned()))
+}
+
+async fn redeem_code(
+    store: &DeviceStore,
+    token: &str,
+    mut record: DeviceRecord,
+    cert: Option<(&mdm_core::ClientCertBundle, bool)>,
+) -> Result<DeviceRecord, ApiError> {
+    let now = record.status.last_seen;
+    let hash = hash_token_hex(token.trim());
+    match store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
-            let matched = guard
+            let code = guard
                 .enrollment
                 .codes
-                .values_mut()
-                .find(|c| c.code_hash == token_hash)
+                .values()
+                .find(|c| c.code_hash == hash)
                 .ok_or_else(|| ApiError::Unauthorized("invalid enrollment code".to_owned()))?;
-            if matched.view.revoked_at.is_some() {
+            check_code_availability(
+                code.view.revoked_at,
+                code.view.expires_at,
+                code.view.used_count,
+                code.view.max_uses,
+                now,
+            )?;
+            let code_id = code.view.code_id.clone();
+            if guard.devices.contains_key(&record.id) {
                 return Err(ApiError::Forbidden(
-                    "enrollment code has been revoked".to_owned(),
+                    "device ID already registered".to_owned(),
                 ));
             }
-            if matched.view.expires_at <= now {
-                return Err(ApiError::Forbidden(
-                    "enrollment code has expired".to_owned(),
-                ));
+            if let Some(pack_id) = &code.view.default_pack_id {
+                let pack = &guard
+                    .packs
+                    .packs
+                    .get(pack_id)
+                    .ok_or_else(|| ApiError::NotFound(format!("check pack '{pack_id}' not found")))?
+                    .pack;
+                let resolved_checks = crate::packs::resolve_checks(pack, &[], &BTreeMap::new())?;
+                record.spec.checks.clone_from(&resolved_checks);
+                let assignment = DeviceAssignment {
+                    device_id: record.id,
+                    pack_id: pack.id.clone(),
+                    pack_version: pack.version.clone(),
+                    overrides: Vec::new(),
+                    resolved_checks,
+                    maintenance_window_utc: None,
+                    updated_at: now,
+                };
+                guard.packs.assignments.insert(record.id, assignment);
             }
-            if matched.view.used_count >= matched.view.max_uses {
-                return Err(ApiError::Forbidden(
-                    "enrollment code usage limit exhausted".to_owned(),
-                ));
-            }
-            matched.view.used_count += 1;
-            let default_pack = matched.view.default_pack_id.clone();
-
-            let rec = build_enrolled_device_record(req.device_id, req.hostname, now);
             guard.devices.insert(
-                req.device_id,
+                record.id,
                 StoredDevice {
-                    record: rec.clone(),
+                    record: record.clone(),
                     policy_sequence: 0,
                     packages: None,
                     flatpak: None,
                     firmware: None,
                 },
             );
-            if let Some(pack_id) = default_pack {
-                guard.packs.assignments.insert(
-                    req.device_id,
-                    DeviceAssignment {
-                        device_id: req.device_id,
-                        pack_id,
-                        pack_version: "1".to_owned(),
-                        overrides: Vec::new(),
-                        resolved_checks: Vec::new(),
-                        maintenance_window_utc: None,
-                        updated_at: now,
+            if let Some((cert, _)) = cert {
+                guard.certificates.insert(
+                    cert.fingerprint_sha256.clone(),
+                    crate::StoredDeviceCert {
+                        device_id: record.id,
+                        fingerprint_sha256: cert.fingerprint_sha256.clone(),
+                        not_after: cert.not_after,
+                        revoked_at: None,
                     },
                 );
             }
-            Ok((StatusCode::CREATED, Json(rec)))
+            if let Some(code) = guard.enrollment.codes.get_mut(&code_id) {
+                code.view.used_count += 1;
+            }
         }
-        DeviceStore::Postgres(pool) => {
-            let row = sqlx::query(
-                "SELECT code_id, max_uses, used_count, default_pack_id, expires_at, revoked_at FROM enrollment_codes WHERE code_hash = $1",
-            )
-            .bind(&token_hash)
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?
-            .ok_or_else(|| ApiError::Unauthorized("invalid enrollment code".to_owned()))?;
-
-            let revoked_at: Option<chrono::DateTime<Utc>> =
-                row.try_get("revoked_at").map_err(|_| ApiError::Internal)?;
-            if revoked_at.is_some() {
-                return Err(ApiError::Forbidden(
-                    "enrollment code has been revoked".to_owned(),
-                ));
-            }
-            let expires_at: chrono::DateTime<Utc> =
-                row.try_get("expires_at").map_err(|_| ApiError::Internal)?;
-            if expires_at <= now {
-                return Err(ApiError::Forbidden(
-                    "enrollment code has expired".to_owned(),
-                ));
-            }
-            let max_uses: i32 = row.try_get("max_uses").map_err(|_| ApiError::Internal)?;
-            let used_count: i32 = row.try_get("used_count").map_err(|_| ApiError::Internal)?;
-            if used_count >= max_uses {
-                return Err(ApiError::Forbidden(
-                    "enrollment code usage limit exhausted".to_owned(),
-                ));
-            }
-            let code_id: String = row.try_get("code_id").map_err(|_| ApiError::Internal)?;
-            sqlx::query(
-                "UPDATE enrollment_codes SET used_count = used_count + 1 WHERE code_id = $1",
-            )
-            .bind(&code_id)
-            .execute(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
-
-            let rec = build_enrolled_device_record(req.device_id, req.hostname, now);
-            Ok((StatusCode::CREATED, Json(rec)))
-        }
+        DeviceStore::Postgres(pool) => redeem_postgres_code(pool, &hash, &mut record, cert).await?,
     }
+    Ok(record)
+}
+
+async fn redeem_postgres_code(
+    pool: &sqlx::PgPool,
+    hash: &str,
+    record: &mut DeviceRecord,
+    cert: Option<(&mdm_core::ClientCertBundle, bool)>,
+) -> Result<(), ApiError> {
+    let now = record.status.last_seen;
+    let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+    let pack_id = claim_postgres_code(&mut tx, hash, now).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(record.id.as_uuid())
+    .bind(&record.hostname)
+    .bind(crate::serialize_enum(&record.platform)?)
+    .bind(crate::serialize_enum(&record.form_factor)?)
+    .bind(crate::serialize_enum(&record.enrollment)?)
+    .bind(sqlx::types::Json(&record.spec))
+    .bind(sqlx::types::Json(&record.status))
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    if inserted.rows_affected() == 0 {
+        return Err(ApiError::Forbidden(
+            "device ID already registered".to_owned(),
+        ));
+    }
+    if let Some(pack_id) = pack_id {
+        let assignment = crate::packs::assign_postgres_pack_on(
+            &mut tx,
+            record.id,
+            mdm_core::DeviceAssignmentRequest {
+                pack_id,
+                overrides: Vec::new(),
+                maintenance_window_utc: None,
+            },
+            now,
+        )
+        .await?;
+        record.spec.checks = assignment.resolved_checks;
+    }
+    if let Some((cert, tpm_backed)) = cert {
+        crate::store_postgres_device_cert(&mut tx, record.id, cert, tpm_backed).await?;
+    }
+    tx.commit().await.map_err(|_| ApiError::Internal)?;
+    Ok(())
+}
+
+async fn claim_postgres_code(
+    connection: &mut sqlx::PgConnection,
+    hash: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<Option<String>, ApiError> {
+    let row = sqlx::query(
+        "SELECT code_id, max_uses, used_count, default_pack_id, expires_at, revoked_at
+         FROM enrollment_codes WHERE code_hash = $1 FOR UPDATE",
+    )
+    .bind(hash)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .ok_or_else(|| ApiError::Unauthorized("invalid enrollment code".to_owned()))?;
+    let used: i32 = row.try_get("used_count").map_err(|_| ApiError::Internal)?;
+    let max: i32 = row.try_get("max_uses").map_err(|_| ApiError::Internal)?;
+    check_code_availability(
+        row.try_get("revoked_at").map_err(|_| ApiError::Internal)?,
+        row.try_get("expires_at").map_err(|_| ApiError::Internal)?,
+        u32::try_from(used).map_err(|_| ApiError::Internal)?,
+        u32::try_from(max).map_err(|_| ApiError::Internal)?,
+        now,
+    )?;
+    let id: String = row.try_get("code_id").map_err(|_| ApiError::Internal)?;
+    sqlx::query("UPDATE enrollment_codes SET used_count = used_count + 1 WHERE code_id = $1")
+        .bind(id)
+        .execute(connection)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    row.try_get("default_pack_id")
+        .map_err(|_| ApiError::Internal)
 }
 
 fn build_enrolled_device_record(
@@ -393,6 +513,69 @@ mod tests {
     };
     use mdm_core::{AdminRole, DeviceId};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_csr_enrollment_code_is_redeemed_once() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .expect("test database");
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL store")
+        };
+        let id = Uuid::new_v4().to_string();
+        let token = generate_random_token().expect("token");
+        sqlx::query(
+            "INSERT INTO enrollment_codes (code_id, code_hash, max_uses, used_count, default_pack_id, created_by, created_at, expires_at)
+             VALUES ($1, $2, 1, 0, 'essentials', 'fixture', now(), now() + interval '1 hour')",
+        ).bind(&id).bind(hash_token_hex(&token)).execute(pool).await.expect("create code");
+        let request = || mdm_core::CsrEnrollRequest {
+            hostname: "code-enrollment-fixture".to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            csr: mdm_core::DeviceIdentityKey::generate(false)
+                .expect("identity")
+                .sign_csr(DeviceId::new()),
+        };
+        assert!(matches!(
+            enroll_code_csr(&state, &token, "bad-pin", request()).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let pin = sha256_fingerprint_hex(state.device_ca.ca_cert_der());
+        let first = request();
+        let second = request();
+        let devices = vec![
+            first.csr.device_id.as_uuid(),
+            second.csr.device_id.as_uuid(),
+        ];
+        let (left, right) = tokio::join!(
+            enroll_code_csr(&state, &token, &pin, first),
+            enroll_code_csr(&state, &token, &pin, second),
+        );
+        match (left, right) {
+            (Ok((StatusCode::CREATED, _)), Err(ApiError::Forbidden(_)))
+            | (Err(ApiError::Forbidden(_)), Ok((StatusCode::CREATED, _))) => {}
+            _ => panic!("one enrollment must succeed and one must be denied"),
+        }
+        let saved: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM devices d JOIN device_assignments a ON a.device_id = d.id
+             JOIN device_certificates c ON c.device_id = d.id
+             WHERE d.id = ANY($1) AND a.pack_id = 'essentials'",
+        )
+        .bind(devices)
+        .fetch_one(pool)
+        .await
+        .expect("read provisioned devices");
+        assert_eq!(saved, 1);
+        let used: i32 =
+            sqlx::query_scalar("SELECT used_count FROM enrollment_codes WHERE code_id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("read usage count");
+        assert_eq!(used, 1);
+    }
 
     #[tokio::test]
     #[expect(
