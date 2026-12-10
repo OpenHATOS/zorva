@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.6.0)
+policy_module(mdm_serviced, 1.7.0)
 
 ########################################
 #
@@ -17,6 +17,7 @@ gen_require(`
     type init_t;
     type fs_t;
     type hostname_etc_t;
+    type tracefs_t;
 ')
 
 # Permit systemd to enter this domain with NoNewPrivileges enabled.
@@ -55,6 +56,12 @@ allow mdm_serviced_t mdm_serviced_var_lib_t:dir { watch_sb watch_with_perm };
 # Btrfs rollback detection also reads the filesystem type.
 allow mdm_serviced_t fs_t:filesystem { getattr watch };
 can_exec(mdm_serviced_t, mdm_serviced_btrfs_exec_t)
+
+# The process monitor creates a trace instance, controls its sched events,
+# and reads trace_pipe. The kernel labels these objects with tracefs_t.
+allow mdm_serviced_t tracefs_t:dir { add_name create getattr search write };
+allow mdm_serviced_t tracefs_t:file { create getattr open read write };
+allow mdm_serviced_t tracefs_t:filesystem getattr;
 
 # Runtime Unix socket directory (/run/zorva and the legacy path)
 manage_dirs_pattern(mdm_serviced_t, mdm_serviced_var_run_t, mdm_serviced_var_run_t)
