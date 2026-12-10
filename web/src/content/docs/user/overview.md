@@ -37,3 +37,10 @@ Run `sudo zorva-cli protect scan /path/to/file` to scan a file. Read the result 
 the terminal.
 
 To quarantine the file if the scan finds a threat, add `--quarantine`.
+
+## Local agent connection errors
+
+An IPC connection failure means the app or command could not connect to
+the local agent. Check whether `zorvad.service` is running and whether its
+socket is accessible. An IPC timeout means the local request exceeded its
+deadline. Check the agent journal if the timeout repeats.

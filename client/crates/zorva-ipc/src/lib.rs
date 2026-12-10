@@ -112,7 +112,7 @@ pub enum IpcError {
     InvalidEndpoint(String),
 
     /// Failed to construct or execute an HTTP request to the local service.
-    #[error("IPC transport error: {0}")]
+    #[error("IPC {failure}: {0}", failure = transport_failure(.0))]
     Transport(#[from] reqwest::Error),
 
     /// Local service returned a non-success HTTP status.
@@ -123,6 +123,16 @@ pub enum IpcError {
         /// Response body returned by `mdm-service`.
         body: String,
     },
+}
+
+fn transport_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "request timed out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else {
+        "transport error"
+    }
 }
 
 /// Async client used by `zorva-cli` and `zorva` to talk to `mdm-service`.
@@ -616,6 +626,33 @@ mod tests {
         let from_path =
             LocalServiceClient::new(DEFAULT_SERVICE_SOCKET).expect("build UDS path client");
         assert_eq!(from_path.base_url(), "http://localhost");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reports_a_missing_socket_as_a_connection_failure() {
+        let path = std::env::temp_dir().join(format!("zorva-{}.sock", uuid::Uuid::new_v4()));
+        let client = LocalServiceClient::new(path.to_str().expect("socket path")).expect("client");
+        let error = client.protection_status().await.expect_err("no socket");
+        assert!(error.to_string().starts_with("IPC connection failed:"));
+    }
+
+    #[tokio::test]
+    async fn reports_an_unresponsive_listener_as_a_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("local address");
+        let client = LocalServiceClient {
+            base_url: format!("http://{address}"),
+            http: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(100))
+                .build()
+                .expect("client"),
+        };
+        let error = client.protection_status().await.expect_err("no response");
+        assert!(error.to_string().starts_with("IPC request timed out:"));
     }
 
     #[test]
