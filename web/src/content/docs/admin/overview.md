@@ -31,7 +31,11 @@ For the default socket configuration, tools can still connect through
 `/run/mdm-serviced/ipc.sock`.
 
 To remove the package, run `sudo dnf remove zorva-agent`. Removal stops the
-service and retains device state in `/var/lib/mdm-service`.
+service and retains device state in `/var/lib/zorva`. On upgrade, the service
+moves data from `/var/lib/mdm-service` before it opens its databases. The
+legacy path remains an alias for existing configuration and quarantine files.
+If both directories contain data, the service reports a conflict in the
+journal and stops before it opens either copy.
 
 ## Build and install the Fedora server RPM
 
@@ -211,7 +215,7 @@ or read detailed protection events on the shared socket.
 Set `ZORVA_PROTECTION_WATCH_DIRS` in the agent's systemd drop-in to enable
 automatic scanning and quarantine in existing download directories. Use
 absolute paths separated by colons on Linux. For example,
-`ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads` watches one
+`ZORVA_PROTECTION_WATCH_DIRS=/var/lib/zorva/downloads` watches one
 directory. The watcher works without enrolment.
 
 The agent needs read and write access to these directories. For paths

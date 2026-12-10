@@ -5,24 +5,24 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=+/usr/libexec/zorva-migrate-state /var/lib/mdm-service /var/lib/zorva
 # The old socket path remains available to tools from earlier packages.
 ExecStartPre=/bin/sh -ec 'if [ "$$MDM_SERVICE_SOCKET" = /run/zorva/zorva.sock ]; then ln -sfnT /run/zorva/zorva.sock /run/mdm-serviced/ipc.sock; fi'
 ExecStart=/usr/bin/zorvad
 Environment=MDM_SERVICE_SOCKET=/run/zorva/zorva.sock
-Environment=MDM_STATE_PATH=/var/lib/mdm-service/state.json
-Environment=ZORVA_PROTECTION_DATA_DIR=/var/lib/mdm-service/protection
+Environment=MDM_STATE_PATH=/var/lib/zorva/state.json
+Environment=ZORVA_PROTECTION_DATA_DIR=/var/lib/zorva/protection
 Environment=MDM_SYNC_INTERVAL_SECS=300
 Environment=RUST_LOG=info
 RuntimeDirectory=zorva mdm-serviced
 RuntimeDirectoryMode=0755
-StateDirectory=mdm-service
 # Clean up an active resolver drop-in if the agent exits without graceful shutdown.
 ExecStopPost=-/bin/sh -c 'if test -f /run/systemd/resolved.conf.d/80-zorva.conf; then unlink /run/systemd/resolved.conf.d/80-zorva.conf && systemctl --no-block try-restart systemd-resolved.service; fi'
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/mdm-service /run/zorva /run/mdm-serviced /var/cache/libdnf5 -/run/systemd/resolved.conf.d
+ReadWritePaths=-/var/lib/zorva /run/zorva /run/mdm-serviced /var/cache/libdnf5 -/run/systemd/resolved.conf.d
 ProtectHome=yes
 PrivateTmp=yes
 

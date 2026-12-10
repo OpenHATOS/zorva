@@ -1,0 +1,37 @@
+#!/bin/sh
+# Run before the agent opens either the device state or protection database.
+set -eu
+
+legacy=$1
+destination=$2
+
+if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -d "$destination" ]; }; then
+    echo "Zorva state path must be a directory: $destination" >&2
+    exit 1
+fi
+
+if [ -L "$legacy" ] && [ "$(readlink -- "$legacy")" = "$destination" ]; then
+    if [ ! -d "$destination" ]; then
+        echo "Zorva state link points to a missing directory: $destination" >&2
+        exit 1
+    fi
+    exit 0
+fi
+
+if [ -e "$legacy" ] || [ -L "$legacy" ]; then
+    if [ ! -d "$legacy" ] || [ -L "$legacy" ]; then
+        echo "Unexpected entry at the legacy Zorva state path: $legacy" >&2
+        exit 1
+    fi
+    # A nonempty destination may contain a different device identity.
+    if [ -d "$destination" ] && ! rmdir -- "$destination"; then
+        echo "Zorva cannot move $legacy to $destination because the destination is not empty or cannot be removed." >&2
+        exit 1
+    fi
+    mv --no-copy -T -- "$legacy" "$destination"
+elif [ ! -d "$destination" ]; then
+    install -d -m 0755 -- "$destination"
+fi
+
+# Quarantine records and administrator settings can still contain old paths.
+ln -sT -- "$destination" "$legacy"

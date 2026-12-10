@@ -10,6 +10,11 @@ original_id="$(mdm status --json | jq -er '.device | select(.enrollment == "enro
 original_cert="$(sudo jq -er '.serial_hex' /var/lib/mdm-service/client-cert.json)"
 original_sequence="$(sudo jq -er '.last_policy_sequence | select(. > 0)' /var/lib/mdm-service/state.json)"
 
+fixture=/var/lib/mdm-service/zorva-upgrade-eicar.com
+printf 'X5O!P%%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' | sudo tee "$fixture" >/dev/null
+quarantine_id="$(sudo mdm protect scan "$fixture" --quarantine --json | jq -er '.quarantined_id')"
+sudo test ! -e "$fixture"
+
 sudo dnf5 -y upgrade "/tmp/$1"
 [[ "$(rpm -q --qf '%{VERSION}-%{RELEASE}' zorva-agent)" == "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "/tmp/$1")" ]]
 
@@ -21,6 +26,12 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 
+[[ "$(readlink /var/lib/mdm-service)" == /var/lib/zorva ]]
+sudo test -s /var/lib/zorva/state.json
+sudo zorva-cli protect quarantine restore "$quarantine_id" --json |
+    jq -e --arg path "$fixture" '.original_path == $path and (.quarantine_path | startswith("/var/lib/mdm-service/"))' >/dev/null
+sudo test -s /var/lib/zorva/zorva-upgrade-eicar.com
+sudo rm -- "$fixture"
 [[ "$(readlink /run/mdm-serviced/ipc.sock)" == /run/zorva/zorva.sock ]]
 [[ "$(curl -fsS --unix-socket /run/mdm-serviced/ipc.sock http://localhost/v1/health)" == ok ]]
 systemctl is-active --quiet zorvad.service
@@ -33,4 +44,4 @@ zorva-cli status --json | jq -e --arg id "$original_id" --argjson sequence "$ori
     .device | .id == $id and .hostname == "mesh-peer" and .status.applied_policy_sequence >= $sequence
 ' >/dev/null
 sudo zorva-cli sync --json | jq -e '.remote_synced and .enrollment == "enrolled"' >/dev/null
-echo "  RPM upgrade kept the device ID, certificate, cached policy, and service drop-in."
+echo "  RPM upgrade kept the device ID, certificate, cached policy, quarantine, and service drop-in."

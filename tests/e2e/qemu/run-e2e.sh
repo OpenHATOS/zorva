@@ -429,11 +429,11 @@ sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs
 rpm -q zorva-agent
 desktop-file-validate /usr/share/applications/org.openhatos.zorva.desktop
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
-sudo install -d /var/lib/mdm-service/rollback-vm
-sudo truncate -s 512M /var/lib/mdm-service/rollback-vm.img
-sudo mkfs.btrfs -q /var/lib/mdm-service/rollback-vm.img
-sudo mount -o loop /var/lib/mdm-service/rollback-vm.img /var/lib/mdm-service/rollback-vm
-sudo btrfs subvolume create /var/lib/mdm-service/rollback-vm/documents
+sudo install -d /var/lib/zorva/rollback-vm
+sudo truncate -s 512M /var/lib/zorva/rollback-vm.img
+sudo mkfs.btrfs -q /var/lib/zorva/rollback-vm.img
+sudo mount -o loop /var/lib/zorva/rollback-vm.img /var/lib/zorva/rollback-vm
+sudo btrfs subvolume create /var/lib/zorva/rollback-vm/documents
 if ! mountpoint -q /sys/kernel/tracing; then
     sudo mount -t tracefs tracefs /sys/kernel/tracing
 fi
@@ -453,14 +453,14 @@ Environment=ZORVA_MESH_ENDPOINT=10.42.0.20:51820
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
 Environment=ZORVA_PROTECTION_FEED_PUBLIC_KEY=${FEED_PUBLIC_KEY}
 Environment=ZORVA_PROTECTION_IP_FILTER=true
-Environment=ZORVA_PROTECTION_CANARY_DIRS=/var/lib/mdm-service/canaries
+Environment=ZORVA_PROTECTION_CANARY_DIRS=/var/lib/zorva/canaries
 Environment=ZORVA_PROTECTION_DNS_UPSTREAM=127.0.0.1:53
 Environment=ZORVA_PROTECTION_MANAGE_RESOLVED=true
-Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/mdm-service/downloads
+Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/zorva/downloads
 Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
-Environment=ZORVA_PROTECTION_SNAPSHOT_SOURCE=/var/lib/mdm-service/rollback-vm/documents
-Environment=ZORVA_PROTECTION_SNAPSHOT_DIRECTORY=/var/lib/mdm-service/rollback-vm/snapshots
+Environment=ZORVA_PROTECTION_SNAPSHOT_SOURCE=/var/lib/zorva/rollback-vm/documents
+Environment=ZORVA_PROTECTION_SNAPSHOT_DIRECTORY=/var/lib/zorva/rollback-vm/snapshots
 Environment=ZORVA_PROTECTION_PROCESS_MONITOR=true
 ReadWritePaths=/sys/kernel/tracing
 EOF
@@ -484,7 +484,7 @@ sudo rpm -ivh --nosignature http://10.42.0.10:8081/hatos-test-pkg-1.0.0-1.fc45.n
 sudo dnf5 makecache --refresh
 
 sudo systemctl daemon-reload
-sudo install -d /var/lib/mdm-service/downloads /var/lib/mdm-service/canaries
+sudo install -d /var/lib/zorva/downloads /var/lib/zorva/canaries
 sudo systemd-run --unit=zorva-test-dns -- /usr/sbin/dnsmasq --keep-in-foreground \
     --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces \
     --listen-address=127.0.0.1 --address=/zorva.test/192.0.2.44 --address=/management.zorva.test/10.42.0.10
@@ -569,7 +569,7 @@ echo "  The standalone agent rejected a tampered feed and restored a verified fe
 echo "  The packaged agent applied standalone DNS bypass policy from its local file."
 
 SOCKET=/run/zorva/zorva.sock
-PROTECTION_DATA=/var/lib/mdm-service/protection
+PROTECTION_DATA=/var/lib/zorva/protection
 [[ "$(sudo stat -c '%a %U:%G' "$PROTECTION_DATA")" == '700 root:root' ]]
 if ls "$PROTECTION_DATA" >/dev/null 2>&1; then
     echo "error: unprivileged user could list the protection data directory" >&2
@@ -586,7 +586,7 @@ for endpoint in rules feeds/update; do
     fi
 done
 echo "  Standalone protection data and policy mutations are restricted to root."
-RECOVERY_FILE=/var/lib/mdm-service/rollback-vm/documents/recovery.txt
+RECOVERY_FILE=/var/lib/zorva/rollback-vm/documents/recovery.txt
 zorva-cli protect status --json | jq -e '.engine_health.btrfs_rollback_available' >/dev/null
 printf 'Original document\n' | sudo tee "$RECOVERY_FILE" >/dev/null
 SNAPSHOT_ID="$(sudo zorva-cli protect rollback create --reason 'Fedora VM release check' --json | jq -er '.id')"
@@ -732,7 +732,7 @@ if zorva-cli protect scan /etc/os-release >/dev/null 2>&1; then
 fi
 sudo zorva-cli protect scan /etc/os-release --json | jq -e '.verdict == "clean"' >/dev/null
 # Queue a watcher event while standalone using a harmless hash-rule fixture.
-WATCH_DIR=/var/lib/mdm-service/downloads
+WATCH_DIR=/var/lib/zorva/downloads
 FIXTURE="$WATCH_DIR/protection-event-fixture.txt"
 for _ in $(seq 1 20); do
     if sudo journalctl -u zorvad --no-pager -n 30 |
@@ -862,7 +862,7 @@ fi
 sudo zorva-cli sync | grep -F 'Synced: true (Enrolled)'
 sudo zorva-cli unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
 echo "  Host isolation kept authenticated hostname-based sync available without DNS."
-sudo jq -e '.last_management_peer == "10.42.0.10:8080"' /var/lib/mdm-service/state.json >/dev/null
+sudo jq -e '.last_management_peer == "10.42.0.10:8080"' /var/lib/zorva/state.json >/dev/null
 sudo systemctl restart zorvad
 for _ in $(seq 1 30); do
     if zorva-cli protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null; then
@@ -874,7 +874,7 @@ sudo resolvectl flush-caches
 dig +tries=1 +time=3 @127.0.0.53 management.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
 zorva-cli protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null
 shopt -s nullglob
-CANARIES=(/var/lib/mdm-service/canaries/.eep-canary-*)
+CANARIES=(/var/lib/zorva/canaries/.eep-canary-*)
 [[ "${#CANARIES[@]}" -gt 0 ]]
 # Touch only the disposable QA decoy, with no simulated malware.
 sudo mv -- "${CANARIES[0]}" "${CANARIES[0]}.moved"
@@ -934,7 +934,7 @@ fi
 ip -j -4 address show dev wg-mdm0 |
     jq -e --arg address "$1" 'any(.[].addr_info[]; .local == $address)' >/dev/null
 [[ "$(sudo wg show wg-mdm0 listen-port)" == "51820" ]]
-[[ "$(sudo stat -c '%a' /var/lib/mdm-service/state.mesh.key)" == "600" ]]
+[[ "$(sudo stat -c '%a' /var/lib/zorva/state.mesh.key)" == "600" ]]
 echo "  The packaged agent registered and applied its signed mesh map over authenticated sync."
 REMOTE_MESH
 
@@ -998,11 +998,11 @@ api_curl -fsS "$API_URL/devices/$DEVICE_ID" | grep -F '<title>Zorva</title>' >/d
 
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e '[.[] | select(.kind == "file_quarantined" and
-        .target == "/var/lib/mdm-service/downloads/protection-event-fixture.txt" and .process == null)] |
+        .target == "/var/lib/zorva/downloads/protection-event-fixture.txt" and .process == null)] |
         length == 1' >/dev/null
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e 'any(.[]; .kind == "execution_blocked" and
-        .target == "/var/lib/mdm-service/downloads/exec-test/exec-fixture.sh") and
+        .target == "/var/lib/zorva/downloads/exec-test/exec-fixture.sh") and
         any(.[]; .kind == "persistence_changed" and
         .target == "/etc/xdg/autostart/zorva-audit-fixture.desktop" and
         .summary == "Linux startup or scheduled configuration changed")' >/dev/null
@@ -1010,7 +1010,7 @@ admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e 'any(.[]; .kind == "network_fqdn_blocked" and .target == "blocked.zorva.test")' >/dev/null
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e 'any(.[]; .kind == "ransomware_canary_tripped" and
-        (.target | startswith("/var/lib/mdm-service/canaries/.eep-canary-")))' >/dev/null
+        (.target | startswith("/var/lib/zorva/canaries/.eep-canary-")))' >/dev/null
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e 'any(.[]; .kind == "suspicious_process_chain" and .rule_name == "dev_shm_execution"
         and .process == null and .summary == "Suspicious process execution detected"
@@ -1564,7 +1564,8 @@ test ! -L /usr/lib/systemd/system/mdm-serviced.service
 test ! -e /usr/lib/systemd/system/zorvad.service
 test ! -e /usr/bin/zorva-cli
 test ! -L /usr/bin/mdm
-sudo test -s /var/lib/mdm-service/state.json
+sudo test -s /var/lib/zorva/state.json
+[[ "$(readlink /var/lib/mdm-service)" == /var/lib/zorva ]]
 if sudo test -f /sys/kernel/tracing/instances/eep/tracing_on; then
     [[ "$(sudo cat /sys/kernel/tracing/instances/eep/tracing_on)" == 0 ]]
 fi
