@@ -520,16 +520,18 @@ signature="$(od -An -v -tx1 "$feed_dir/signature" | tr -d '[:space:]')"
 jq -n --rawfile payload "$feed_dir/payload.json" --arg signature "$signature" \
     '{payload:$payload, signature:$signature}' >"$feed_dir/bundle.json"
 jq '.payload += " "' "$feed_dir/bundle.json" >"$feed_dir/tampered.json"
-tampered_status="$(sudo curl -sS -o "$feed_dir/error.json" -w '%{http_code}' \
-    --unix-socket /run/mdm-serviced/ipc.sock --json @"$feed_dir/tampered.json" \
-    http://localhost/v1/protect/feeds/bundle)"
-if [[ "$tampered_status" != 400 ]]; then
-    echo "error: tampered feed returned HTTP $tampered_status, expected 400" >&2
-    cat "$feed_dir/error.json" >&2
+if sudo mdm protect feeds apply "$feed_dir/tampered.json"; then
+    echo "error: CLI accepted the tampered feed" >&2
     exit 1
 fi
-sudo curl --fail-with-body --silent --show-error --unix-socket /run/mdm-serviced/ipc.sock \
-    --json @"$feed_dir/bundle.json" http://localhost/v1/protect/feeds/bundle >/dev/null
+if mdm protect feeds apply "$feed_dir/bundle.json"; then
+    echo "error: unprivileged user applied a signed feed" >&2
+    exit 1
+fi
+sudo mdm protect feeds apply "$feed_dir/bundle.json" --json |
+    jq -e --argjson expected "$((baseline_domains + 1))" '.blocked_fqdns == $expected' >/dev/null
+sudo mdm protect feeds update --json |
+    jq -e --argjson expected "$((baseline_domains + 1))" '.blocked_fqdns == $expected' >/dev/null
 [[ "$(mdm protect status --json | jq -er '.feed_stats.blocked_fqdns')" == "$((baseline_domains + 1))" ]]
 if sudo mdm protect dns-bypass disable; then
     echo "error: CLI overrode standalone DNS bypass policy" >&2
@@ -746,9 +748,6 @@ sudo mdm protect quarantine restore "$QUARANTINE_ID" --allowlist-hash --json |
 sudo mdm protect quarantine list --json |
     jq -e --arg id "$QUARANTINE_ID" 'all(.[]; .id != $id)' >/dev/null
 echo "  The packaged standalone CLI listed and restored a quarantined file."
-protection_get() {
-    sudo curl -fsS --unix-socket /run/mdm-serviced/ipc.sock "http://localhost/v1/protect/$1"
-}
 mdm protect status --json | jq -e '
     .engine_health.fanotify_active and .engine_health.persistence_auditor_active' >/dev/null
 
@@ -771,12 +770,12 @@ sudo mdm protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
 echo "  Execution guard blocked the fixture while standalone."
 
 for _ in $(seq 1 20); do
-    if protection_get persistence | jq -e 'length > 0' >/dev/null; then
+    if sudo mdm protect persistence --json | jq -e 'length > 0' >/dev/null; then
         break
     fi
     sleep 1
 done
-protection_get persistence | jq -e 'length > 0' >/dev/null
+sudo mdm protect persistence --json | jq -e 'length > 0' >/dev/null
 sudo mkdir -p /etc/xdg/autostart
 printf '[Desktop Entry]\nType=Application\nHidden=true\nExec=/usr/bin/true zorva-audit-fixture\n' |
     sudo tee /etc/xdg/autostart/zorva-audit-fixture.desktop >/dev/null
@@ -791,7 +790,14 @@ for _ in $(seq 1 20); do
     sleep 1
 done
 [[ "$found_audit" == true ]]
-echo "  Startup configuration audit recorded the local change while standalone."
+sudo mdm protect persistence --json | jq -e 'any(.[]; .vector == "user_autostart" and
+    .path == "/etc/xdg/autostart/zorva-audit-fixture.desktop")' >/dev/null
+if mdm protect persistence --json; then
+    echo "error: unprivileged user read the startup configuration baseline" >&2
+    exit 1
+fi
+echo "  Startup configuration audit recorded the local change and exposed it to the root CLI."
+
 REMOTE_PROTECTION
 
 echo "==> [6/6] Running end-to-end assertions (Enroll -> Detect Security Patch -> Remediate -> Re-Sync)"

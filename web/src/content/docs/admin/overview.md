@@ -440,21 +440,26 @@ agent socket. When reporting is enabled, the server receives the affected
 path and a general description of a startup configuration change. The
 audited file content stays on the device.
 
+Use `sudo mdm protect persistence` to list the startup and scheduled
+configuration entries that the auditor has recorded. Add `--json` to
+include the time the auditor recorded each entry.
+
 ## Apply a signed threat feed
 
 Set `ZORVA_PROTECTION_FEED_PUBLIC_KEY` in the agent's systemd service drop-in
 to the 64-character hexadecimal Ed25519 public key of your feed signer.
 Restart `mdm-serviced` to load the key.
 
-Send the signed bundle to the local agent socket as root:
+Apply the signed bundle on the device:
 
 ```sh
-sudo curl --fail-with-body --unix-socket /run/mdm-serviced/ipc.sock \
-  --header 'Content-Type: application/json' --data-binary @signed-feed.json \
-  http://localhost/v1/protect/feeds/bundle
+sudo mdm protect feeds apply signed-feed.json
 ```
 
-The request contains `payload`, the feed JSON as a string, and `signature`,
+Use `sudo mdm protect feeds update` to refresh the configured local threat
+indicators. Add `--json` to either command to see the indicator counts.
+
+The bundle file contains `payload`, the feed JSON as a string, and `signature`,
 the hexadecimal Ed25519 signature of the exact UTF-8 payload bytes. The
 agent verifies the signature before applying the feed and checks it again
 when loading the saved feed after a restart.

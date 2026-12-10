@@ -153,6 +153,14 @@ pub enum ProtectionCommand {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
+    /// Manage local threat feeds.
+    Feeds {
+        /// Threat feed action.
+        #[command(subcommand)]
+        action: ProtectionFeedAction,
+    },
+    /// List the monitored Linux startup and scheduled configuration entries.
+    Persistence,
     /// Scan a file as the local administrator.
     Scan {
         /// File to scan.
@@ -172,6 +180,18 @@ pub enum ProtectionCommand {
         /// Snapshot action.
         #[command(subcommand)]
         action: RollbackCommand,
+    },
+}
+
+/// Local threat feed actions.
+#[derive(Debug, Subcommand)]
+pub enum ProtectionFeedAction {
+    /// Refresh the threat indicators configured on the agent.
+    Update,
+    /// Verify and apply a signed threat feed bundle.
+    Apply {
+        /// JSON file with the payload string and detached signature.
+        bundle: PathBuf,
     },
 }
 
@@ -348,6 +368,28 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     Ok(serde_json::to_string_pretty(&events)?)
                 } else {
                     Ok(format_protection_events(&events))
+                }
+            }
+            ProtectionCommand::Feeds { action } => {
+                run_protection_feeds(&client, action, cli.json).await
+            }
+            ProtectionCommand::Persistence => {
+                let entries = client.protection_persistence().await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&entries)?)
+                } else if entries.is_empty() {
+                    Ok("No persistence baseline entries recorded.".to_owned())
+                } else {
+                    Ok(entries
+                        .iter()
+                        .map(|entry| {
+                            format!(
+                                "[{}] {} ({}) - {}",
+                                entry.vector, entry.path, entry.sha256, entry.summary
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
                 }
             }
             ProtectionCommand::Quarantine { action } => match action {
@@ -680,6 +722,31 @@ fn format_protection_events(events: &[eep_core::SecurityEvent]) -> String {
         }
     }
     output
+}
+
+async fn run_protection_feeds(
+    client: &LocalServiceClient,
+    action: ProtectionFeedAction,
+    json: bool,
+) -> Result<String, CliError> {
+    let stats = match action {
+        ProtectionFeedAction::Update => client.update_protection_feeds().await?,
+        ProtectionFeedAction::Apply { bundle } => {
+            let bytes = std::fs::read(&bundle)
+                .map_err(|err| CliError::InvalidArgs(format!("{}: {err}", bundle.display())))?;
+            let request = serde_json::from_slice(&bytes)
+                .map_err(|err| CliError::InvalidArgs(format!("{}: {err}", bundle.display())))?;
+            client.apply_protection_feed(&request).await?
+        }
+    };
+    if json {
+        Ok(serde_json::to_string_pretty(&stats)?)
+    } else {
+        Ok(format!(
+            "Feeds updated: {} blocked IPs, {} blocked FQDNs, {} blocked hashes",
+            stats.blocked_ips, stats.blocked_fqdns, stats.blocked_hashes
+        ))
+    }
 }
 
 async fn run_protection_rules(

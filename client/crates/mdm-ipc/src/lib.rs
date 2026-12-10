@@ -315,6 +315,38 @@ impl LocalServiceClient {
         parse_json_response(resp).await
     }
 
+    /// Refreshes the threat indicators configured on the local agent.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent denies the request or the update fails.
+    pub async fn update_protection_feeds(&self) -> Result<eep_core::FeedStats, IpcError> {
+        let url = format!("{}/v1/protect/feeds/update", self.base_url);
+        parse_json_response(self.http.post(url).send().await?).await
+    }
+
+    /// Applies a signed threat feed bundle through the local agent.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent denies the request or rejects the bundle.
+    pub async fn apply_protection_feed(
+        &self,
+        bundle: &eep_core::SignedFeedBundleRequest,
+    ) -> Result<eep_core::FeedStats, IpcError> {
+        let url = format!("{}/v1/protect/feeds/bundle", self.base_url);
+        parse_json_response(self.http.post(url).json(bundle).send().await?).await
+    }
+
+    /// Lists entries recorded by the local startup configuration auditor.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent denies access or cannot read the baseline.
+    pub async fn protection_persistence(
+        &self,
+    ) -> Result<Vec<eep_core::PersistenceEntry>, IpcError> {
+        let url = format!("{}/v1/protect/persistence", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
+    }
+
     /// Scans a local file through the agent's protection module.
     ///
     /// # Errors
