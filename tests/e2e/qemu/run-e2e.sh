@@ -1264,6 +1264,7 @@ REMOTE_RELAY
     for port in "$SERVER_SSH_PORT" "$CLIENT_SSH_PORT"; do
         ssh "${SSH_OPTS[@]}" -p "$port" fedora@127.0.0.1 sudo bash -s <<'REMOTE_RELAY_AGENT'
 set -euo pipefail
+mkdir -p /etc/systemd/system/zorvad.service.d
 cat >/etc/systemd/system/zorvad.service.d/relay.conf <<'RELAY_CONFIG'
 [Service]
 Environment=ZORVA_MESH_RELAY_URL=https://management.zorva.test:9443
