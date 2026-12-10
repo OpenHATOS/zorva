@@ -2,10 +2,10 @@
 
 use mdm_core::TrustedPolicyKey;
 use mdm_ipc::DEFAULT_SERVICE_SOCKET;
-use mdm_service::{ServiceConfig, serve};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
+use zorva_agent::{ServiceConfig, serve};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

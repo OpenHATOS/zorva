@@ -15,7 +15,7 @@ and `systemd-rpm-macros`. Run these commands from the repository root.
 
 ```sh
 cargo build --manifest-path client/Cargo.toml --release --locked \
-  --target-dir target -p mdm-service -p zorva-cli -p zorva
+  --target-dir target -p zorva-agent -p zorva-cli -p zorva
 bash scripts/package-fedora-rpm.sh agent target/release target/rpm
 ```
 

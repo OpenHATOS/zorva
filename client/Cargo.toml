@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "crates/mdm-core",
     "crates/mdm-ipc",
-    "crates/mdm-service",
+    "crates/zorva-agent",
     "crates/zorva-cli",
     "crates/zorva",
     "crates/eep-core",

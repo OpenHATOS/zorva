@@ -144,7 +144,7 @@ else
         cargo build --release --locked --target-dir "$TARGET_DIR" \
             --manifest-path "$ROOT_DIR/server/Cargo.toml" -p mdm-api -p mdm-relay
         cargo build --release --locked --target-dir "$TARGET_DIR" \
-            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p mdm-service -p zorva-cli -p zorva
+            --manifest-path "$ROOT_DIR/client/Cargo.toml" -p zorva-agent -p zorva-cli -p zorva
     else
         echo "==> [1/6] Using prebuilt Zorva release binaries"
     fi

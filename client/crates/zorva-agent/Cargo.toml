@@ -1,6 +1,6 @@
 [package]
-name = "mdm-service"
-description = "Local OpenHATOS MDM device daemon serving CLI/GUI IPC and syncing with the Web API"
+name = "zorva-agent"
+description = "Zorva device agent for local policy, endpoint protection, and management sync"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

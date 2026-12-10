@@ -8,7 +8,7 @@ if [[ $# -ne 3 ]]; then
 fi
 
 case "$1" in
-    agent) workspace=client; crate=mdm-service ;;
+    agent) workspace=client; crate=zorva-agent ;;
     server) workspace=server; crate=mdm-api ;;
     *) echo "error: unknown package '$1'" >&2; exit 2 ;;
 esac
