@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+ed25519-dalek.workspace = true
 jiff.workspace = true
 serde.workspace = true
 uuid.workspace = true

@@ -4,6 +4,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod bundle_signature;
+
 /// Default Unix domain socket path for local IPC between CLI/GUI and `eep-service`.
 pub const DEFAULT_LOCAL_SOCKET_PATH: &str = "/run/eep/eep.sock";
 

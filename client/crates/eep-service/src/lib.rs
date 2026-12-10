@@ -1993,7 +1993,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_feed_bundle_endpoint_verifies_and_rejects_tampering() {
-        use ed25519_dalek::{Signer as _, SigningKey};
+        use eep_core::bundle_signature::{Signer as _, SigningKey};
 
         use crate::feed_store::FeedBundle;
 

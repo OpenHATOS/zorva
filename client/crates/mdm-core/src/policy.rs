@@ -3,12 +3,13 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
+use eep_core::bundle_signature::{self, Signer as _, SigningKey, VerifyingKey};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use zeroize::Zeroizing;
 
 use crate::{DeviceId, DeviceSpec};
 
@@ -182,7 +183,7 @@ pub enum PolicyBundleError {
 /// Ed25519 signing key used by `mdm-api` to sign [`PolicyBundlePayload`]s.
 pub struct PolicySigningKey {
     key_id: String,
-    key_pair: Ed25519KeyPair,
+    key_pair: SigningKey,
 }
 
 impl fmt::Debug for PolicySigningKey {
@@ -201,11 +202,11 @@ impl PolicySigningKey {
     /// Returns [`PolicyBundleError::InvalidKey`] if `key_id` is empty or key generation fails.
     pub fn generate(key_id: impl Into<String>) -> Result<Self, PolicyBundleError> {
         let key_id = validate_key_id(&key_id.into())?;
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        let mut seed = Zeroizing::new([0; ED25519_KEY_LEN]);
+        SystemRandom::new()
+            .fill(seed.as_mut())
             .map_err(|_| PolicyBundleError::InvalidKey("key generation failed".to_owned()))?;
-        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-            .map_err(|_| PolicyBundleError::InvalidKey("invalid generated pkcs8 key".to_owned()))?;
+        let key_pair = SigningKey::from_bytes(&seed);
         Ok(Self { key_id, key_pair })
     }
 
@@ -213,14 +214,13 @@ impl PolicySigningKey {
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyBundleError::InvalidKey`] if `key_id` is empty or the seed is rejected.
+    /// Returns [`PolicyBundleError::InvalidKey`] if `key_id` is empty.
     pub fn from_seed_bytes(
         key_id: impl Into<String>,
         seed: &[u8; ED25519_KEY_LEN],
     ) -> Result<Self, PolicyBundleError> {
         let key_id = validate_key_id(&key_id.into())?;
-        let key_pair = Ed25519KeyPair::from_seed_unchecked(seed)
-            .map_err(|_| PolicyBundleError::InvalidKey("invalid Ed25519 seed".to_owned()))?;
+        let key_pair = SigningKey::from_bytes(seed);
         Ok(Self { key_id, key_pair })
     }
 
@@ -268,7 +268,7 @@ impl PolicySigningKey {
     pub fn public_key(&self) -> TrustedPolicyKey {
         TrustedPolicyKey {
             key_id: self.key_id.clone(),
-            public_key_b64: BASE64_STANDARD.encode(self.key_pair.public_key().as_ref()),
+            public_key_b64: BASE64_STANDARD.encode(self.key_pair.verifying_key().as_bytes()),
         }
     }
 
@@ -276,7 +276,7 @@ impl PolicySigningKey {
     #[must_use]
     pub fn sign_raw(&self, payload_bytes: &[u8]) -> String {
         let message = build_signed_message(payload_bytes);
-        BASE64_STANDARD.encode(self.key_pair.sign(&message).as_ref())
+        BASE64_STANDARD.encode(self.key_pair.sign(&message).to_bytes())
     }
 
     /// Signs a [`PolicyBundlePayload`] and produces a [`SignedPolicyBundle`].
@@ -290,12 +290,10 @@ impl PolicySigningKey {
     ) -> Result<SignedPolicyBundle, PolicyBundleError> {
         let payload_bytes =
             serde_json::to_vec(payload).map_err(|_| PolicyBundleError::SigningFailed)?;
-        let message = build_signed_message(&payload_bytes);
-        let signature = self.key_pair.sign(&message);
         Ok(SignedPolicyBundle {
             key_id: self.key_id.clone(),
             payload_b64: BASE64_STANDARD.encode(&payload_bytes),
-            signature_b64: BASE64_STANDARD.encode(signature.as_ref()),
+            signature_b64: self.sign_raw(&payload_bytes),
         })
     }
 }
@@ -303,7 +301,7 @@ impl PolicySigningKey {
 /// Set of trusted Ed25519 public keys used to verify [`SignedPolicyBundle`]s.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyKeyRing {
-    keys: BTreeMap<String, Vec<u8>>,
+    keys: BTreeMap<String, [u8; ED25519_KEY_LEN]>,
 }
 
 impl PolicyKeyRing {
@@ -376,9 +374,9 @@ impl PolicyKeyRing {
             .decode(signature_b64.trim())
             .map_err(|_| PolicyBundleError::InvalidEncoding("signature_b64".to_owned()))?;
         let message = build_signed_message(payload_bytes);
-        let public_key = UnparsedPublicKey::new(&ED25519, pubkey_bytes);
-        public_key
-            .verify(&message, &signature_bytes)
+        let public_key = VerifyingKey::from_bytes(pubkey_bytes)
+            .map_err(|_| PolicyBundleError::InvalidSignature)?;
+        bundle_signature::verify(&public_key, &message, &signature_bytes)
             .map_err(|_| PolicyBundleError::InvalidSignature)
     }
 
@@ -397,22 +395,13 @@ impl PolicyKeyRing {
         last_accepted_sequence: u64,
         now: DateTime<Utc>,
     ) -> Result<PolicyBundlePayload, PolicyBundleError> {
-        let Some(pubkey_bytes) = self.keys.get(&bundle.key_id) else {
+        if !self.keys.contains_key(&bundle.key_id) {
             return Err(PolicyBundleError::UnknownKeyId(bundle.key_id.clone()));
-        };
-
+        }
         let payload_bytes = BASE64_STANDARD
             .decode(bundle.payload_b64.trim())
             .map_err(|_| PolicyBundleError::InvalidEncoding("payload_b64".to_owned()))?;
-        let signature_bytes = BASE64_STANDARD
-            .decode(bundle.signature_b64.trim())
-            .map_err(|_| PolicyBundleError::InvalidEncoding("signature_b64".to_owned()))?;
-
-        let message = build_signed_message(&payload_bytes);
-        let public_key = UnparsedPublicKey::new(&ED25519, pubkey_bytes);
-        public_key
-            .verify(&message, &signature_bytes)
-            .map_err(|_| PolicyBundleError::InvalidSignature)?;
+        self.verify_raw(&bundle.key_id, &payload_bytes, &bundle.signature_b64)?;
 
         let payload: PolicyBundlePayload = serde_json::from_slice(&payload_bytes)
             .map_err(|e| PolicyBundleError::InvalidPayload(e.to_string()))?;
@@ -453,17 +442,16 @@ fn validate_key_id(key_id: &str) -> Result<String, PolicyBundleError> {
     Ok(trimmed.to_owned())
 }
 
-fn decode_ed25519_public_key(pub_b64: &str) -> Result<Vec<u8>, PolicyBundleError> {
+fn decode_ed25519_public_key(pub_b64: &str) -> Result<[u8; ED25519_KEY_LEN], PolicyBundleError> {
     let decoded = BASE64_STANDARD
         .decode(pub_b64.trim())
         .map_err(|e| PolicyBundleError::InvalidKey(format!("invalid base64 public key: {e}")))?;
-    if decoded.len() != ED25519_KEY_LEN {
-        return Err(PolicyBundleError::InvalidKey(format!(
+    decoded.try_into().map_err(|bytes: Vec<u8>| {
+        PolicyBundleError::InvalidKey(format!(
             "Ed25519 public key must be {ED25519_KEY_LEN} bytes, got {}",
-            decoded.len()
-        )));
-    }
-    Ok(decoded)
+            bytes.len()
+        ))
+    })
 }
 
 /// Generates a 32-byte cryptographically random URL-safe base64 token.
@@ -522,6 +510,27 @@ mod tests {
                 host_isolation: None,
             },
         }
+    }
+
+    #[test]
+    fn policy_signature_matches_previous_implementation() {
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+        let seed = [7; 32];
+        let payload = br#"{"version":1}"#;
+        let previous = Ed25519KeyPair::from_seed_unchecked(&seed).expect("valid seed");
+        let signer = PolicySigningKey::from_seed_bytes("migration", &seed).expect("valid key");
+        let previous_sig =
+            BASE64_STANDARD.encode(previous.sign(&build_signed_message(payload)).as_ref());
+        assert_eq!(
+            signer.public_key().public_key_b64,
+            BASE64_STANDARD.encode(previous.public_key().as_ref())
+        );
+        assert_eq!(signer.sign_raw(payload), previous_sig);
+        PolicyKeyRing::from_keys(&[signer.public_key()])
+            .expect("keyring")
+            .verify_raw("migration", payload, &previous_sig)
+            .expect("legacy signature");
     }
 
     #[test]

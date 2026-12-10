@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use eep_core::bundle_signature::{self, VerifyingKey};
 use eep_core::{AlertSeverity, EventKind, PolicyRule, SecurityEvent};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -117,12 +117,7 @@ pub fn verify_detached_signature(
 ) -> Result<(), FeedStoreError> {
     let raw = hex::decode(signature_hex.trim())
         .map_err(|e| FeedStoreError::InvalidSignature(format!("invalid signature hex: {e}")))?;
-    let bytes: [u8; 64] = raw.try_into().map_err(|_| {
-        FeedStoreError::InvalidSignature("expected 64-byte Ed25519 signature".to_owned())
-    })?;
-    let sig = Signature::from_bytes(&bytes);
-    verifying_key
-        .verify_strict(payload, &sig)
+    bundle_signature::verify(verifying_key, payload, &raw)
         .map_err(|e| FeedStoreError::InvalidSignature(e.to_string()))
 }
 
@@ -500,7 +495,7 @@ fn record_rollback_event(store: &Store, summary: &str, source: &str) {
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::{Signer as _, SigningKey};
+    use eep_core::bundle_signature::{Signer as _, SigningKey};
     use tempfile::tempdir;
 
     use super::*;
