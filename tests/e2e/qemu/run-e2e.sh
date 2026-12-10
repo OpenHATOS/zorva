@@ -478,7 +478,7 @@ if [[ "$3" == 1 ]]; then
     sudo restorecon -v /usr/bin/zorvad
 fi
 desktop-file-validate /usr/share/applications/org.openhatos.zorva.desktop
-for action in enroll sync unenroll checks.read checks.run checks.confirm; do
+for action in enroll sync unenroll checks.read checks.run checks.confirm protection.read; do
     pkaction | grep -Fx "org.openhatos.zorva.$action" >/dev/null
 done
 if pkaction | grep '^org\.openhatos\.mdm\.' >/dev/null; then

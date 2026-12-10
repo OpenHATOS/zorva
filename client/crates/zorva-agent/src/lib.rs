@@ -1058,14 +1058,10 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     let protection = if let Some((protection_config, protection_state)) = protection {
         let runtime =
             zorva_protect::ProtectionRuntime::start(&protection_config, &protection_state).await;
-        let protection_routes = zorva_protect::embedded_router(protection_state.clone())
-            .merge(
-                Router::new()
-                    .route("/isolation", post(update_unified_isolation))
-                    .with_state((management_state, protection_state)),
-            )
-            .layer(axum::middleware::from_fn(attach_protection_peer));
-        app = app.nest("/v1/protect", protection_routes);
+        app = app.nest(
+            "/v1/protect",
+            build_protection_router(management_state, protection_state),
+        );
         Some(runtime)
     } else {
         None
@@ -1255,6 +1251,48 @@ fn prepare_protection_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+fn build_protection_router(
+    management_state: ServiceState,
+    protection_state: zorva_protect::ServiceState,
+) -> Router {
+    let (protection_routes, desktop_reads) =
+        zorva_protect::embedded_routers(protection_state.clone());
+    protection_routes
+        .merge(
+            desktop_reads.route_layer(axum::middleware::from_fn_with_state(
+                management_state.clone(),
+                authorize_protection_read,
+            )),
+        )
+        .merge(
+            Router::new()
+                .route("/isolation", post(update_unified_isolation))
+                .with_state((management_state, protection_state)),
+        )
+        .layer(axum::middleware::from_fn(attach_protection_peer))
+}
+
+async fn authorize_protection_read(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, (StatusCode, Json<ProblemDetails>)> {
+    if peer.as_ref().is_none_or(|peer| peer.0.0.peer.is_none()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ProblemDetails::new(
+                "https://openhatos.org/problems/forbidden",
+                "Forbidden",
+                StatusCode::FORBIDDEN.as_u16(),
+                "Protection details require a Unix socket connection.",
+            )),
+        ));
+    }
+    authorize_mutation(&state, peer, PolkitAction::ProtectionRead).await?;
+    Ok(next.run(request).await)
 }
 
 async fn attach_protection_peer(
@@ -2177,6 +2215,64 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn protection_reads_require_authorization_and_do_not_grant_mutations() {
+        let dir = std::env::temp_dir().join(format!("zorva-protection-{}", uuid::Uuid::new_v4()));
+        let config = embedded_protection_config(&ServiceConfig::default(), &dir);
+        let store = zorva_protect::store::Store::open_in_memory().expect("open protection store");
+        let protection = zorva_protect::ServiceState::with_store(&config, store)
+            .expect("build protection state");
+        let state = ServiceState::new(&ServiceConfig::default());
+        let peer = ConnectInfo(PeerConnectInfo {
+            peer: Some(PeerCredentials {
+                uid: 1000,
+                gid: 1000,
+                pid: Some(123),
+                start_time: Some(456),
+            }),
+        });
+        let allowed = build_protection_router(
+            state
+                .clone()
+                .with_authorizer(Arc::new(auth::AllowAllAuthorizer)),
+            protection.clone(),
+        );
+        let denied = build_protection_router(
+            state.with_authorizer(Arc::new(auth::DenyAllAuthorizer)),
+            protection,
+        );
+        for path in ["/events", "/quarantine", "/rules"] {
+            let request = || {
+                Request::get(path)
+                    .extension(peer)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            assert_eq!(
+                allowed.clone().oneshot(request()).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                denied.clone().oneshot(request()).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let mutation = Request::post("/rules")
+            .extension(peer)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            allowed.clone().oneshot(mutation).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let no_peer = Request::get("/events").body(Body::empty()).unwrap();
+        assert_eq!(
+            allowed.oneshot(no_peer).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn imports_json_once_and_then_prefers_the_sqlite_snapshot() {

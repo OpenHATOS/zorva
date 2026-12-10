@@ -823,6 +823,7 @@ const fn default_event_limit() -> usize {
 /// Builds the Axum router for the local service daemon.
 pub fn build_router(state: ServiceState) -> Router {
     let routes = protection_routes()
+        .merge(desktop_read_routes())
         .route("/status", get(get_status))
         .route("/isolation", post(post_isolation))
         .route("/network/dns-bypass", post(post_dns_bypass));
@@ -836,18 +837,18 @@ pub fn build_router(state: ServiceState) -> Router {
     )
 }
 
-/// Protection operations hosted by the unified agent.
-///
-/// Status is visible to device users. Access to filesystem operations and detailed
-/// events requires a root Unix peer supplied by the host daemon.
-pub fn embedded_router(state: ServiceState) -> Router {
-    with_protection_limits(
+/// Returns the base protection router and desktop read router.
+/// The host must authorize the desktop read router before mounting it.
+pub fn embedded_routers(state: ServiceState) -> (Router, Router) {
+    let reads = with_protection_limits(desktop_read_routes().with_state(state.clone()));
+    let base = with_protection_limits(
         protection_routes()
             .route("/network/dns-bypass", post(post_dns_bypass))
             .route_layer(middleware::from_fn(require_embedded_root))
             .route("/status", get(get_embedded_status))
             .with_state(state),
-    )
+    );
+    (base, reads)
 }
 
 async fn get_embedded_status(
@@ -888,16 +889,21 @@ fn with_protection_limits(router: Router) -> Router {
     )
 }
 
-fn protection_routes() -> Router<ServiceState> {
+fn desktop_read_routes() -> Router<ServiceState> {
     Router::new()
         .route("/events", get(get_events))
+        .route("/quarantine", get(get_quarantine))
+        .route("/rules", get(get_rules))
+}
+
+fn protection_routes() -> Router<ServiceState> {
+    Router::new()
         .route("/events/feed", get(get_events_feed))
         .route("/processes", get(get_processes))
-        .route("/quarantine", get(get_quarantine))
         .route("/quarantine/{id}/restore", post(post_restore))
         .route("/quarantine/{id}", delete(delete_quarantine))
         .route("/scan", post(post_scan))
-        .route("/rules", get(get_rules).post(post_rule))
+        .route("/rules", post(post_rule))
         .route("/rules/{id}", delete(delete_rule))
         .route("/feeds/update", post(post_feeds_update))
         .route("/feeds/bundle", post(post_feed_bundle))

@@ -64,7 +64,7 @@ impl Connected<IncomingStream<'_, TcpListener>> for PeerConnectInfo {
     }
 }
 
-/// Mutating local IPC actions guarded by Polkit.
+/// Local IPC actions guarded by Polkit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolkitAction {
     /// Enroll or reconfigure the remote `zorva-server` endpoint (`org.openhatos.zorva.enroll`).
@@ -77,6 +77,8 @@ pub enum PolkitAction {
     ChecksRun,
     /// Confirm check enforcement remediation (`org.openhatos.zorva.checks.confirm`).
     ChecksConfirm,
+    /// Read detailed protection events, quarantine entries, and custom rules.
+    ProtectionRead,
 }
 
 impl PolkitAction {
@@ -89,11 +91,12 @@ impl PolkitAction {
             Self::Unenroll => "org.openhatos.zorva.unenroll",
             Self::ChecksRun => "org.openhatos.zorva.checks.run",
             Self::ChecksConfirm => "org.openhatos.zorva.checks.confirm",
+            Self::ProtectionRead => "org.openhatos.zorva.protection.read",
         }
     }
 }
 
-/// Authorizes local IPC mutations based on peer credentials and Polkit policy.
+/// Authorizes local IPC actions based on peer credentials and Polkit policy.
 pub trait LocalAuthorizer: Send + Sync + std::fmt::Debug {
     /// Checks whether `peer` is authorized to perform `action`.
     ///
