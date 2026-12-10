@@ -466,7 +466,7 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_PO
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
 sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld \
-    desktop-file-utils xorg-x11-server-Xvfb xdotool glib2 dejavu-sans-fonts
+    desktop-file-utils xorg-x11-server-Xvfb xdotool glib2 dbus-daemon dejavu-sans-fonts
 rpm -q zorva-agent
 if [[ "$3" == 1 ]]; then
     [[ "$(getenforce)" == Enforcing ]]
@@ -1686,6 +1686,7 @@ if rpm -q zorva-agent || systemctl is-active --quiet zorvad; then
     exit 1
 fi
 test ! -e /usr/share/applications/org.openhatos.zorva.desktop
+test ! -e /etc/xdg/autostart/org.openhatos.zorva.notifier.desktop
 test ! -e /usr/share/polkit-1/actions/org.openhatos.zorva.policy
 test ! -x /usr/bin/zorva
 test ! -L /usr/bin/mdm-gui

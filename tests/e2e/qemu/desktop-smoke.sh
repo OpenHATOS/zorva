@@ -23,6 +23,50 @@ fi
 echo "  The Fedora desktop launcher opened the Zorva window before enrolment."
 
 if [[ $# -eq 0 ]]; then
+    notifier=/etc/xdg/autostart/org.openhatos.zorva.notifier.desktop
+    desktop-file-validate "$notifier"
+    grep -Fx 'Exec=/usr/bin/zorva --notifier' "$notifier" >/dev/null
+    dbus-run-session -- bash -s <<'NOTIFIER'
+set -euo pipefail
+/usr/bin/zorva --notifier &
+notifier_pid=$!
+trap 'kill "$notifier_pid" 2>/dev/null || true; wait "$notifier_pid" 2>/dev/null || true' EXIT
+tray_property() {
+    gdbus call --session --dest org.openhatos.Zorva.Notifier \
+        --object-path /StatusNotifierItem --method org.freedesktop.DBus.Properties.Get \
+        org.kde.StatusNotifierItem "$1"
+}
+for _ in $(seq 1 30); do
+    if tray_property IconName 2>/dev/null | grep -Eq 'security-(high|medium)'; then
+        break
+    fi
+    sleep 1
+done
+tray_property IconName | grep -Eq 'security-(high|medium)'
+NOTIFIER
+    echo "  The packaged notifier displayed standalone protection status on the session bus."
+
+    rule=/etc/polkit-1/rules.d/49-zorva-vm-protection-read.rules
+    trap 'sudo rm -f "$rule"; kill "$xvfb_pid" 2>/dev/null || true; rm -rf "$desktop_dir"' EXIT
+    sudo tee "$rule" >/dev/null <<'RULE'
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.openhatos.zorva.protection.read" && subject.user === "fedora") {
+        return polkit.Result.YES;
+    }
+});
+RULE
+    socket=/run/zorva/zorva.sock
+    for _ in $(seq 1 20); do
+        if curl -fsS --unix-socket "$socket" http://localhost/v1/protect/events >/dev/null; then
+            break
+        fi
+        sleep 0.2
+    done
+    for view in events quarantine rules; do
+        curl -fsS --unix-socket "$socket" "http://localhost/v1/protect/$view" |
+            jq -e 'type == "array"' >/dev/null
+    done
+    echo "  The Fedora device user read protection details after Polkit authorization."
     exit 0
 fi
 
