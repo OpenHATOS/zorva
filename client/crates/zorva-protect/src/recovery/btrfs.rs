@@ -424,17 +424,9 @@ impl BtrfsManager {
 
 #[cfg(target_os = "linux")]
 fn is_btrfs_subvolume(path: &Path) -> bool {
-    if !path.is_dir() {
-        return false;
-    }
-    let Ok(out) = Command::new("stat")
-        .args(["-f", "-c", "%T"])
-        .arg(path)
-        .output()
-    else {
-        return false;
-    };
-    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "btrfs"
+    use nix::sys::statfs::{BTRFS_SUPER_MAGIC, statfs};
+
+    path.is_dir() && statfs(path).is_ok_and(|stats| stats.filesystem_type() == BTRFS_SUPER_MAGIC)
 }
 
 #[cfg(target_os = "linux")]

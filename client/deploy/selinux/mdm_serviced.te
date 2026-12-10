@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.4.0)
+policy_module(mdm_serviced, 1.5.0)
 
 ########################################
 #
@@ -49,7 +49,8 @@ files_var_lib_filetrans(mdm_serviced_t, mdm_serviced_var_lib_t, { dir file })
 # monitored paths and marks the filesystem that contains the agent state.
 allow mdm_serviced_t mdm_serviced_var_lib_t:file map;
 allow mdm_serviced_t mdm_serviced_var_lib_t:dir { watch_sb watch_with_perm };
-allow mdm_serviced_t fs_t:filesystem watch;
+# Btrfs rollback detection also reads the filesystem type.
+allow mdm_serviced_t fs_t:filesystem { getattr watch };
 
 # Runtime Unix socket directory (/run/zorva and the legacy path)
 manage_dirs_pattern(mdm_serviced_t, mdm_serviced_var_run_t, mdm_serviced_var_run_t)
