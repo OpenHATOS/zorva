@@ -873,6 +873,10 @@ sudo zorva-cli protect quarantine list --json |
 echo "  The packaged standalone CLI listed and restored a quarantined file."
 zorva-cli protect status --json | jq -e '
     .engine_health.fanotify_active and .engine_health.persistence_auditor_active' >/dev/null
+if ! sudo /usr/bin/true; then
+    echo "error: execution guard interfered with a command outside its watch tree" >&2
+    exit 1
+fi
 
 # The download watcher is nonrecursive. Exercise the execution guard separately.
 sudo mkdir -p "$WATCH_DIR/exec-test"

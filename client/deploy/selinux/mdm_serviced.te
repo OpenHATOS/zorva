@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.8.0)
+policy_module(mdm_serviced, 1.9.0)
 
 ########################################
 #
@@ -41,6 +41,8 @@ files_config_file(mdm_serviced_etc_t)
 #
 
 allow mdm_serviced_t self:capability { dac_override net_admin net_bind_service };
+# Fanotify needs this capability to deliver synchronous permission events.
+allow mdm_serviced_t self:capability sys_admin;
 allow mdm_serviced_t self:process { signal_perms };
 allow mdm_serviced_t self:tcp_socket create_stream_socket_perms;
 allow mdm_serviced_t self:udp_socket create_socket_perms;

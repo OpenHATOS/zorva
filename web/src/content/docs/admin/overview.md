@@ -491,6 +491,11 @@ that match a blocking rule. It allows execution if a scan times out or
 fails. It needs a Linux kernel with fanotify permission events and the
 permission to use them.
 
+The guard watches each configured directory and its subdirectories.
+After a directory is created or moved into a watched tree, the guard
+starts blocking executions there when it receives the directory change
+notification. An execution before that notification can go unchecked.
+
 Set `ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=60` to audit changes to
 startup and scheduled configuration. The first successful scan records the
 baseline. Reports from later scans describe added or modified configuration

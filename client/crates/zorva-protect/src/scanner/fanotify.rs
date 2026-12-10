@@ -135,7 +135,7 @@ pub enum FanotifyError {
     /// Failed to initialize the `fanotify` file descriptor (e.g., missing `CAP_SYS_ADMIN`).
     #[error("failed to initialize fanotify: {0}")]
     InitFailed(String),
-    /// Failed to mark a target mountpoint/filesystem for `FAN_OPEN_EXEC_PERM`.
+    /// Failed to mark a target directory for `FAN_OPEN_EXEC_PERM`.
     #[error("failed to mark mountpoint {path}: {reason}")]
     MarkFailed {
         /// Directory whose mountpoint/filesystem could not be marked.
@@ -217,7 +217,6 @@ pub fn evaluate_timed_scan(
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use std::collections::HashSet;
     use std::fs::File;
     use std::os::fd::{AsFd as _, AsRawFd as _};
     use std::os::unix::fs::MetadataExt as _;
@@ -230,6 +229,7 @@ mod linux_impl {
         EventFFlags, Fanotify, FanotifyEvent, FanotifyResponse, InitFlags, MarkFlags, MaskFlags,
         Response,
     };
+    use notify::{EventKind as NotifyEventKind, RecursiveMode, Watcher as _};
     use tokio::sync::{RwLock, Semaphore};
     use tracing::{debug, info, warn};
     use uuid::Uuid;
@@ -253,13 +253,7 @@ mod linux_impl {
     impl Drop for FanotifyCleanupGuard {
         fn drop(&mut self) {
             let _ = self.fanotify.mark(
-                MarkFlags::FAN_MARK_FLUSH | MarkFlags::FAN_MARK_FILESYSTEM,
-                MaskFlags::empty(),
-                nix::fcntl::AT_FDCWD,
-                None::<&Path>,
-            );
-            let _ = self.fanotify.mark(
-                MarkFlags::FAN_MARK_FLUSH | MarkFlags::FAN_MARK_MOUNT,
+                MarkFlags::FAN_MARK_FLUSH | MarkFlags::FAN_MARK_INODE,
                 MaskFlags::empty(),
                 nix::fcntl::AT_FDCWD,
                 None::<&Path>,
@@ -294,13 +288,16 @@ mod linux_impl {
         )
         .map_err(|err| FanotifyError::InitFailed(err.to_string()))?;
 
-        let canonical_dirs = mark_watch_directories(&fanotify, watch_dirs)?;
+        let fanotify = Arc::new(fanotify);
+        let canonical_dirs = canonical_watch_directories(watch_dirs);
 
         if canonical_dirs.is_empty() {
             return Err(FanotifyError::InitFailed(
                 "no accessible watch directories could be marked".to_owned(),
             ));
         }
+
+        let watcher = watch_new_directories(&fanotify, &canonical_dirs)?;
 
         let (audit_tx, audit_rx) =
             std::sync::mpsc::sync_channel::<SecurityEvent>(MAX_PENDING_AUDIT_EVENTS);
@@ -323,7 +320,6 @@ mod linux_impl {
                 FanotifyError::InitFailed(err.to_string())
             })?;
 
-        let fanotify = Arc::new(fanotify);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_worker = Arc::clone(&shutdown);
         active_flag.store(true, Ordering::Relaxed);
@@ -348,6 +344,7 @@ mod linux_impl {
                     &runtime_handle,
                     &shutdown_worker,
                 );
+                drop(watcher);
             })
             .map_err(|err| {
                 active_flag.store(false, Ordering::Relaxed);
@@ -382,68 +379,87 @@ mod linux_impl {
         false
     }
 
-    fn mark_watch_directories(
-        fanotify: &Fanotify,
-        watch_dirs: Vec<PathBuf>,
-    ) -> Result<Vec<PathBuf>, FanotifyError> {
+    fn canonical_watch_directories(watch_dirs: Vec<PathBuf>) -> Vec<PathBuf> {
         let mut canonical_dirs = Vec::new();
-        let mut marked_devs = HashSet::new();
         for dir in watch_dirs {
-            let Ok(link_meta) = std::fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
-                warn!(dir = %dir.display(), "skipping symlink or non-directory fanotify watch target");
-                continue;
-            }
             if contains_symlink_component(&dir) {
-                warn!(
-                    dir = %dir.display(),
-                    "skipping watch directory whose path traverses symlinks"
-                );
+                warn!(dir = %dir.display(), "skipping watch directory whose path traverses symlinks");
                 continue;
             }
-            let Ok(canon) = std::fs::canonicalize(&dir) else {
-                continue;
-            };
-            let Ok(meta) = std::fs::metadata(&canon) else {
-                continue;
-            };
-            if marked_devs.insert(meta.dev()) {
-                let fs_res = fanotify.mark(
-                    MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_FILESYSTEM,
-                    MaskFlags::FAN_OPEN_EXEC_PERM,
-                    nix::fcntl::AT_FDCWD,
-                    Some(&canon),
-                );
-                if let Err(err) = fs_res {
-                    if matches!(
-                        err,
-                        nix::errno::Errno::EINVAL | nix::errno::Errno::EOPNOTSUPP
-                    ) {
-                        fanotify
-                            .mark(
-                                MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_MOUNT,
-                                MaskFlags::FAN_OPEN_EXEC_PERM,
-                                nix::fcntl::AT_FDCWD,
-                                Some(&canon),
-                            )
-                            .map_err(|mount_err| FanotifyError::MarkFailed {
-                                path: canon.display().to_string(),
-                                reason: mount_err.to_string(),
-                            })?;
-                    } else {
-                        return Err(FanotifyError::MarkFailed {
-                            path: canon.display().to_string(),
-                            reason: err.to_string(),
-                        });
+            if let Ok(canon) = dir.canonicalize()
+                && canon.is_dir()
+            {
+                canonical_dirs.push(canon);
+            }
+        }
+        canonical_dirs
+    }
+
+    fn watch_new_directories(
+        fanotify: &Arc<Fanotify>,
+        roots: &[PathBuf],
+    ) -> Result<notify::RecommendedWatcher, FanotifyError> {
+        let monitor = Arc::clone(fanotify);
+        let watch_roots = roots.to_vec();
+        let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            match result {
+                Ok(event) if matches!(event.kind, NotifyEventKind::Create(_) | NotifyEventKind::Modify(notify::event::ModifyKind::Name(_))) => {
+                    for path in event.paths {
+                        if is_within_watched_dirs(&path, &watch_roots)
+                            && !contains_symlink_component(&path)
+                            && path.is_dir()
+                            && let Err(error) = mark_directory_tree(&monitor, &path)
+                        {
+                            warn!(%error, "could not extend fanotify monitoring to a new directory");
+                        }
                     }
                 }
+                Err(error) => warn!(%error, "fanotify directory discovery failed"),
+                Ok(_) => {}
             }
-            info!(dir = %canon.display(), "fanotify FAN_OPEN_EXEC_PERM enabled");
-            canonical_dirs.push(canon);
+        })
+        .map_err(|error| FanotifyError::InitFailed(error.to_string()))?;
+
+        for root in roots {
+            watcher
+                .watch(root, RecursiveMode::Recursive)
+                .map_err(|error| FanotifyError::InitFailed(error.to_string()))?;
+            mark_directory_tree(fanotify, root)?;
+            info!(dir = %root.display(), "fanotify FAN_OPEN_EXEC_PERM enabled");
         }
-        Ok(canonical_dirs)
+        Ok(watcher)
+    }
+
+    fn mark_directory_tree(fanotify: &Fanotify, root: &Path) -> Result<(), FanotifyError> {
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            if contains_symlink_component(&dir) {
+                continue;
+            }
+            fanotify
+                .mark(
+                    MarkFlags::FAN_MARK_ADD
+                        | MarkFlags::FAN_MARK_ONLYDIR
+                        | MarkFlags::FAN_MARK_DONT_FOLLOW,
+                    MaskFlags::FAN_OPEN_EXEC_PERM | MaskFlags::FAN_EVENT_ON_CHILD,
+                    nix::fcntl::AT_FDCWD,
+                    Some(&dir),
+                )
+                .map_err(|error| FanotifyError::MarkFailed {
+                    path: dir.display().to_string(),
+                    reason: error.to_string(),
+                })?;
+            let entries = dir.read_dir().map_err(|error| FanotifyError::MarkFailed {
+                path: dir.display().to_string(),
+                reason: error.to_string(),
+            })?;
+            pending.extend(
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_type().ok()?.is_dir().then(|| entry.path())),
+            );
+        }
+        Ok(())
     }
 
     #[expect(
