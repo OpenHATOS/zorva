@@ -107,8 +107,13 @@ fi
 
 RELEASE_SOURCE=""
 read_release_source() {
-    if [[ -n "$(git -C "$ROOT_DIR" status --porcelain --untracked-files=normal -- \
-        client server scripts tests justfile rust-toolchain.toml)" ]]; then
+    local status
+    if ! status="$(git -C "$ROOT_DIR" status --porcelain --untracked-files=normal -- \
+        client server scripts tests justfile rust-toolchain.toml)"; then
+        echo "error: could not verify the release build and test inputs" >&2
+        return 1
+    fi
+    if [[ -n "$status" ]]; then
         echo "error: commit changes to release build and test inputs before exporting RPMs" >&2
         return 1
     fi
