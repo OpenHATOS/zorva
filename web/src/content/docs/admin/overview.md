@@ -440,6 +440,25 @@ agent socket. When reporting is enabled, the server receives the affected
 path and a general description of a startup configuration change. The
 audited file content stays on the device.
 
+## Apply a signed threat feed
+
+Set `ZORVA_PROTECTION_FEED_PUBLIC_KEY` in the agent's systemd service drop-in
+to the 64-character hexadecimal Ed25519 public key of your feed signer.
+Restart `mdm-serviced` to load the key.
+
+Send the signed bundle to the local agent socket as root:
+
+```sh
+sudo curl --fail-with-body --unix-socket /run/mdm-serviced/ipc.sock \
+  --header 'Content-Type: application/json' --data-binary @signed-feed.json \
+  http://localhost/v1/protect/feeds/bundle
+```
+
+The request contains `payload`, the feed JSON as a string, and `signature`,
+the hexadecimal Ed25519 signature of the exact UTF-8 payload bytes. The
+agent verifies the signature before applying the feed and checks it again
+when loading the saved feed after a restart.
+
 ## Set endpoint protection policy
 
 Add a `protection` object to the local policy file or the device spec

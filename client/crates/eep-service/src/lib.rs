@@ -1241,7 +1241,7 @@ async fn post_feed_bundle(
     state.authorize(PolkitAction::UpdateFeeds, creds).await?;
     let Some(feed_store) = &state.feed_store else {
         return Err(ServiceError::BadRequest(
-            "signed threat feed verification key is not configured (--feed-public-key)".to_owned(),
+            "signed threat feed verification key is not configured".to_owned(),
         ));
     };
 

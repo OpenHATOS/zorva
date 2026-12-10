@@ -128,6 +128,8 @@ pub struct ServiceConfig {
     pub protection_process_monitor: bool,
     /// Reject direct DNS and known encrypted DNS bypass traffic.
     pub protection_block_dns_bypass: bool,
+    /// Hex-encoded Ed25519 public key for signed threat feed bundles.
+    pub protection_feed_public_key: Option<String>,
     /// Administrator-selected policy for a standalone device.
     pub local_policy: Option<DeviceSpec>,
     /// Additional trusted CA certificate for a private HTTPS management server.
@@ -167,6 +169,7 @@ impl Default for ServiceConfig {
             protection_snapshot_paths: None,
             protection_process_monitor: false,
             protection_block_dns_bypass: false,
+            protection_feed_public_key: None,
             local_policy: None,
             management_ca: None,
             protection_event_sync: false,
@@ -837,6 +840,9 @@ fn embedded_protection_config(
         eep_service::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
     protection.enable_process_monitor = config.protection_process_monitor;
     protection.block_dns_bypass = config.protection_block_dns_bypass;
+    protection
+        .feed_public_key
+        .clone_from(&config.protection_feed_public_key);
     if let Some((source, directory)) = &config.protection_snapshot_paths {
         protection.snapshot_source.clone_from(source);
         protection.snapshot_directory = Some(directory.clone());

@@ -180,6 +180,7 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
         }
         _ => return Err("Btrfs rollback requires absolute source and snapshot directory paths and enabled endpoint protection".into()),
     };
+    config.protection_feed_public_key = std::env::var("ZORVA_PROTECTION_FEED_PUBLIC_KEY").ok();
     config.protection_block_dns_bypass = std::env::var("ZORVA_PROTECTION_BLOCK_DNS_BYPASS")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     if config.protection_block_dns_bypass

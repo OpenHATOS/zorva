@@ -435,6 +435,9 @@ sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
 sudo tee /etc/mdm-e2e-local-policy.json >/dev/null <<'POLICY'
 {"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}], "protection": {"dns_bypass":true}}
 POLICY
+openssl genpkey -algorithm ED25519 -out "$HOME/vm-feed.key"
+FEED_PUBLIC_KEY="$(openssl pkey -in "$HOME/vm-feed.key" -pubout -outform DER |
+    tail -c 32 | od -An -v -tx1 | tr -d '[:space:]')"
 sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null <<EOF
 [Service]
 Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
@@ -442,6 +445,7 @@ Environment=ZORVA_LOCAL_POLICY_PATH=/etc/mdm-e2e-local-policy.json
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_MESH_ENDPOINT=10.42.0.20:51820
 Environment=ZORVA_SYNC_PROTECTION_EVENTS=true
+Environment=ZORVA_PROTECTION_FEED_PUBLIC_KEY=${FEED_PUBLIC_KEY}
 Environment=ZORVA_PROTECTION_IP_FILTER=true
 Environment=ZORVA_PROTECTION_CANARY_DIRS=/var/lib/mdm-service/canaries
 Environment=ZORVA_PROTECTION_DNS_UPSTREAM=127.0.0.1:53
@@ -496,7 +500,8 @@ REMOTE_CLIENT
 
 echo "  Checking local protection before enrolment on the shared socket..."
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_PROTECTION'
-set -euo pipefail
+set -eEuo pipefail
+trap 'echo "Standalone protection assertion failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 LOCAL_ID="$(mdm status --json | jq -er '.device |
     select(.enrollment == "standalone" and .spec.checks[0].check_id == "updates.reboot_pending") | .id')"
 mdm cert status --json | jq -e '. == null' >/dev/null
@@ -504,6 +509,28 @@ mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
     '.endpoint_id == $id and .api_url == null and .feed_stats.blocked_hashes > 0' >/dev/null
 mdm protect status --json | jq -e '.engine_health.nftables_active' >/dev/null
 mdm protect status --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+baseline_domains="$(mdm protect status --json | jq -er '.feed_stats.blocked_fqdns')"
+feed_dir="$(mktemp -d)"
+trap 'rm -rf "$feed_dir"' EXIT
+jq -nc --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{version:1,published_at:$date,source:"vm-test",blocked_ips:[],blocked_fqdns:["signed-feed.zorva.test"],blocked_urls:[],blocked_hashes:[]}' >"$feed_dir/payload.json"
+openssl pkeyutl -sign -rawin -inkey "$HOME/vm-feed.key" -in "$feed_dir/payload.json" -out "$feed_dir/signature"
+rm "$HOME/vm-feed.key"
+signature="$(od -An -v -tx1 "$feed_dir/signature" | tr -d '[:space:]')"
+jq -n --rawfile payload "$feed_dir/payload.json" --arg signature "$signature" \
+    '{payload:$payload, signature:$signature}' >"$feed_dir/bundle.json"
+jq '.payload += " "' "$feed_dir/bundle.json" >"$feed_dir/tampered.json"
+tampered_status="$(sudo curl -sS -o "$feed_dir/error.json" -w '%{http_code}' \
+    --unix-socket /run/mdm-serviced/ipc.sock --json @"$feed_dir/tampered.json" \
+    http://localhost/v1/protect/feeds/bundle)"
+if [[ "$tampered_status" != 400 ]]; then
+    echo "error: tampered feed returned HTTP $tampered_status, expected 400" >&2
+    cat "$feed_dir/error.json" >&2
+    exit 1
+fi
+sudo curl --fail-with-body --silent --show-error --unix-socket /run/mdm-serviced/ipc.sock \
+    --json @"$feed_dir/bundle.json" http://localhost/v1/protect/feeds/bundle >/dev/null
+[[ "$(mdm protect status --json | jq -er '.feed_stats.blocked_fqdns')" == "$((baseline_domains + 1))" ]]
 if sudo mdm protect dns-bypass disable; then
     echo "error: CLI overrode standalone DNS bypass policy" >&2
     exit 1
@@ -520,6 +547,8 @@ for attempt in $(seq 1 30); do
 done
 mdm protect status --json |
     jq -e '.engine_health.nftables_active and (.engine_health.dns_bypass_protection_active | not)' >/dev/null
+[[ "$(mdm protect status --json | jq -er '.feed_stats.blocked_fqdns')" == "$((baseline_domains + 1))" ]]
+echo "  The standalone agent rejected a tampered feed and restored a verified feed after restart."
 echo "  The packaged agent applied standalone DNS bypass policy from its local file."
 
 SOCKET=/run/mdm-serviced/ipc.sock
