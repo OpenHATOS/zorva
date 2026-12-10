@@ -1,0 +1,19 @@
+# Set this to a Zorva server image available to the cluster.
+image: ""
+imagePullSecrets: []
+
+# Existing Secrets in the release namespace.
+serverSecret: ""
+tlsSecret: ""
+
+service:
+  type: ClusterIP
+  port: 443
+  annotations: {}
+
+resources: {}
+
+relay:
+  enabled: false
+  ticketSecret: ""
+  resources: {}

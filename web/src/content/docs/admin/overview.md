@@ -142,6 +142,43 @@ systemctl --user start zorva-server.service
 Keep the environment files and TLS credentials across upgrades. The
 container stores its database in the `systemd-zorva-postgres` volume.
 
+## Run the server on Kubernetes with Helm
+
+Build the Zorva server image from `server/Containerfile` and push it to a
+registry that your Kubernetes cluster can access. Use an existing PostgreSQL
+database and create these Secrets in the release namespace.
+
+- **`zorva-server-config`** holds `DATABASE_URL` and the three persistent keys
+  described under Compose. Use a database connection string that the server
+  pods can reach. Keep the keys across upgrades.
+- **`zorva-tls`** is a Kubernetes TLS Secret with `tls.crt` and `tls.key`.
+  Use a certificate for the management hostname that devices and browsers trust.
+
+From the repository root, set `ZORVA_IMAGE` to your image reference and install
+the chart into an existing namespace.
+
+```sh
+helm upgrade --install zorva server/deploy/helm/zorva \
+  --namespace zorva --wait \
+  --set-string image="$ZORVA_IMAGE" \
+  --set-string serverSecret=zorva-server-config \
+  --set-string tlsSecret=zorva-tls
+```
+
+The default Service is private. To accept connections from devices outside
+the cluster, use TCP forwarding to the Service on port 443. On a cluster
+with TCP load balancer support, set `service.type=LoadBalancer`. Keep TLS
+termination at the Zorva server so it can verify device certificates. Use
+the management HTTPS URL for both the console and device enrolment.
+
+To deploy the relay, create a separate Secret with `ZORVA_RELAY_TICKET_KEY`
+set to a random 32-byte Base64 key. Set `relay.enabled=true` and
+`relay.ticketSecret` to the Secret name. Route the relay's HTTPS hostname
+through a TLS proxy to the private relay Service on TCP port 3478. Configure
+the agents with this HTTPS URL in `ZORVA_MESH_RELAY_URL`. After you replace
+server Secrets, restart the server Deployment to load the new values.
+If you change the relay ticket key, restart both Deployments.
+
 ## Open the administrator console
 
 The Fedora server RPM and the server container image include the console. Open the same HTTPS URL that

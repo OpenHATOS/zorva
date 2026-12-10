@@ -1,0 +1,6 @@
+apiVersion: v2
+name: zorva
+description: Zorva management server, console, and optional mesh relay
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

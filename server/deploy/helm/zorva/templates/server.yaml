@@ -1,0 +1,103 @@
+{{- $name := include "zorva.name" . -}}
+{{- $secret := required "serverSecret is required" .Values.serverSecret -}}
+{{- $selector := include "zorva.selector" (dict "release" .Release.Name "component" "server") -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $selector | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "zorva.podSecurity" . | nindent 8 }}
+        fsGroup: 65532
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: server
+          image: {{ required "image is required" .Values.image | quote }}
+          securityContext:
+            {{- include "zorva.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: https
+              containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: {{ $secret | quote }}
+          env:
+          {{- range list "DATABASE_URL" "MDM_CA_KEY" "MDM_POLICY_SIGNING_KEY" "MDM_ESCROW_MASTER_KEY" }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: {{ . }}
+          {{- end }}
+            - name: MDM_API_BIND
+              value: "0.0.0.0:8080"
+            - name: ZORVA_TLS_CERT_PATH
+              value: /run/zorva-tls/tls.crt
+            - name: ZORVA_TLS_KEY_PATH
+              value: /run/zorva-tls/tls.key
+          {{- if .Values.relay.enabled }}
+            {{- include "zorva.relayTicketEnv" . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tls
+              mountPath: /run/zorva-tls
+              readOnly: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            failureThreshold: 30
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: https
+              scheme: HTTPS
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ required "tlsSecret is required" .Values.tlsSecret | quote }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-server
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- $selector | nindent 4 }}
+  ports:
+    - name: https
+      port: {{ .Values.service.port }}
+      targetPort: https
