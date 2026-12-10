@@ -27,7 +27,10 @@ for _ in $(seq 1 30); do
 done
 
 [[ "$(readlink /var/lib/mdm-service)" == /var/lib/zorva ]]
-sudo test -s /var/lib/zorva/state.json
+sudo python3 -c 'import sqlite3; db = sqlite3.connect("file:/var/lib/zorva/protection/eep.db?mode=ro", uri=True); print(db.execute("SELECT snapshot FROM agent_state").fetchone()[0])' |
+    jq -e --arg id "$original_id" --argjson sequence "$original_sequence" '
+        .device_id == $id and .last_policy_sequence >= $sequence
+    ' >/dev/null
 sudo zorva-cli protect quarantine restore "$quarantine_id" --json |
     jq -e --arg path "$fixture" '.original_path == $path and (.quarantine_path | startswith("/var/lib/mdm-service/"))' >/dev/null
 sudo test -s /var/lib/zorva/zorva-upgrade-eicar.com

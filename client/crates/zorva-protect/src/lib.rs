@@ -316,6 +316,18 @@ impl ServiceState {
     ///
     /// Returns an error if the database cannot be opened or `api_url` is invalid.
     pub fn from_config(config: &ServiceConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        let store = Store::open(&config.data_dir.join("eep.db"))?;
+        Self::with_store(config, store)
+    }
+
+    /// Initializes the protection runtime with the agent's open database.
+    ///
+    /// # Errors
+    /// Returns an error if runtime configuration is invalid.
+    pub fn with_store(
+        config: &ServiceConfig,
+        store: Store,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         #[cfg(feature = "standalone")]
         let api_client = config
             .api_url
@@ -324,9 +336,7 @@ impl ServiceState {
             .map(ApiClient::new)
             .transpose()?;
 
-        let db_path = config.data_dir.join("eep.db");
         let quarantine_dir = config.data_dir.join("quarantine");
-        let store = Store::open(&db_path)?;
         let state = Self::build(config, store, quarantine_dir)?;
 
         #[cfg(feature = "standalone")]

@@ -870,7 +870,8 @@ fi
 sudo zorva-cli sync | grep -F 'Synced: true (Enrolled)'
 sudo zorva-cli unisolate --json | jq -e '.protection_status == "protected"' >/dev/null
 echo "  Host isolation kept authenticated hostname-based sync available without DNS."
-sudo jq -e '.last_management_peer == "10.42.0.10:8080"' /var/lib/zorva/state.json >/dev/null
+sudo python3 -c 'import sqlite3; db = sqlite3.connect("file:/var/lib/zorva/protection/eep.db?mode=ro", uri=True); print(db.execute("SELECT snapshot FROM agent_state").fetchone()[0])' |
+    jq -e '.last_management_peer == "10.42.0.10:8080"' >/dev/null
 sudo systemctl restart zorvad
 for _ in $(seq 1 30); do
     if zorva-cli protect status --json | jq -e '.engine_health.ransomware_guard_active' >/dev/null; then
@@ -1573,7 +1574,8 @@ test ! -L /usr/lib/systemd/system/mdm-serviced.service
 test ! -e /usr/lib/systemd/system/zorvad.service
 test ! -e /usr/bin/zorva-cli
 test ! -L /usr/bin/mdm
-sudo test -s /var/lib/zorva/state.json
+sudo test ! -e /var/lib/zorva/state.json
+sudo python3 -c 'import sqlite3; db = sqlite3.connect("file:/var/lib/zorva/protection/eep.db?mode=ro", uri=True); assert db.execute("SELECT count(*) FROM agent_state").fetchone() == (1,)'
 sudo test -s /etc/zorva/agent.env
 sudo test -s /etc/zorva/agent-policy.json
 [[ "$(readlink /var/lib/mdm-service)" == /var/lib/zorva ]]

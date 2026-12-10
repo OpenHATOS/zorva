@@ -40,6 +40,8 @@ service and retains device state in `/var/lib/zorva` and configuration in
 `/etc/zorva`. On upgrade, the service
 moves data from `/var/lib/mdm-service` before it opens its databases. The
 legacy path remains an alias for existing configuration and quarantine files.
+The agent imports an existing `state.json` into the local protection database
+and uses the database for subsequent state updates.
 If both directories contain data, the service reports a conflict in the
 journal and stops before it opens either copy.
 

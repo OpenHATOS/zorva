@@ -74,12 +74,64 @@ impl Store {
         Ok(store)
     }
 
+    /// Reads the embedded agent snapshot, if it has been initialized.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot cannot be read.
+    pub fn agent_snapshot(&self) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(conn
+            .query_row(
+                "SELECT snapshot FROM agent_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Saves the first agent snapshot without replacing an existing device identity.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot cannot be saved.
+    pub fn initialize_agent_snapshot(&self, snapshot: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO agent_state (singleton, snapshot) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO NOTHING",
+            params![snapshot],
+        )?;
+        Ok(())
+    }
+
+    /// Updates the embedded agent snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot cannot be saved.
+    pub fn save_agent_snapshot(&self, snapshot: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let count = conn.execute(
+            "UPDATE agent_state SET snapshot = ?1 WHERE singleton = 1",
+            params![snapshot],
+        )?;
+        if count != 1 {
+            return Err(StoreError::CorruptRecord(
+                "missing agent snapshot".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS agent_state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                snapshot TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS events (
                 id TEXT PRIMARY KEY,

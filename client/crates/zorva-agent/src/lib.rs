@@ -190,6 +190,19 @@ struct PersistedState {
     code_policy_keys: Vec<TrustedPolicyKey>,
 }
 
+impl PersistedState {
+    fn initial(device_id: DeviceId, api_url: Option<String>) -> Self {
+        Self {
+            device_id,
+            api_url,
+            active_bundle: None,
+            last_policy_sequence: 0,
+            last_management_peer: None,
+            code_policy_keys: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ManagementPin {
     host: String,
@@ -226,6 +239,8 @@ pub struct ServiceState {
     isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
     enrollment_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: Option<PathBuf>,
+    state_db: Option<zorva_protect::store::Store>,
+    persistence_lock: Arc<tokio::sync::Mutex<()>>,
     secret_store: Option<Arc<dyn DaemonSecretStore>>,
     identity_store: Option<DeviceIdentityStore>,
     identity_key: Arc<DeviceIdentityKey>,
@@ -248,11 +263,20 @@ impl ServiceState {
     ///
     /// Panics only if the `rustls` TLS backend fails to initialize.
     #[must_use]
+    pub fn new(config: &ServiceConfig) -> Self {
+        let persisted = config.state_path.as_deref().and_then(load_persisted_state);
+        Self::with_persisted_state(config, persisted.as_ref(), None)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Initializes HTTP client, identity keys, cached bundle, reconciler, and check engine"
     )]
-    pub fn new(config: &ServiceConfig) -> Self {
+    fn with_persisted_state(
+        config: &ServiceConfig,
+        persisted: Option<&PersistedState>,
+        state_db: Option<zorva_protect::store::Store>,
+    ) -> Self {
         let http = management_http_builder(config.management_ca.as_ref())
             .build()
             .expect("initialize rustls HTTP client");
@@ -264,18 +288,13 @@ impl ServiceState {
         let (identity_store, identity_key, client_cert) =
             init_device_identity(config.state_path.as_deref());
 
-        let persisted = config.state_path.as_deref().and_then(load_persisted_state);
-
-        let device_id = persisted
-            .as_ref()
-            .map_or_else(DeviceId::new, |p| p.device_id);
+        let device_id = persisted.map_or_else(DeviceId::new, |p| p.device_id);
         let api_url = config
             .api_url
             .clone()
-            .or_else(|| persisted.as_ref().and_then(|p| p.api_url.clone()))
+            .or_else(|| persisted.and_then(|p| p.api_url.clone()))
             .map(|u| u.trim_end_matches('/').to_owned());
         let last_management_peer = persisted
-            .as_ref()
             .filter(|saved| saved.api_url == api_url)
             .and_then(|saved| saved.last_management_peer);
         let enrollment_token = config.enrollment_token.clone().or_else(|| {
@@ -297,7 +316,6 @@ impl ServiceState {
             });
 
         let code_policy_keys = persisted
-            .as_ref()
             .filter(|saved| saved.api_url == api_url)
             .map_or_else(Vec::new, |saved| saved.code_policy_keys.clone());
         let code_keyring = PolicyKeyRing::from_keys(&code_policy_keys)
@@ -306,7 +324,7 @@ impl ServiceState {
         let (mut initial_spec, active_bundle, last_policy_sequence) = restore_cached_bundle(
             code_keyring.as_ref().unwrap_or(&policy_keyring),
             device_id,
-            persisted.as_ref(),
+            persisted,
         );
         if api_url.is_none()
             && active_bundle.is_none()
@@ -413,6 +431,8 @@ impl ServiceState {
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
             enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             state_path: config.state_path.clone(),
+            state_db,
+            persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
             secret_store,
             identity_store,
             identity_key,
@@ -436,6 +456,7 @@ impl ServiceState {
                 device_id,
                 config.api_url.clone(),
                 config.enrollment_token.as_deref(),
+                state.state_db.is_none(),
             );
         }
 
@@ -669,6 +690,7 @@ impl ServiceState {
         let Some(path) = &self.state_path else {
             return;
         };
+        let _persist = self.persistence_lock.lock().await;
         let (snapshot, token) = {
             let guard = self.inner.read().await;
             (
@@ -683,7 +705,18 @@ impl ServiceState {
                 guard.enrollment_token.clone(),
             )
         };
-        if let Err(err) = save_persisted_state(path, &snapshot) {
+        let result = if let Some(store) = &self.state_db {
+            serde_json::to_string(&snapshot)
+                .map_err(std::io::Error::other)
+                .and_then(|snapshot| {
+                    store
+                        .save_agent_snapshot(&snapshot)
+                        .map_err(std::io::Error::other)
+                })
+        } else {
+            save_persisted_state(path, &snapshot)
+        };
+        if let Err(err) = result {
             tracing::warn!(%err, path = %path.display(), "failed to persist state");
         }
         if let Some(store) = &self.secret_store
@@ -763,16 +796,11 @@ fn persist_initial_state(
     device_id: DeviceId,
     api_url: Option<String>,
     enrollment_token: Option<&str>,
+    write_json: bool,
 ) {
-    let snapshot = PersistedState {
-        device_id,
-        api_url,
-        active_bundle: None,
-        last_policy_sequence: 0,
-        last_management_peer: None,
-        code_policy_keys: Vec::new(),
-    };
-    if !path.exists()
+    let snapshot = PersistedState::initial(device_id, api_url);
+    if write_json
+        && !path.exists()
         && let Err(err) = save_persisted_state(path, &snapshot)
     {
         tracing::warn!(%err, path = %path.display(), "unable to persist initial state");
@@ -783,6 +811,34 @@ fn persist_initial_state(
     {
         tracing::warn!(%err, "unable to persist initial enrollment token");
     }
+}
+
+fn load_or_initialize_database_state(
+    store: &zorva_protect::store::Store,
+    legacy_path: &Path,
+    config: &ServiceConfig,
+) -> std::io::Result<PersistedState> {
+    if let Some(snapshot) = store.agent_snapshot().map_err(std::io::Error::other)? {
+        return serde_json::from_str(&snapshot).map_err(std::io::Error::other);
+    }
+
+    let snapshot = match std::fs::read_to_string(legacy_path) {
+        Ok(json) => serde_json::from_str(&json).map_err(std::io::Error::other)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            PersistedState::initial(DeviceId::new(), config.api_url.clone())
+        }
+        Err(error) => return Err(error),
+    };
+
+    let json = serde_json::to_string(&snapshot).map_err(std::io::Error::other)?;
+    store
+        .initialize_agent_snapshot(&json)
+        .map_err(std::io::Error::other)?;
+    let saved = store
+        .agent_snapshot()
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::other("missing initialized agent snapshot"))?;
+    serde_json::from_str(&saved).map_err(std::io::Error::other)
 }
 
 fn load_persisted_state(path: &Path) -> Option<PersistedState> {
@@ -858,16 +914,17 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     mesh_runtime::validate_config(&config)?;
     let sync_interval = config.sync_interval_secs;
     let reconcile_interval = config.reconcile_interval_secs;
-    let mut state = ServiceState::new(&config);
+    let protection_store = open_protection_store(&config)?;
+    let mut state = if let (Some(store), Some(path)) = (&protection_store, &config.state_path) {
+        let saved = load_or_initialize_database_state(store, path, &config)?;
+        ServiceState::with_persisted_state(&config, Some(&saved), Some(store.clone()))
+    } else {
+        ServiceState::new(&config)
+    };
     let device_id = state.inner.read().await.device.id;
-    let protection = if let Some(data_dir) = &config.protection_data_dir {
-        if config.socket_path.is_none() || !cfg!(unix) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "embedded protection requires Unix socket IPC",
-            ));
-        }
-        prepare_protection_dir(data_dir)?;
+    let protection = if let (Some(data_dir), Some(store)) =
+        (&config.protection_data_dir, protection_store)
+    {
         let mut protection_config = embedded_protection_config(&config, data_dir);
         protection_config.enable_nftables = config.protection_ip_filter;
         if let Some(upstream) = config.protection_dns_upstream {
@@ -891,7 +948,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
         protection_config
             .canary_dirs
             .clone_from(&config.protection_canary_dirs);
-        let protection_state = zorva_protect::ServiceState::from_config(&protection_config)
+        let protection_state = zorva_protect::ServiceState::with_store(&protection_config, store)
             .map_err(|err| std::io::Error::other(err.to_string()))?
             .with_automatic_isolation(Arc::new(ProtectionIsolation(Arc::clone(&state.inner))));
         let protection_state = mesh_runtime::attach_dns(&state, protection_state).await;
@@ -959,6 +1016,24 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     let result = serve_ipc(config, app).await;
     shutdown_runtime(&shutdown_state, protection, mesh_owns_teardown).await;
     result
+}
+
+fn open_protection_store(
+    config: &ServiceConfig,
+) -> std::io::Result<Option<zorva_protect::store::Store>> {
+    let Some(data_dir) = &config.protection_data_dir else {
+        return Ok(None);
+    };
+    if config.socket_path.is_none() || !cfg!(unix) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "embedded protection requires Unix socket IPC",
+        ));
+    }
+    prepare_protection_dir(data_dir)?;
+    zorva_protect::store::Store::open(&data_dir.join("eep.db"))
+        .map(Some)
+        .map_err(std::io::Error::other)
 }
 
 async fn shutdown_runtime(
@@ -2016,6 +2091,39 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn imports_json_once_and_then_prefers_the_sqlite_snapshot() {
+        let dir = std::env::temp_dir().join(format!("zorva-state-import-{}", uuid::Uuid::new_v4()));
+        let legacy = dir.join("state.json");
+        let config = ServiceConfig::default();
+        let store = zorva_protect::store::Store::open_in_memory().expect("open database");
+        let old_id = DeviceId::new();
+        let mut old = PersistedState::initial(old_id, None);
+        old.last_policy_sequence = 4;
+        save_persisted_state(&legacy, &old).expect("write legacy state");
+
+        let mut imported =
+            load_or_initialize_database_state(&store, &legacy, &config).expect("import JSON");
+        assert_eq!(imported.device_id, old_id);
+        assert_eq!(imported.last_policy_sequence, 4);
+        imported.last_policy_sequence = 5;
+        store
+            .save_agent_snapshot(&serde_json::to_string(&imported).expect("encode state"))
+            .expect("save updated state");
+
+        let reloaded =
+            load_or_initialize_database_state(&store, &legacy, &config).expect("reload database");
+        assert_eq!(reloaded.device_id, old_id);
+        assert_eq!(reloaded.last_policy_sequence, 5);
+        assert_eq!(
+            load_persisted_state(&legacy)
+                .expect("legacy file")
+                .last_policy_sequence,
+            4
+        );
+        std::fs::remove_dir_all(dir).expect("remove test files");
+    }
 
     #[tokio::test]
     async fn standalone_device_exposes_its_local_policy() {
