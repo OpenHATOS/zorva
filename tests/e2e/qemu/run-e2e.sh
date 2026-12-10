@@ -1524,6 +1524,8 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl stop mdm-api'
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_CACHED_PROTECTION'
 set -euo pipefail
+sudo python3 -c 'import sqlite3; db = sqlite3.connect("file:/var/lib/zorva/protection/eep.db?mode=ro", uri=True); print(db.execute("SELECT snapshot FROM agent_state").fetchone()[0])' |
+    jq -e '.check_snapshot.results | length > 0' >/dev/null
 sudo systemctl restart zorvad
 for attempt in $(seq 1 30); do
     if zorva-cli protect status --json 2>/dev/null | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null; then
@@ -1533,6 +1535,7 @@ for attempt in $(seq 1 30); do
 done
 zorva-cli protect status --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
 zorva-cli status --json | jq -e '.device.spec.protection.report_events == false' >/dev/null
+zorva-cli checks list --json | jq -e '.results | length > 0' >/dev/null
 if sudo zorva-cli protect dns-bypass disable; then
     echo "error: CLI overrode cached DNS bypass policy" >&2
     exit 1

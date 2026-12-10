@@ -535,7 +535,10 @@ For example, this policy adds a report-only check for security updates.
 
 Run `zorva-cli status --json` to see the policy in `device.spec`.
 
-Use `zorva-cli checks list --json` to see the enforcement state of each check. The agent
+Use `zorva-cli checks list --json` to see the enforcement state of each check.
+The packaged agent keeps its last check results in SQLite and can show them
+after an offline restart when the check configuration still matches.
+The agent reports results to the server after a fresh evaluation. The agent
 suspends automatic remediation for a check after three consecutive failures
 under the same settings. A confirmed policy with the same settings keeps
 that check suspended. A change to effective check parameters starts a new

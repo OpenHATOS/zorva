@@ -188,6 +188,14 @@ struct PersistedState {
     last_management_peer: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     code_policy_keys: Vec<TrustedPolicyKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_snapshot: Option<CheckSnapshot>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CheckSnapshot {
+    configuration: Vec<zorva_core::ResolvedCheck>,
+    results: Vec<zorva_core::CheckResult>,
 }
 
 impl PersistedState {
@@ -199,6 +207,7 @@ impl PersistedState {
             last_policy_sequence: 0,
             last_management_peer: None,
             code_policy_keys: Vec::new(),
+            check_snapshot: None,
         }
     }
 }
@@ -212,6 +221,8 @@ struct ManagementPin {
 #[derive(Debug)]
 struct InnerState {
     device: DeviceRecord,
+    evaluated_checks: Option<Vec<zorva_core::ResolvedCheck>>,
+    check_results_fresh: bool,
     api_url: Option<String>,
     enrollment_token: Option<String>,
     last_sync: Option<DateTime<Utc>>,
@@ -225,6 +236,18 @@ struct InnerState {
     management_pin: Option<ManagementPin>,
     last_management_peer: Option<SocketAddr>,
     code_policy_keys: Vec<TrustedPolicyKey>,
+}
+
+impl InnerState {
+    fn replace_spec(&mut self, spec: DeviceSpec) {
+        if self.device.spec.checks != spec.checks {
+            self.evaluated_checks = None;
+            self.check_results_fresh = false;
+            self.device.status.check_results.clear();
+            self.device.status.state = DeviceState::Stale;
+        }
+        self.device.spec = spec;
+    }
 }
 
 /// Shared state for the local MDM daemon.
@@ -333,6 +356,11 @@ impl ServiceState {
             initial_spec.clone_from(policy);
         }
 
+        let cached_checks = persisted
+            .and_then(|saved| saved.check_snapshot.as_ref())
+            .filter(|snapshot| snapshot.configuration == initial_spec.checks);
+        let evaluated_checks = cached_checks.map(|snapshot| snapshot.configuration.clone());
+
         let os_version = fedora_packages::detect_os_version(env!("CARGO_PKG_VERSION"));
         let facts = build_initial_facts(&identity_key, client_cert.as_ref());
 
@@ -357,7 +385,8 @@ impl ServiceState {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
-                check_results: Vec::new(),
+                check_results: cached_checks
+                    .map_or_else(Vec::new, |snapshot| snapshot.results.clone()),
                 protection_state: None,
                 mesh_state: None,
                 state: DeviceState::Stale,
@@ -400,6 +429,8 @@ impl ServiceState {
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
                 device,
+                evaluated_checks,
+                check_results_fresh: false,
                 api_url,
                 enrollment_token: enrollment_token.clone(),
                 last_sync: None,
@@ -558,6 +589,11 @@ impl ServiceState {
         let check_state = compute_device_state(&check_results);
 
         let mut guard = self.inner.write().await;
+        if guard.device.spec != spec {
+            return report;
+        }
+        guard.evaluated_checks = Some(spec.checks);
+        guard.check_results_fresh = true;
         guard
             .device
             .status
@@ -580,6 +616,10 @@ impl ServiceState {
                 .as_ref()
                 .is_none_or(|f| f.pending_security_updates == 0);
         guard.device.status.last_seen = ctx.now;
+        drop(guard);
+        if self.state_db.is_some() {
+            self.persist_state(false).await;
+        }
 
         report
     }
@@ -687,6 +727,10 @@ impl ServiceState {
     }
 
     async fn persist_current(&self) {
+        self.persist_state(true).await;
+    }
+
+    async fn persist_state(&self, write_token: bool) {
         let Some(path) = &self.state_path else {
             return;
         };
@@ -701,8 +745,20 @@ impl ServiceState {
                     last_policy_sequence: guard.last_policy_sequence,
                     last_management_peer: guard.last_management_peer,
                     code_policy_keys: guard.code_policy_keys.clone(),
+                    check_snapshot: guard
+                        .evaluated_checks
+                        .as_ref()
+                        .filter(|checks| {
+                            self.state_db.is_some() && **checks == guard.device.spec.checks
+                        })
+                        .map(|checks| CheckSnapshot {
+                            configuration: checks.clone(),
+                            results: guard.device.status.check_results.clone(),
+                        }),
                 },
-                guard.enrollment_token.clone(),
+                write_token
+                    .then(|| guard.enrollment_token.clone())
+                    .flatten(),
             )
         };
         let result = if let Some(store) = &self.state_db {
@@ -719,7 +775,8 @@ impl ServiceState {
         if let Err(err) = result {
             tracing::warn!(%err, path = %path.display(), "failed to persist state");
         }
-        if let Some(store) = &self.secret_store
+        if write_token
+            && let Some(store) = &self.secret_store
             && let Err(err) = store.store_enrollment_token(token.as_deref())
         {
             tracing::warn!(%err, "failed to persist enrollment token");
@@ -1333,12 +1390,21 @@ async fn build_local_checks_response(state: &ServiceState) -> zorva_ipc::LocalCh
     let severities: BTreeMap<zorva_core::CheckId, zorva_core::Severity> =
         catalog.iter().map(|d| (d.id.clone(), d.severity)).collect();
     let guard = state.inner.read().await;
-    let results = guard.device.status.check_results.clone();
+    let results = if guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks) {
+        guard.device.status.check_results.clone()
+    } else {
+        Vec::new()
+    };
+    let evaluated_at = results
+        .iter()
+        .map(|result| result.evaluated_at)
+        .min()
+        .unwrap_or(guard.device.status.last_seen);
     let (computed_state, score) = zorva_core::compute_device_compliance(
         &results,
         &severities,
         &std::collections::BTreeSet::new(),
-        guard.device.status.last_seen,
+        evaluated_at,
         Utc::now(),
         7,
     );
@@ -1577,7 +1643,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.code_policy_keys.clear();
         guard.active_bundle = None;
         guard.client_cert = None;
-        guard.device.spec = state.local_policy.clone().unwrap_or_default();
+        guard.replace_spec(state.local_policy.clone().unwrap_or_default());
         guard.device.enrollment = EnrollmentState::Revoked;
         guard.device.status.applied_policy_sequence = None;
         guard.device.status.facts.remove("cert_serial");
@@ -1889,6 +1955,13 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         status: DeviceStatus {
             protection_state,
             mesh_state: Some(mesh_state),
+            check_results: if guard.check_results_fresh
+                && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks)
+            {
+                guard.device.status.check_results.clone()
+            } else {
+                Vec::new()
+            },
             ..guard.device.status.clone()
         },
         check_catalog: state.check_engine.catalog().to_vec(),
@@ -2041,7 +2114,7 @@ async fn apply_signed_sync_response(
     {
         let mut guard = state.inner.write().await;
         guard.device.enrollment = sync_resp.enrollment;
-        guard.device.spec = verified.spec;
+        guard.replace_spec(verified.spec);
         guard.device.status.applied_policy_sequence = Some(verified.sequence);
         guard.device.status.tamper_events.clear();
         guard.active_bundle = Some(bundle);
@@ -2122,6 +2195,51 @@ mod tests {
                 .last_policy_sequence,
             4
         );
+        std::fs::remove_dir_all(dir).expect("remove test files");
+    }
+
+    #[tokio::test]
+    async fn sqlite_restores_matching_check_results_before_a_fresh_evaluation() {
+        let dir = std::env::temp_dir().join(format!("zorva-check-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let path = dir.join("state.json");
+        let config = ServiceConfig {
+            state_path: Some(path.clone()),
+            local_policy: Some(
+                serde_json::from_str(
+                    r#"{"checks":[{"check_id":"updates.reboot_pending","mode":"report"}]}"#,
+                )
+                .expect("check policy"),
+            ),
+            ..ServiceConfig::default()
+        };
+        let store = zorva_protect::store::Store::open_in_memory().expect("open database");
+        let saved = load_or_initialize_database_state(&store, &path, &config).expect("initialize");
+        let state = ServiceState::with_persisted_state(&config, Some(&saved), Some(store.clone()));
+        state.reconcile_now().await;
+        let results = build_local_checks_response(&state).await.results;
+        assert_eq!(results.len(), 1);
+
+        let saved = load_or_initialize_database_state(&store, &path, &config).expect("read cache");
+        let restarted = ServiceState::with_persisted_state(&config, Some(&saved), Some(store));
+        assert_eq!(
+            build_local_checks_response(&restarted).await.results,
+            results
+        );
+        assert_eq!(
+            build_sync_payload(&restarted).await.0.status.check_results,
+            []
+        );
+
+        let changed = ServiceState::with_persisted_state(
+            &ServiceConfig {
+                local_policy: None,
+                ..config
+            },
+            Some(&saved),
+            None,
+        );
+        assert_eq!(build_local_checks_response(&changed).await.results, []);
         std::fs::remove_dir_all(dir).expect("remove test files");
     }
 
