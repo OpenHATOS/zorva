@@ -20,6 +20,7 @@ SERVER_API_PORT="${E2E_SERVER_API_PORT:-18080}"
 SERVER_WEB_PORT="${E2E_SERVER_WEB_PORT:-13000}"
 VLAN_PORT="${E2E_VLAN_PORT:-24420}"
 ENROLL_TOKEN="e2e-secret-token"
+SELINUX_AUDIT="${ZORVA_TEST_SELINUX_AUDIT:-0}"
 
 RELEASE_STAGE=""
 SERVER_PID=""
@@ -27,6 +28,13 @@ CLIENT_PID=""
 
 cleanup() {
     set +e
+    if [[ "$SELINUX_AUDIT" == 1 && -n "$CLIENT_PID" ]]; then
+        timeout 15s ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
+            > "$RUN_DIR/selinux-avc.log" 2> "$RUN_DIR/selinux-audit-errors.log" <<'REMOTE_AUDIT'
+sudo ausearch --input-logs -m AVC,USER_AVC |
+    awk 'BEGIN { RS = "----\n" } /:mdm_serviced_t:/ { printf "----\n%s", $0 }'
+REMOTE_AUDIT
+    fi
     if [[ -n "$CLIENT_PID" ]]; then kill "$CLIENT_PID" 2>/dev/null || true; fi
     if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi
     wait "$CLIENT_PID" "$SERVER_PID" 2>/dev/null || true
@@ -68,8 +76,8 @@ read_release_source() {
 }
 if [[ -n "${ZORVA_TESTED_RPM_DIR:-}" ]]; then
     if [[ "${ZORVA_TEST_RELAY:-0}" != 1 || "${SKIP_CARGO_BUILD:-0}" == 1 ||
-          -n "${ZORVA_TEST_RPM_DIR:-}" || -n "${ZORVA_CONSOLE_BUILD_DIR:-}" ]]; then
-        echo "error: release export requires a source build and the relay test" >&2
+          -n "${ZORVA_TEST_RPM_DIR:-}" || -n "${ZORVA_CONSOLE_BUILD_DIR:-}" || "$SELINUX_AUDIT" == 1 ]]; then
+        echo "error: release export requires a source build and the relay test without SELinux audit mode" >&2
         exit 1
     fi
     RELEASE_SOURCE="$(read_release_source)"
@@ -421,12 +429,26 @@ scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
     "$RUN_DIR/https-ca.pem" \
     fedora@127.0.0.1:/tmp/
 
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" <<'REMOTE_CLIENT'
+if [[ "$SELINUX_AUDIT" == 1 ]]; then
+    scp "${SSH_OPTS[@]}" -P "$CLIENT_SSH_PORT" \
+        "$ROOT_DIR"/client/deploy/selinux/mdm_serviced.{te,fc,if} fedora@127.0.0.1:/tmp/
+fi
+
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s "$TRUSTED_POLICY_KEYS" "${AGENT_RPM##*/}" "$SELINUX_AUDIT" <<'REMOTE_CLIENT'
 set -euo pipefail
 TRUSTED_POLICY_KEYS="$1"
 sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld \
     desktop-file-utils xorg-x11-server-Xvfb xdotool glib2 dejavu-sans-fonts
 rpm -q zorva-agent
+if [[ "$3" == 1 ]]; then
+    [[ "$(getenforce)" == Enforcing ]]
+    sudo dnf5 -y install make selinux-policy-devel policycoreutils-python-utils audit
+    sudo systemctl start auditd
+    make -C /tmp -f /usr/share/selinux/devel/Makefile mdm_serviced.pp
+    sudo semodule -i /tmp/mdm_serviced.pp
+    sudo semanage permissive -a mdm_serviced_t
+    sudo restorecon -v /usr/bin/zorvad
+fi
 desktop-file-validate /usr/share/applications/org.openhatos.zorva.desktop
 for action in enroll sync unenroll checks.read checks.run checks.confirm; do
     pkaction | grep -Fx "org.openhatos.zorva.$action" >/dev/null
@@ -497,7 +519,19 @@ sudo systemd-run --unit=zorva-test-dns -- /usr/sbin/dnsmasq --keep-in-foreground
 sudo install -d /etc/systemd/resolved.conf.d
 printf '[Resolve]\nCache=yes\n' | sudo tee /etc/systemd/resolved.conf.d/40-vm-unrelated.conf >/dev/null
 sudo nft add table inet vm_unrelated
+if [[ "$3" == 1 ]]; then
+    sudo restorecon -R /var/lib/zorva /etc/zorva
+fi
 sudo systemctl enable --now zorvad
+if [[ "$3" == 1 ]]; then
+    pid="$(systemctl show --property=MainPID --value zorvad.service)"
+    if ! sudo grep -q ':mdm_serviced_t:' "/proc/$pid/attr/current"; then
+        sudo journalctl -u zorvad -n 30 --no-pager
+        echo "error: zorvad did not enter the SELinux audit domain" >&2
+        exit 1
+    fi
+    echo "  zorvad entered mdm_serviced_t while the guest remained enforcing."
+fi
 [[ "$(readlink /usr/bin/mdm-serviced)" == zorvad ]]
 [[ "$(systemctl show --property=Id --value mdm-serviced.service)" == zorvad.service ]]
 for _ in $(seq 1 30); do

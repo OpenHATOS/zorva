@@ -98,6 +98,12 @@ Run `just vm-eep` for the inherited protection suite. It uses a separate
 Fedora guest and requires KVM and genisoimage. Set `FEDORA_IMAGE_PATH` to
 reuse the same Fedora image file.
 
+Run `just vm-selinux-audit` to collect SELinux denials for the agent. This
+mode loads the inherited agent policy in the disposable Fedora client and
+checks that the agent enters `mdm_serviced_t`. The guest stays enforcing
+with the agent domain in permissive mode. The harness keeps the audit
+events in `selinux-avc.log` in its printed artifact directory.
+
 ## Dependency updates
 
 Renovate (see `renovate.json`) opens pull requests for npm, Cargo and

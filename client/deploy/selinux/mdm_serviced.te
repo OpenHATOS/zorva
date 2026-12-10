@@ -9,6 +9,13 @@ type mdm_serviced_t;
 type mdm_serviced_exec_t;
 init_daemon_domain(mdm_serviced_t, mdm_serviced_exec_t)
 
+gen_require(`
+    type init_t;
+')
+
+# Permit systemd to enter this domain with NoNewPrivileges enabled.
+allow init_t mdm_serviced_t:process2 nnp_transition;
+
 type mdm_serviced_var_lib_t;
 files_type(mdm_serviced_var_lib_t)
 
