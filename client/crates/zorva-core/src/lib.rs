@@ -15,6 +15,7 @@ pub mod mesh;
 pub mod mtls;
 pub mod packages;
 pub mod policy;
+pub mod protection;
 pub mod relay;
 pub mod repo_audit;
 pub mod reports;
@@ -416,15 +417,15 @@ pub struct DeviceRecord {
 }
 
 /// The category of a local protection event.
-pub use eep_core::EventKind as ProtectionEventKind;
+pub use crate::protection::EventKind as ProtectionEventKind;
 /// A bounded page of locally recorded endpoint protection events.
-pub use eep_core::EventPage as ProtectionEventPage;
+pub use crate::protection::EventPage as ProtectionEventPage;
 /// Request to enter or release host isolation.
-pub use eep_core::IsolationRequest as ProtectionIsolationRequest;
+pub use crate::protection::IsolationRequest as ProtectionIsolationRequest;
 /// A protection event recorded by the endpoint agent.
-pub use eep_core::SecurityEvent as ProtectionEvent;
+pub use crate::protection::SecurityEvent as ProtectionEvent;
 /// Local protection service status returned by agent IPC.
-pub use eep_core::ServiceStatus as ProtectionServiceStatus;
+pub use crate::protection::ServiceStatus as ProtectionServiceStatus;
 
 /// Maximum number of protection events in one authenticated device sync.
 pub const MAX_SYNC_PROTECTION_EVENTS: usize = 32;

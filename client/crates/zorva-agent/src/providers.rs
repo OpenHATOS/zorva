@@ -1,11 +1,11 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
-use mdm_core::{
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome,
     FirmwareInventory, FlatpakInventory, PackageInventory, ParamSpec, ParamType, ParamValue,
     Reference, RemediationKind, RepoAuditReport, Severity,
 };
-use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
 
 /// Shared snapshot of latest collected inventories read by built-in check providers.
 #[derive(Debug, Default)]
@@ -656,7 +656,7 @@ fn parse_hsi_number(raw: &str) -> Option<u8> {
 mod tests {
     use super::*;
     use chrono::{Duration as ChronoDuration, Utc};
-    use mdm_core::{
+    use zorva_core::{
         AdvisorySeverity, FirmwareDevice, FlatpakInstallation, FlatpakRemote, SecurityAdvisory,
     };
 

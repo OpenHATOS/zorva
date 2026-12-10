@@ -8,13 +8,13 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{Duration as ChronoDuration, Utc};
-use mdm_core::{
+use sqlx::Row;
+use uuid::Uuid;
+use zorva_core::{
     AdminSessionInfo, CommandExecutionResultRequest, CommandLifecycle, DeviceId,
     EnqueueCommandRequest, RemoteCommandKind, RemoteCommandPayload, SignedRemoteCommand,
     sign_remote_command,
 };
-use sqlx::Row;
-use uuid::Uuid;
 
 /// Enqueues a signed remote command for a device (admin session required; wipe requires double-confirm + fresh passkey).
 ///
@@ -116,7 +116,7 @@ pub(crate) async fn enqueue_device_command(
 
 async fn enqueue_postgres(
     pool: &sqlx::PgPool,
-    device_id: mdm_core::DeviceId,
+    device_id: zorva_core::DeviceId,
     sign: impl FnOnce(u64) -> Result<SignedRemoteCommand, ApiError>,
 ) -> Result<SignedRemoteCommand, ApiError> {
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
@@ -385,13 +385,13 @@ mod tests {
         http::{Request, StatusCode, header},
     };
     use chrono::{Duration as ChronoDuration, Utc};
-    use mdm_core::{
+    use tower::ServiceExt;
+    use uuid::Uuid;
+    use zorva_core::{
         AdminRole, CommandExecutionResultRequest, CommandLifecycle, DeviceId, DeviceIdentityKey,
         EnqueueCommandRequest, PasskeyAssertionRequest, PasskeyCredentialRecord, RemoteCommandKind,
         SignedRemoteCommand, SyncResponse, generate_random_b64,
     };
-    use tower::ServiceExt;
-    use uuid::Uuid;
 
     #[tokio::test]
     #[expect(

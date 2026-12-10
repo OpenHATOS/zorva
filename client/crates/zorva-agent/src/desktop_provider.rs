@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::validate_and_atomic_write;
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for GNOME 51 `dconf` screen-lock and GDM auto-login checks (`#27`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -312,7 +312,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_provider_enforces_screen_lock_and_disables_autologin() {
         let dir =
-            std::env::temp_dir().join(format!("mdm-desktop-test-{}", mdm_core::DeviceId::new()));
+            std::env::temp_dir().join(format!("mdm-desktop-test-{}", zorva_core::DeviceId::new()));
         std::fs::create_dir_all(dir.join("etc/gdm")).expect("mkdir gdm");
         std::fs::write(
             dir.join("etc/gdm/custom.conf"),

@@ -1,13 +1,13 @@
 //! RPM 6.1 signature and `/usr` vs `/etc` repository audit collector and reconciler.
 
 use crate::reconciler::{PolicyReconciler, ReconcileContext};
-use mdm_core::{
-    DeviceSpec, PolicyReconciliationStatus, ReconciliationState, RepoAuditReport, RepoDefinition,
-    RepoSource, TrustedOpenPgpKey,
-};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+use zorva_core::{
+    DeviceSpec, PolicyReconciliationStatus, ReconciliationState, RepoAuditReport, RepoDefinition,
+    RepoSource, TrustedOpenPgpKey,
+};
 
 /// Parses a `.repo` INI file into [`RepoDefinition`] entries.
 #[must_use]

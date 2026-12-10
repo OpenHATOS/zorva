@@ -1,9 +1,9 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider};
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamValue,
     Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for `NetworkManager` Wi-Fi profile security (`#28`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -119,7 +119,7 @@ mod tests {
 
     #[tokio::test]
     async fn network_provider_flags_open_wifi_autoconnect() {
-        let dir = std::env::temp_dir().join(format!("mdm-nm-test-{}", mdm_core::DeviceId::new()));
+        let dir = std::env::temp_dir().join(format!("mdm-nm-test-{}", zorva_core::DeviceId::new()));
         let sc = dir.join("etc/NetworkManager/system-connections");
         std::fs::create_dir_all(&sc).expect("mkdir");
         std::fs::write(

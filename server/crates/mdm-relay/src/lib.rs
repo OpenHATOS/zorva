@@ -7,12 +7,12 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
-pub use mdm_core::relay::{RelayFrame, RelayRegisterRequest};
-use mdm_core::relay::{RelayTicketSigner, valid_relay_key, valid_relay_payload};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+pub use zorva_core::relay::{RelayFrame, RelayRegisterRequest};
+use zorva_core::relay::{RelayTicketSigner, valid_relay_key, valid_relay_payload};
 
 const MAX_MAILBOXES: usize = 512;
 const MAX_QUEUED_FRAMES: usize = 32;

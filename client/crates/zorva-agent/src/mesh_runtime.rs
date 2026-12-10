@@ -10,9 +10,9 @@ use axum::{
     extract::{ConnectInfo, State},
     http::StatusCode,
 };
-use mdm_core::{EnrollmentState, MeshCertRequest, MeshCertResponse};
+use zorva_core::{EnrollmentState, MeshCertRequest, MeshCertResponse};
 
-use mdm_core::{
+use zorva_core::{
     ClientCertBundle, DeviceId, MeshRegisterRequest, NetworkMapPayload, SignedNetworkMap,
 };
 
@@ -200,7 +200,7 @@ async fn sync(
         .json()
         .await
         .map_err(|err| err.to_string())?;
-    mdm_core::verify_network_map(&state.effective_policy_keyring().await, &map)
+    zorva_core::verify_network_map(&state.effective_policy_keyring().await, &map)
         .map_err(|err| err.to_string())?;
     if map.payload.self_node.device_id != device
         || map.payload.self_node.wireguard_pubkey != public_key
@@ -238,7 +238,7 @@ async fn sync(
     if current.api_url.as_deref() != Some(url)
         || current.device.id != device
         || current.client_cert.is_none()
-        || current.device.enrollment != mdm_core::EnrollmentState::Enrolled
+        || current.device.enrollment != zorva_core::EnrollmentState::Enrolled
     {
         return Err("enrollment changed before the mesh map could be applied".to_owned());
     }

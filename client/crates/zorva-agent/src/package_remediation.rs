@@ -1,11 +1,11 @@
 //! Declarative RPM package and `dnf5` security patch remediation for `mdm-serviced`.
 
 use chrono::{DateTime, Utc};
-use mdm_core::{
+use std::process::Command;
+use zorva_core::{
     DeviceSpec, PackageDirective, PackageInventory, PackageRemediationReport, SecurityPatchPolicy,
     is_within_maintenance_window,
 };
-use std::process::Command;
 
 /// Executes package mutations and reboot detection against the local RPM/DNF5 stack.
 pub trait PackageExecutor: Send + Sync {
@@ -169,9 +169,9 @@ pub fn reconcile_packages_and_patches(
 mod tests {
     use super::*;
     use chrono::TimeZone as _;
-    use mdm_core::{AdvisorySeverity, InstalledPackage, SecurityAdvisory};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use zorva_core::{AdvisorySeverity, InstalledPackage, SecurityAdvisory};
 
     #[derive(Default)]
     struct MockExecutor {

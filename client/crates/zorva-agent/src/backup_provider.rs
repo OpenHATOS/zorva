@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for off-device backup presence and freshness (`#74`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -188,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn backup_provider_handles_recent_stale_snapshots_only_and_none() {
         let now = Utc::now();
-        let dir = std::env::temp_dir().join(format!("mdm-backup-{}", mdm_core::DeviceId::new()));
+        let dir = std::env::temp_dir().join(format!("mdm-backup-{}", zorva_core::DeviceId::new()));
         let provider = BackupCheckProvider;
         let id = CheckId::parse("backup.recent").expect("id");
 

@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::validate_and_atomic_write;
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamValue,
     Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for Firefox & Chromium managed enterprise policies (`#30`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -192,7 +192,7 @@ mod tests {
     #[tokio::test]
     async fn browser_provider_handles_not_applicable_fail_and_remediate() {
         let dir =
-            std::env::temp_dir().join(format!("mdm-browser-test-{}", mdm_core::DeviceId::new()));
+            std::env::temp_dir().join(format!("mdm-browser-test-{}", zorva_core::DeviceId::new()));
         let ctx = CheckContext {
             facts: BTreeMap::new(),
             fs_root: dir.clone(),

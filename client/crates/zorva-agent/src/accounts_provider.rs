@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::validate_and_atomic_write;
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for local admin accounts, empty passwords, pwquality, and faillock (`#31`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -411,7 +411,7 @@ mod tests {
     #[tokio::test]
     async fn accounts_provider_evaluates_admins_pwquality_and_faillock() {
         let dir =
-            std::env::temp_dir().join(format!("mdm-accounts-test-{}", mdm_core::DeviceId::new()));
+            std::env::temp_dir().join(format!("mdm-accounts-test-{}", zorva_core::DeviceId::new()));
         std::fs::create_dir_all(dir.join("etc")).expect("mkdir");
         std::fs::write(dir.join("etc/group"), "wheel:x:10:kerry,rogueadmin\n")
             .expect("write group");

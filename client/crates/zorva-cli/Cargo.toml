@@ -18,9 +18,8 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-eep-core.workspace = true
 uuid.workspace = true
-mdm-core.workspace = true
+zorva-core.workspace = true
 zorva-ipc.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

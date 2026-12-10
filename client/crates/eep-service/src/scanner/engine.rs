@@ -4,8 +4,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use eep_core::{ScanReport, ScanVerdict};
 use sha2::{Digest, Sha256};
+use zorva_core::protection::{ScanReport, ScanVerdict};
 
 use crate::feeds::ThreatIndex;
 use crate::scanner::archive::{
@@ -230,10 +230,10 @@ fn is_masqueraded_elf(path: &Path, prefix: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use eep_core::{PolicyRule, RuleAction, RuleKind};
     use jiff::Timestamp;
     use tempfile::tempdir;
     use uuid::Uuid;
+    use zorva_core::protection::{PolicyRule, RuleAction, RuleKind};
 
     use super::*;
 

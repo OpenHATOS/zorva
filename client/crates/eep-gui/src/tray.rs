@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use eep_core::{ProtectionStatus, ServiceStatus};
 use tokio::sync::RwLock;
+use zorva_core::protection::{ProtectionStatus, ServiceStatus};
 
 /// High-level endpoint posture reflected in the desktop tray indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,8 +221,8 @@ pub async fn register_tray_indicator(
 
 #[cfg(test)]
 mod tests {
-    use eep_core::{EngineHealth, FeedStats};
     use uuid::Uuid;
+    use zorva_core::protection::{EngineHealth, FeedStats};
 
     use super::*;
 

@@ -3,14 +3,14 @@
 
 use std::path::{Path, PathBuf};
 
-use eep_core::bundle_signature::{self, VerifyingKey};
-use eep_core::{AlertSeverity, EventKind, PolicyRule, SecurityEvent};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::warn;
 use uuid::Uuid;
+use zorva_core::protection::bundle_signature::{self, VerifyingKey};
+use zorva_core::protection::{AlertSeverity, EventKind, PolicyRule, SecurityEvent};
 
 use crate::feeds::{ThreatIndex, UrlHost, extract_url_host, normalize_fqdn, parse_ip_or_cidr};
 use crate::store::Store;
@@ -495,8 +495,8 @@ fn record_rollback_event(store: &Store, summary: &str, source: &str) {
 
 #[cfg(test)]
 mod tests {
-    use eep_core::bundle_signature::{Signer as _, SigningKey};
     use tempfile::tempdir;
+    use zorva_core::protection::bundle_signature::{Signer as _, SigningKey};
 
     use super::*;
 

@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::validate_and_atomic_write;
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for `USBGuard` peripheral control (`#25`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -218,7 +218,8 @@ mod tests {
 
     #[tokio::test]
     async fn usb_provider_evaluates_and_preserves_hid_on_remediation() {
-        let dir = std::env::temp_dir().join(format!("mdm-usb-test-{}", mdm_core::DeviceId::new()));
+        let dir =
+            std::env::temp_dir().join(format!("mdm-usb-test-{}", zorva_core::DeviceId::new()));
         let active = Arc::new(AtomicBool::new(false));
         let ctx = CheckContext {
             facts: BTreeMap::new(),

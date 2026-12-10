@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use eep_core::{ScanReport, ScanVerdict};
 use thiserror::Error;
+use zorva_core::protection::{ScanReport, ScanVerdict};
 
 /// Bounded audit-event queue capacity for `fanotify` denial logging.
 const MAX_PENDING_AUDIT_EVENTS: usize = 256;
@@ -224,7 +224,6 @@ mod linux_impl {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
 
-    use eep_core::{AlertSeverity, EventKind, SecurityEvent};
     use jiff::Timestamp;
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use nix::sys::fanotify::{
@@ -234,6 +233,7 @@ mod linux_impl {
     use tokio::sync::{RwLock, Semaphore};
     use tracing::{debug, info, warn};
     use uuid::Uuid;
+    use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
 
     use super::{
         Arc, AtomicBool, CacheKey, FanotifyDecision, FanotifyError, FanotifyHandle, FanotifyPolicy,

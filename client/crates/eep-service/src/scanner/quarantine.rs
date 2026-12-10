@@ -2,10 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use eep_core::{AlertSeverity, EventKind, QuarantineEntry, ScanReport, SecurityEvent};
 use jiff::Timestamp;
 use thiserror::Error;
 use uuid::Uuid;
+use zorva_core::protection::{
+    AlertSeverity, EventKind, QuarantineEntry, ScanReport, SecurityEvent,
+};
 
 use crate::store::{Store, StoreError};
 
@@ -159,8 +161,8 @@ fn set_quarantine_file_permissions(_path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use eep_core::ScanVerdict;
     use tempfile::tempdir;
+    use zorva_core::protection::ScanVerdict;
 
     use super::*;
 

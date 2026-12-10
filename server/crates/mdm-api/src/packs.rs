@@ -3,15 +3,15 @@ use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use chrono::Utc;
-use mdm_core::{
+use sqlx::Row;
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+use zorva_core::{
     AdminSessionInfo, CheckDefinition, CheckId, CheckMode, CheckOverride, CheckPack,
     ConfirmEnforcementRequest, ConfirmEnforcementResponse, DeviceAssignment,
     DeviceAssignmentRequest, DeviceId, DeviceSpec, ParamValue, ResolvedCheck, StoredCheckPack,
     UpsertCheckPackRequest,
 };
-use sqlx::Row;
-use std::collections::{BTreeMap, HashMap};
-use uuid::Uuid;
 
 /// In-memory check pack and device assignment state.
 #[derive(Debug)]
@@ -36,7 +36,7 @@ impl Default for MemoryPacksState {
 /// Returns the three built-in check packs (`essentials`, `recommended`, `strict`).
 #[must_use]
 pub(crate) fn builtin_packs() -> Vec<StoredCheckPack> {
-    mdm_core::builtin_check_packs()
+    zorva_core::builtin_check_packs()
 }
 
 pub(crate) async fn seed_postgres_packs(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
@@ -72,7 +72,7 @@ async fn load_postgres_pack(
     .await
     .map_err(|_| ApiError::Internal)?
     .ok_or_else(|| ApiError::NotFound(format!("pack '{pack_id}' not found")))?;
-    let entries: sqlx::types::Json<Vec<mdm_core::PackEntry>> = row
+    let entries: sqlx::types::Json<Vec<zorva_core::PackEntry>> = row
         .try_get("entries_json")
         .map_err(|_| ApiError::Internal)?;
     Ok(StoredCheckPack {
@@ -454,7 +454,7 @@ pub(crate) async fn update_pack(
 
 async fn validate_reported_pack_entries(
     state: &AppState,
-    entries: &[mdm_core::PackEntry],
+    entries: &[zorva_core::PackEntry],
 ) -> Result<(), ApiError> {
     if entries.is_empty() {
         return Ok(());
@@ -819,11 +819,11 @@ mod tests {
 
     fn owner_session(now: chrono::DateTime<Utc>) -> AdminSessionInfo {
         AdminSessionInfo {
-            user: mdm_core::AdminUser {
+            user: zorva_core::AdminUser {
                 id: Uuid::new_v4(),
                 email: "packs@example.test".to_owned(),
                 display_name: "Pack test owner".to_owned(),
-                role: mdm_core::AdminRole::Owner,
+                role: zorva_core::AdminRole::Owner,
                 created_at: now,
             },
             csrf_token: String::new(),

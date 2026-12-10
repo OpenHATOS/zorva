@@ -8,11 +8,13 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use eep_core::{AlertSeverity, EventKind, PersistenceEntry, PersistenceVector, SecurityEvent};
 use jiff::Timestamp;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
+use zorva_core::protection::{
+    AlertSeverity, EventKind, PersistenceEntry, PersistenceVector, SecurityEvent,
+};
 
 use crate::store::Store;
 

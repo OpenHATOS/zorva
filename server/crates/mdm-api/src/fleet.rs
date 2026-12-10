@@ -5,16 +5,16 @@ use axum::{
     http::StatusCode,
 };
 use chrono::Utc;
-use mdm_core::{
+use sqlx::Row;
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+use zorva_core::{
     AdminSessionInfo, AuditSinkConfig, AuditSinkKind, CheckResult, CheckStatus,
     CreateAuditSinkRequest, CreateRolloutRequest, DeviceGroup, DeviceId, DeviceSpec,
     EnforcementOutcome, FleetAuditEvent, RolloutRing, RolloutStage, UpsertGroupRequest,
     format_rfc5425_syslog, merge_device_spec, resolve_group_and_device_assignment,
     should_halt_rollout,
 };
-use sqlx::Row;
-use std::collections::{BTreeMap, HashMap};
-use uuid::Uuid;
 
 #[derive(Debug, Default)]
 pub(crate) struct MemoryFleetState {
@@ -152,7 +152,7 @@ pub(crate) async fn apply_group_inheritance(
     if let Some(pack_id) = pack_opt {
         let resolved_checks =
             packs::resolve_pack_checks_for_store(store, &pack_id, &overrides).await?;
-        let mut by_id: BTreeMap<String, mdm_core::ResolvedCheck> = resolved_checks
+        let mut by_id: BTreeMap<String, zorva_core::ResolvedCheck> = resolved_checks
             .into_iter()
             .map(|c| (c.check_id.as_str().to_owned(), c))
             .collect();
@@ -208,7 +208,7 @@ pub(crate) async fn upsert_group(
         name: req.name.trim().to_owned(),
         priority: req
             .priority
-            .unwrap_or_else(mdm_core::default_group_priority),
+            .unwrap_or_else(zorva_core::default_group_priority),
         tags: req.tags,
         spec: req.spec,
         pack_id: req.pack_id,
@@ -307,7 +307,7 @@ pub(crate) async fn list_groups(
                     row.try_get("tags").map_err(|_| ApiError::Internal)?;
                 let spec: sqlx::types::Json<DeviceSpec> =
                     row.try_get("spec").map_err(|_| ApiError::Internal)?;
-                let check_overrides: sqlx::types::Json<Vec<mdm_core::CheckOverride>> = row
+                let check_overrides: sqlx::types::Json<Vec<zorva_core::CheckOverride>> = row
                     .try_get("check_overrides")
                     .map_err(|_| ApiError::Internal)?;
                 let pv: Option<i32> = row
@@ -826,7 +826,7 @@ pub(crate) async fn list_groups_for_device(
                     row.try_get("tags").map_err(|_| ApiError::Internal)?;
                 let spec: sqlx::types::Json<DeviceSpec> =
                     row.try_get("spec").map_err(|_| ApiError::Internal)?;
-                let check_overrides: sqlx::types::Json<Vec<mdm_core::CheckOverride>> = row
+                let check_overrides: sqlx::types::Json<Vec<zorva_core::CheckOverride>> = row
                     .try_get("check_overrides")
                     .map_err(|_| ApiError::Internal)?;
                 let pv: Option<i32> = row
@@ -902,12 +902,12 @@ mod tests {
         http::{Request, StatusCode, header},
     };
     use chrono::Utc;
-    use mdm_core::{
+    use tower::ServiceExt;
+    use zorva_core::{
         AdminRole, CheckId, CheckMode, CheckResult, CheckStatus, CreateRolloutRequest, DeviceId,
         DeviceSpec, EnforcementOutcome, FleetAuditEvent, RolloutRing, RolloutStage,
         UpsertGroupRequest,
     };
-    use tower::ServiceExt;
 
     #[tokio::test]
     async fn groups_rollout_auto_halts_on_error_and_records_audit_events() {
@@ -972,7 +972,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(grp_resp.status(), StatusCode::CREATED);
-        let group: mdm_core::DeviceGroup = serde_json::from_slice(
+        let group: zorva_core::DeviceGroup = serde_json::from_slice(
             &axum::body::to_bytes(grp_resp.into_body(), 64 * 1024)
                 .await
                 .expect("body"),

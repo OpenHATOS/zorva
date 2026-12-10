@@ -255,7 +255,7 @@ pub enum ProtectionRuleKind {
     Sha256,
 }
 
-impl From<ProtectionRuleKind> for eep_core::RuleKind {
+impl From<ProtectionRuleKind> for zorva_core::protection::RuleKind {
     fn from(kind: ProtectionRuleKind) -> Self {
         match kind {
             ProtectionRuleKind::Ip => Self::Ip,
@@ -464,7 +464,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     let entry = client
                         .protection_restore_quarantine(
                             id,
-                            &eep_core::RestoreRequest { allowlist_hash },
+                            &zorva_core::protection::RestoreRequest { allowlist_hash },
                         )
                         .await?;
                     if cli.json {
@@ -483,7 +483,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     CliError::InvalidArgs("scan path must be valid UTF-8".to_owned())
                 })?;
                 let report = client
-                    .protection_scan(&eep_core::ScanRequest {
+                    .protection_scan(&zorva_core::protection::ScanRequest {
                         path,
                         quarantine_if_malicious: quarantine,
                     })
@@ -541,7 +541,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                         CliError::InvalidArgs(format!("could not read enrollment code: {err}"))
                     })?;
                 }
-                let bundle = mdm_core::EnrollmentCodeBundle::decode_compact(&raw_code)
+                let bundle = zorva_core::EnrollmentCodeBundle::decode_compact(&raw_code)
                     .map_err(CliError::InvalidArgs)?;
                 client.enroll_with_code(&bundle).await?
             } else {
@@ -653,7 +653,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             } => {
                 let device_id = client.status().await?.device.id;
                 let certificate = client
-                    .issue_mesh_certificate(&mdm_core::MeshCertRequest {
+                    .issue_mesh_certificate(&zorva_core::MeshCertRequest {
                         device_id,
                         fqdn,
                         public_key_b64,
@@ -698,10 +698,10 @@ pub fn format_checks_list(checks: &zorva_ipc::LocalChecksResponse) -> String {
     );
     let mut sorted = checks.results.clone();
     sorted.sort_by_key(|r| match r.status {
-        mdm_core::CheckStatus::Fail => 0_u8,
-        mdm_core::CheckStatus::Error | mdm_core::CheckStatus::Unknown => 1,
-        mdm_core::CheckStatus::Pass => 2,
-        mdm_core::CheckStatus::NotApplicable => 3,
+        zorva_core::CheckStatus::Fail => 0_u8,
+        zorva_core::CheckStatus::Error | zorva_core::CheckStatus::Unknown => 1,
+        zorva_core::CheckStatus::Pass => 2,
+        zorva_core::CheckStatus::NotApplicable => 3,
     });
     for r in sorted {
         let sev = checks
@@ -709,10 +709,10 @@ pub fn format_checks_list(checks: &zorva_ipc::LocalChecksResponse) -> String {
             .iter()
             .find(|d| d.id == r.check_id)
             .map_or("medium", |d| match d.severity {
-                mdm_core::Severity::Critical => "critical",
-                mdm_core::Severity::High => "high",
-                mdm_core::Severity::Medium => "medium",
-                mdm_core::Severity::Low => "low",
+                zorva_core::Severity::Critical => "critical",
+                zorva_core::Severity::High => "high",
+                zorva_core::Severity::Medium => "medium",
+                zorva_core::Severity::Low => "low",
             });
         let _ = writeln!(
             out,
@@ -759,7 +759,7 @@ pub fn format_check_detail(
     Ok(out)
 }
 
-fn format_protection_events(events: &[eep_core::SecurityEvent]) -> String {
+fn format_protection_events(events: &[zorva_core::protection::SecurityEvent]) -> String {
     if events.is_empty() {
         return "No protection events recorded".to_owned();
     }
@@ -856,7 +856,7 @@ async fn run_protection_rules(
     action: ProtectionRuleAction,
     json: bool,
 ) -> Result<String, CliError> {
-    use eep_core::RuleAction;
+    use zorva_core::protection::RuleAction;
 
     let (args, action) = match action {
         ProtectionRuleAction::Block(args) => (args, RuleAction::Block),
@@ -887,7 +887,7 @@ async fn run_protection_rules(
         }
     };
     let rule = client
-        .add_protection_rule(&eep_core::CreateRuleRequest {
+        .add_protection_rule(&zorva_core::protection::CreateRuleRequest {
             kind: args.kind.into(),
             value: args.value,
             reason: args.reason,
@@ -901,7 +901,7 @@ async fn run_protection_rules(
     }
 }
 
-fn format_protection_rule(rule: &eep_core::PolicyRule) -> String {
+fn format_protection_rule(rule: &zorva_core::protection::PolicyRule) -> String {
     format!(
         "{}  {:?}  {:?}  {}  {}",
         rule.id,
@@ -934,7 +934,9 @@ async fn run_rollback(
         }
         RollbackCommand::Create { reason } => {
             let snapshot = client
-                .protection_create_snapshot(&eep_core::CreateSnapshotRequest { reason })
+                .protection_create_snapshot(&zorva_core::protection::CreateSnapshotRequest {
+                    reason,
+                })
                 .await?;
             if json {
                 Ok(serde_json::to_string_pretty(&snapshot)?)
@@ -947,7 +949,7 @@ async fn run_rollback(
             target_path,
         } => {
             let restored = client
-                .protection_restore_snapshot(&eep_core::RollbackRestoreRequest {
+                .protection_restore_snapshot(&zorva_core::protection::RollbackRestoreRequest {
                     snapshot_id,
                     target_path,
                 })
@@ -964,7 +966,7 @@ async fn run_rollback(
     }
 }
 
-fn format_packages_output(inv: &mdm_core::PackageInventory) -> String {
+fn format_packages_output(inv: &zorva_core::PackageInventory) -> String {
     let mut out = format!(
         "Installed: {} | Updates: {} | Unapplied Security Advisories: {}\n",
         inv.summary.installed_count,
@@ -1035,7 +1037,7 @@ fn format_status_output(status: &zorva_ipc::LocalServiceStatus) -> String {
     out
 }
 
-fn format_firmware_output(inv: &mdm_core::FirmwareInventory) -> String {
+fn format_firmware_output(inv: &zorva_core::FirmwareInventory) -> String {
     let hsi = inv.summary.hsi_level.as_deref().unwrap_or("unknown");
     let mut out = format!(
         "HSI Level: {} | Devices: {} | Pending Updates: {} (Security: {})\n",
@@ -1060,7 +1062,7 @@ fn format_firmware_output(inv: &mdm_core::FirmwareInventory) -> String {
     out.trim_end().to_owned()
 }
 
-fn format_flatpaks_output(inv: &mdm_core::FlatpakInventory) -> String {
+fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
     let mut out = format!(
         "Flatpak Apps: {} | Remotes: {} | Updates: {}\n",
         inv.summary.installed_count, inv.summary.remotes_count, inv.summary.updates_available_count,
@@ -1138,28 +1140,28 @@ mod tests {
     #[test]
     fn formats_checks_with_failing_first_and_shows_fix_steps() {
         let now = std::time::SystemTime::now().into();
-        let pass_id = mdm_core::CheckId::parse("firewall.enabled").expect("id");
-        let fail_id = mdm_core::CheckId::parse("boot.secure_boot").expect("id");
+        let pass_id = zorva_core::CheckId::parse("firewall.enabled").expect("id");
+        let fail_id = zorva_core::CheckId::parse("boot.secure_boot").expect("id");
         let resp = zorva_ipc::LocalChecksResponse {
-            state: mdm_core::DeviceState::NonCompliant,
+            state: zorva_core::DeviceState::NonCompliant,
             score: 50,
             results: vec![
-                mdm_core::CheckResult {
+                zorva_core::CheckResult {
                     check_id: pass_id.clone(),
-                    status: mdm_core::CheckStatus::Pass,
-                    mode: mdm_core::CheckMode::Enforce,
-                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    status: zorva_core::CheckStatus::Pass,
+                    mode: zorva_core::CheckMode::Enforce,
+                    enforcement: zorva_core::EnforcementOutcome::NotAttempted,
                     summary: "firewalld active".to_owned(),
                     details: None,
                     remediation_hint: None,
                     evaluated_at: now,
                     duration_ms: 2,
                 },
-                mdm_core::CheckResult {
+                zorva_core::CheckResult {
                     check_id: fail_id.clone(),
-                    status: mdm_core::CheckStatus::Fail,
-                    mode: mdm_core::CheckMode::Enforce,
-                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    status: zorva_core::CheckStatus::Fail,
+                    mode: zorva_core::CheckMode::Enforce,
+                    enforcement: zorva_core::EnforcementOutcome::NotAttempted,
                     summary: "Secure Boot disabled".to_owned(),
                     details: None,
                     remediation_hint: Some("Enable Secure Boot in UEFI setup".to_owned()),
@@ -1167,14 +1169,14 @@ mod tests {
                     duration_ms: 3,
                 },
             ],
-            catalog: vec![mdm_core::CheckDefinition {
+            catalog: vec![zorva_core::CheckDefinition {
                 id: fail_id,
                 title: "Secure Boot".to_owned(),
                 description: "Verifies firmware boot integrity".to_owned(),
                 area: "boot".to_owned(),
-                severity: mdm_core::Severity::High,
-                default_mode: mdm_core::CheckMode::Enforce,
-                remediation_kind: mdm_core::RemediationKind::Manual,
+                severity: zorva_core::Severity::High,
+                default_mode: zorva_core::CheckMode::Enforce,
+                remediation_kind: zorva_core::RemediationKind::Manual,
                 remediation_hint: "Enable Secure Boot in UEFI setup".to_owned(),
                 requires_confirmation: false,
                 reboot_required: false,

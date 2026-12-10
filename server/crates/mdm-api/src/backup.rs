@@ -1,10 +1,10 @@
 use chrono::{DateTime, Utc};
-use mdm_core::{open_recovery_key, seal_recovery_key};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
+use zorva_core::{open_recovery_key, seal_recovery_key};
 
 /// Parses a 32-byte master key from a hexadecimal string.
 #[must_use]
@@ -211,7 +211,7 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdm_core::generate_escrow_master_key;
+    use zorva_core::generate_escrow_master_key;
 
     #[test]
     fn backup_and_restore_encrypted_bundle_round_trip() {

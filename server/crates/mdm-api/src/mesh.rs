@@ -8,14 +8,14 @@ use axum::{
     http::StatusCode,
 };
 use chrono::Utc;
-use mdm_core::{
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use zorva_core::{
     AccessGrant, AdminSessionInfo, CheckId, CompiledPacketRule, DeviceId, DnsRecord,
     MeshCertRequest, MeshCertResponse, MeshNodeConfig, MeshProvider, MeshRegisterRequest,
     NetworkMapPayload, PrivateResource, PrivateResourceKind, SignedNetworkMap,
     allocate_overlay_ips, resolve_excepted_checks_for_device, sign_network_map,
 };
-use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Native Rust `WireGuard` coordination provider.
 #[derive(Debug, Default)]
@@ -188,7 +188,7 @@ pub(crate) async fn get_network_map(
             {
                 if inbound.is_empty()
                     || !guard.devices.get(&node.device_id).is_some_and(|device| {
-                        device.record.enrollment == mdm_core::EnrollmentState::Enrolled
+                        device.record.enrollment == zorva_core::EnrollmentState::Enrolled
                     })
                 {
                     continue;
@@ -219,7 +219,7 @@ pub(crate) async fn get_network_map(
     Ok(Json(signed))
 }
 
-type Posture = (mdm_core::DeviceStatus, HashSet<String>, BTreeSet<CheckId>);
+type Posture = (zorva_core::DeviceStatus, HashSet<String>, BTreeSet<CheckId>);
 
 fn memory_posture(
     guard: &crate::MemoryStore,
@@ -232,7 +232,7 @@ fn memory_posture(
         .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
 
     let mut dev_status = dev_rec.record.status.clone();
-    let latest_results: Vec<mdm_core::CheckResult> = guard
+    let latest_results: Vec<zorva_core::CheckResult> = guard
         .checks
         .latest
         .iter()
@@ -243,7 +243,7 @@ fn memory_posture(
         dev_status.check_results = latest_results;
     }
 
-    let all_exceptions: Vec<mdm_core::CheckException> =
+    let all_exceptions: Vec<zorva_core::CheckException> =
         guard.exceptions.exceptions.values().cloned().collect();
     let group_ids: Vec<String> = guard
         .fleet
@@ -292,7 +292,7 @@ fn add_ingress(
     payload: &mut NetworkMapPayload,
     peer: &MeshNodeConfig,
     inbound: &[&AccessGrant],
-    status: &mdm_core::DeviceStatus,
+    status: &zorva_core::DeviceStatus,
     groups: &HashSet<String>,
     excepted: &BTreeSet<CheckId>,
     now: chrono::DateTime<Utc>,
@@ -309,7 +309,7 @@ fn add_ingress(
     for source in
         std::iter::once(peer.ipv4_cgnat.into()).chain(peer.ipv6_ula.map(std::net::IpAddr::from))
     {
-        payload.ingress_rules.push(mdm_core::MeshIngressRule {
+        payload.ingress_rules.push(zorva_core::MeshIngressRule {
             source,
             ports: ports.iter().cloned().collect(),
         });
@@ -327,7 +327,7 @@ fn add_ingress(
 
 fn grant_applies(
     grant: &AccessGrant,
-    status: &mdm_core::DeviceStatus,
+    status: &zorva_core::DeviceStatus,
     groups: &HashSet<String>,
     excepted: &BTreeSet<CheckId>,
     now: chrono::DateTime<Utc>,
@@ -344,7 +344,7 @@ fn grant_applies(
 fn compile_network_map(
     mesh: &MemoryMeshState,
     device_id: DeviceId,
-    dev_status: &mdm_core::DeviceStatus,
+    dev_status: &zorva_core::DeviceStatus,
     group_names: &HashSet<String>,
     excepted_ids: &BTreeSet<CheckId>,
     now: chrono::DateTime<Utc>,
@@ -448,7 +448,7 @@ async fn compile_postgres_network_map(
     let (status, source_groups, excepted) = postgres_posture(store, pool, device_id, now).await?;
     let nodes: Vec<sqlx::types::Json<MeshNodeConfig>> = sqlx::query_scalar(
         "SELECT m.config FROM mesh_nodes m JOIN devices d ON d.id = m.device_id WHERE d.enrollment = $1",
-    ).bind(crate::serialize_enum(&mdm_core::EnrollmentState::Enrolled)?)
+    ).bind(crate::serialize_enum(&zorva_core::EnrollmentState::Enrolled)?)
         .fetch_all(pool).await.map_err(|_| ApiError::Internal)?;
     let mesh = MemoryMeshState {
         nodes: nodes
@@ -498,7 +498,7 @@ async fn postgres_posture(
     device_id: DeviceId,
     now: chrono::DateTime<Utc>,
 ) -> Result<Posture, ApiError> {
-    let status: sqlx::types::Json<mdm_core::DeviceStatus> =
+    let status: sqlx::types::Json<zorva_core::DeviceStatus> =
         sqlx::query_scalar("SELECT status FROM devices WHERE id = $1")
             .bind(device_id.as_uuid())
             .fetch_optional(pool)
@@ -547,7 +547,7 @@ pub(crate) async fn approve_mesh_subnets(
 ) -> Result<Json<MeshNodeConfig>, ApiError> {
     let device_id = parse_device_id(&raw_id)?;
     for subnet in &req.subnets {
-        mdm_core::parse_mesh_cidr(subnet).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+        zorva_core::parse_mesh_cidr(subnet).map_err(|err| ApiError::BadRequest(err.to_string()))?;
     }
     let updated = match &state.store {
         DeviceStore::Memory(mem) => {
@@ -627,7 +627,7 @@ pub(crate) async fn upsert_resource(
         ));
     }
     if res.kind == PrivateResourceKind::SubnetCidr {
-        mdm_core::parse_mesh_cidr(&res.target)
+        zorva_core::parse_mesh_cidr(&res.target)
             .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     }
     if let DeviceStore::Memory(mem) = &state.store {
@@ -778,7 +778,7 @@ pub(crate) async fn issue_relay_ticket(
 ) -> Result<
     (
         [(axum::http::HeaderName, &'static str); 1],
-        Json<mdm_core::relay::RelayTicket>,
+        Json<zorva_core::relay::RelayTicket>,
     ),
     ApiError,
 > {
@@ -880,7 +880,7 @@ pub(crate) async fn issue_mesh_cert(
 }
 
 fn sign_mesh_cert(
-    ca: &mdm_core::DeviceCa,
+    ca: &zorva_core::DeviceCa,
     request: &MeshCertRequest,
     fqdn: &str,
     label: &str,
@@ -962,11 +962,11 @@ mod tests {
         body::Body,
         http::{Request, header},
     };
-    use mdm_core::{
+    use tower::ServiceExt;
+    use zorva_core::{
         AdminRole, CheckMode, CheckResult, CheckStatus, DeviceState, EnforcementOutcome,
         PolicyKeyRing, PosturePredicate, RequiredMeshState, verify_network_map,
     };
-    use tower::ServiceExt;
 
     fn fixture_mesh_key(first: bool) -> String {
         if first {
@@ -1031,7 +1031,7 @@ mod tests {
 
         let now = Utc::now();
         let session = AdminSessionInfo {
-            user: mdm_core::AdminUser {
+            user: zorva_core::AdminUser {
                 id: uuid::Uuid::new_v4(),
                 email: "owner@example.test".to_owned(),
                 display_name: "Owner".to_owned(),
@@ -1166,12 +1166,12 @@ mod tests {
         other: &MeshNodeConfig,
     ) {
         let id = node.device_id;
-        let key = mdm_core::DeviceIdentityKey::generate(false).expect("device key");
+        let key = zorva_core::DeviceIdentityKey::generate(false).expect("device key");
         let client_cert = state
             .device_ca
             .issue_client_cert(
                 id,
-                &mdm_core::verify_device_csr(&key.sign_csr(id)).expect("CSR"),
+                &zorva_core::verify_device_csr(&key.sign_csr(id)).expect("CSR"),
                 3600,
             )
             .expect("client certificate");
@@ -1182,7 +1182,7 @@ mod tests {
             fingerprint: Some(client_cert.fingerprint_sha256),
         })));
         let mut relay_state = state.clone();
-        let signer = mdm_core::relay::RelayTicketSigner::from_base64(&fixture_mesh_key(true))
+        let signer = zorva_core::relay::RelayTicketSigner::from_base64(&fixture_mesh_key(true))
             .expect("relay signer");
         relay_state.relay_signer = Some(signer.clone());
         assert!(matches!(
@@ -1212,7 +1212,7 @@ mod tests {
             Json(MeshCertRequest {
                 device_id: id,
                 fqdn: format!("{label}.mesh.internal"),
-                public_key_b64: mdm_core::DeviceIdentityKey::generate(false)
+                public_key_b64: zorva_core::DeviceIdentityKey::generate(false)
                     .expect("service key")
                     .public_key_b64(),
                 ttl_hours: Some(1),

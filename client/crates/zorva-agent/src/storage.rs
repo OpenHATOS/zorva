@@ -1,6 +1,6 @@
-use mdm_core::{DiskEncryptionPosture, EncryptionBackend, VolumeEncryptionStatus};
 use serde::Deserialize;
 use std::process::Command;
+use zorva_core::{DiskEncryptionPosture, EncryptionBackend, VolumeEncryptionStatus};
 
 /// Trait abstracting read-only disk encryption inspection commands for unit testing.
 pub trait StorageExecutor: Send + Sync {

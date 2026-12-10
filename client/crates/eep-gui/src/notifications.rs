@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use eep_core::{AlertSeverity, EventKind, SecurityEvent};
 use uuid::Uuid;
+use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
 
 /// Urgency level per the `FreeDesktop` Desktop Notifications specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

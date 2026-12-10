@@ -1,10 +1,10 @@
 //! Entry point for `zorvad`.
 
-use mdm_core::TrustedPolicyKey;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use zorva_agent::{ServiceConfig, serve};
+use zorva_core::TrustedPolicyKey;
 use zorva_ipc::DEFAULT_SERVICE_SOCKET;
 
 #[tokio::main]

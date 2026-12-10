@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use eep_core::ScanVerdict;
 use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{Event, EventKind as NotifyEventKind, RecursiveMode, Watcher};
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
+use zorva_core::protection::ScanVerdict;
 
 use crate::feeds::ThreatIndex;
 use crate::scanner::engine::scan_file_with_yara;

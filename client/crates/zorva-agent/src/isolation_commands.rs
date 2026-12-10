@@ -1,13 +1,13 @@
 //! Authenticated delivery of signed host isolation and release commands.
 
 use chrono::Utc;
-use mdm_core::{
-    ClientCertBundle, CommandExecutionResultRequest, CommandLifecycle, DeviceId, RemoteCommandKind,
-    SignedRemoteCommand, sha256_fingerprint_hex, verify_remote_command,
-};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::Path;
+use zorva_core::{
+    ClientCertBundle, CommandExecutionResultRequest, CommandLifecycle, DeviceId, RemoteCommandKind,
+    SignedRemoteCommand, sha256_fingerprint_hex, verify_remote_command,
+};
 
 use crate::{ServiceState, device_http_client, guardrails, set_protection_isolation};
 

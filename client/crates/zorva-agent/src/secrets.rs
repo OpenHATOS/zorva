@@ -170,7 +170,7 @@ fn decode_fallback_envelope(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdm_core::DeviceId;
+    use zorva_core::DeviceId;
 
     #[test]
     fn secret_store_round_trips_and_removes_file() {

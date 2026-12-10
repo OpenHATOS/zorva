@@ -2,13 +2,13 @@ use crate::{ApiError, AppState, DeviceStore, admin_auth};
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use chrono::Utc;
-use mdm_core::{
-    AdminSessionInfo, DeviceId, FirewallIsolationState, HostIsolationAuditEvent,
-    HostIsolationRequest,
-};
 use sqlx::Row;
 use std::collections::HashMap;
 use uuid::Uuid;
+use zorva_core::{
+    AdminSessionInfo, DeviceId, FirewallIsolationState, HostIsolationAuditEvent,
+    HostIsolationRequest,
+};
 
 /// In-memory host isolation audit log.
 #[derive(Debug, Default)]
@@ -78,7 +78,7 @@ pub(crate) async fn isolate_device(
                 .await
                 .map_err(|_| ApiError::Internal)?
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
-            let mut spec: mdm_core::DeviceSpec =
+            let mut spec: zorva_core::DeviceSpec =
                 serde_json::from_value(row.try_get("spec").map_err(|_| ApiError::Internal)?)
                     .map_err(|_| ApiError::Internal)?;
             spec.host_isolation = Some(isolation.clone());
@@ -172,7 +172,7 @@ pub(crate) async fn release_isolation(
                 .await
                 .map_err(|_| ApiError::Internal)?
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
-            let mut spec: mdm_core::DeviceSpec =
+            let mut spec: zorva_core::DeviceSpec =
                 serde_json::from_value(row.try_get("spec").map_err(|_| ApiError::Internal)?)
                     .map_err(|_| ApiError::Internal)?;
             spec.host_isolation = Some(released.clone());

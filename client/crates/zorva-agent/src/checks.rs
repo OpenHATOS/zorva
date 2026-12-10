@@ -1,15 +1,15 @@
 use crate::guardrails::{EnforcementGuardrails, GuardrailDecision};
 use chrono::{DateTime, Utc};
-use mdm_core::{
-    CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamValue,
-    RemediationKind, ResolvedCheck, compute_device_state,
-};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use zorva_core::{
+    CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamValue,
+    RemediationKind, ResolvedCheck, compute_device_state,
+};
 
 /// Boxed async future returned by [`CheckProvider`] methods.
 pub type CheckFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -437,8 +437,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdm_core::{RemediationKind, Severity};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use zorva_core::{RemediationKind, Severity};
 
     struct FakeProvider {
         fixed: Arc<AtomicBool>,

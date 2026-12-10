@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::validate_and_atomic_write;
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Default kernel sysctl hardening baseline for Fedora 45 / Kernel 7.2 (`#23`).
 fn default_sysctl_baseline() -> Vec<String> {
@@ -421,7 +421,7 @@ mod tests {
     #[tokio::test]
     async fn posture_provider_evaluates_and_enforces_with_fakes() {
         let dir =
-            std::env::temp_dir().join(format!("mdm-posture-test-{}", mdm_core::DeviceId::new()));
+            std::env::temp_dir().join(format!("mdm-posture-test-{}", zorva_core::DeviceId::new()));
         std::fs::create_dir_all(dir.join("sys/firmware/efi")).expect("mkdir efi");
         std::fs::create_dir_all(dir.join("sys/kernel/security")).expect("mkdir sec");
         std::fs::write(

@@ -1,7 +1,7 @@
-use mdm_core::DnsRecord;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
+use zorva_core::DnsRecord;
 
 /// Shares the last applied mesh DNS records with the protection DNS listener.
 #[derive(Debug, Default)]

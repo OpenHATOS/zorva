@@ -17,6 +17,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-eep-core.workspace = true
+zorva-core.workspace = true
 iced.workspace = true
 zorva-ipc.workspace = true

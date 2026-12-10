@@ -3,14 +3,14 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use eep_core::{
-    AlertSeverity, EventKind, EventPage, PersistenceEntry, PersistenceVector, PolicyRule,
-    ProcessContext, QuarantineEntry, RuleAction, RuleKind, SecurityEvent,
-};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use thiserror::Error;
 use uuid::Uuid;
+use zorva_core::protection::{
+    AlertSeverity, EventKind, EventPage, PersistenceEntry, PersistenceVector, PolicyRule,
+    ProcessContext, QuarantineEntry, RuleAction, RuleKind, SecurityEvent,
+};
 
 /// Errors returned by the local SQLite store.
 #[derive(Debug, Error)]
@@ -757,7 +757,7 @@ mod tests {
     fn events_process_context_round_trip() {
         let store = Store::open_in_memory().expect("in-memory sqlite");
         let now = Timestamp::now();
-        let node = eep_core::ProcessNode {
+        let node = zorva_core::protection::ProcessNode {
             pid: 4242,
             ppid: 1000,
             uid: Some(1000),
@@ -767,7 +767,7 @@ mod tests {
             sha256: Some("deadbeef".to_owned()),
             started_at: now,
         };
-        let parent = eep_core::ProcessNode {
+        let parent = zorva_core::protection::ProcessNode {
             pid: 1000,
             ppid: 1,
             uid: Some(1000),

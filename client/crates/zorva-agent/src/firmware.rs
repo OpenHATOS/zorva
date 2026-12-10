@@ -1,10 +1,10 @@
 //! Hardware firmware inventory, HSI posture, and LVFS update staging via `fwupd`.
 
 use chrono::Utc;
-use mdm_core::{FirmwareDevice, FirmwareInventory};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
+use zorva_core::{FirmwareDevice, FirmwareInventory};
 
 /// Executes `fwupd` power checks and firmware update staging on Fedora 45.
 pub trait FirmwareExecutor: Send + Sync {

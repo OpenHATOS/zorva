@@ -13,12 +13,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
-use eep_core::{AlertSeverity, EventKind, ProcessContext, ProcessNode, SecurityEvent};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use uuid::Uuid;
+use zorva_core::protection::{
+    AlertSeverity, EventKind, ProcessContext, ProcessNode, SecurityEvent,
+};
 
 use crate::store::Store;
 

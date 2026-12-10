@@ -383,16 +383,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eep-core"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek",
- "jiff",
- "serde",
- "uuid",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1072,7 +1062,6 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
- "mdm-core",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -1087,21 +1076,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
-]
-
-[[package]]
-name = "mdm-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "chrono",
- "eep-core",
- "ring",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
- "zeroize",
+ "zorva-core",
 ]
 
 [[package]]
@@ -1110,13 +1085,13 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
- "mdm-core",
  "serde",
  "serde_json",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "zorva-core",
 ]
 
 [[package]]
@@ -2636,3 +2611,19 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zorva-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "ed25519-dalek",
+ "jiff",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]

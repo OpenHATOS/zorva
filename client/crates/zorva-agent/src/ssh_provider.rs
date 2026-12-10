@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::{apply_with_connectivity_rollback, validate_and_atomic_write};
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for OpenSSH daemon hardening (`#71`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -291,7 +291,8 @@ mod tests {
 
     #[tokio::test]
     async fn ssh_provider_blocks_lockout_without_keys_and_enforces_with_keys() {
-        let dir = std::env::temp_dir().join(format!("mdm-ssh-test-{}", mdm_core::DeviceId::new()));
+        let dir =
+            std::env::temp_dir().join(format!("mdm-ssh-test-{}", zorva_core::DeviceId::new()));
         let hardened = Arc::new(AtomicBool::new(false));
         let cmd = Arc::new(FakeSshCmd {
             hardened: Arc::clone(&hardened),

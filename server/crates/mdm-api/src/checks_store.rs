@@ -2,15 +2,15 @@ use crate::{ApiError, AppState, DeviceStore};
 use axum::Json;
 use axum::extract::{Path, State};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use mdm_core::{
+use sqlx::Row;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use uuid::Uuid;
+use zorva_core::{
     CheckDefinition, CheckHistoryEntry, CheckId, CheckMode, CheckResult, CheckStatus,
     ComplianceReportDeviceRow, ComplianceReportInput, DeviceChecksResponse, DeviceId, DeviceState,
     FailingCheckCount, FleetComplianceReport, FleetStateCounts, Severity,
     compute_device_compliance,
 };
-use sqlx::Row;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use uuid::Uuid;
 
 /// Default retention window for append-only `check_result_changes` history.
 pub const DEFAULT_CHECK_HISTORY_RETENTION_DAYS: i64 = 400;
@@ -341,7 +341,7 @@ pub(crate) async fn get_device_checks(
                     mode: serde_json::from_value(serde_json::Value::String(mode_raw))
                         .unwrap_or(CheckMode::Report),
                     enforcement: serde_json::from_value(enforcement_val)
-                        .unwrap_or(mdm_core::EnforcementOutcome::NotAttempted),
+                        .unwrap_or(zorva_core::EnforcementOutcome::NotAttempted),
                     summary: row.try_get("summary").map_err(|_| ApiError::Internal)?,
                     details: row.try_get("details").map_err(|_| ApiError::Internal)?,
                     remediation_hint: row
@@ -488,7 +488,7 @@ pub(crate) async fn build_compliance_report_input(
         let active_exceptions: Vec<_> = exceptions
             .iter()
             .filter(|exception| {
-                mdm_core::exception_applies_to_device(exception, id, &device.groups, now)
+                zorva_core::exception_applies_to_device(exception, id, &device.groups, now)
             })
             .cloned()
             .collect();
@@ -637,7 +637,7 @@ mod catalog_tests {
                     check_id: id.clone(),
                     status: CheckStatus::Fail,
                     mode: CheckMode::Report,
-                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    enforcement: zorva_core::EnforcementOutcome::NotAttempted,
                     summary: "Fleet fixture".to_owned(),
                     details: None,
                     remediation_hint: None,
@@ -717,7 +717,7 @@ mod catalog_tests {
                     area: "fixture".to_owned(),
                     severity: Severity::Medium,
                     default_mode: CheckMode::Report,
-                    remediation_kind: mdm_core::RemediationKind::Manual,
+                    remediation_kind: zorva_core::RemediationKind::Manual,
                     remediation_hint: String::new(),
                     requires_confirmation: false,
                     reboot_required: false,

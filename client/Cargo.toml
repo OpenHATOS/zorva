@@ -1,12 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/mdm-core",
+    "crates/zorva-core",
     "crates/zorva-ipc",
     "crates/zorva-agent",
     "crates/zorva-cli",
     "crates/zorva",
-    "crates/eep-core",
     "crates/eep-client",
     "crates/eep-service",
     "crates/eep-cli",
@@ -37,7 +36,7 @@ undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates
-mdm-core = { version = "0.1.0", path = "crates/mdm-core" }
+zorva-core = { version = "0.1.0", path = "crates/zorva-core" }
 zorva-ipc = { version = "0.1.0", path = "crates/zorva-ipc" }
 
 # Async & HTTP
@@ -69,7 +68,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Endpoint protection dependencies
 ed25519-dalek = "3.0"
 eep-client = { version = "0.1.0", path = "crates/eep-client" }
-eep-core = { version = "0.1.0", path = "crates/eep-core" }
 eep-service = { version = "0.1.0", path = "crates/eep-service" }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"

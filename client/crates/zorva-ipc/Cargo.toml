@@ -13,10 +13,9 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-eep-core.workspace = true
 uuid.workspace = true
 chrono.workspace = true
-mdm-core.workspace = true
+zorva-core.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 thiserror.workspace = true

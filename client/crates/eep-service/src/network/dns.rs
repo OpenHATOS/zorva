@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eep_core::{AlertSeverity, EventKind, SecurityEvent};
 use jiff::Timestamp;
 use tokio::net::UdpSocket;
 use tokio::process::Command;
@@ -16,6 +15,7 @@ use tokio::sync::{RwLock, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
 
 use crate::feeds::ThreatIndex;
 use crate::store::Store;

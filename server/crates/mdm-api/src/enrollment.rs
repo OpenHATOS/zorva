@@ -5,15 +5,15 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{Duration as ChronoDuration, Utc};
-use mdm_core::{
+use sqlx::Row;
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+use zorva_core::{
     AdminSessionInfo, CodeEnrollRequest, CreateEnrollmentCodeRequest, DeviceAssignment,
     DeviceRecord, DeviceSpec, DeviceState, DeviceStatus, EnrollmentCodeBundle, EnrollmentCodeView,
     EnrollmentState, FormFactor, PackageSummary, Platform, generate_random_token, hash_token_hex,
     sha256_fingerprint_hex, validate_hostname, verify_ca_pin_sha256,
 };
-use sqlx::Row;
-use std::collections::{BTreeMap, HashMap};
-use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub(crate) struct StoredEnrollmentCode {
@@ -214,8 +214,8 @@ pub(crate) async fn enroll_code_csr(
     state: &AppState,
     token: &str,
     pin: &str,
-    req: mdm_core::CsrEnrollRequest,
-) -> Result<(StatusCode, Json<mdm_core::CsrEnrollResponse>), ApiError> {
+    req: zorva_core::CsrEnrollRequest,
+) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
     verify_ca_pin_sha256(state.device_ca.ca_cert_der(), pin).map_err(ApiError::Forbidden)?;
     let (record, cert) = prepare_csr_enrollment(state, &req)?;
     let record = redeem_code(
@@ -227,7 +227,7 @@ pub(crate) async fn enroll_code_csr(
     .await?;
     Ok((
         StatusCode::CREATED,
-        Json(mdm_core::CsrEnrollResponse {
+        Json(zorva_core::CsrEnrollResponse {
             enrollment: record.enrollment,
             certificate: cert,
         }),
@@ -236,8 +236,8 @@ pub(crate) async fn enroll_code_csr(
 
 pub(crate) async fn enroll_bootstrap_csr(
     state: &AppState,
-    req: mdm_core::CsrEnrollRequest,
-) -> Result<(StatusCode, Json<mdm_core::CsrEnrollResponse>), ApiError> {
+    req: zorva_core::CsrEnrollRequest,
+) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
     let (mut record, cert) = prepare_csr_enrollment(state, &req)?;
     record.status.state = DeviceState::Stale;
     match &state.store {
@@ -278,7 +278,7 @@ pub(crate) async fn enroll_bootstrap_csr(
     }
     Ok((
         StatusCode::CREATED,
-        Json(mdm_core::CsrEnrollResponse {
+        Json(zorva_core::CsrEnrollResponse {
             enrollment: EnrollmentState::Enrolled,
             certificate: cert,
         }),
@@ -287,12 +287,12 @@ pub(crate) async fn enroll_bootstrap_csr(
 
 fn prepare_csr_enrollment(
     state: &AppState,
-    req: &mdm_core::CsrEnrollRequest,
-) -> Result<(DeviceRecord, mdm_core::ClientCertBundle), ApiError> {
+    req: &zorva_core::CsrEnrollRequest,
+) -> Result<(DeviceRecord, zorva_core::ClientCertBundle), ApiError> {
     let hostname =
         validate_hostname(&req.hostname).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let pubkey =
-        mdm_core::verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        zorva_core::verify_device_csr(&req.csr).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let cert = state
         .device_ca
         .issue_client_cert(req.csr.device_id, &pubkey, 86_400)
@@ -332,7 +332,7 @@ async fn redeem_code(
     store: &DeviceStore,
     token: &str,
     mut record: DeviceRecord,
-    cert: Option<(&mdm_core::ClientCertBundle, bool)>,
+    cert: Option<(&zorva_core::ClientCertBundle, bool)>,
 ) -> Result<DeviceRecord, ApiError> {
     let now = record.status.last_seen;
     let hash = hash_token_hex(token.trim());
@@ -412,7 +412,7 @@ async fn redeem_postgres_code(
     pool: &sqlx::PgPool,
     hash: &str,
     record: &mut DeviceRecord,
-    cert: Option<(&mdm_core::ClientCertBundle, bool)>,
+    cert: Option<(&zorva_core::ClientCertBundle, bool)>,
 ) -> Result<(), ApiError> {
     let now = record.status.last_seen;
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
@@ -422,7 +422,7 @@ async fn redeem_postgres_code(
         let assignment = crate::packs::assign_postgres_pack_on(
             &mut tx,
             record.id,
-            mdm_core::DeviceAssignmentRequest {
+            zorva_core::DeviceAssignmentRequest {
                 pack_id,
                 overrides: Vec::new(),
                 maintenance_window_utc: None,
@@ -501,7 +501,7 @@ async fn claim_postgres_code(
 }
 
 fn build_enrolled_device_record(
-    device_id: mdm_core::DeviceId,
+    device_id: zorva_core::DeviceId,
     hostname: String,
     now: chrono::DateTime<Utc>,
 ) -> DeviceRecord {
@@ -579,8 +579,8 @@ mod tests {
         body::Body,
         http::{Request, header},
     };
-    use mdm_core::{AdminRole, DeviceId};
     use tower::ServiceExt;
+    use zorva_core::{AdminRole, DeviceId};
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
@@ -598,11 +598,11 @@ mod tests {
             "INSERT INTO enrollment_codes (code_id, code_hash, max_uses, used_count, default_pack_id, created_by, created_at, expires_at)
              VALUES ($1, $2, 1, 0, 'essentials', 'fixture', now(), now() + interval '1 hour')",
         ).bind(&id).bind(hash_token_hex(&token)).execute(pool).await.expect("create code");
-        let request = || mdm_core::CsrEnrollRequest {
+        let request = || zorva_core::CsrEnrollRequest {
             hostname: "code-enrollment-fixture".to_owned(),
             platform: Platform::Fedora,
             form_factor: FormFactor::Desktop,
-            csr: mdm_core::DeviceIdentityKey::generate(false)
+            csr: zorva_core::DeviceIdentityKey::generate(false)
                 .expect("identity")
                 .sign_csr(DeviceId::new()),
         };

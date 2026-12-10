@@ -1,12 +1,12 @@
 //! Entry point for `mdm-api`.
 
 use mdm_api::{ApiConfig, TlsFiles, backup, serve};
-use mdm_core::{DeviceCa, PolicySigningKey};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
+use zorva_core::{DeviceCa, PolicySigningKey};
 
 fn parse_options<'a>(
     args: &'a [String],
@@ -127,7 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Ok(key) = std::env::var("ZORVA_RELAY_TICKET_KEY") {
         config.relay_signer = Some(
-            mdm_core::relay::RelayTicketSigner::from_base64(&key)
+            zorva_core::relay::RelayTicketSigner::from_base64(&key)
                 .ok_or("ZORVA_RELAY_TICKET_KEY must encode 32 bytes in Base64")?,
         );
     }

@@ -1,9 +1,9 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider};
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamValue,
     Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for AIDE file integrity monitoring and `fapolicyd` (`#75`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -169,8 +169,10 @@ mod tests {
 
     #[tokio::test]
     async fn integrity_provider_evaluates_aide_and_fapolicyd() {
-        let dir =
-            std::env::temp_dir().join(format!("mdm-integrity-test-{}", mdm_core::DeviceId::new()));
+        let dir = std::env::temp_dir().join(format!(
+            "mdm-integrity-test-{}",
+            zorva_core::DeviceId::new()
+        ));
         std::fs::create_dir_all(dir.join("var/lib/aide")).expect("mkdir aide");
         std::fs::write(dir.join("var/lib/aide/aide.db.gz"), b"db").expect("write db");
         std::fs::create_dir_all(dir.join("etc/fapolicyd")).expect("mkdir fap");

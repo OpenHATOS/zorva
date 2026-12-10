@@ -7,16 +7,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use mdm_core::{
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use std::collections::HashMap;
+use uuid::Uuid;
+use zorva_core::{
     AdminAuditEvent, AdminRole, AdminRoleUpdateRequest, AdminSessionInfo, AdminUser,
     BootstrapCompleteRequest, OidcCallbackQuery, PasskeyAssertionRequest, PasskeyChallengeResponse,
     PasskeyCredentialRecord, PasskeyRegisterFinishRequest, generate_random_b64,
     generate_random_token, hash_token_hex, verify_ed25519_b64,
 };
-use serde::{Deserialize, Serialize};
-use sqlx::Row;
-use std::collections::HashMap;
-use uuid::Uuid;
 
 /// Cookie name holding the opaque admin session token.
 pub const SESSION_COOKIE_NAME: &str = "mdm_session";

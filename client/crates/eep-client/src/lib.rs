@@ -7,15 +7,15 @@
 use std::path::Path;
 use std::time::Duration;
 
-use eep_core::{
+use thiserror::Error;
+use url::Url;
+use uuid::Uuid;
+use zorva_core::protection::{
     CreateRuleRequest, CreateSnapshotRequest, DnsBypassProtectionRequest, EndpointHeartbeat,
     EndpointRecord, EventPage, FeedStats, FleetStatus, IsolationRequest, PersistenceEntry,
     PolicyRule, ProcessNode, QuarantineEntry, RestoreRequest, RollbackRestoreRequest,
     RollbackRestoreResponse, ScanReport, ScanRequest, SecurityEvent, ServiceStatus, SnapshotRecord,
 };
-use thiserror::Error;
-use url::Url;
-use uuid::Uuid;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 

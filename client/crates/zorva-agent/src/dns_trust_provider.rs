@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::{apply_with_connectivity_rollback, validate_and_atomic_write};
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for DNS-over-TLS/DNSSEC (`dns.encrypted`) and corporate CA trust (`trust.unmanaged_cas`) (`#29`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -246,7 +246,7 @@ mod tests {
     #[tokio::test]
     async fn dns_and_trust_provider_evaluates_and_enforces() {
         let dir =
-            std::env::temp_dir().join(format!("mdm-dnstrust-test-{}", mdm_core::DeviceId::new()));
+            std::env::temp_dir().join(format!("mdm-dnstrust-test-{}", zorva_core::DeviceId::new()));
         let anchors = dir.join("etc/pki/ca-trust/source/anchors");
         std::fs::create_dir_all(&anchors).expect("mkdir");
         std::fs::write(anchors.join("rogue-ca.pem"), b"cert").expect("write");

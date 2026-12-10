@@ -1,6 +1,6 @@
 //! Binary entry point for `eep-gui`.
 
-use eep_core::DEFAULT_LOCAL_SOCKET_PATH;
+use zorva_core::protection::DEFAULT_LOCAL_SOCKET_PATH;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|arg| arg == "--notifier") {

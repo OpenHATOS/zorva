@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::validate_and_atomic_write;
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 fn default_denylist_services() -> Vec<String> {
     vec![
@@ -262,7 +262,7 @@ impl CheckProvider for SurfaceCheckProvider {
                     summary: "Disable coredumps and set fs.suid_dumpable=0".to_owned(),
                     planned_changes: vec![
                         "/etc/systemd/coredump.conf.d/90-mdm.conf".to_owned(),
-                        "/etc/sysctl.d/91-mdm-coredump.conf".to_owned(),
+                        "/etc/sysctl.d/91-zorva-coredump.conf".to_owned(),
                     ],
                 }),
                 _ => Ok(PreviewAction {
@@ -321,7 +321,7 @@ impl CheckProvider for SurfaceCheckProvider {
                         |_| Ok(()),
                     )?;
                     validate_and_atomic_write(
-                        &ctx.resolve_path("/etc/sysctl.d/91-mdm-coredump.conf"),
+                        &ctx.resolve_path("/etc/sysctl.d/91-zorva-coredump.conf"),
                         b"fs.suid_dumpable = 0\n",
                         |_| Ok(()),
                     )?;
@@ -370,7 +370,7 @@ mod tests {
     #[tokio::test]
     async fn surface_provider_evaluates_and_enforces_all_three_checks() {
         let dir =
-            std::env::temp_dir().join(format!("mdm-surface-test-{}", mdm_core::DeviceId::new()));
+            std::env::temp_dir().join(format!("mdm-surface-test-{}", zorva_core::DeviceId::new()));
         std::fs::create_dir_all(dir.join("proc/sys/fs")).expect("mkdir proc");
         std::fs::write(dir.join("proc/sys/fs/suid_dumpable"), "0\n").expect("write suid");
 

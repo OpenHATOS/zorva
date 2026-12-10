@@ -2,19 +2,19 @@
 
 pub mod secrets;
 
-pub use mdm_core;
 pub use secrets::*;
+pub use zorva_core;
 
 use chrono::{DateTime, Utc};
-use mdm_core::{
-    CheckDefinition, CheckResult, DeviceRecord, DeviceState, EnrollmentState, FirmwareInventory,
-    FlatpakInventory, PackageInventory,
-};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
+use zorva_core::{
+    CheckDefinition, CheckResult, DeviceRecord, DeviceState, EnrollmentState, FirmwareInventory,
+    FlatpakInventory, PackageInventory,
+};
 
 // These requests can run check providers before the agent's 60-second timeout.
 const CHECK_OPERATION_TIMEOUT: Duration = Duration::from_secs(65);
@@ -203,7 +203,9 @@ impl LocalServiceClient {
     /// # Errors
     ///
     /// Returns an IPC error if the protection module is unavailable.
-    pub async fn protection_status(&self) -> Result<eep_core::ServiceStatus, IpcError> {
+    pub async fn protection_status(
+        &self,
+    ) -> Result<zorva_core::protection::ServiceStatus, IpcError> {
         let url = format!("{}/v1/protect/status", self.base_url);
         parse_json_response(self.http.get(url).send().await?).await
     }
@@ -215,9 +217,9 @@ impl LocalServiceClient {
     pub async fn set_dns_bypass_protection(
         &self,
         enabled: bool,
-    ) -> Result<eep_core::ServiceStatus, IpcError> {
+    ) -> Result<zorva_core::protection::ServiceStatus, IpcError> {
         let url = format!("{}/v1/protect/network/dns-bypass", self.base_url);
-        let request = eep_core::DnsBypassProtectionRequest { enabled };
+        let request = zorva_core::protection::DnsBypassProtectionRequest { enabled };
         parse_json_response(self.http.post(url).json(&request).send().await?).await
     }
 
@@ -225,7 +227,9 @@ impl LocalServiceClient {
     ///
     /// # Errors
     /// Returns an IPC error if the agent denies the request or cannot list rules.
-    pub async fn protection_rules(&self) -> Result<Vec<eep_core::PolicyRule>, IpcError> {
+    pub async fn protection_rules(
+        &self,
+    ) -> Result<Vec<zorva_core::protection::PolicyRule>, IpcError> {
         let url = format!("{}/v1/protect/rules", self.base_url);
         parse_json_response(self.http.get(url).send().await?).await
     }
@@ -236,8 +240,8 @@ impl LocalServiceClient {
     /// Returns an IPC error if the agent rejects the rule or cannot apply it.
     pub async fn add_protection_rule(
         &self,
-        request: &eep_core::CreateRuleRequest,
-    ) -> Result<eep_core::PolicyRule, IpcError> {
+        request: &zorva_core::protection::CreateRuleRequest,
+    ) -> Result<zorva_core::protection::PolicyRule, IpcError> {
         let url = format!("{}/v1/protect/rules", self.base_url);
         parse_json_response(self.http.post(url).json(request).send().await?).await
     }
@@ -256,7 +260,7 @@ impl LocalServiceClient {
     ///
     /// # Errors
     /// Returns an IPC error if the local agent cannot answer the request.
-    pub async fn mesh_status(&self) -> Result<mdm_core::MeshDataplaneStatus, IpcError> {
+    pub async fn mesh_status(&self) -> Result<zorva_core::MeshDataplaneStatus, IpcError> {
         let url = format!("{}/v1/mesh/status", self.base_url);
         parse_json_response(self.http.get(url).send().await?).await
     }
@@ -278,8 +282,8 @@ impl LocalServiceClient {
     /// Returns an IPC error if the agent or management server rejects the request.
     pub async fn issue_mesh_certificate(
         &self,
-        request: &mdm_core::MeshCertRequest,
-    ) -> Result<mdm_core::MeshCertResponse, IpcError> {
+        request: &zorva_core::MeshCertRequest,
+    ) -> Result<zorva_core::MeshCertResponse, IpcError> {
         let url = format!("{}/v1/mesh/certs", self.base_url);
         parse_json_response(self.http.post(url).json(request).send().await?).await
     }
@@ -291,12 +295,12 @@ impl LocalServiceClient {
     pub async fn set_protection_isolation(
         &self,
         isolated: bool,
-    ) -> Result<mdm_core::ProtectionServiceStatus, IpcError> {
+    ) -> Result<zorva_core::ProtectionServiceStatus, IpcError> {
         let url = format!("{}/v1/protect/isolation", self.base_url);
         let response = self
             .http
             .post(url)
-            .json(&mdm_core::ProtectionIsolationRequest { isolated })
+            .json(&zorva_core::ProtectionIsolationRequest { isolated })
             .send()
             .await?;
         parse_json_response(response).await
@@ -309,7 +313,7 @@ impl LocalServiceClient {
     pub async fn protection_events(
         &self,
         limit: usize,
-    ) -> Result<Vec<eep_core::SecurityEvent>, IpcError> {
+    ) -> Result<Vec<zorva_core::protection::SecurityEvent>, IpcError> {
         let url = format!("{}/v1/protect/events", self.base_url);
         let resp = self.http.get(url).query(&[("limit", limit)]).send().await?;
         parse_json_response(resp).await
@@ -322,7 +326,7 @@ impl LocalServiceClient {
     pub async fn protection_processes(
         &self,
         limit: usize,
-    ) -> Result<Vec<eep_core::ProcessNode>, IpcError> {
+    ) -> Result<Vec<zorva_core::protection::ProcessNode>, IpcError> {
         let url = format!("{}/v1/protect/processes", self.base_url);
         let resp = self.http.get(url).query(&[("limit", limit)]).send().await?;
         parse_json_response(resp).await
@@ -332,7 +336,9 @@ impl LocalServiceClient {
     ///
     /// # Errors
     /// Returns an IPC error if the agent denies the request or the update fails.
-    pub async fn update_protection_feeds(&self) -> Result<eep_core::FeedStats, IpcError> {
+    pub async fn update_protection_feeds(
+        &self,
+    ) -> Result<zorva_core::protection::FeedStats, IpcError> {
         let url = format!("{}/v1/protect/feeds/update", self.base_url);
         parse_json_response(self.http.post(url).send().await?).await
     }
@@ -343,8 +349,8 @@ impl LocalServiceClient {
     /// Returns an IPC error if the agent denies the request or rejects the bundle.
     pub async fn apply_protection_feed(
         &self,
-        bundle: &eep_core::SignedFeedBundleRequest,
-    ) -> Result<eep_core::FeedStats, IpcError> {
+        bundle: &zorva_core::protection::SignedFeedBundleRequest,
+    ) -> Result<zorva_core::protection::FeedStats, IpcError> {
         let url = format!("{}/v1/protect/feeds/bundle", self.base_url);
         parse_json_response(self.http.post(url).json(bundle).send().await?).await
     }
@@ -355,7 +361,7 @@ impl LocalServiceClient {
     /// Returns an IPC error if the agent denies access or cannot read the baseline.
     pub async fn protection_persistence(
         &self,
-    ) -> Result<Vec<eep_core::PersistenceEntry>, IpcError> {
+    ) -> Result<Vec<zorva_core::protection::PersistenceEntry>, IpcError> {
         let url = format!("{}/v1/protect/persistence", self.base_url);
         parse_json_response(self.http.get(url).send().await?).await
     }
@@ -367,8 +373,8 @@ impl LocalServiceClient {
     /// Returns an IPC error if the scan fails or the agent denies the request.
     pub async fn protection_scan(
         &self,
-        request: &eep_core::ScanRequest,
-    ) -> Result<eep_core::ScanReport, IpcError> {
+        request: &zorva_core::protection::ScanRequest,
+    ) -> Result<zorva_core::protection::ScanReport, IpcError> {
         let url = format!("{}/v1/protect/scan", self.base_url);
         parse_json_response(self.http.post(url).json(request).send().await?).await
     }
@@ -378,7 +384,9 @@ impl LocalServiceClient {
     /// # Errors
     ///
     /// Returns an IPC error if the agent denies access or the request fails.
-    pub async fn protection_quarantine(&self) -> Result<Vec<eep_core::QuarantineEntry>, IpcError> {
+    pub async fn protection_quarantine(
+        &self,
+    ) -> Result<Vec<zorva_core::protection::QuarantineEntry>, IpcError> {
         let url = format!("{}/v1/protect/quarantine", self.base_url);
         parse_json_response(self.http.get(url).send().await?).await
     }
@@ -391,8 +399,8 @@ impl LocalServiceClient {
     pub async fn protection_restore_quarantine(
         &self,
         id: uuid::Uuid,
-        request: &eep_core::RestoreRequest,
-    ) -> Result<eep_core::QuarantineEntry, IpcError> {
+        request: &zorva_core::protection::RestoreRequest,
+    ) -> Result<zorva_core::protection::QuarantineEntry, IpcError> {
         let url = format!("{}/v1/protect/quarantine/{id}/restore", self.base_url);
         parse_json_response(self.http.post(url).json(request).send().await?).await
     }
@@ -401,7 +409,9 @@ impl LocalServiceClient {
     ///
     /// # Errors
     /// Returns an IPC error if the request fails.
-    pub async fn protection_snapshots(&self) -> Result<Vec<eep_core::SnapshotRecord>, IpcError> {
+    pub async fn protection_snapshots(
+        &self,
+    ) -> Result<Vec<zorva_core::protection::SnapshotRecord>, IpcError> {
         let url = format!("{}/v1/protect/rollback/snapshots", self.base_url);
         parse_json_response(self.http.get(url).send().await?).await
     }
@@ -412,8 +422,8 @@ impl LocalServiceClient {
     /// Returns an IPC error if the snapshot cannot be created.
     pub async fn protection_create_snapshot(
         &self,
-        request: &eep_core::CreateSnapshotRequest,
-    ) -> Result<eep_core::SnapshotRecord, IpcError> {
+        request: &zorva_core::protection::CreateSnapshotRequest,
+    ) -> Result<zorva_core::protection::SnapshotRecord, IpcError> {
         let url = format!("{}/v1/protect/rollback/snapshots", self.base_url);
         parse_json_response(self.http.post(url).json(request).send().await?).await
     }
@@ -424,8 +434,8 @@ impl LocalServiceClient {
     /// Returns an IPC error if the file cannot be restored.
     pub async fn protection_restore_snapshot(
         &self,
-        request: &eep_core::RollbackRestoreRequest,
-    ) -> Result<eep_core::RollbackRestoreResponse, IpcError> {
+        request: &zorva_core::protection::RollbackRestoreRequest,
+    ) -> Result<zorva_core::protection::RollbackRestoreResponse, IpcError> {
         let url = format!("{}/v1/protect/rollback/restore", self.base_url);
         parse_json_response(self.http.post(url).json(request).send().await?).await
     }
@@ -447,7 +457,7 @@ impl LocalServiceClient {
     /// Returns an IPC error if the code is invalid or the agent cannot enroll.
     pub async fn enroll_with_code(
         &self,
-        code: &mdm_core::EnrollmentCodeBundle,
+        code: &zorva_core::EnrollmentCodeBundle,
     ) -> Result<LocalServiceStatus, IpcError> {
         let url = format!("{}/v1/enroll/code", self.base_url);
         parse_json_response(self.http.post(url).json(code).send().await?).await

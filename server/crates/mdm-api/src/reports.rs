@@ -5,11 +5,11 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use mdm_core::{
+use serde::Deserialize;
+use zorva_core::{
     AdminSessionInfo, InsuranceQuestionResult, evaluate_insurance_questionnaire,
     render_compliance_csv, render_compliance_pdf,
 };
-use serde::Deserialize;
 
 /// Query parameters for `GET /api/v1/reports/compliance`.
 #[derive(Debug, Deserialize)]
@@ -89,8 +89,8 @@ mod tests {
     use crate::{build_router, checks_store::persist_check_results};
     use axum::{body::Body, http::Request};
     use chrono::Utc;
-    use mdm_core::{AdminRole, CheckId, CheckMode, CheckResult, DeviceId, EnforcementOutcome};
     use tower::ServiceExt;
+    use zorva_core::{AdminRole, CheckId, CheckMode, CheckResult, DeviceId, EnforcementOutcome};
 
     #[tokio::test]
     async fn exports_csv_and_pdf_compliance_reports_and_questionnaire() {
@@ -119,7 +119,7 @@ mod tests {
             device_id,
             &[CheckResult {
                 check_id: CheckId::parse("disk.root_encrypted").expect("id"),
-                status: mdm_core::CheckStatus::Pass,
+                status: zorva_core::CheckStatus::Pass,
                 mode: CheckMode::Enforce,
                 enforcement: EnforcementOutcome::NotAttempted,
                 summary: "LUKS2 encrypted".to_owned(),
@@ -155,7 +155,7 @@ mod tests {
         assert!(csv_str.lines().any(|line| line.contains("report-host-01")
             && line.contains("disk.root_encrypted")
             && line.contains("LUKS2 encrypted")));
-        assert!(csv_str.contains(mdm_core::COMPLIANCE_DISCLAIMER));
+        assert!(csv_str.contains(zorva_core::COMPLIANCE_DISCLAIMER));
 
         let pdf_resp = app
             .clone()

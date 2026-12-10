@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mdm_core::{
+use reqwest::{Client, Url, header::HeaderValue};
+use tokio::{net::UdpSocket, sync::watch, task::JoinSet};
+use zorva_core::{
     MeshNodeConfig,
     relay::{RelayFrame, RelayRegisterRequest, RelayTicket, valid_relay_payload},
 };
-use reqwest::{Client, Url, header::HeaderValue};
-use tokio::{net::UdpSocket, sync::watch, task::JoinSet};
 
 #[derive(Debug)]
 pub(super) struct MeshRelay {

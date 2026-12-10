@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::validate_and_atomic_write;
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for persistent `journald` logs, `auditd`, and `chronyd` time sync (`#72`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -366,7 +366,7 @@ mod tests {
     #[tokio::test]
     async fn logging_and_time_provider_enforces_all_three_checks() {
         let dir =
-            std::env::temp_dir().join(format!("mdm-logtime-test-{}", mdm_core::DeviceId::new()));
+            std::env::temp_dir().join(format!("mdm-logtime-test-{}", zorva_core::DeviceId::new()));
         let ctx = CheckContext {
             facts: BTreeMap::new(),
             fs_root: dir.clone(),

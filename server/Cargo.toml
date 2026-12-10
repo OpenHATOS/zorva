@@ -29,7 +29,7 @@ undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates
-mdm-core = { version = "0.1.0", path = "../client/crates/mdm-core" }
+zorva-core = { version = "0.1.0", path = "../client/crates/zorva-core" }
 
 # Async & HTTP
 axum = "0.8"

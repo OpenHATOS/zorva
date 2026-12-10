@@ -1,9 +1,9 @@
 //! Ed25519-signed policy bundles and reconciliation status types.
 
+use crate::protection::bundle_signature::{self, Signer as _, SigningKey, VerifyingKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
-use eep_core::bundle_signature::{self, Signer as _, SigningKey, VerifyingKey};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};

@@ -52,14 +52,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use identity::DeviceIdentityStore;
-use mdm_core::{
-    CertRenewRequest, CertRenewResponse, CheckDefinition, ClientCertBundle, CsrEnrollRequest,
-    CsrEnrollResponse, DeviceId, DeviceIdentityKey, DeviceRecord, DeviceSpec, DeviceState,
-    DeviceStatus, EnrollmentState, FirmwareInventory, FlatpakInventory, FormFactor,
-    PackageInventory, PackageSummary, Platform, PolicyKeyRing, ProblemDetails, SignedPolicyBundle,
-    SyncRequest, SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey,
-    UnenrollVerifyRequest, compute_device_state,
-};
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
 use reqwest::{Certificate, Client, ClientBuilder, Identity};
 use secrets::{DaemonSecretStore, SystemdCredsSecretStore};
@@ -74,6 +66,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
+use zorva_core::{
+    CertRenewRequest, CertRenewResponse, CheckDefinition, ClientCertBundle, CsrEnrollRequest,
+    CsrEnrollResponse, DeviceId, DeviceIdentityKey, DeviceRecord, DeviceSpec, DeviceState,
+    DeviceStatus, EnrollmentState, FirmwareInventory, FlatpakInventory, FormFactor,
+    PackageInventory, PackageSummary, Platform, PolicyKeyRing, ProblemDetails, SignedPolicyBundle,
+    SyncRequest, SyncResponse, TamperEvent, TamperEventKind, TrustedPolicyKey,
+    UnenrollVerifyRequest, compute_device_state,
+};
 use zorva_ipc::{EnrollRequest, LocalServiceStatus, SyncOutcome, UnenrollOutcome, UnenrollRequest};
 
 /// Configuration for the local MDM service.
@@ -239,7 +239,7 @@ pub struct ServiceState {
     reconciler: Arc<ReconciliationEngine>,
     check_engine: Arc<checks::CheckEngine>,
     provider_cache: Arc<std::sync::RwLock<providers::ProviderInventoryCache>>,
-    disk_posture_cache: Arc<std::sync::RwLock<Option<mdm_core::DiskEncryptionPosture>>>,
+    disk_posture_cache: Arc<std::sync::RwLock<Option<zorva_core::DiskEncryptionPosture>>>,
     authorizer: Arc<dyn LocalAuthorizer>,
 }
 
@@ -982,8 +982,8 @@ async fn shutdown_runtime(
 async fn update_unified_isolation(
     State((management, protection)): State<(ServiceState, eep_service::ServiceState)>,
     peer: Option<Extension<axum::extract::ConnectInfo<eep_service::auth::PeerCreds>>>,
-    Json(request): Json<mdm_core::ProtectionIsolationRequest>,
-) -> Result<Json<mdm_core::ProtectionServiceStatus>, eep_service::ServiceError> {
+    Json(request): Json<zorva_core::ProtectionIsolationRequest>,
+) -> Result<Json<zorva_core::ProtectionServiceStatus>, eep_service::ServiceError> {
     use eep_service::ServiceError;
 
     if peer.is_none_or(|Extension(peer)| peer.0.uid != 0) {
@@ -1018,7 +1018,7 @@ async fn set_protection_isolation(
     protection: &eep_service::ServiceState,
     isolated: bool,
     expected_api_url: Option<&str>,
-) -> Result<mdm_core::ProtectionServiceStatus, eep_service::ServiceError> {
+) -> Result<zorva_core::ProtectionServiceStatus, eep_service::ServiceError> {
     use eep_service::ServiceError;
     let (api_url, existing_pin, verified_peer) = {
         let guard = management.read().await;
@@ -1254,11 +1254,11 @@ async fn get_checks_catalog(State(state): State<ServiceState>) -> Json<Vec<Check
 
 async fn build_local_checks_response(state: &ServiceState) -> zorva_ipc::LocalChecksResponse {
     let catalog = state.check_engine.catalog().to_vec();
-    let severities: BTreeMap<mdm_core::CheckId, mdm_core::Severity> =
+    let severities: BTreeMap<zorva_core::CheckId, zorva_core::Severity> =
         catalog.iter().map(|d| (d.id.clone(), d.severity)).collect();
     let guard = state.inner.read().await;
     let results = guard.device.status.check_results.clone();
-    let (computed_state, score) = mdm_core::compute_device_compliance(
+    let (computed_state, score) = zorva_core::compute_device_compliance(
         &results,
         &severities,
         &std::collections::BTreeSet::new(),
@@ -1593,7 +1593,7 @@ async fn sync_request(
 async fn pending_protection_events(
     state: &ServiceState,
     api_url: &str,
-) -> Option<mdm_core::ProtectionEventPage> {
+) -> Option<zorva_core::ProtectionEventPage> {
     let protection = state
         .protection
         .as_ref()
@@ -1611,16 +1611,16 @@ async fn pending_protection_events(
     {
         return None;
     }
-    match protection.pending_event_page(api_url, mdm_core::MAX_SYNC_PROTECTION_EVENTS) {
+    match protection.pending_event_page(api_url, zorva_core::MAX_SYNC_PROTECTION_EVENTS) {
         Ok(mut page) if !page.events.is_empty() => {
             for event in &mut page.events {
                 // Process arguments and lineage can contain sensitive user data.
                 event.process = None;
-                if event.kind == mdm_core::ProtectionEventKind::PersistenceChanged {
+                if event.kind == zorva_core::ProtectionEventKind::PersistenceChanged {
                     // The local summary can contain a line from the audited file.
                     "Linux startup or scheduled configuration changed"
                         .clone_into(&mut event.summary);
-                } else if event.kind == mdm_core::ProtectionEventKind::SuspiciousProcessChain {
+                } else if event.kind == zorva_core::ProtectionEventKind::SuspiciousProcessChain {
                     // The detector includes the local lineage in its summary.
                     "Suspicious process execution detected".clone_into(&mut event.summary);
                 } else {
@@ -2143,7 +2143,7 @@ mod tests {
 
     async fn spawn_https_mock(
         app: Router,
-        ca: &mdm_core::DeviceCa,
+        ca: &zorva_core::DeviceCa,
     ) -> (String, Certificate, tokio::task::JoinHandle<()>) {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         use tokio_rustls::rustls::{
@@ -2197,11 +2197,11 @@ mod tests {
         )
     }
 
-    fn mock_csr_route(ca: Arc<mdm_core::DeviceCa>) -> axum::routing::MethodRouter {
+    fn mock_csr_route(ca: Arc<zorva_core::DeviceCa>) -> axum::routing::MethodRouter {
         post(move |Json(req): Json<CsrEnrollRequest>| {
             let ca = Arc::clone(&ca);
             async move {
-                let pubkey = mdm_core::verify_device_csr(&req.csr).expect("verify csr");
+                let pubkey = zorva_core::verify_device_csr(&req.csr).expect("verify csr");
                 let cert = ca
                     .issue_client_cert(req.csr.device_id, &pubkey, 3600)
                     .expect("issue cert");
@@ -2240,14 +2240,14 @@ mod tests {
             }),
         );
 
-        let ca = Arc::new(mdm_core::DeviceCa::generate().expect("mock CA"));
+        let ca = Arc::new(zorva_core::DeviceCa::generate().expect("mock CA"));
         let app = app.route("/api/v1/enroll/csr", mock_csr_route(Arc::clone(&ca)));
         spawn_https_mock(app, &ca).await
     }
 
     #[tokio::test]
     async fn rejects_unsigned_policy_bundle_from_remote_api() {
-        let signing_key = mdm_core::PolicySigningKey::generate("k1").expect("generate key");
+        let signing_key = zorva_core::PolicySigningKey::generate("k1").expect("generate key");
         let (api_url, management_ca, _server) = spawn_mock_sync_server(vec![SyncResponse {
             enrollment: EnrollmentState::Enrolled,
             spec: DeviceSpec::default(),
@@ -2280,14 +2280,14 @@ mod tests {
     }
 
     fn sign_test_bundle(
-        signing_key: &mdm_core::PolicySigningKey,
+        signing_key: &zorva_core::PolicySigningKey,
         device_id: DeviceId,
         sequence: u64,
         spec: DeviceSpec,
     ) -> SignedPolicyBundle {
         signing_key
-            .sign(&mdm_core::PolicyBundlePayload {
-                version: mdm_core::POLICY_BUNDLE_SCHEMA_VERSION,
+            .sign(&zorva_core::PolicyBundlePayload {
+                version: zorva_core::POLICY_BUNDLE_SCHEMA_VERSION,
                 device_id,
                 sequence,
                 issued_at: Utc::now(),
@@ -2303,7 +2303,7 @@ mod tests {
         reason = "Tests tampered bundle, replayed sequence, and state persistence"
     )]
     async fn rejects_tampered_and_replayed_bundles_and_preserves_active_spec() {
-        let signing_key = mdm_core::PolicySigningKey::generate("k1").expect("generate key");
+        let signing_key = zorva_core::PolicySigningKey::generate("k1").expect("generate key");
         let temp_dir = std::env::temp_dir().join(format!("mdm-svc-test-{}", DeviceId::new()));
         let state_path = temp_dir.join("state.json");
 
@@ -2430,7 +2430,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_reconciliation_detects_drift_when_api_unreachable() {
-        let signing_key = mdm_core::PolicySigningKey::generate("k1").expect("generate key");
+        let signing_key = zorva_core::PolicySigningKey::generate("k1").expect("generate key");
         let temp_dir = std::env::temp_dir().join(format!("mdm-svc-offline-{}", DeviceId::new()));
         let state_path = temp_dir.join("state.json");
 
@@ -2453,8 +2453,8 @@ mod tests {
             host_isolation: None,
         };
         let bundle = signing_key
-            .sign(&mdm_core::PolicyBundlePayload {
-                version: mdm_core::POLICY_BUNDLE_SCHEMA_VERSION,
+            .sign(&zorva_core::PolicyBundlePayload {
+                version: zorva_core::POLICY_BUNDLE_SCHEMA_VERSION,
                 device_id,
                 sequence: 1,
                 issued_at: Utc::now(),
@@ -2635,7 +2635,7 @@ mod tests {
                 }
             }),
         );
-        let ca = mdm_core::DeviceCa::generate().expect("CA");
+        let ca = zorva_core::DeviceCa::generate().expect("CA");
         let (api_url, management_ca, server) = spawn_https_mock(mock_app, &ca).await;
 
         let state = ServiceState::new(&ServiceConfig {
@@ -2705,7 +2705,7 @@ mod tests {
     }
 
     async fn spawn_mock_csr_api() -> (String, Certificate, tokio::task::JoinHandle<()>) {
-        let ca = Arc::new(mdm_core::DeviceCa::generate().expect("ca"));
+        let ca = Arc::new(zorva_core::DeviceCa::generate().expect("ca"));
         let mock_app = Router::new()
             .route("/api/v1/enroll/csr", mock_csr_route(Arc::clone(&ca)))
             .route(
@@ -2715,7 +2715,8 @@ mod tests {
                     move |Json(req): Json<CertRenewRequest>| {
                         let ca = Arc::clone(&ca);
                         async move {
-                            let pubkey = mdm_core::verify_device_csr(&req.csr).expect("verify csr");
+                            let pubkey =
+                                zorva_core::verify_device_csr(&req.csr).expect("verify csr");
                             let cert = ca
                                 .issue_client_cert(req.csr.device_id, &pubkey, 3600)
                                 .expect("issue rotated cert");
@@ -2733,11 +2734,11 @@ mod tests {
                     move |headers: axum::http::HeaderMap, Json(req): Json<SyncRequest>| async move {
                         assert!(headers.get("x-client-cert-fingerprint").is_none());
                         assert!(headers.get("x-enrollment-token").is_none());
-                        let key = mdm_core::PolicySigningKey::from_seed_bytes("k1", &[42u8; 32])
+                        let key = zorva_core::PolicySigningKey::from_seed_bytes("k1", &[42u8; 32])
                             .expect("deterministic key");
                         let bundle = key
-                            .sign(&mdm_core::PolicyBundlePayload {
-                                version: mdm_core::POLICY_BUNDLE_SCHEMA_VERSION,
+                            .sign(&zorva_core::PolicyBundlePayload {
+                                version: zorva_core::POLICY_BUNDLE_SCHEMA_VERSION,
                                 device_id: req.device_id,
                                 sequence: 1,
                                 issued_at: Utc::now(),
@@ -2765,7 +2766,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mdm-csr-svc-{}", DeviceId::new()));
         let state_path = dir.join("state.json");
         let signing_key =
-            mdm_core::PolicySigningKey::from_seed_bytes("k1", &[42u8; 32]).expect("key");
+            zorva_core::PolicySigningKey::from_seed_bytes("k1", &[42u8; 32]).expect("key");
         let (api_url, management_ca, server) = spawn_mock_csr_api().await;
 
         let state = ServiceState::new(&ServiceConfig {
@@ -2828,14 +2829,14 @@ mod tests {
         struct StubProvider;
         impl checks::CheckProvider for StubProvider {
             fn definitions(&self) -> Vec<CheckDefinition> {
-                vec![mdm_core::CheckDefinition {
-                    id: mdm_core::CheckId::parse("stub.check").expect("id"),
+                vec![zorva_core::CheckDefinition {
+                    id: zorva_core::CheckId::parse("stub.check").expect("id"),
                     title: "Stub Check".to_owned(),
                     description: "Stub".to_owned(),
                     area: "stub".to_owned(),
-                    severity: mdm_core::Severity::Medium,
-                    default_mode: mdm_core::CheckMode::Report,
-                    remediation_kind: mdm_core::RemediationKind::Manual,
+                    severity: zorva_core::Severity::Medium,
+                    default_mode: zorva_core::CheckMode::Report,
+                    remediation_kind: zorva_core::RemediationKind::Manual,
                     remediation_hint: "Fix manually".to_owned(),
                     requires_confirmation: false,
                     reboot_required: false,
@@ -2846,16 +2847,16 @@ mod tests {
 
             fn evaluate<'a>(
                 &'a self,
-                check_id: &'a mdm_core::CheckId,
-                _params: &'a BTreeMap<String, mdm_core::ParamValue>,
+                check_id: &'a zorva_core::CheckId,
+                _params: &'a BTreeMap<String, zorva_core::ParamValue>,
                 ctx: &'a checks::CheckContext,
-            ) -> checks::CheckFuture<'a, Result<mdm_core::CheckResult, String>> {
+            ) -> checks::CheckFuture<'a, Result<zorva_core::CheckResult, String>> {
                 Box::pin(async move {
-                    Ok(mdm_core::CheckResult {
+                    Ok(zorva_core::CheckResult {
                         check_id: check_id.clone(),
-                        status: mdm_core::CheckStatus::Fail,
-                        mode: mdm_core::CheckMode::Report,
-                        enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                        status: zorva_core::CheckStatus::Fail,
+                        mode: zorva_core::CheckMode::Report,
+                        enforcement: zorva_core::EnforcementOutcome::NotAttempted,
                         summary: "drifted".to_owned(),
                         details: None,
                         remediation_hint: None,
@@ -2871,9 +2872,9 @@ mod tests {
         let state = ServiceState::new(&ServiceConfig::default()).with_check_engine(engine);
         {
             let mut guard = state.inner.write().await;
-            guard.device.spec.checks.push(mdm_core::ResolvedCheck {
-                check_id: mdm_core::CheckId::parse("stub.check").expect("id"),
-                mode: mdm_core::CheckMode::Report,
+            guard.device.spec.checks.push(zorva_core::ResolvedCheck {
+                check_id: zorva_core::CheckId::parse("stub.check").expect("id"),
+                mode: zorva_core::CheckMode::Report,
                 params: BTreeMap::new(),
                 auto_confirm: false,
                 confirmed: false,
@@ -2913,7 +2914,7 @@ mod tests {
     fn builtin_packs_match_registered_catalog_and_validate_params() {
         let state = ServiceState::new(&ServiceConfig::default());
         let catalog = state.check_engine.catalog();
-        for pack in mdm_core::builtin_check_packs() {
+        for pack in zorva_core::builtin_check_packs() {
             for entry in &pack.pack.entries {
                 let def = catalog
                     .iter()

@@ -30,18 +30,6 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use mdm_core::{
-    CertRenewRequest, CertRenewResponse, CsrEnrollRequest, CsrEnrollResponse, DeviceCa, DeviceId,
-    DeviceRecord, DeviceSpec, DeviceStatus, EncryptionBackend, EnrollmentState,
-    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, FirmwareInventory, FlatpakInventory,
-    FormFactor, POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
-    PolicySigningKey, ProblemDetails, RecoveryKeyAuditEvent, RevealRecoveryKeyRequest,
-    RevealRecoveryKeyResponse, RevokeDeviceResponse, SyncRequest, SyncResponse, TamperEvent,
-    TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest, UnenrollTokenResponse,
-    UnenrollVerifyRequest, UnenrollVerifyResponse, generate_escrow_master_key,
-    generate_random_token, hash_token_hex, open_recovery_key, seal_recovery_key, validate_hostname,
-    verify_device_csr,
-};
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
@@ -62,6 +50,18 @@ use tower_http::{
     trace::TraceLayer,
 };
 use uuid::Uuid;
+use zorva_core::{
+    CertRenewRequest, CertRenewResponse, CsrEnrollRequest, CsrEnrollResponse, DeviceCa, DeviceId,
+    DeviceRecord, DeviceSpec, DeviceStatus, EncryptionBackend, EnrollmentState,
+    EscrowRecoveryKeyRequest, EscrowRecoveryKeyResponse, FirmwareInventory, FlatpakInventory,
+    FormFactor, POLICY_BUNDLE_SCHEMA_VERSION, PackageInventory, Platform, PolicyBundlePayload,
+    PolicySigningKey, ProblemDetails, RecoveryKeyAuditEvent, RevealRecoveryKeyRequest,
+    RevealRecoveryKeyResponse, RevokeDeviceResponse, SyncRequest, SyncResponse, TamperEvent,
+    TamperEventKind, TrustedPolicyKey, UnenrollTokenIssueRequest, UnenrollTokenResponse,
+    UnenrollVerifyRequest, UnenrollVerifyResponse, generate_escrow_master_key,
+    generate_random_token, hash_token_hex, open_recovery_key, seal_recovery_key, validate_hostname,
+    verify_device_csr,
+};
 
 /// Configuration for the `mdm-api` HTTP server.
 #[derive(Debug, Clone)]
@@ -83,7 +83,7 @@ pub struct ApiConfig {
     /// Build output for the optional administrator console.
     pub console_dir: Option<PathBuf>,
     /// Optional signer shared with the relay service.
-    pub relay_signer: Option<mdm_core::relay::RelayTicketSigner>,
+    pub relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
 }
 
 impl Default for ApiConfig {
@@ -148,7 +148,7 @@ struct MemoryStore {
     devices: HashMap<DeviceId, StoredDevice>,
     unenroll_tokens: HashMap<String, StoredUnenrollToken>,
     tamper_events: HashMap<DeviceId, Vec<TamperEvent>>,
-    protection_events: HashMap<DeviceId, Vec<mdm_core::ProtectionEvent>>,
+    protection_events: HashMap<DeviceId, Vec<zorva_core::ProtectionEvent>>,
     certificates: HashMap<String, StoredDeviceCert>,
     recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
     recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
@@ -156,7 +156,7 @@ struct MemoryStore {
     checks: checks_store::MemoryChecksState,
     packs: packs::MemoryPacksState,
     isolation: isolation::MemoryIsolationState,
-    commands: HashMap<DeviceId, Vec<mdm_core::SignedRemoteCommand>>,
+    commands: HashMap<DeviceId, Vec<zorva_core::SignedRemoteCommand>>,
     fleet: fleet::MemoryFleetState,
     exceptions: exceptions::MemoryExceptionsState,
     alerts: alerts::MemoryAlertsState,
@@ -179,7 +179,7 @@ pub struct AppState {
     device_ca: Arc<DeviceCa>,
     escrow_master_key: [u8; 32],
     oidc: Option<OidcConfig>,
-    relay_signer: Option<mdm_core::relay::RelayTicketSigner>,
+    relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
 }
 
 impl Default for AppState {
@@ -1352,7 +1352,7 @@ async fn sync_device(
         DeviceStore::Memory(mem) => mem.read().await.checks.catalog.clone(),
         DeviceStore::Postgres(_) => std::collections::BTreeMap::new(),
     };
-    let excepted_ids: std::collections::BTreeSet<mdm_core::CheckId> =
+    let excepted_ids: std::collections::BTreeSet<zorva_core::CheckId> =
         exceptions::active_excepted_map_for_device(&state.store, req.device_id, synced_at)
             .await?
             .into_keys()
@@ -1365,7 +1365,7 @@ async fn sync_device(
         synced_at,
     );
     status.state = computed_state;
-    status.compliant = computed_state == mdm_core::DeviceState::Compliant;
+    status.compliant = computed_state == zorva_core::DeviceState::Compliant;
     let incoming_tamper_events = req.tamper_events;
 
     let (enrollment, spec, sequence) = upsert_synced_device(
@@ -1396,9 +1396,9 @@ async fn sync_device(
         alerts::dispatch_alert_background(
             state.store.clone(),
             state.escrow_master_key,
-            mdm_core::AlertPayload {
+            zorva_core::AlertPayload {
                 event_id: uuid::Uuid::new_v4().to_string(),
-                event_kind: mdm_core::AlertEventKind::TamperEvent,
+                event_kind: zorva_core::AlertEventKind::TamperEvent,
                 title: "Tamper event reported".to_owned(),
                 message: format!(
                     "Device {} reported {} tamper event(s)",
@@ -1412,13 +1412,13 @@ async fn sync_device(
         );
     }
 
-    if computed_state == mdm_core::DeviceState::NonCompliant {
+    if computed_state == zorva_core::DeviceState::NonCompliant {
         alerts::dispatch_alert_background(
             state.store.clone(),
             state.escrow_master_key,
-            mdm_core::AlertPayload {
+            zorva_core::AlertPayload {
                 event_id: uuid::Uuid::new_v4().to_string(),
-                event_kind: mdm_core::AlertEventKind::DeviceNonCompliantOrStale,
+                event_kind: zorva_core::AlertEventKind::DeviceNonCompliantOrStale,
                 title: "Device non-compliant".to_owned(),
                 message: format!("Device {} transitioned to non_compliant", req.device_id),
                 device_id: Some(req.device_id),
@@ -1563,7 +1563,7 @@ async fn sign_device_bundle(
     sequence: u64,
     issued_at: chrono::DateTime<Utc>,
     spec: &DeviceSpec,
-) -> Result<mdm_core::SignedPolicyBundle, ApiError> {
+) -> Result<zorva_core::SignedPolicyBundle, ApiError> {
     let active_key = {
         let guard = state.signing_keys.read().await;
         guard.last().cloned().ok_or(ApiError::Internal)?
@@ -2079,7 +2079,7 @@ async fn revoke_device(
 async fn store_device_cert(
     store: &DeviceStore,
     device_id: DeviceId,
-    cert: &mdm_core::ClientCertBundle,
+    cert: &zorva_core::ClientCertBundle,
     tpm_backed: bool,
 ) -> Result<(), ApiError> {
     match store {
@@ -2106,7 +2106,7 @@ async fn store_device_cert(
 async fn store_postgres_device_cert(
     connection: &mut sqlx::PgConnection,
     device_id: DeviceId,
-    cert: &mdm_core::ClientCertBundle,
+    cert: &zorva_core::ClientCertBundle,
     tpm_backed: bool,
 ) -> Result<(), ApiError> {
     sqlx::query(
@@ -2293,11 +2293,11 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use mdm_core::{
-        AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
-    };
     use std::collections::BTreeMap;
     use tower::ServiceExt;
+    use zorva_core::{
+        AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
+    };
 
     #[tokio::test]
     async fn health_and_ready_endpoints_return_ok() {
@@ -2322,7 +2322,7 @@ mod tests {
     async fn sync_stores_packages_and_highlights_security_patches() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
-        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
 
         let inv = PackageInventory::from_parts(
@@ -2356,11 +2356,11 @@ mod tests {
         let peer = enroll_test_peer(&app, device_id, "fedora45-ws-01").await;
         let mut sync_req = build_test_sync_req(device_id, "fedora45-ws-01");
         sync_req.packages = Some(inv);
-        sync_req.status.check_results.push(mdm_core::CheckResult {
-            check_id: mdm_core::CheckId::parse("updates.security_pending").expect("id"),
-            status: mdm_core::CheckStatus::Fail,
-            mode: mdm_core::CheckMode::Report,
-            enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+        sync_req.status.check_results.push(zorva_core::CheckResult {
+            check_id: zorva_core::CheckId::parse("updates.security_pending").expect("id"),
+            status: zorva_core::CheckStatus::Fail,
+            mode: zorva_core::CheckMode::Report,
+            enforcement: zorva_core::EnforcementOutcome::NotAttempted,
             summary: "1 security update pending".to_owned(),
             details: None,
             remediation_hint: Some("Run dnf5 upgrade --security".to_owned()),
@@ -2462,7 +2462,7 @@ mod tests {
         let keys_payload: PolicyKeysResponse =
             serde_json::from_slice(&keys_bytes).expect("parse keys");
         let keyring =
-            mdm_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
+            zorva_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
 
         let mut last_seq = 0;
         for expected_seq in [1_u64, 2_u64] {
@@ -2486,7 +2486,7 @@ mod tests {
                     firmware_summary: None,
                     disk_encryption: None,
                     check_results: Vec::new(),
-                    state: mdm_core::DeviceState::Stale,
+                    state: zorva_core::DeviceState::Stale,
                 },
                 packages: None,
                 tamper_events: Vec::new(),
@@ -2564,7 +2564,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
-                state: mdm_core::DeviceState::Stale,
+                state: zorva_core::DeviceState::Stale,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -2583,7 +2583,7 @@ mod tests {
         assert_eq!(bundle.key_id, "api-k2");
 
         let keyring =
-            mdm_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
+            zorva_core::PolicyKeyRing::from_keys(&keys_payload.keys).expect("build keyring");
         assert!(keyring.verify(&bundle, device_id, 0, Utc::now()).is_ok());
     }
 
@@ -2608,7 +2608,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
-                state: mdm_core::DeviceState::Stale,
+                state: zorva_core::DeviceState::Stale,
             },
             packages: None,
             tamper_events: Vec::new(),
@@ -2624,7 +2624,7 @@ mod tests {
         device_id: DeviceId,
         hostname: &str,
     ) -> ConnectInfo<tls::TlsPeer> {
-        let identity = mdm_core::DeviceIdentityKey::generate(false).expect("test identity");
+        let identity = zorva_core::DeviceIdentityKey::generate(false).expect("test identity");
         let response = post_json(
             app,
             "/api/v1/enroll/csr",
@@ -2677,7 +2677,7 @@ mod tests {
     async fn time_bound_unenroll_token_is_single_use_and_audits_tamper_attempts() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
-        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
         register_test_device(&app, device_id, "fedora45-ws-unenroll").await;
 
@@ -2813,11 +2813,11 @@ mod tests {
     async fn csr_enrollment_rotation_and_revocation_flow() {
         let state = AppState::in_memory(Some("bootstrap-tok".to_owned()));
         let app = build_router(state.clone(), &[]);
-        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
-        let identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate key");
+        let identity = zorva_core::DeviceIdentityKey::generate(true).expect("generate key");
 
-        let enroll_request = |key: &mdm_core::DeviceIdentityKey| {
+        let enroll_request = |key: &zorva_core::DeviceIdentityKey| {
             Request::post("/api/v1/enroll/csr")
                 .header("content-type", "application/json")
                 .header("x-enrollment-token", "bootstrap-tok")
@@ -2846,7 +2846,7 @@ mod tests {
         assert_eq!(enrolled.enrollment, EnrollmentState::Enrolled);
 
         // Rotate cert via /api/v1/enroll/renew
-        let new_identity = mdm_core::DeviceIdentityKey::generate(true).expect("generate rotated");
+        let new_identity = zorva_core::DeviceIdentityKey::generate(true).expect("generate rotated");
         let duplicate = app
             .clone()
             .oneshot(enroll_request(&new_identity))
@@ -2905,8 +2905,8 @@ mod tests {
     )]
     async fn https_sync_requires_enrolled_tls_identity() {
         let state = AppState::default();
-        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
-        let server_key = mdm_core::DeviceIdentityKey::generate(false).expect("server key");
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let server_key = zorva_core::DeviceIdentityKey::generate(false).expect("server key");
         let server_public_key =
             verify_device_csr(&server_key.sign_csr(DeviceId::new())).expect("server public key");
         let server_cert = state
@@ -2923,7 +2923,7 @@ mod tests {
         let root = reqwest::Certificate::from_pem(state.device_ca.ca_cert_pem().as_bytes())
             .expect("CA certificate");
 
-        let key = mdm_core::DeviceIdentityKey::generate(false).expect("device key");
+        let key = zorva_core::DeviceIdentityKey::generate(false).expect("device key");
         let id = DeviceId::new();
         let public_key = verify_device_csr(&key.sign_csr(id)).expect("device public key");
         let certificate = state
@@ -3008,7 +3008,7 @@ mod tests {
             assert!(response.signed_bundle.is_some());
             assert_eq!(response.protection_events_ack, Some(1));
         }
-        let events: Vec<mdm_core::ProtectionEvent> = anonymous
+        let events: Vec<zorva_core::ProtectionEvent> = anonymous
             .get(format!("{base_url}/api/v1/devices/{id}/protection/events"))
             .header(header::COOKIE, cookie)
             .send()
@@ -3028,7 +3028,7 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let ca = DeviceCa::generate().expect("generate CA");
-        let server_key = mdm_core::DeviceIdentityKey::generate(false).expect("server key");
+        let server_key = zorva_core::DeviceIdentityKey::generate(false).expect("server key");
         let server_csr = server_key.sign_csr(DeviceId::new());
         let server_pub = verify_device_csr(&server_csr).expect("server pub");
         let server_cert_pem = ca
@@ -3039,7 +3039,7 @@ mod tests {
             .expect("build mTLS server config");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
 
-        let client_key = mdm_core::DeviceIdentityKey::generate(true).expect("client key");
+        let client_key = zorva_core::DeviceIdentityKey::generate(true).expect("client key");
         let client_id = DeviceId::new();
         let client_pub = verify_device_csr(&client_key.sign_csr(client_id)).expect("client pub");
         let client_bundle = ca
@@ -3094,7 +3094,7 @@ mod tests {
     async fn invalid_device_id_returns_rfc9457_problem_details() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
-        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let resp = app
             .oneshot(
                 Request::builder()
@@ -3117,7 +3117,7 @@ mod tests {
     async fn recovery_key_escrow_encrypts_and_audits_reveals() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
-        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
         register_test_device(&app, device_id, "luks-host").await;
 
@@ -3214,14 +3214,14 @@ mod tests {
 
     pub(crate) async fn create_test_admin_session(
         state: &AppState,
-        role: mdm_core::AdminRole,
+        role: zorva_core::AdminRole,
     ) -> (String, String) {
         let raw_token = generate_random_token().expect("token");
         let csrf = generate_random_token().expect("csrf");
         let uid = uuid::Uuid::new_v4();
         if let DeviceStore::Memory(mem) = &state.store {
             let mut guard = mem.write().await;
-            let user = mdm_core::AdminUser {
+            let user = zorva_core::AdminUser {
                 id: uid,
                 email: format!("{uid}@test.local"),
                 display_name: "Test Admin".to_owned(),
@@ -3294,7 +3294,7 @@ mod tests {
 
         // Viewer can GET /api/v1/devices but receives 403 on state-changing POST.
         let (viewer_cookie, viewer_csrf) =
-            create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+            create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
         let get_ok = app
             .clone()
             .oneshot(
@@ -3336,7 +3336,7 @@ mod tests {
             .expect("key")
             .public_key()
             .public_key_b64;
-        let req = mdm_core::BootstrapCompleteRequest {
+        let req = zorva_core::BootstrapCompleteRequest {
             token: token.clone(),
             email: "owner@example.com".to_owned(),
             display_name: "Owner".to_owned(),
@@ -3461,7 +3461,7 @@ mod tests {
             .expect("bootstrap")
             .expect("token");
         let app = build_router(state, &[]);
-        let key = mdm_core::DeviceIdentityKey::generate(false).expect("key");
+        let key = zorva_core::DeviceIdentityKey::generate(false).expect("key");
 
         let boot_resp = app
             .clone()
@@ -3471,7 +3471,7 @@ mod tests {
                     .uri("/api/v1/auth/bootstrap")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        serde_json::to_vec(&mdm_core::BootstrapCompleteRequest {
+                        serde_json::to_vec(&zorva_core::BootstrapCompleteRequest {
                             token,
                             email: "passkey-owner@example.com".to_owned(),
                             display_name: "Passkey Owner".to_owned(),
@@ -3499,7 +3499,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(start_resp.status(), StatusCode::OK);
-        let challenge: mdm_core::PasskeyChallengeResponse = serde_json::from_slice(
+        let challenge: zorva_core::PasskeyChallengeResponse = serde_json::from_slice(
             &axum::body::to_bytes(start_resp.into_body(), 16 * 1024)
                 .await
                 .expect("body"),
@@ -3514,10 +3514,10 @@ mod tests {
                     .uri("/api/v1/auth/passkey/login/finish")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        serde_json::to_vec(&mdm_core::PasskeyAssertionRequest {
+                        serde_json::to_vec(&zorva_core::PasskeyAssertionRequest {
                             challenge_id: challenge.challenge_id.clone(),
                             credential_id: "cred-passkey-1".to_owned(),
-                            signature_b64: mdm_core::generate_random_b64(64),
+                            signature_b64: zorva_core::generate_random_b64(64),
                             sign_count: 1,
                         })
                         .expect("json"),
@@ -3541,7 +3541,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(retry_start_resp.status(), StatusCode::OK);
-        let retry_challenge: mdm_core::PasskeyChallengeResponse = serde_json::from_slice(
+        let retry_challenge: zorva_core::PasskeyChallengeResponse = serde_json::from_slice(
             &axum::body::to_bytes(retry_start_resp.into_body(), 16 * 1024)
                 .await
                 .expect("body"),
@@ -3556,7 +3556,7 @@ mod tests {
                     .uri("/api/v1/auth/passkey/login/finish")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        serde_json::to_vec(&mdm_core::PasskeyAssertionRequest {
+                        serde_json::to_vec(&zorva_core::PasskeyAssertionRequest {
                             challenge_id: retry_challenge.challenge_id,
                             credential_id: "cred-passkey-1".to_owned(),
                             signature_b64,
@@ -3576,22 +3576,22 @@ mod tests {
     async fn sync_persists_check_results_and_only_appends_history_on_status_change() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
-        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
         let device_id = DeviceId::new();
-        let check_id = mdm_core::CheckId::parse("disk.luks_enabled").expect("id");
+        let check_id = zorva_core::CheckId::parse("disk.luks_enabled").expect("id");
 
         let peer = enroll_test_peer(&app, device_id, "fedora45-checks-01").await;
         for status in [
-            mdm_core::CheckStatus::Fail,
-            mdm_core::CheckStatus::Fail,
-            mdm_core::CheckStatus::Pass,
+            zorva_core::CheckStatus::Fail,
+            zorva_core::CheckStatus::Fail,
+            zorva_core::CheckStatus::Pass,
         ] {
             let mut sync_req = build_test_sync_req(device_id, "fedora45-checks-01");
-            sync_req.status.check_results = vec![mdm_core::CheckResult {
+            sync_req.status.check_results = vec![zorva_core::CheckResult {
                 check_id: check_id.clone(),
                 status,
-                mode: mdm_core::CheckMode::Report,
-                enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                mode: zorva_core::CheckMode::Report,
+                enforcement: zorva_core::EnforcementOutcome::NotAttempted,
                 summary: format!("status={status:?}"),
                 details: None,
                 remediation_hint: None,
@@ -3614,13 +3614,13 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(dev_checks.status(), StatusCode::OK);
-        let dev_val: mdm_core::DeviceChecksResponse = serde_json::from_slice(
+        let dev_val: zorva_core::DeviceChecksResponse = serde_json::from_slice(
             &axum::body::to_bytes(dev_checks.into_body(), 64 * 1024)
                 .await
                 .expect("body"),
         )
         .expect("parse");
-        assert_eq!(dev_val.state, mdm_core::DeviceState::Compliant);
+        assert_eq!(dev_val.state, zorva_core::DeviceState::Compliant);
         assert_eq!(dev_val.score, 100);
 
         let hist_resp = app
@@ -3636,7 +3636,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(hist_resp.status(), StatusCode::OK);
-        let history: Vec<mdm_core::CheckHistoryEntry> = serde_json::from_slice(
+        let history: Vec<zorva_core::CheckHistoryEntry> = serde_json::from_slice(
             &axum::body::to_bytes(hist_resp.into_body(), 64 * 1024)
                 .await
                 .expect("body"),
@@ -3644,18 +3644,18 @@ mod tests {
         .expect("history");
         // 3 syncs with Fail -> Fail -> Pass should produce only 2 history transitions.
         assert_eq!(history.len(), 2);
-        assert_eq!(history[0].new_status, mdm_core::CheckStatus::Fail);
-        assert_eq!(history[1].new_status, mdm_core::CheckStatus::Pass);
+        assert_eq!(history[0].new_status, zorva_core::CheckStatus::Fail);
+        assert_eq!(history[1].new_status, zorva_core::CheckStatus::Pass);
     }
 
     #[tokio::test]
     async fn fleet_compliance_returns_state_counts_and_top_five_failing_checks() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
-        let (cookie, _) = create_test_admin_session(&state, mdm_core::AdminRole::Viewer).await;
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
 
-        let checks: Vec<mdm_core::CheckId> = (1..=6)
-            .map(|i| mdm_core::CheckId::parse(&format!("area.rule_{i}")).expect("id"))
+        let checks: Vec<zorva_core::CheckId> = (1..=6)
+            .map(|i| zorva_core::CheckId::parse(&format!("area.rule_{i}")).expect("id"))
             .collect();
 
         for d_idx in 0..2 {
@@ -3664,15 +3664,15 @@ mod tests {
             sync_req.status.check_results = checks
                 .iter()
                 .enumerate()
-                .map(|(c_idx, cid)| mdm_core::CheckResult {
+                .map(|(c_idx, cid)| zorva_core::CheckResult {
                     check_id: cid.clone(),
                     status: if d_idx == 0 || c_idx < 5 {
-                        mdm_core::CheckStatus::Fail
+                        zorva_core::CheckStatus::Fail
                     } else {
-                        mdm_core::CheckStatus::Pass
+                        zorva_core::CheckStatus::Pass
                     },
-                    mode: mdm_core::CheckMode::Report,
-                    enforcement: mdm_core::EnforcementOutcome::NotAttempted,
+                    mode: zorva_core::CheckMode::Report,
+                    enforcement: zorva_core::EnforcementOutcome::NotAttempted,
                     summary: "check".to_owned(),
                     details: None,
                     remediation_hint: None,
@@ -3696,7 +3696,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(fleet_resp.status(), StatusCode::OK);
-        let report: mdm_core::FleetComplianceReport = serde_json::from_slice(
+        let report: zorva_core::FleetComplianceReport = serde_json::from_slice(
             &axum::body::to_bytes(fleet_resp.into_body(), 64 * 1024)
                 .await
                 .expect("body"),
@@ -3717,25 +3717,25 @@ mod tests {
         let state = AppState::default();
         if let DeviceStore::Memory(mem) = &state.store {
             let mut guard = mem.write().await;
-            let cid = mdm_core::CheckId::parse("updates.security_pending").expect("id");
+            let cid = zorva_core::CheckId::parse("updates.security_pending").expect("id");
             guard.checks.catalog.insert(
                 cid.clone(),
-                mdm_core::CheckDefinition {
+                zorva_core::CheckDefinition {
                     id: cid,
                     title: "Pending security updates".to_owned(),
                     description: "Checks security updates".to_owned(),
                     area: "updates".to_owned(),
-                    severity: mdm_core::Severity::High,
-                    default_mode: mdm_core::CheckMode::Report,
-                    remediation_kind: mdm_core::RemediationKind::Automatic,
+                    severity: zorva_core::Severity::High,
+                    default_mode: zorva_core::CheckMode::Report,
+                    remediation_kind: zorva_core::RemediationKind::Automatic,
                     remediation_hint: "Run dnf5 upgrade".to_owned(),
                     requires_confirmation: false,
                     reboot_required: false,
-                    params: vec![mdm_core::ParamSpec {
+                    params: vec![zorva_core::ParamSpec {
                         name: "max_age_days".to_owned(),
                         description: "Max days".to_owned(),
-                        kind: mdm_core::ParamType::Int,
-                        default: mdm_core::ParamValue::Int(7),
+                        kind: zorva_core::ParamType::Int,
+                        default: zorva_core::ParamValue::Int(7),
                         min: Some(0),
                         max: Some(90),
                         allowed_values: Vec::new(),
@@ -3743,7 +3743,7 @@ mod tests {
                     references: Vec::new(),
                 },
             );
-            for pack in mdm_core::builtin_check_packs() {
+            for pack in zorva_core::builtin_check_packs() {
                 for entry in pack.pack.entries {
                     if guard.checks.catalog.contains_key(&entry.check_id) {
                         continue;
@@ -3751,21 +3751,21 @@ mod tests {
                     let id = entry.check_id;
                     guard.checks.catalog.insert(
                         id.clone(),
-                        mdm_core::CheckDefinition {
+                        zorva_core::CheckDefinition {
                             title: id.as_str().to_owned(),
                             description: id.as_str().to_owned(),
                             area: id.area().to_owned(),
                             id,
-                            severity: mdm_core::Severity::Medium,
-                            default_mode: mdm_core::CheckMode::Report,
-                            remediation_kind: mdm_core::RemediationKind::Manual,
+                            severity: zorva_core::Severity::Medium,
+                            default_mode: zorva_core::CheckMode::Report,
+                            remediation_kind: zorva_core::RemediationKind::Manual,
                             remediation_hint: "fix".to_owned(),
                             requires_confirmation: false,
                             reboot_required: false,
                             params: entry
                                 .params
                                 .iter()
-                                .map(|(k, v)| mdm_core::ParamSpec {
+                                .map(|(k, v)| zorva_core::ParamSpec {
                                     name: k.clone(),
                                     description: k.clone(),
                                     kind: v.kind(),
@@ -3782,7 +3782,7 @@ mod tests {
             }
         }
         let app = build_router(state.clone(), &[]);
-        let (cookie, csrf) = create_test_admin_session(&state, mdm_core::AdminRole::Owner).await;
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let device_id = DeviceId::new();
         let peer = register_test_device(&app, device_id, "pack-host-01").await;
 
@@ -3796,16 +3796,16 @@ mod tests {
                     .header(header::COOKIE, &cookie)
                     .header("x-csrf-token", &csrf)
                     .body(Body::from(
-                        serde_json::to_vec(&mdm_core::DeviceAssignmentRequest {
+                        serde_json::to_vec(&zorva_core::DeviceAssignmentRequest {
                             pack_id: "recommended".to_owned(),
-                            overrides: vec![mdm_core::CheckOverride {
-                                check_id: mdm_core::CheckId::parse("updates.security_pending")
+                            overrides: vec![zorva_core::CheckOverride {
+                                check_id: zorva_core::CheckId::parse("updates.security_pending")
                                     .expect("id"),
-                                mode: Some(mdm_core::CheckMode::Enforce),
+                                mode: Some(zorva_core::CheckMode::Enforce),
                                 severity: None,
                                 params: BTreeMap::from([(
                                     "max_age_days".to_owned(),
-                                    mdm_core::ParamValue::Int(999),
+                                    zorva_core::ParamValue::Int(999),
                                 )]),
                             }],
                             maintenance_window_utc: None,
@@ -3828,12 +3828,12 @@ mod tests {
                     .header(header::COOKIE, &cookie)
                     .header("x-csrf-token", &csrf)
                     .body(Body::from(
-                        serde_json::to_vec(&mdm_core::DeviceAssignmentRequest {
+                        serde_json::to_vec(&zorva_core::DeviceAssignmentRequest {
                             pack_id: "recommended".to_owned(),
-                            overrides: vec![mdm_core::CheckOverride {
-                                check_id: mdm_core::CheckId::parse("flatpak.remotes_allowed")
+                            overrides: vec![zorva_core::CheckOverride {
+                                check_id: zorva_core::CheckId::parse("flatpak.remotes_allowed")
                                     .expect("id"),
-                                mode: Some(mdm_core::CheckMode::Enforce),
+                                mode: Some(zorva_core::CheckMode::Enforce),
                                 severity: None,
                                 params: BTreeMap::new(),
                             }],
@@ -3859,7 +3859,7 @@ mod tests {
         assert!(parsed_sync.signed_bundle.is_some());
         assert!(parsed_sync.spec.checks.iter().any(|c| {
             c.check_id.as_str() == "flatpak.remotes_allowed"
-                && c.mode == mdm_core::CheckMode::Enforce
+                && c.mode == zorva_core::CheckMode::Enforce
         }));
     }
 }

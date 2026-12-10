@@ -2,8 +2,8 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use mdm_core::{DeviceId, MAX_SYNC_PROTECTION_EVENTS, ProtectionEvent, ProtectionEventPage};
 use sqlx::types::Json as SqlJson;
+use zorva_core::{DeviceId, MAX_SYNC_PROTECTION_EVENTS, ProtectionEvent, ProtectionEventPage};
 
 use crate::{ApiError, AppState, DeviceStore, get_device};
 

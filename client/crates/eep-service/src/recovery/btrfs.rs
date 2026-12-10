@@ -5,10 +5,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eep_core::{RollbackRestoreResponse, SnapshotRecord};
 use jiff::Timestamp;
 use tracing::warn;
 use uuid::Uuid;
+use zorva_core::protection::{RollbackRestoreResponse, SnapshotRecord};
 
 /// Retention policy governing rolling Btrfs snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

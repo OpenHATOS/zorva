@@ -1,11 +1,11 @@
 //! TPM 2.0-backed (with software fallback) device identity and mTLS certificate storage.
 
-use mdm_core::{ClientCertBundle, DeviceIdentityKey, MtlsError};
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use zorva_core::{ClientCertBundle, DeviceIdentityKey, MtlsError};
 
 const KEY_CRED_FILE: &str = "device-identity.cred";
 const CERT_FILE: &str = "client-cert.json";
@@ -182,7 +182,7 @@ fn decode_sw_key_envelope(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdm_core::DeviceId;
+    use zorva_core::DeviceId;
 
     #[test]
     fn identity_store_persists_key_and_cert_in_software_fallback() {
@@ -194,9 +194,9 @@ mod tests {
         let key2 = store.load_or_create_key().expect("reload key");
         assert_eq!(key1.seed_base64(), key2.seed_base64());
 
-        let ca = mdm_core::DeviceCa::generate().expect("ca");
+        let ca = zorva_core::DeviceCa::generate().expect("ca");
         let dev_id = DeviceId::new();
-        let pub_bytes = mdm_core::verify_device_csr(&key1.sign_csr(dev_id)).expect("csr");
+        let pub_bytes = zorva_core::verify_device_csr(&key1.sign_csr(dev_id)).expect("csr");
         let cert = ca
             .issue_client_cert(dev_id, &pub_bytes, 3600)
             .expect("cert");

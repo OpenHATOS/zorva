@@ -1,10 +1,10 @@
 use chrono::{DateTime, Utc};
-use mdm_core::{
+use std::collections::HashSet;
+use std::process::Command;
+use zorva_core::{
     CommandExecutionResultRequest, CommandLifecycle, DeviceId, PolicyKeyRing, RemoteCommandKind,
     SignedRemoteCommand, verify_remote_command,
 };
-use std::collections::HashSet;
-use std::process::Command;
 
 /// Trait abstracting execution of signed remote workstation commands (`Lock`, `Reboot`, `VtLockdown`, `CryptographicWipe`).
 pub trait RemoteCommandExecutor: Send + Sync {
@@ -140,7 +140,7 @@ impl CommandQueueProcessor {
         }
 
         if let Err(err) = verify_remote_command(keyring, cmd, expected_device, now) {
-            let lifecycle = if matches!(err, mdm_core::PolicyBundleError::Expired) {
+            let lifecycle = if matches!(err, zorva_core::PolicyBundleError::Expired) {
                 CommandLifecycle::Expired
             } else {
                 CommandLifecycle::Failed
@@ -187,8 +187,8 @@ impl CommandQueueProcessor {
 mod tests {
     use super::*;
     use chrono::Duration;
-    use mdm_core::{PolicySigningKey, RemoteCommandPayload, sign_remote_command};
     use std::sync::Mutex;
+    use zorva_core::{PolicySigningKey, RemoteCommandPayload, sign_remote_command};
 
     #[derive(Default)]
     struct MockRemoteExec {

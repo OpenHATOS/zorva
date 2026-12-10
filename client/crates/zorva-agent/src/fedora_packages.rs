@@ -1,12 +1,12 @@
 //! Read-only Fedora (`rpm` + `dnf5`) package and security advisory collector.
 
 use chrono::{DateTime, Utc};
-use mdm_core::{
-    AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageInventory, SecurityAdvisory,
-};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
+use zorva_core::{
+    AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageInventory, SecurityAdvisory,
+};
 
 /// Errors that can occur while collecting Fedora package inventory.
 #[derive(Debug, thiserror::Error)]

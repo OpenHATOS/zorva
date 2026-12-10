@@ -64,7 +64,7 @@ impl Listener for TlsListener {
                     if let Some(Ok(Some(tls))) = result {
                         let fingerprint = tls.get_ref().1.peer_certificates()
                             .and_then(|certs| certs.first())
-                            .map(|cert| mdm_core::sha256_fingerprint_hex(cert.as_ref()));
+                            .map(|cert| zorva_core::sha256_fingerprint_hex(cert.as_ref()));
                         return (tls, TlsPeer { fingerprint });
                     }
                 }

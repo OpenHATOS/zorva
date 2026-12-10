@@ -10,15 +10,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eep_client::LocalServiceClient;
-use eep_core::{
-    CreateRuleRequest, DEFAULT_LOCAL_SOCKET_PATH, PolicyRule, ProtectionStatus, QuarantineEntry,
-    RuleAction, RuleKind, SecurityEvent, ServiceStatus,
-};
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length, Task};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use uuid::Uuid;
+use zorva_core::protection::{
+    CreateRuleRequest, DEFAULT_LOCAL_SOCKET_PATH, PolicyRule, ProtectionStatus, QuarantineEntry,
+    RuleAction, RuleKind, SecurityEvent, ServiceStatus,
+};
 
 use crate::notifications::{
     EventTracker, NotificationRateLimiter, map_event_to_notification, send_dbus_notification,
@@ -584,7 +584,7 @@ pub fn run() -> iced::Result {
 
 #[cfg(test)]
 mod tests {
-    use eep_core::{EngineHealth, FeedStats};
+    use zorva_core::protection::{EngineHealth, FeedStats};
 
     use super::*;
 

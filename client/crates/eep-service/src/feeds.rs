@@ -4,11 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
-use eep_core::{FeedStats, PolicyRule, RuleAction, RuleKind};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use jiff::Timestamp;
 use tracing::warn;
 use url::Url;
+use zorva_core::protection::{FeedStats, PolicyRule, RuleAction, RuleKind};
 
 /// SHA-256 of the standard 68-byte EICAR antivirus test file.
 pub const EICAR_SHA256: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";

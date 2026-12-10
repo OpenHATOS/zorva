@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mdm_core::{
+use zorva_core::{
     ClientCertBundle, CsrEnrollRequest, CsrEnrollResponse, EnrollmentCodeBundle, PolicyKeyRing,
     ProblemDetails, verify_ca_pin_sha256,
 };

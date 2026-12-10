@@ -829,32 +829,21 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "eep-client",
- "eep-core",
  "serde_json",
  "tokio",
  "uuid",
+ "zorva-core",
 ]
 
 [[package]]
 name = "eep-client"
 version = "0.1.0"
 dependencies = [
- "eep-core",
  "reqwest 0.13.5",
  "thiserror 2.0.21",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "eep-core"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek",
- "jiff",
- "serde",
- "serde_json",
- "uuid",
+ "zorva-core",
 ]
 
 [[package]]
@@ -862,13 +851,13 @@ name = "eep-gui"
 version = "0.1.0"
 dependencies = [
  "eep-client",
- "eep-core",
  "iced",
  "jiff",
  "tokio",
  "tracing",
  "uuid",
  "zbus",
+ "zorva-core",
 ]
 
 [[package]]
@@ -878,7 +867,6 @@ dependencies = [
  "axum",
  "clap",
  "eep-client",
- "eep-core",
  "flate2",
  "hex",
  "ipnet",
@@ -899,6 +887,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zorva-core",
 ]
 
 [[package]]
@@ -1986,21 +1975,6 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
-
-[[package]]
-name = "mdm-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "chrono",
- "eep-core",
- "ring",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
- "zeroize",
-]
 
 [[package]]
 name = "memchr"
@@ -4768,8 +4742,8 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 name = "zorva"
 version = "0.1.0"
 dependencies = [
- "eep-core",
  "iced",
+ "zorva-core",
  "zorva-ipc",
 ]
 
@@ -4781,7 +4755,6 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "eep-service",
- "mdm-core",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4793,6 +4766,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zorva-core",
  "zorva-ipc",
 ]
 
@@ -4801,13 +4775,28 @@ name = "zorva-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "eep-core",
- "mdm-core",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "zorva-core",
  "zorva-ipc",
+]
+
+[[package]]
+name = "zorva-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "ed25519-dalek",
+ "jiff",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4815,12 +4804,11 @@ name = "zorva-ipc"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "eep-core",
- "mdm-core",
  "reqwest 0.12.28",
  "serde",
  "thiserror 2.0.21",
  "uuid",
+ "zorva-core",
 ]
 
 [[package]]

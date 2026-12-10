@@ -1,11 +1,11 @@
 //! Flatpak inventory collection and declarative remote/app policy reconciliation.
 
 use chrono::Utc;
-use mdm_core::{
+use std::process::Command;
+use zorva_core::{
     FlatpakApp, FlatpakInstallation, FlatpakInventory, FlatpakPolicySpec, FlatpakRemote,
     FlatpakUpdate,
 };
-use std::process::Command;
 
 /// Executes system-wide Flatpak remote and application mutations on Fedora 45.
 pub trait FlatpakExecutor: Send + Sync {

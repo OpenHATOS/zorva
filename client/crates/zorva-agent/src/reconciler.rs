@@ -1,8 +1,8 @@
 //! Modular declarative policy reconciliation engine for `mdm-serviced`.
 
 use chrono::{DateTime, Utc};
-use mdm_core::{DeviceSpec, PackageInventory, PolicyReconciliationStatus, ReconciliationState};
 use std::collections::BTreeMap;
+use zorva_core::{DeviceSpec, PackageInventory, PolicyReconciliationStatus, ReconciliationState};
 
 /// Read-only device telemetry snapshot passed into each [`PolicyReconciler`].
 #[derive(Debug, Clone)]
@@ -247,7 +247,7 @@ impl ReconciliationEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdm_core::InstalledPackage;
+    use zorva_core::InstalledPackage;
 
     #[test]
     fn engine_detects_convergence_and_drift_across_domains() {

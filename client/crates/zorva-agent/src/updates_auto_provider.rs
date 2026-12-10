@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use crate::guardrails::validate_and_atomic_write;
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for automatic `dnf5-automatic` and Flatpak updates (`#69`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -204,7 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn auto_updates_provider_handles_fail_remediate_pass_and_ostree_na() {
-        let dir = std::env::temp_dir().join(format!("mdm-autoupd-{}", mdm_core::DeviceId::new()));
+        let dir = std::env::temp_dir().join(format!("mdm-autoupd-{}", zorva_core::DeviceId::new()));
         let enabled = Arc::new(AtomicBool::new(false));
         let ctx = CheckContext {
             facts: BTreeMap::new(),

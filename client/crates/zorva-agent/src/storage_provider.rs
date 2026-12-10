@@ -1,10 +1,10 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
-use mdm_core::{
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, DiskEncryptionPosture,
     EnforcementOutcome, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
 
 /// Built-in [`CheckProvider`] for LUKS2 and Stratis full-disk encryption checks (`#22`).
 #[derive(Debug, Clone)]
@@ -264,7 +264,7 @@ impl CheckProvider for DiskEncryptionCheckProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdm_core::{EncryptionBackend, VolumeEncryptionStatus};
+    use zorva_core::{EncryptionBackend, VolumeEncryptionStatus};
 
     #[tokio::test]
     async fn disk_encryption_provider_covers_pass_fail_and_not_applicable() {

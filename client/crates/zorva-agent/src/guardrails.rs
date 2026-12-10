@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn validator_failure_leaves_original_file_untouched() {
         let dir =
-            std::env::temp_dir().join(format!("mdm-guardrail-val-{}", mdm_core::DeviceId::new()));
+            std::env::temp_dir().join(format!("mdm-guardrail-val-{}", zorva_core::DeviceId::new()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let target = dir.join("sshd_config");
         std::fs::write(&target, b"original-config\n").expect("write original");
@@ -282,8 +282,10 @@ mod tests {
 
     #[test]
     fn connectivity_loss_rolls_back_file_automatically() {
-        let dir =
-            std::env::temp_dir().join(format!("mdm-guardrail-conn-{}", mdm_core::DeviceId::new()));
+        let dir = std::env::temp_dir().join(format!(
+            "mdm-guardrail-conn-{}",
+            zorva_core::DeviceId::new()
+        ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let target = dir.join("firewall.conf");
         std::fs::write(&target, b"safe-rules\n").expect("write safe");

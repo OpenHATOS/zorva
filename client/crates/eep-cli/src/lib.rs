@@ -6,12 +6,12 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use eep_client::{ClientError, LocalServiceClient};
-use eep_core::{
+use uuid::Uuid;
+use zorva_core::protection::{
     CreateRuleRequest, DEFAULT_LOCAL_SOCKET_PATH, FeedStats, PersistenceEntry, PolicyRule,
     QuarantineEntry, RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, SecurityEvent,
     ServiceStatus, SnapshotRecord,
 };
-use uuid::Uuid;
 
 /// CLI arguments for `eep-cli`.
 #[derive(Debug, Parser)]
@@ -536,7 +536,7 @@ fn format_persistence(
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use eep_core::{EngineHealth, ProtectionStatus};
+    use zorva_core::protection::{EngineHealth, ProtectionStatus};
 
     use super::*;
 

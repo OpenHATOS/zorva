@@ -5,13 +5,13 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use mdm_core::{
-    AdminSessionInfo, CheckException, CheckId, CreateExceptionRequest, DeviceId, ExceptionScope,
-    resolve_excepted_checks_for_device, validate_exception_request,
-};
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
+use zorva_core::{
+    AdminSessionInfo, CheckException, CheckId, CreateExceptionRequest, DeviceId, ExceptionScope,
+    resolve_excepted_checks_for_device, validate_exception_request,
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct MemoryExceptionsState {
@@ -268,11 +268,11 @@ mod tests {
         body::Body,
         http::{Request, StatusCode, header},
     };
-    use mdm_core::{
+    use tower::ServiceExt;
+    use zorva_core::{
         AdminRole, CheckDefinition, CheckMode, CheckResult, CheckStatus, DeviceChecksResponse,
         DeviceState, EnforcementOutcome, FleetAuditEvent, RemediationKind, Severity,
     };
-    use tower::ServiceExt;
 
     #[tokio::test]
     #[expect(

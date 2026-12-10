@@ -1,9 +1,9 @@
-use mdm_core::{
-    CompiledPacketRule, MeshIngressRule, MeshNodeConfig, NetworkMapPayload, parse_mesh_cidr,
-};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use zorva_core::{
+    CompiledPacketRule, MeshIngressRule, MeshNodeConfig, NetworkMapPayload, parse_mesh_cidr,
+};
 
 /// Default Linux kernel `WireGuard` interface managed by `mdm-serviced`.
 pub const MESH_INTERFACE_NAME: &str = "wg-mdm0";
@@ -19,7 +19,7 @@ pub(crate) fn clear_mesh_chains() -> String {
     script
 }
 
-pub use mdm_core::MeshDataplaneStatus;
+pub use zorva_core::MeshDataplaneStatus;
 
 /// Trait abstracting `WireGuard` (`wg-mdm0`) and `nftables` grant rule application.
 pub trait MeshDataplaneExecutor: Send + Sync {
@@ -187,9 +187,9 @@ fn apply_map(exec: &dyn MeshDataplaneExecutor, map: &NetworkMapPayload) -> Resul
 mod tests {
     use super::*;
     use chrono::Utc;
-    use mdm_core::DeviceId;
     use std::net::Ipv4Addr;
     use std::sync::Mutex;
+    use zorva_core::DeviceId;
 
     #[derive(Default)]
     struct MockMeshExec {

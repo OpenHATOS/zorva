@@ -7,7 +7,7 @@ use iced::widget::{button, column, container, operation, row, scrollable, text, 
 use iced::{Element, Length, Task};
 use zorva_ipc::{
     DEFAULT_SERVICE_URL, EnrollRequest, LocalChecksResponse, LocalServiceClient,
-    LocalServiceStatus, SyncOutcome, mdm_core,
+    LocalServiceStatus, SyncOutcome, zorva_core,
 };
 
 const ENROLLMENT_CODE_INPUT_ID: &str = "enrollment-code";
@@ -31,7 +31,7 @@ pub struct App {
     enrolling_with_code: bool,
     status: Option<LocalServiceStatus>,
     health: Option<LocalChecksResponse>,
-    protection: Option<Result<eep_core::ServiceStatus, String>>,
+    protection: Option<Result<zorva_core::protection::ServiceStatus, String>>,
     banner: String,
     busy: bool,
 }
@@ -44,7 +44,7 @@ pub enum Message {
     /// Status fetch completed.
     StatusLoaded(Result<Box<LocalServiceStatus>, String>),
     /// Local endpoint protection status loaded.
-    ProtectionLoaded(Result<Box<eep_core::ServiceStatus>, String>),
+    ProtectionLoaded(Result<Box<zorva_core::protection::ServiceStatus>, String>),
     /// Cached device health checks loaded.
     ChecksLoaded(Result<Box<LocalChecksResponse>, String>),
     /// User clicked "Re-run Checks".
@@ -182,7 +182,7 @@ impl App {
             return Task::none();
         }
         let code = std::mem::take(&mut self.enrollment_code);
-        let Ok(bundle) = mdm_core::EnrollmentCodeBundle::decode_compact(&code.0) else {
+        let Ok(bundle) = zorva_core::EnrollmentCodeBundle::decode_compact(&code.0) else {
             "Invalid enrolment code. Paste the complete code from your administrator."
                 .clone_into(&mut self.banner);
             return Task::none();
@@ -308,7 +308,7 @@ impl App {
             ))]
             .spacing(4);
             let mut sorted = h.results.clone();
-            sorted.sort_by_key(|r| u8::from(r.status == mdm_core::CheckStatus::Pass));
+            sorted.sort_by_key(|r| u8::from(r.status == zorva_core::CheckStatus::Pass));
             for res in sorted.into_iter().take(6) {
                 let fix = res
                     .remediation_hint
@@ -326,7 +326,8 @@ impl App {
 
         let protection_summary = match &self.protection {
             Some(Ok(status))
-                if status.protection_status == eep_core::ProtectionStatus::Isolated =>
+                if status.protection_status
+                    == zorva_core::protection::ProtectionStatus::Isolated =>
             {
                 "Protection: host isolated".to_owned()
             }
@@ -395,7 +396,7 @@ async fn enroll_device(
 
 async fn enroll_with_code(
     service_url: String,
-    bundle: mdm_core::EnrollmentCodeBundle,
+    bundle: zorva_core::EnrollmentCodeBundle,
 ) -> Result<Box<LocalServiceStatus>, String> {
     let client = LocalServiceClient::new(service_url).map_err(|err| err.to_string())?;
     client
@@ -410,7 +411,9 @@ async fn sync_device(service_url: String) -> Result<SyncOutcome, String> {
     client.sync().await.map_err(|e| e.to_string())
 }
 
-async fn fetch_protection(service_url: String) -> Result<Box<eep_core::ServiceStatus>, String> {
+async fn fetch_protection(
+    service_url: String,
+) -> Result<Box<zorva_core::protection::ServiceStatus>, String> {
     let client = LocalServiceClient::new(service_url).map_err(|e| e.to_string())?;
     client
         .protection_status()
@@ -443,13 +446,13 @@ pub fn critical_high_failing_alert(health: &LocalChecksResponse) -> Option<Strin
     let failing: Vec<String> = health
         .results
         .iter()
-        .filter(|r| r.status == mdm_core::CheckStatus::Fail)
+        .filter(|r| r.status == zorva_core::CheckStatus::Fail)
         .filter(|r| {
             health.catalog.iter().any(|d| {
                 d.id == r.check_id
                     && matches!(
                         d.severity,
-                        mdm_core::Severity::Critical | mdm_core::Severity::High
+                        zorva_core::Severity::Critical | zorva_core::Severity::High
                     )
             })
         })

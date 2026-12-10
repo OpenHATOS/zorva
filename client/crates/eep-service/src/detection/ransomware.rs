@@ -13,13 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use eep_core::{AlertSeverity, EventKind, SecurityEvent};
 use jiff::Timestamp;
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind as NotifyEventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
+use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
 
 use crate::ServiceState;
 

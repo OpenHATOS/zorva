@@ -1,9 +1,9 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
-use mdm_core::{
+use std::collections::BTreeMap;
+use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
 };
-use std::collections::BTreeMap;
 
 /// Built-in [`CheckProvider`] for Fedora system-wide cryptographic policies (`#70`).
 #[derive(Debug, Default, Clone, Copy)]

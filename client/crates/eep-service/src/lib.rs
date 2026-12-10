@@ -30,15 +30,6 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use eep_client::ApiClient;
-use eep_core::{
-    AlertSeverity, CreateRuleRequest, CreateSnapshotRequest, DEFAULT_DATA_DIR,
-    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest,
-    EndpointHeartbeat, EngineHealth, EventKind, EventPage, FeedStats, IsolationRequest,
-    PersistenceEntry, PolicyRule, ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry,
-    RestoreRequest, RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind,
-    ScanReport, ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
-    SnapshotRecord,
-};
 use jiff::Timestamp;
 use serde::Deserialize;
 use tokio::sync::{RwLock, watch};
@@ -48,6 +39,15 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
+use zorva_core::protection::{
+    AlertSeverity, CreateRuleRequest, CreateSnapshotRequest, DEFAULT_DATA_DIR,
+    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest,
+    EndpointHeartbeat, EngineHealth, EventKind, EventPage, FeedStats, IsolationRequest,
+    PersistenceEntry, PolicyRule, ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry,
+    RestoreRequest, RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind,
+    ScanReport, ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
+    SnapshotRecord,
+};
 
 use crate::auth::{AuthPolicy, PeerCreds, PolkitAction};
 use crate::feed_store::{FeedStore, parse_verifying_key_hex};
@@ -1993,7 +1993,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_feed_bundle_endpoint_verifies_and_rejects_tampering() {
-        use eep_core::bundle_signature::{Signer as _, SigningKey};
+        use zorva_core::protection::bundle_signature::{Signer as _, SigningKey};
 
         use crate::feed_store::FeedBundle;
 

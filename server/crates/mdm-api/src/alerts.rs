@@ -5,17 +5,17 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{DateTime, Timelike, Utc};
-use mdm_core::{
-    AdminSessionInfo, AlertChannelKind, AlertChannelView, AlertEventKind, AlertPayload,
-    CreateAlertChannelRequest, is_in_quiet_hours, open_recovery_key, seal_recovery_key,
-    should_deduplicate, sign_webhook_hmac_sha256,
-};
 use sqlx::Row;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use uuid::Uuid;
+use zorva_core::{
+    AdminSessionInfo, AlertChannelKind, AlertChannelView, AlertEventKind, AlertPayload,
+    CreateAlertChannelRequest, is_in_quiet_hours, open_recovery_key, seal_recovery_key,
+    should_deduplicate, sign_webhook_hmac_sha256,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct StoredAlertChannel {
@@ -555,10 +555,10 @@ mod tests {
         http::{Request, header},
         routing::post,
     };
-    use mdm_core::AdminRole;
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
     use tower::ServiceExt;
+    use zorva_core::AdminRole;
 
     #[tokio::test]
     #[expect(
