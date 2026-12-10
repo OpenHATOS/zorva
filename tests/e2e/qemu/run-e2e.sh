@@ -433,7 +433,7 @@ if ! mountpoint -q /sys/kernel/tracing; then
 fi
 sudo mkdir -p /etc/systemd/system/mdm-serviced.service.d
 sudo tee /etc/mdm-e2e-local-policy.json >/dev/null <<'POLICY'
-{"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}]}
+{"checks": [{"check_id": "updates.reboot_pending", "mode": "report"}], "protection": {"dns_bypass":true}}
 POLICY
 sudo tee /etc/systemd/system/mdm-serviced.service.d/policy-keys.conf >/dev/null <<EOF
 [Service]
@@ -503,6 +503,24 @@ mdm cert status --json | jq -e '. == null' >/dev/null
 mdm protect status --json | jq -e --arg id "$LOCAL_ID" \
     '.endpoint_id == $id and .api_url == null and .feed_stats.blocked_hashes > 0' >/dev/null
 mdm protect status --json | jq -e '.engine_health.nftables_active' >/dev/null
+mdm protect status --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+if sudo mdm protect dns-bypass disable; then
+    echo "error: CLI overrode standalone DNS bypass policy" >&2
+    exit 1
+fi
+jq 'del(.protection)' /etc/mdm-e2e-local-policy.json | sudo tee /etc/mdm-e2e-local-policy.json.next >/dev/null
+sudo mv /etc/mdm-e2e-local-policy.json.next /etc/mdm-e2e-local-policy.json
+sudo systemctl restart mdm-serviced
+for attempt in $(seq 1 30); do
+    if mdm protect status --json 2>/dev/null |
+        jq -e '.engine_health.nftables_active and (.engine_health.dns_bypass_protection_active | not)' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+mdm protect status --json |
+    jq -e '.engine_health.nftables_active and (.engine_health.dns_bypass_protection_active | not)' >/dev/null
+echo "  The packaged agent applied standalone DNS bypass policy from its local file."
 
 SOCKET=/run/mdm-serviced/ipc.sock
 PROTECTION_DATA=/var/lib/mdm-service/protection
@@ -1387,6 +1405,51 @@ sudo -u postgres psql -d zorva_restore -Atc \
     grep -qx t
 REMOTE_BACKUP
 echo "  The packaged server recovered its keys, device assignment, and protection events from an encrypted backup."
+
+spec_url="$API_URL/api/v1/devices/$DEVICE_ID/spec"
+admin_get "/api/v1/devices/$DEVICE_ID" | jq -e '.spec' > "$RUN_DIR/pre-protection-spec.json"
+update_protection_spec() {
+    api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+        -H 'Content-Type: application/json' -X PUT --data-binary @- "$spec_url" >/dev/null
+}
+jq '.protection = {dns_bypass:true,report_events:false}' "$RUN_DIR/pre-protection-spec.json" | update_protection_spec
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync && mdm protect status --json' |
+    sed -n '/^{/,$p' | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl stop mdm-api'
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_CACHED_PROTECTION'
+set -euo pipefail
+sudo systemctl restart mdm-serviced
+for attempt in $(seq 1 30); do
+    if mdm protect status --json 2>/dev/null | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+mdm protect status --json | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+mdm status --json | jq -e '.device.spec.protection.report_events == false' >/dev/null
+if sudo mdm protect dns-bypass disable; then
+    echo "error: CLI overrode cached DNS bypass policy" >&2
+    exit 1
+fi
+sudo mdm protect rules block fqdn policy-offline.zorva.test >/dev/null
+dig +tries=1 +time=3 @127.0.0.55 policy-offline.zorva.test | grep -F 'status: NXDOMAIN' >/dev/null
+sudo mdm protect events --json | jq -e 'any(.[]; .target == "policy-offline.zorva.test")' >/dev/null
+REMOTE_CACHED_PROTECTION
+ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl start mdm-api'
+for attempt in $(seq 1 30); do
+    if api_curl -fsS "$API_URL/readyz" >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo mdm sync'
+admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
+    jq -e 'all(.[]; .target != "policy-offline.zorva.test")' >/dev/null
+update_protection_spec < "$RUN_DIR/pre-protection-spec.json"
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'sudo mdm sync && sudo mdm sync && mdm protect status --json' |
+    sed -n '/^{/,$p' | jq -e '.engine_health.dns_bypass_protection_active == false' >/dev/null
+admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
+    jq -e '[.[] | select(.target == "policy-offline.zorva.test")] | length == 1' >/dev/null
+echo "  The signed protection policy survived an offline restart and queued events until reporting resumed."
 
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_REMOVE'
 set -euo pipefail

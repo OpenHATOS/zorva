@@ -330,9 +330,23 @@ pub struct DeviceSpec {
     /// Resolved security check assignments for this device (`RFC-0002`).
     #[serde(default)]
     pub checks: Vec<ResolvedCheck>,
+    /// Endpoint protection policy. Omitted settings use the local defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<ProtectionPolicy>,
     /// Emergency host isolation state triggered by an admin (`#24`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_isolation: Option<FirewallIsolationState>,
+}
+
+/// Endpoint protection settings carried in local and signed device policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProtectionPolicy {
+    /// Require or disable direct DNS and known encrypted DNS bypass blocking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_bypass: Option<bool>,
+    /// Permit queued endpoint protection events to be sent to the management server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_events: Option<bool>,
 }
 
 /// Observed state reported by a device agent.
@@ -620,6 +634,7 @@ mod tests {
                 flatpak: None,
                 require_disk_encryption: false,
                 checks: Vec::new(),
+                protection: None,
                 host_isolation: None,
             },
             status: DeviceStatus {

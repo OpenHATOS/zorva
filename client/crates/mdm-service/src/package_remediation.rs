@@ -260,6 +260,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            protection: None,
             host_isolation: None,
         };
 
@@ -310,6 +311,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            protection: None,
             host_isolation: None,
         };
 

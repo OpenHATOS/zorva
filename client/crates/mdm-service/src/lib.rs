@@ -465,8 +465,24 @@ impl ServiceState {
         self
     }
 
+    async fn apply_protection_policy(&self) {
+        if let Some(protection) = &self.protection {
+            let guard = self.inner.read().await;
+            let dns_bypass = guard
+                .device
+                .spec
+                .protection
+                .as_ref()
+                .and_then(|policy| policy.dns_bypass);
+            if let Err(err) = protection.set_dns_bypass_policy(dns_bypass).await {
+                tracing::warn!(?err, "could not reconcile DNS bypass protection");
+            }
+        }
+    }
+
     /// Evaluates all registered policy reconcilers against the active verified [`DeviceSpec`].
     pub async fn reconcile_now(&self) -> ReconciliationReport {
+        self.apply_protection_policy().await;
         if self.apply_package_remediation {
             let (spec, packages) = {
                 let guard = self.inner.read().await;
@@ -880,6 +896,8 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     } else {
         None
     };
+
+    state.apply_protection_policy().await;
 
     // Collect an initial package snapshot in the background so IPC is immediately responsive.
     let init_state = state.clone();
@@ -1480,6 +1498,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.device.status.applied_policy_sequence = None;
         guard.device.status.facts.remove("cert_serial");
     }
+    state.apply_protection_policy().await;
     mesh_runtime::clear(state, false).await;
     if let Some(ref id_store) = state.identity_store {
         let _ = id_store.store_cert(None);
@@ -1570,7 +1589,7 @@ async fn sync_request(
     Ok(request)
 }
 
-fn pending_protection_events(
+async fn pending_protection_events(
     state: &ServiceState,
     api_url: &str,
     has_certificate: bool,
@@ -1579,6 +1598,19 @@ fn pending_protection_events(
         .protection
         .as_ref()
         .filter(|_| state.protection_event_sync)?;
+    if state
+        .inner
+        .read()
+        .await
+        .device
+        .spec
+        .protection
+        .as_ref()
+        .and_then(|policy| policy.report_events)
+        == Some(false)
+    {
+        return None;
+    }
     if !api_url.starts_with("https://") || !has_certificate {
         return None;
     }
@@ -1683,7 +1715,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     }
 
     let (mut payload, last_seq, cert) = build_sync_payload(state).await;
-    payload.protection_events = pending_protection_events(state, &api_url, cert.is_some());
+    payload.protection_events = pending_protection_events(state, &api_url, cert.is_some()).await;
 
     let endpoint = format!("{api_url}/api/v1/sync");
     let request = sync_request(state, &endpoint, &payload, cert.as_ref(), token.as_deref()).await?;
@@ -2159,6 +2191,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            protection: None,
             host_isolation: None,
         };
         let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
@@ -2178,6 +2211,7 @@ mod tests {
                 flatpak: None,
                 require_disk_encryption: false,
                 checks: Vec::new(),
+                protection: None,
                 host_isolation: None,
             },
         );
@@ -2283,6 +2317,7 @@ mod tests {
             flatpak: None,
             require_disk_encryption: false,
             checks: Vec::new(),
+            protection: None,
             host_isolation: None,
         };
         let bundle = signing_key

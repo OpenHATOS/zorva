@@ -281,6 +281,13 @@ pub fn merge_device_spec(group_spec: &DeviceSpec, device_spec: &DeviceSpec) -> D
         checks_by_id.insert(c.check_id.as_str().to_owned(), c.clone());
     }
     merged.checks = checks_by_id.into_values().collect();
+    if let Some(device_protection) = &device_spec.protection {
+        let group_protection = merged.protection.get_or_insert_with(Default::default);
+        group_protection.dns_bypass = device_protection.dns_bypass.or(group_protection.dns_bypass);
+        group_protection.report_events = device_protection
+            .report_events
+            .or(group_protection.report_events);
+    }
     merged
 }
 
@@ -299,12 +306,20 @@ mod tests {
                 ("selinux".to_owned(), "enforcing".to_owned()),
             ]),
             packages: vec!["vim-enhanced".to_owned()],
+            protection: Some(crate::ProtectionPolicy {
+                dns_bypass: Some(true),
+                report_events: Some(false),
+            }),
             ..Default::default()
         };
         let device = DeviceSpec {
             target_os_version: None,
             policies: BTreeMap::from([("firewall".to_owned(), "strict".to_owned())]),
             packages: vec!["tmux".to_owned()],
+            protection: Some(crate::ProtectionPolicy {
+                dns_bypass: Some(false),
+                report_events: None,
+            }),
             ..Default::default()
         };
 
@@ -319,6 +334,13 @@ mod tests {
             Some("enforcing")
         );
         assert_eq!(merged.packages, vec!["vim-enhanced", "tmux"]);
+        assert_eq!(
+            merged.protection,
+            Some(crate::ProtectionPolicy {
+                dns_bypass: Some(false),
+                report_events: Some(false),
+            })
+        );
     }
 
     #[test]

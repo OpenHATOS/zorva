@@ -303,6 +303,7 @@ struct InnerState {
     management_exceptions: Vec<SocketAddr>,
     engine_health: EngineHealth,
     dns_bypass_protection: bool,
+    dns_bypass_policy: Option<bool>,
     api_connected: bool,
     last_sync_at: Option<Timestamp>,
 }
@@ -444,6 +445,7 @@ impl ServiceState {
                 management_exceptions: Vec::new(),
                 engine_health,
                 dns_bypass_protection: config.block_dns_bypass,
+                dns_bypass_policy: None,
                 api_connected: false,
                 last_sync_at: None,
             })),
@@ -540,16 +542,22 @@ impl ServiceState {
     }
 
     async fn sync_nftables_inner(&self) -> Result<(), nftables::NftError> {
+        let _sync_guard = self.nftables_sync_lock.lock().await;
+        self.sync_nftables_locked().await
+    }
+
+    async fn sync_nftables_locked(&self) -> Result<(), nftables::NftError> {
         let Some(table) = self.nftables_table else {
             return Ok(());
         };
-        let _sync_guard = self.nftables_sync_lock.lock().await;
         let (isolated, management, dns_bypass_enabled) = {
             let guard = self.inner.read().await;
             (
                 guard.protection_status == ProtectionStatus::Isolated,
                 guard.management_exceptions.clone(),
-                guard.dns_bypass_protection,
+                guard
+                    .dns_bypass_policy
+                    .unwrap_or(guard.dns_bypass_protection),
             )
         };
         let isolation = match (isolated, table) {
@@ -669,7 +677,12 @@ impl ServiceState {
             ));
         };
         let _sync_guard = self.nftables_sync_lock.lock().await;
-        let dns_bypass = self.inner.read().await.dns_bypass_protection;
+        let dns_bypass = {
+            let guard = self.inner.read().await;
+            guard
+                .dns_bypass_policy
+                .unwrap_or(guard.dns_bypass_protection)
+        };
         let mode = if isolated {
             nftables::IsolationMode::Restricted(management)
         } else {
@@ -703,22 +716,57 @@ impl ServiceState {
         &self,
         enabled: bool,
     ) -> Result<ServiceStatus, ServiceError> {
-        if enabled && self.nftables_table.is_none() {
-            return Err(ServiceError::BadRequest(
-                "cannot enable DNS bypass protection when nftables is disabled".to_owned(),
-            ));
-        }
+        let _sync_guard = self.nftables_sync_lock.lock().await;
         let prev = {
             let mut guard = self.inner.write().await;
-            let prev = guard.dns_bypass_protection;
-            guard.dns_bypass_protection = enabled;
-            prev
+            if guard.dns_bypass_policy.is_some() {
+                return Err(ServiceError::Forbidden(
+                    "DNS bypass protection is set by device policy".to_owned(),
+                ));
+            }
+            if enabled && self.nftables_table.is_none() {
+                return Err(ServiceError::BadRequest(
+                    "cannot enable DNS bypass protection when nftables is disabled".to_owned(),
+                ));
+            }
+            std::mem::replace(&mut guard.dns_bypass_protection, enabled)
         };
-        if let Err(err) = self.sync_nftables_inner().await {
+        if let Err(err) = self.sync_nftables_locked().await {
             self.inner.write().await.dns_bypass_protection = prev;
             return Err(ServiceError::Internal(err.to_string()));
         }
         Ok(self.status().await)
+    }
+
+    /// Reconciles the device policy for DNS bypass protection. Clearing the policy
+    /// restores the local setting.
+    ///
+    /// # Errors
+    /// Returns an error if the setting requires an inactive firewall or cannot be applied.
+    pub async fn set_dns_bypass_policy(&self, policy: Option<bool>) -> Result<(), ServiceError> {
+        let _sync_guard = self.nftables_sync_lock.lock().await;
+        {
+            let mut guard = self.inner.write().await;
+            if guard.dns_bypass_policy == policy
+                && (guard.engine_health.nftables_active || self.nftables_table.is_none())
+            {
+                return Ok(());
+            }
+            guard.dns_bypass_policy = policy;
+        }
+        // Keep the policy in force even if the firewall is temporarily unavailable.
+        if policy == Some(true) && self.nftables_table.is_none() {
+            return Err(ServiceError::BadRequest(
+                "DNS bypass policy requires the unified IP filter".to_owned(),
+            ));
+        }
+        if self.nftables_table.is_some()
+            && let Err(err) = self.sync_nftables_locked().await
+        {
+            // The ruleset update is atomic. Keep the desired policy and retry on reconciliation.
+            return Err(ServiceError::Internal(err.to_string()));
+        }
+        Ok(())
     }
 
     /// Reloads custom policy rules from SQLite into [`ThreatIndex`] and re-applies `nftables`.

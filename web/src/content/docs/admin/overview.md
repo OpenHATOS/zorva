@@ -440,6 +440,31 @@ agent socket. When reporting is enabled, the server receives the affected
 path and a general description of a startup configuration change. The
 audited file content stays on the device.
 
+## Set endpoint protection policy
+
+Add a `protection` object to the local policy file or the device spec
+sent to `PUT /api/v1/devices/{id}/spec`. For example:
+
+```json
+{
+  "protection": {
+    "dns_bypass": true,
+    "report_events": false
+  }
+}
+```
+
+Keep the rest of the device spec when you update it. The agent applies
+these settings from local policy before enrolment and from signed policy
+after enrolment. It retains its last verified policy while offline.
+
+- `dns_bypass` sets DNS bypass protection when the unified IP filter is
+  enabled. When policy sets this value, local CLI requests to change it
+  return an error. Omit the setting to restore local control.
+- `report_events: false` pauses protection event uploads. The agent keeps
+  recording events locally. Set it to `true` or omit it to allow uploads
+  when `ZORVA_SYNC_PROTECTION_EVENTS=true` is configured on the device.
+
 ## Standalone device policy
 
 Set `ZORVA_LOCAL_POLICY_PATH` to the path of a JSON policy file. Use the
