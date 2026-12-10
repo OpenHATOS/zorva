@@ -14,6 +14,14 @@
         Setup code
         <input v-model="token" type="password" required autocomplete="one-time-code">
       </label>
+      <details class="setup-help">
+        <summary>Where do I find my setup code?</summary>
+        <p>Open a terminal on the computer that runs the Zorva server. If the server is remote, connect to it with SSH first.</p>
+        <p>For a Podman Quadlet installation, use this command.</p>
+        <pre><code>sudo journalctl -u zorva-server --grep="single-use" -n 1 --no-pager -o cat</code></pre>
+        <p>Find <code>/setup?token=</code> in the log. Copy the text after <code>token=</code>, up to the closing quote, into the Setup code field.</p>
+        <p>For other installations, look in the Zorva server's startup logs. The code works once and expires after one hour. If it expires before you create the Owner account, restart the server to get a new code.</p>
+      </details>
       <label>
         Email address
         <input v-model="email" type="email" required autocomplete="email">
@@ -138,6 +146,19 @@ async function submitBootstrap() {
 
 .setup-form details label {
   margin-top: 0.75rem;
+}
+
+.setup-help p {
+  margin: 0.65rem 0;
+}
+
+.setup-help pre {
+  margin: 0.5rem 0;
+  padding: 0.75rem;
+  border: 1px solid #c4ccd5;
+  border-radius: 0.375rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .error {

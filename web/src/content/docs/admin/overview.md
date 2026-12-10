@@ -194,8 +194,9 @@ If you change the relay ticket key, restart both Deployments.
 
 The Fedora server RPM and the server container image include the console. Open the same HTTPS URL that
 you use for the API. To create the first Owner account, go to `/setup`.
-Enter the one-time setup code from the server startup log, your name, and your
-email address. Zorva saves a sign-in key in your browser.
+Open **Where do I find my setup code?** for instructions to find the code in
+the server startup log. Enter the code, your name, and your email address.
+Zorva saves a sign-in key in your browser.
 
 For future visits, select **Sign in with this browser**. Use the same browser
 profile and HTTPS address. If you clear its site data, you lose the browser
