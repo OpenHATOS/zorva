@@ -1415,10 +1415,9 @@ cat /etc/zorva/relay.env >>/etc/zorva/server.env
 systemctl restart mdm-api
 systemctl enable --now mdm-relay
 systemd-run --unit=zorva-test-relay-tls /usr/bin/python3 /tmp/relay-tls-proxy.py
-for _ in $(seq 1 20); do
-    if curl -fsS --max-time 1 http://127.0.0.1:3478/healthz >/dev/null; then break; fi
-    sleep 1
-done
+curl -fsS --retry 20 --retry-all-errors --retry-delay 1 --max-time 2 \
+    --cacert /etc/mdm-e2e-ca.pem --resolve management.zorva.test:443:10.42.0.10 \
+    https://management.zorva.test/healthz >/dev/null
 REMOTE_RELAY
     for port in "$SERVER_SSH_PORT" "$CLIENT_SSH_PORT"; do
         ssh "${SSH_OPTS[@]}" -p "$port" fedora@127.0.0.1 sudo bash -s <<'REMOTE_RELAY_AGENT'
@@ -1426,7 +1425,7 @@ set -euo pipefail
 mkdir -p /etc/systemd/system/zorvad.service.d
 cat >/etc/systemd/system/zorvad.service.d/relay.conf <<'RELAY_CONFIG'
 [Service]
-Environment=ZORVA_MESH_RELAY_URL=https://management.zorva.test:9443
+Environment=ZORVA_MESH_RELAY_URL=https://management.zorva.test
 RELAY_CONFIG
 nft add table inet zorva_test_no_direct
 nft 'add chain inet zorva_test_no_direct output { type filter hook output priority -10; policy accept; }'

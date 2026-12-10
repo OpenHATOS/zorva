@@ -10,7 +10,10 @@ class RelayProxy(http.server.BaseHTTPRequestHandler):
 
     def forward(self):
         length = int(self.headers.get("Content-Length", "0"))
-        if not 0 <= length <= 8192 or not self.path.startswith("/relay/v1/"):
+        health_check = self.command == "GET" and self.path == "/healthz"
+        if not 0 <= length <= 8192 or not (
+            health_check or self.path.startswith("/relay/v1/")
+        ):
             self.send_error(400)
             return
         headers = {
@@ -38,7 +41,7 @@ class RelayProxy(http.server.BaseHTTPRequestHandler):
         pass
 
 
-server = http.server.ThreadingHTTPServer(("10.42.0.10", 9443), RelayProxy)
+server = http.server.ThreadingHTTPServer(("10.42.0.10", 443), RelayProxy)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain("/etc/zorva/tls-cert.pem", "/etc/zorva/tls-key.pem")
 server.socket = context.wrap_socket(server.socket, server_side=True)
