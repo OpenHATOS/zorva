@@ -9,3 +9,5 @@
 /run/zorva(/.*)?             gen_context(system_u:object_r:mdm_serviced_var_run_t,s0)
 /etc/mdm-service(/.*)?              gen_context(system_u:object_r:mdm_serviced_etc_t,s0)
 /etc/zorva/agent-policy\.json      --  gen_context(system_u:object_r:mdm_serviced_etc_t,s0)
+/run/systemd/resolved\.conf\.d/80-zorva\.conf -- gen_context(system_u:object_r:mdm_serviced_resolved_conf_t,s0)
+/run/systemd/resolved\.conf\.d/\.80-zorva\.conf\.new -- gen_context(system_u:object_r:mdm_serviced_resolved_conf_t,s0)

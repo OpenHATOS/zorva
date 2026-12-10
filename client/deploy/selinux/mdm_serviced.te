@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.7.0)
+policy_module(mdm_serviced, 1.8.0)
 
 ########################################
 #
@@ -28,6 +28,9 @@ files_type(mdm_serviced_var_lib_t)
 
 type mdm_serviced_var_run_t;
 files_pid_file(mdm_serviced_var_run_t)
+
+type mdm_serviced_resolved_conf_t;
+files_config_file(mdm_serviced_resolved_conf_t)
 
 type mdm_serviced_etc_t;
 files_config_file(mdm_serviced_etc_t)
@@ -81,6 +84,22 @@ allow mdm_serviced_t self:netlink_netfilter_socket create_socket_perms;
 optional_policy(`
     iptables_exec(mdm_serviced_t)
 ')
+
+# Label Zorva's resolver drop-in at creation and preserve the label on rename.
+optional_policy(`
+    gen_require(`
+        type systemd_conf_t, systemd_resolved_t, systemd_resolved_unit_file_t;
+    ')
+
+    filetrans_pattern(mdm_serviced_t, systemd_conf_t, mdm_serviced_resolved_conf_t, file, ".80-zorva.conf.new")
+    manage_files_pattern(mdm_serviced_t, systemd_conf_t, mdm_serviced_resolved_conf_t)
+    read_files_pattern(systemd_resolved_t, systemd_conf_t, mdm_serviced_resolved_conf_t)
+    systemd_exec_systemctl(mdm_serviced_t)
+    allow mdm_serviced_t systemd_resolved_unit_file_t:service { reload start status stop };
+')
+
+seutil_exec_setfiles(mdm_serviced_t)
+seutil_read_file_contexts(mdm_serviced_t)
 
 # Persistence auditing reads unit files and drop-ins for its local baseline.
 optional_policy(`
