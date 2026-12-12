@@ -15,6 +15,7 @@ pub mod network;
 pub mod recovery;
 pub mod scanner;
 pub mod store;
+pub mod usb;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -160,6 +161,18 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_FIM_INTERVAL_SECS", default_value_t = 60)]
     pub fim_interval_secs: u64,
 
+    /// USB device policy mode (`audit`, `allowlist` or `read_only`).
+    #[arg(long, env = "EEP_USB_MODE")]
+    pub usb_mode: Option<String>,
+
+    /// Permitted `VID:PID` identities for allowlist mode.
+    #[arg(long, env = "EEP_USB_ALLOWLIST", value_delimiter = ',')]
+    pub usb_allowlist: Vec<String>,
+
+    /// USB device scan interval in seconds.
+    #[arg(long, env = "EEP_USB_INTERVAL_SECS", default_value_t = 5)]
+    pub usb_interval_secs: u64,
+
     /// Enable periodic Linux persistence foothold auditing (`systemd`, autostart, `cron`, `ld.so.preload`, `SSH`, shell profiles).
     #[arg(long, env = "EEP_ENABLE_PERSISTENCE_AUDITOR", default_value_t = false)]
     pub enable_persistence_auditor: bool,
@@ -234,6 +247,9 @@ impl ServiceConfig {
             enable_persistence_auditor: false,
             fim_paths: Vec::new(),
             fim_interval_secs: 60,
+            usb_mode: None,
+            usb_allowlist: Vec::new(),
+            usb_interval_secs: 5,
             persistence_interval_secs: 60,
             canary_dirs: Vec::new(),
             snapshot_source: PathBuf::from("/home"),
@@ -1488,6 +1504,7 @@ impl ProtectionRuntime {
         start_ransomware_guard(config, state, &shutdown_rx, &mut bg_tasks).await;
         start_persistence_auditor(config, state, &shutdown_rx, &mut bg_tasks).await;
         start_fim_monitor(config, state, &shutdown_rx, &mut bg_tasks);
+        start_usb_monitor(config, state, &shutdown_rx, &mut bg_tasks);
 
         // 5. Optional upstream API heartbeat loop (omitted in local-only mode).
         #[cfg(feature = "standalone")]
@@ -1700,6 +1717,41 @@ fn start_fim_monitor(
     }));
 }
 
+fn start_usb_monitor(
+    config: &ServiceConfig,
+    state: &ServiceState,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    let Some(mode) = config
+        .usb_mode
+        .as_deref()
+        .and_then(crate::usb::UsbMode::parse)
+    else {
+        if config.usb_mode.is_some() {
+            tracing::warn!(mode = ?config.usb_mode, "unknown USB policy mode; monitor inactive");
+        }
+        return;
+    };
+    let policy = crate::usb::UsbPolicy {
+        mode,
+        allowlist: config.usb_allowlist.clone(),
+    };
+    let store = state.store.clone();
+    let interval = std::time::Duration::from_secs(config.usb_interval_secs.max(1));
+    let rx = shutdown_rx.clone();
+    bg_tasks.push(tokio::spawn(async move {
+        detection::usb::run_usb_monitor(
+            store,
+            policy,
+            PathBuf::from("/sys/bus/usb/devices"),
+            interval,
+            rx,
+        )
+        .await;
+    }));
+}
+
 async fn start_persistence_auditor(
     config: &ServiceConfig,
     state: &ServiceState,
@@ -1844,6 +1896,9 @@ mod tests {
             enable_persistence_auditor: false,
             fim_paths: Vec::new(),
             fim_interval_secs: 60,
+            usb_mode: None,
+            usb_allowlist: Vec::new(),
+            usb_interval_secs: 5,
             persistence_interval_secs: 60,
             canary_dirs: Vec::new(),
             snapshot_source: PathBuf::from("/tmp"),

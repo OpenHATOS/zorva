@@ -126,6 +126,12 @@ pub struct ServiceConfig {
     pub protection_fim_paths: Vec<PathBuf>,
     /// File integrity scan interval in seconds.
     pub protection_fim_interval_secs: Option<NonZeroU64>,
+    /// USB device policy mode.
+    pub protection_usb_mode: Option<String>,
+    /// Permitted USB `VID:PID` identities.
+    pub protection_usb_allowlist: Vec<String>,
+    /// USB device scan interval in seconds.
+    pub protection_usb_interval_secs: Option<NonZeroU64>,
     /// Directories where the ransomware guard places decoys and observes changes.
     pub protection_canary_dirs: Vec<PathBuf>,
     /// Optional Btrfs source subvolume and directory for its rollback snapshots.
@@ -175,6 +181,9 @@ impl Default for ServiceConfig {
             protection_persistence_interval_secs: None,
             protection_fim_paths: Vec::new(),
             protection_fim_interval_secs: None,
+            protection_usb_mode: None,
+            protection_usb_allowlist: Vec::new(),
+            protection_usb_interval_secs: None,
             protection_canary_dirs: Vec::new(),
             protection_snapshot_paths: None,
             protection_process_monitor: false,

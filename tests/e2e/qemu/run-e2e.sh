@@ -331,6 +331,8 @@ qemu-system-x86_64 \
     "${KVM_FLAGS[@]}" \
     -m 2048 -smp 2 \
     -nographic -serial "file:$RUN_DIR/client-console.log" -monitor none \
+    -qmp "unix:$RUN_DIR/client-qmp,server,nowait" \
+    -device "qemu-xhci,id=xhci" \
     -drive "file=$RUN_DIR/client.qcow2,if=virtio,format=qcow2" \
     -drive "file=$RUN_DIR/client-seed.iso,media=cdrom,readonly=on" \
     -netdev "user,id=nat0,hostfwd=tcp:127.0.0.1:${CLIENT_SSH_PORT}-:22" \
@@ -574,6 +576,9 @@ Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
 Environment=ZORVA_PROTECTION_FIM_PATHS=/etc/sudoers.d
 Environment=ZORVA_PROTECTION_FIM_INTERVAL_SECS=2
+Environment=ZORVA_PROTECTION_USB_MODE=allowlist
+Environment=ZORVA_PROTECTION_USB_ALLOWLIST=0000:0000
+Environment=ZORVA_PROTECTION_USB_INTERVAL_SECS=1
 Environment=ZORVA_PROTECTION_SNAPSHOT_SOURCE=/var/lib/zorva/rollback-vm/documents
 Environment=ZORVA_PROTECTION_SNAPSHOT_DIRECTORY=/var/lib/zorva/rollback-vm/snapshots
 Environment=ZORVA_PROTECTION_PROCESS_MONITOR=true
@@ -981,6 +986,57 @@ for _ in $(seq 1 20); do
 done
 [[ "$fim_modified" == true ]]
 echo "  File integrity monitoring reported the added and modified sudoers file."
+
+# Hotplug a QEMU USB keyboard and expect an allowlist decision.
+python3 - "$RUN_DIR/client-qmp" <<'PY'
+import json
+import socket
+import sys
+import time
+
+path = sys.argv[1]
+for _ in range(100):
+    try:
+        sock = socket.socket(socket.AF_UNIX)
+        sock.connect(path)
+        break
+    except OSError:
+        time.sleep(0.1)
+else:
+    raise SystemExit("qmp connect failed")
+stream = sock.makefile("rwb")
+
+def send(obj):
+    stream.write((json.dumps(obj) + "\n").encode())
+    stream.flush()
+    while True:
+        message = json.loads(stream.readline())
+        if "return" in message or "error" in message:
+            return message
+
+send({"execute": "qmp_capabilities"})
+reply = send({"execute": "device_add", "arguments": {
+    "driver": "usb-kbd",
+    "id": "zorva-usb-fixture",
+    "bus": "xhci.0",
+}})
+if "error" in reply:
+    raise SystemExit(reply["error"].get("desc", "device_add failed"))
+PY
+usb_found=false
+for _ in $(seq 1 20); do
+    if sudo zorva-cli protect events --json | jq -e '
+        any(.[]; .kind == "usb_device_attached" and
+            (.target | test("^0627:")) and
+            (.summary | contains("decision block")))' >/dev/null; then
+        usb_found=true
+        break
+    fi
+    sleep 1
+done
+[[ "$usb_found" == true ]]
+echo "  USB hotplug was detected and blocked by the allowlist policy."
+
 
 echo "  Execution guard blocked the fixture while standalone."
 

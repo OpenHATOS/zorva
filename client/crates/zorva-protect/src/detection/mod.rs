@@ -4,3 +4,4 @@ pub mod fim;
 pub mod persistence;
 pub mod process;
 pub mod ransomware;
+pub mod usb;

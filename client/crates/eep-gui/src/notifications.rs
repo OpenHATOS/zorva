@@ -63,6 +63,7 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         EventKind::PersistenceChanged => ("Persistence Foothold Detected", "dialog-warning"),
         EventKind::ExecutionBlocked => ("Malicious Execution Blocked", "dialog-error"),
         EventKind::IntegrityChanged => ("System File Integrity Changed", "dialog-warning"),
+        EventKind::UsbDeviceAttached => ("USB Device Attached", "drive-removable-media"),
     };
 
     let urgency = NotificationUrgency::from(event.severity);
@@ -113,6 +114,7 @@ const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::PersistenceChanged => "persistence_changed",
         EventKind::ExecutionBlocked => "execution_blocked",
         EventKind::IntegrityChanged => "integrity_changed",
+        EventKind::UsbDeviceAttached => "usb_device_attached",
     }
 }
 

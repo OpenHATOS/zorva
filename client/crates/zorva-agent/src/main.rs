@@ -168,6 +168,21 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
             return Err("ZORVA_PROTECTION_FIM_PATHS requires absolute paths".into());
         }
     }
+    if let Ok(mode) = std::env::var("ZORVA_PROTECTION_USB_MODE") {
+        config.protection_usb_mode = Some(mode);
+    }
+    if let Some(list) = std::env::var_os("ZORVA_PROTECTION_USB_ALLOWLIST") {
+        config.protection_usb_allowlist = list
+            .to_string_lossy()
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Ok(interval) = std::env::var("ZORVA_PROTECTION_USB_INTERVAL_SECS") {
+        config.protection_usb_interval_secs = Some(interval.parse::<std::num::NonZeroU64>()?);
+    }
     if let Ok(interval) = std::env::var("ZORVA_PROTECTION_FIM_INTERVAL_SECS") {
         let interval = interval.parse::<std::num::NonZeroU64>()?;
         if config.protection_fim_paths.is_empty() {

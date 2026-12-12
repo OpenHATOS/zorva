@@ -234,6 +234,8 @@ pub enum EventKind {
     PersistenceChanged,
     /// A monitored system file changed hash, mode, owner or group.
     IntegrityChanged,
+    /// A USB device was attached and evaluated against the device policy.
+    UsbDeviceAttached,
     /// A malicious binary execution attempt was denied synchronously via `fanotify`.
     ExecutionBlocked,
 }
@@ -252,6 +254,7 @@ pub const fn mitre_techniques(kind: EventKind) -> &'static [&'static str] {
         EventKind::RansomwareCanaryTripped | EventKind::RansomwareEntropyBurst => &["T1486"],
         EventKind::PersistenceChanged => &["T1543.002", "T1053.003"],
         EventKind::IntegrityChanged => &["T1565", "T1222"],
+        EventKind::UsbDeviceAttached => &["T1091", "T1200"],
         EventKind::ExecutionBlocked => &["T1059"],
     }
 }

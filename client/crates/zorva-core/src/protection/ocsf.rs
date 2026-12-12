@@ -92,7 +92,8 @@ const fn class_and_activity(kind: EventKind) -> (OcsfClass, u32) {
         | EventKind::RansomwareEntropyBurst
         | EventKind::ExecutionBlocked
         | EventKind::FileMalicious
-        | EventKind::IntegrityChanged => (OcsfClass::DetectionFinding, 1),
+        | EventKind::IntegrityChanged
+        | EventKind::UsbDeviceAttached => (OcsfClass::DetectionFinding, 1),
         EventKind::PersistenceChanged => (OcsfClass::FileSystem, 3),
     }
 }
@@ -130,7 +131,8 @@ const fn status(kind: EventKind) -> Option<(u32, &'static str)> {
         | EventKind::RansomwareCanaryTripped
         | EventKind::RansomwareEntropyBurst
         | EventKind::FileMalicious
-        | EventKind::IntegrityChanged => None,
+        | EventKind::IntegrityChanged
+        | EventKind::UsbDeviceAttached => None,
     }
 }
 
