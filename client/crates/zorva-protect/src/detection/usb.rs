@@ -48,6 +48,7 @@ pub async fn run_usb_monitor(
                         continue;
                     }
                     let decision = policy.evaluate(&device);
+                    tracing::info!(identity = %identity, decision = decision.as_str(), "USB device observed");
                     let serial = device.serial.as_deref().unwrap_or("-");
                     let class = device.class.as_deref().unwrap_or("-");
                     let event = SecurityEvent {

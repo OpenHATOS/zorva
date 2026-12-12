@@ -1737,6 +1737,7 @@ fn start_usb_monitor(
         mode,
         allowlist: config.usb_allowlist.clone(),
     };
+    tracing::info!(mode = policy.mode.as_str(), "USB device monitor active");
     let store = state.store.clone();
     let interval = std::time::Duration::from_secs(config.usb_interval_secs.max(1));
     let rx = shutdown_rx.clone();
