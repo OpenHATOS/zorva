@@ -984,6 +984,26 @@ jq -n --arg digest "$ALLOW_DIGEST" '{kind:"sha256", value:$digest, action:"allow
 sudo "$ALLOW_FIXTURE"
 echo "  Allowlist mode blocked the clean fixture and allowed it after an allow rule."
 
+# Audit mode records a blocked verdict but lets the execution proceed.
+sudo tee -a /etc/systemd/system/zorvad.service.d/policy-keys.conf >/dev/null <<'EOF'
+Environment=ZORVA_PROTECTION_AUDIT_ONLY=true
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart zorvad
+for _ in $(seq 1 30); do
+    if sudo zorva-cli protect status --json 2>/dev/null |
+        jq -e '.engine_health.fanotify_active' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+sudo zorva-cli protect status --json | jq -e '.engine_health.fanotify_active' >/dev/null
+sudo "$EXEC_FIXTURE"
+sudo zorva-cli protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
+    any(.[]; .kind == "execution_blocked" and .target == $file and
+        (.summary | contains("audit")))' >/dev/null
+echo "  Audit mode recorded the blocked verdict and allowed the execution."
+
 for _ in $(seq 1 20); do
     if sudo zorva-cli protect persistence --json | jq -e 'length > 0' >/dev/null; then
         break
