@@ -1,6 +1,7 @@
 Name:           zorva-agent-selinux
 Version:        %{zorva_version}
-Release:        2%{?dist}
+%{!?zorva_release:%global zorva_release 2}
+Release:        %{zorva_release}%{?dist}
 Summary:        Optional SELinux policy for the Zorva device agent
 License:        MIT OR Apache-2.0
 URL:            https://github.com/OpenHATOS/zorva
