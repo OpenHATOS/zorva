@@ -404,6 +404,25 @@ The destination node receives the peer and input rules for that grant.
 It can reply to an allowed connection. A separate grant is required for
 the destination to start a connection to the source.
 
+### Collect a local triage archive
+
+Run `sudo zorva-cli triage --output /secure/path/triage.tar.gz` to collect
+a point-in-time archive. The command does not overwrite an existing file.
+It includes process command lines, network sockets, kernel modules, persistence
+entries, nftables rules, recent protection events, quarantine metadata, and
+recent agent journal entries. It also includes a `SHA256SUMS` manifest.
+
+The archive can contain sensitive device and user data. The command creates it
+with access for the current user only. Store and share it through a secure
+channel. The command does not upload the archive. If a system command cannot
+collect data, `collection-errors.txt` identifies the missing information.
+
+The command needs the running local agent and the `tar` command. Run it as root
+to give it access to the agent, journal, and firewall data.
+The standalone EEP compatibility build also supports
+`sudo eep-cli triage --output /secure/path/triage.tar.gz`. It reads the
+`eep-service` journal and uses the standalone EEP socket.
+
 ### View local protection events
 
 Use `sudo zorva-cli protect events` to view recent events on the device. Use

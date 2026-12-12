@@ -63,6 +63,13 @@ impl From<CliRuleKind> for RuleKind {
 pub enum Command {
     /// Show protection posture, active engines, and threat feed stats.
     Status,
+    /// Collect a local incident triage archive.
+    #[cfg(target_os = "linux")]
+    Triage {
+        /// Path for the new gzip-compressed archive.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Show recent security events (blocked domains/IPs and file detections).
     Events {
         /// Maximum number of events to return.
@@ -383,15 +390,29 @@ fn format_feeds(stats: &FeedStats, as_json: bool) -> Result<String, serde_json::
     ))
 }
 
+/// Errors produced by the standalone EEP CLI.
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    /// The local service request failed.
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    /// The local triage archive could not be written.
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Triage(#[from] zorva_cli::CliError),
+}
+
 /// Executes the parsed CLI command against `eep-service` and returns the formatted stdout payload.
 ///
 /// # Errors
 ///
-/// Returns [`ClientError`] if the local service cannot be reached or rejects the request.
-pub async fn execute(cli: &Cli) -> Result<String, ClientError> {
+/// Returns [`CliError`] if the local service or triage collection fails.
+pub async fn execute(cli: &Cli) -> Result<String, CliError> {
     let client = LocalServiceClient::new(&cli.socket)?;
     let formatted = match &cli.command {
         Command::Status => format_status(&client.status().await?, cli.json),
+        #[cfg(target_os = "linux")]
+        Command::Triage { output } => Ok(collect_triage(&client, output, cli.json).await?),
         Command::Events { limit } => format_events(&client.list_events(*limit).await?, cli.json),
         Command::Scan { path, quarantine } => {
             let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
@@ -484,6 +505,28 @@ pub async fn execute(cli: &Cli) -> Result<String, ClientError> {
     };
 
     Ok(formatted.unwrap_or_else(|err| format!("format error: {err}")))
+}
+
+#[cfg(target_os = "linux")]
+async fn collect_triage(
+    client: &LocalServiceClient,
+    output: &std::path::Path,
+    json: bool,
+) -> Result<String, CliError> {
+    let (events, persistence, quarantine) = tokio::try_join!(
+        client.list_events(1000),
+        client.list_persistence(),
+        client.list_quarantine(),
+    )?;
+    Ok(zorva_cli::triage::write_triage_archive(
+        output.to_path_buf(),
+        &events,
+        &persistence,
+        &quarantine,
+        zorva_cli::triage::TriageService::Eep,
+        json,
+    )
+    .await?)
 }
 
 async fn execute_rollback(

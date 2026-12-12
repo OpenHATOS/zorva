@@ -1,6 +1,10 @@
 //! Zorva command-line interface (`zorva-cli`).
 //!
 //! Communicates with the local `zorvad` daemon over IPC.
+#[cfg(target_os = "linux")]
+mod proc_snapshot;
+#[cfg(target_os = "linux")]
+pub mod triage;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fmt::Write as _;
@@ -36,6 +40,13 @@ pub struct Cli {
 pub enum Command {
     /// Display local device, enrollment, and security patch status.
     Status,
+    /// Collect a local incident triage archive.
+    #[cfg(target_os = "linux")]
+    Triage {
+        /// Path for the new gzip-compressed archive.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Inspect local protection or scan a file.
     Protect {
         /// Protection action.
@@ -343,6 +354,14 @@ pub enum CliError {
     /// Failed to serialize JSON output.
     #[error("failed to format JSON output: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// Failed to collect or write the triage archive.
+    #[error("triage collection failed: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// The triage collection task could not complete.
+    #[error("triage collection task failed: {0}")]
+    Join(#[from] tokio::task::JoinError),
 }
 
 /// Executes a parsed [`Cli`] command and returns formatted output for stdout.
@@ -359,6 +378,8 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
 
     match cli.command {
         Command::Status => run_status(&client, cli.json).await,
+        #[cfg(target_os = "linux")]
+        Command::Triage { output } => triage::collect(&client, output, cli.json).await,
         action @ (Command::Isolate | Command::Unisolate) => {
             run_isolation(&client, matches!(action, Command::Isolate), cli.json).await
         }

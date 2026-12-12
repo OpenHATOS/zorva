@@ -7,6 +7,7 @@ URL:            https://github.com/OpenHATOS/zorva
 BuildRequires:  systemd-rpm-macros
 Requires:       polkit
 Requires:       policycoreutils
+Requires:       tar
 # Iced loads these display libraries at runtime.
 Requires:       libX11-xcb%{?_isa}
 Requires:       libXcursor%{?_isa}

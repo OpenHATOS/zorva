@@ -22,5 +22,10 @@ uuid.workspace = true
 zorva-core.workspace = true
 zorva-ipc.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
