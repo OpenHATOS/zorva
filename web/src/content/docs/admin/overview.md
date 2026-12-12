@@ -445,11 +445,13 @@ The standalone EEP compatibility build also supports
 
 ### View local protection events
 
-Use `sudo zorva-cli protect events` to view recent events on the device. Add
-`--format ocsf` to write newline-delimited OCSF JSON for a SIEM or SOAR
-pipeline. Use
-`--limit` to set the number of events and `--json` for structured output.
-This command works before enrolment and when the device is offline.
+Use `sudo zorva-cli protect events` to view recent events on the device. The
+text output and the desktop notification for an event include its MITRE ATT&CK
+technique IDs. Add `--format ocsf` to write newline-delimited OCSF JSON for a
+SIEM or SOAR pipeline. Use
+`--limit` to set the number of events and `--json` for structured output; the
+JSON and OCSF forms keep their existing fields. This command works before
+enrolment and when the device is offline.
 
 The OCSF output uses the `Detection Finding` (2004), `Network Activity`
 (4001), `DNS Activity` (4003), `File System Activity` (1001), `Process
