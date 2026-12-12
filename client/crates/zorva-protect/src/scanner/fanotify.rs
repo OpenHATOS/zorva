@@ -452,23 +452,39 @@ mod linux_impl {
             if contains_symlink_component(&dir) {
                 continue;
             }
-            fanotify
-                .mark(
-                    MarkFlags::FAN_MARK_ADD
-                        | MarkFlags::FAN_MARK_ONLYDIR
-                        | MarkFlags::FAN_MARK_DONT_FOLLOW,
-                    MaskFlags::FAN_OPEN_EXEC_PERM | MaskFlags::FAN_EVENT_ON_CHILD,
-                    nix::fcntl::AT_FDCWD,
-                    Some(&dir),
-                )
-                .map_err(|error| FanotifyError::MarkFailed {
-                    path: dir.display().to_string(),
-                    reason: error.to_string(),
-                })?;
-            let entries = dir.read_dir().map_err(|error| FanotifyError::MarkFailed {
-                path: dir.display().to_string(),
-                reason: error.to_string(),
-            })?;
+            let is_root = dir == root;
+            if let Err(error) = fanotify.mark(
+                MarkFlags::FAN_MARK_ADD
+                    | MarkFlags::FAN_MARK_ONLYDIR
+                    | MarkFlags::FAN_MARK_DONT_FOLLOW,
+                MaskFlags::FAN_OPEN_EXEC_PERM | MaskFlags::FAN_EVENT_ON_CHILD,
+                nix::fcntl::AT_FDCWD,
+                Some(&dir),
+            ) {
+                if is_root {
+                    return Err(FanotifyError::MarkFailed {
+                        path: dir.display().to_string(),
+                        reason: error.to_string(),
+                    });
+                }
+                // A confined domain can be denied on a nested directory; keep
+                // the root and the accessible siblings watched.
+                warn!(path = %dir.display(), error = %error, "skipping a fanotify subdirectory");
+                continue;
+            }
+            let entries = match dir.read_dir() {
+                Ok(entries) => entries,
+                Err(error) if is_root => {
+                    return Err(FanotifyError::MarkFailed {
+                        path: dir.display().to_string(),
+                        reason: error.to_string(),
+                    });
+                }
+                Err(error) => {
+                    warn!(path = %dir.display(), error = %error, "skipping an unreadable fanotify subdirectory");
+                    continue;
+                }
+            };
             pending.extend(
                 entries
                     .flatten()

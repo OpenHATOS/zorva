@@ -31,6 +31,8 @@ gen_require(`
     type fs_t;
     type hostname_etc_t;
     type tracefs_t;
+    type tmp_t;
+    type user_tmp_t;
 ')
 
 # Permit systemd to enter this domain with NoNewPrivileges enabled.
@@ -74,6 +76,15 @@ allow mdm_serviced_t mdm_serviced_var_lib_t:dir { watch_sb watch_with_perm };
 # Btrfs rollback detection also reads the filesystem type.
 allow mdm_serviced_t fs_t:filesystem { getattr watch };
 can_exec(mdm_serviced_t, mdm_serviced_btrfs_exec_t)
+
+# The optional execution guard may watch the system /tmp when an operator
+# configures it; inotify and fanotify only read and mark those objects.
+allow mdm_serviced_t tmp_t:dir { getattr open read search watch watch_with_perm watch_sb };
+allow mdm_serviced_t tmp_t:file { getattr open read watch };
+allow mdm_serviced_t tmp_t:lnk_file read;
+allow mdm_serviced_t user_tmp_t:dir { getattr open read search watch watch_with_perm watch_sb };
+allow mdm_serviced_t user_tmp_t:file { getattr open read watch };
+allow mdm_serviced_t user_tmp_t:lnk_file read;
 
 # The process monitor creates a trace instance, controls its sched events,
 # and reads trace_pipe. The kernel labels these objects with tracefs_t.
