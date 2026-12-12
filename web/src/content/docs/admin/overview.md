@@ -596,32 +596,6 @@ directory, or add a unit drop-in with `PrivateTmp=no` and confirm that the
 agent sees the system `/tmp`. The standalone protection service uses
 `EEP_FANOTIFY_ALLOWLIST_REQUIRED` and `EEP_WATCH_DIRS` instead.
 
-### File integrity monitoring
-
-Set `ZORVA_PROTECTION_FIM_PATHS` to a comma-separated list of absolute
-directories or files. The agent records a baseline of SHA-256, mode, owner and
-group in its SQLite store and rescans every `ZORVA_PROTECTION_FIM_INTERVAL_SECS`
-seconds (default 60, minimum 1). Each scan reports `integrity_changed` events
-with rule name `fim`; the summary names the change as `Added`, `Modified` or
-`Removed`, and a mode, owner or group change without a hash change is marked as
-a permission change. Files larger than 8 MiB are recorded without a digest, and
-symbolic links are skipped. The standalone service uses `EEP_FIM_PATHS` and
-`EEP_FIM_INTERVAL_SECS`.
-
-### USB device monitoring
-
-Set `ZORVA_PROTECTION_USB_MODE` to `audit`, `allowlist` or `read_only` and
-`ZORVA_PROTECTION_USB_ALLOWLIST` to the permitted `VID:PID` values, separated by
-commas. The agent polls `/sys/bus/usb/devices` every
-`ZORVA_PROTECTION_USB_INTERVAL_SECS` seconds (default 5) and writes a
-`usb_device_attached` event for each new device with its serial, device class
-and decision (`observe`, `allow`, `block` or `read_only`). The standalone
-service uses `EEP_USB_MODE`, `EEP_USB_ALLOWLIST` and `EEP_USB_INTERVAL_SECS`.
-
-These USB decisions are recorded, not enforced: nothing is ejected, unmounted
-or remounted read-only. Use the events to review devices and to build an
-allowlist before you rely on the policy.
-
 The guard watches each configured directory and its subdirectories.
 After a directory is created or moved into a watched tree, the guard
 starts blocking executions there when it receives the directory change
@@ -651,6 +625,32 @@ processes and their parent IDs. Add `--json` for machine-readable output.
 Use `sudo zorva-cli protect persistence` to list the startup and scheduled
 configuration entries that the auditor has recorded. Add `--json` to
 include the time the auditor recorded each entry.
+
+### File integrity monitoring
+
+Set `ZORVA_PROTECTION_FIM_PATHS` to a comma-separated list of absolute
+directories or files. The agent records a baseline of SHA-256, mode, owner and
+group in its SQLite store and rescans every `ZORVA_PROTECTION_FIM_INTERVAL_SECS`
+seconds (default 60, minimum 1). Each scan reports `integrity_changed` events
+with rule name `fim`; the summary names the change as `Added`, `Modified` or
+`Removed`, and a mode, owner or group change without a hash change is marked as
+a permission change. Files larger than 8 MiB are recorded without a digest, and
+symbolic links are skipped. The standalone service uses `EEP_FIM_PATHS` and
+`EEP_FIM_INTERVAL_SECS`.
+
+### USB device monitoring
+
+Set `ZORVA_PROTECTION_USB_MODE` to `audit`, `allowlist` or `read_only` and
+`ZORVA_PROTECTION_USB_ALLOWLIST` to the permitted `VID:PID` values, separated by
+commas. The agent polls `/sys/bus/usb/devices` every
+`ZORVA_PROTECTION_USB_INTERVAL_SECS` seconds (default 5) and writes a
+`usb_device_attached` event for each new device with its serial, device class
+and decision (`observe`, `allow`, `block` or `read_only`). The standalone
+service uses `EEP_USB_MODE`, `EEP_USB_ALLOWLIST` and `EEP_USB_INTERVAL_SECS`.
+
+These USB decisions are recorded, not enforced: nothing is ejected, unmounted
+or remounted read-only. Use the events to review devices and to build an
+allowlist before you rely on the policy.
 
 ## Apply a signed threat feed
 
