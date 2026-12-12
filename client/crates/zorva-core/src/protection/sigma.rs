@@ -164,6 +164,7 @@ fn kind_name(kind: EventKind) -> &'static str {
         EventKind::RansomwareCanaryTripped => "ransomware_canary_tripped",
         EventKind::RansomwareEntropyBurst => "ransomware_entropy_burst",
         EventKind::PersistenceChanged => "persistence_changed",
+        EventKind::IntegrityChanged => "integrity_changed",
         EventKind::ExecutionBlocked => "execution_blocked",
     }
 }

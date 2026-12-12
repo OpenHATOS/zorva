@@ -572,6 +572,8 @@ Environment=ZORVA_PROTECTION_MANAGE_RESOLVED=true
 Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/zorva/downloads:/tmp
 Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
+Environment=ZORVA_PROTECTION_FIM_PATHS=/etc/sudoers.d
+Environment=ZORVA_PROTECTION_FIM_INTERVAL_SECS=2
 Environment=ZORVA_PROTECTION_SNAPSHOT_SOURCE=/var/lib/zorva/rollback-vm/documents
 Environment=ZORVA_PROTECTION_SNAPSHOT_DIRECTORY=/var/lib/zorva/rollback-vm/snapshots
 Environment=ZORVA_PROTECTION_PROCESS_MONITOR=true
@@ -951,6 +953,35 @@ sudo zorva-cli protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
 sudo zorva-cli protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
     any(.[]; .kind == "execution_blocked" and .target == $file and
         .process != null and (.process.lineage | length > 0))' >/dev/null
+# File integrity monitoring of a critical system path.
+FIM_FIXTURE=/etc/sudoers.d/zorva-fim-fixture
+printf '# zorva fim fixture\n' | sudo tee "$FIM_FIXTURE" >/dev/null
+sudo chmod 0440 "$FIM_FIXTURE"
+fim_found=false
+for _ in $(seq 1 20); do
+    if sudo zorva-cli protect events --json | jq -e --arg file "$FIM_FIXTURE" '
+        any(.[]; .kind == "integrity_changed" and .target == $file and
+            (.summary | contains("Added")))' >/dev/null; then
+        fim_found=true
+        break
+    fi
+    sleep 1
+done
+[[ "$fim_found" == true ]]
+printf '# changed\n' | sudo tee -a "$FIM_FIXTURE" >/dev/null
+fim_modified=false
+for _ in $(seq 1 20); do
+    if sudo zorva-cli protect events --json | jq -e --arg file "$FIM_FIXTURE" '
+        any(.[]; .kind == "integrity_changed" and .target == $file and
+            (.summary | contains("Modified")))' >/dev/null; then
+        fim_modified=true
+        break
+    fi
+    sleep 1
+done
+[[ "$fim_modified" == true ]]
+echo "  File integrity monitoring reported the added and modified sudoers file."
+
 echo "  Execution guard blocked the fixture while standalone."
 
 # Positive-security mode: deny a clean fixture until its digest is allowlisted.

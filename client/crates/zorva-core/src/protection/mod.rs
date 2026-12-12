@@ -232,6 +232,8 @@ pub enum EventKind {
     RansomwareEntropyBurst,
     /// A Linux persistence vector was added or modified.
     PersistenceChanged,
+    /// A monitored system file changed hash, mode, owner or group.
+    IntegrityChanged,
     /// A malicious binary execution attempt was denied synchronously via `fanotify`.
     ExecutionBlocked,
 }
@@ -249,6 +251,7 @@ pub const fn mitre_techniques(kind: EventKind) -> &'static [&'static str] {
         EventKind::SuspiciousProcessChain => &["T1059.004", "T1059.005"],
         EventKind::RansomwareCanaryTripped | EventKind::RansomwareEntropyBurst => &["T1486"],
         EventKind::PersistenceChanged => &["T1543.002", "T1053.003"],
+        EventKind::IntegrityChanged => &["T1565", "T1222"],
         EventKind::ExecutionBlocked => &["T1059"],
     }
 }

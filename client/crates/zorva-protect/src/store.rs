@@ -169,6 +169,14 @@ impl Store {
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS fim_baseline (
+                path TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                mode INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                gid INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS persistence_baseline (
                 path TEXT PRIMARY KEY,
                 vector TEXT NOT NULL,
@@ -630,6 +638,68 @@ impl Store {
         Ok(entries)
     }
 
+    /// Loads the file integrity baseline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails.
+    pub fn load_fim_baseline(&self) -> Result<crate::fim::FimBaseline, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT path, sha256, mode, uid, gid
+             FROM fim_baseline
+             ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                crate::fim::FimMetadata {
+                    sha256: row.get(1)?,
+                    mode: u32::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                    uid: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    gid: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                },
+            ))
+        })?;
+        let mut baseline = crate::fim::FimBaseline::new();
+        for row in rows {
+            let (path, metadata) = row?;
+            baseline.insert(path, metadata);
+        }
+        Ok(baseline)
+    }
+
+    /// Replaces the file integrity baseline in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the update fails.
+    pub fn replace_fim_baseline(
+        &self,
+        baseline: &crate::fim::FimBaseline,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM fim_baseline", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO fim_baseline (path, sha256, mode, uid, gid)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (path, metadata) in baseline {
+                stmt.execute((
+                    path,
+                    &metadata.sha256,
+                    i64::from(metadata.mode),
+                    i64::from(metadata.uid),
+                    i64::from(metadata.gid),
+                ))?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically replaces the stored Linux persistence baseline with `entries`.
     ///
     /// # Errors
@@ -734,6 +804,29 @@ fn parse_persistence_vector(raw: &str) -> Result<PersistenceVector, StoreError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fim_baseline_round_trips_and_replaces() {
+        let store = Store::open_in_memory().expect("in-memory sqlite");
+        let mut baseline = crate::fim::FimBaseline::new();
+        baseline.insert(
+            "/etc/sudoers.d/example".to_owned(),
+            crate::fim::FimMetadata {
+                sha256: "aa".repeat(32),
+                mode: 0o440,
+                uid: 0,
+                gid: 0,
+            },
+        );
+        store
+            .replace_fim_baseline(&baseline)
+            .expect("save baseline");
+        assert_eq!(store.load_fim_baseline().expect("load"), baseline);
+
+        let empty = crate::fim::FimBaseline::new();
+        store.replace_fim_baseline(&empty).expect("clear baseline");
+        assert_eq!(store.load_fim_baseline().expect("load").len(), 0);
+    }
 
     #[test]
     fn events_quarantine_and_rules_round_trip() {

@@ -122,6 +122,10 @@ pub struct ServiceConfig {
     pub protection_audit_only: bool,
     /// Enable periodic persistence auditing with this interval in seconds.
     pub protection_persistence_interval_secs: Option<NonZeroU64>,
+    /// Roots monitored for file integrity changes.
+    pub protection_fim_paths: Vec<PathBuf>,
+    /// File integrity scan interval in seconds.
+    pub protection_fim_interval_secs: Option<NonZeroU64>,
     /// Directories where the ransomware guard places decoys and observes changes.
     pub protection_canary_dirs: Vec<PathBuf>,
     /// Optional Btrfs source subvolume and directory for its rollback snapshots.
@@ -169,6 +173,8 @@ impl Default for ServiceConfig {
             protection_allowlist_required: false,
             protection_audit_only: false,
             protection_persistence_interval_secs: None,
+            protection_fim_paths: Vec::new(),
+            protection_fim_interval_secs: None,
             protection_canary_dirs: Vec::new(),
             protection_snapshot_paths: None,
             protection_process_monitor: false,
@@ -963,6 +969,12 @@ fn embedded_protection_config(
     let mut protection =
         zorva_protect::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
     protection.enable_process_monitor = config.protection_process_monitor;
+    protection
+        .fim_paths
+        .clone_from(&config.protection_fim_paths);
+    if let Some(interval) = config.protection_fim_interval_secs {
+        protection.fim_interval_secs = interval.get();
+    }
     protection.block_dns_bypass = config.protection_block_dns_bypass;
     protection.fanotify_allowlist_required = config.protection_allowlist_required;
     protection.fanotify_audit_only = config.protection_audit_only;

@@ -62,6 +62,7 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         EventKind::RansomwareEntropyBurst => ("Ransomware Entropy Burst", "dialog-error"),
         EventKind::PersistenceChanged => ("Persistence Foothold Detected", "dialog-warning"),
         EventKind::ExecutionBlocked => ("Malicious Execution Blocked", "dialog-error"),
+        EventKind::IntegrityChanged => ("System File Integrity Changed", "dialog-warning"),
     };
 
     let urgency = NotificationUrgency::from(event.severity);
@@ -111,6 +112,7 @@ const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::RansomwareEntropyBurst => "ransomware_entropy_burst",
         EventKind::PersistenceChanged => "persistence_changed",
         EventKind::ExecutionBlocked => "execution_blocked",
+        EventKind::IntegrityChanged => "integrity_changed",
     }
 }
 

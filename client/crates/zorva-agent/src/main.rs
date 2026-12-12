@@ -120,6 +120,10 @@ fn load_local_policy(policy_override: Option<&Path>) -> std::io::Result<Option<D
         })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "reads the ZORVA_PROTECTION_* environment in one place"
+)]
 fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::error::Error>> {
     config.protection_data_dir = std::env::var_os("ZORVA_PROTECTION_DATA_DIR")
         .filter(|path| !path.is_empty())
@@ -151,6 +155,27 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
         return Err(
             "ZORVA_PROTECTION_ALLOWLIST_REQUIRED requires ZORVA_PROTECTION_EXEC_TIMEOUT_MS".into(),
         );
+    }
+    if let Some(paths) = std::env::var_os("ZORVA_PROTECTION_FIM_PATHS") {
+        config.protection_fim_paths = std::env::split_paths(&paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if config
+            .protection_fim_paths
+            .iter()
+            .any(|path| !path.is_absolute())
+        {
+            return Err("ZORVA_PROTECTION_FIM_PATHS requires absolute paths".into());
+        }
+    }
+    if let Ok(interval) = std::env::var("ZORVA_PROTECTION_FIM_INTERVAL_SECS") {
+        let interval = interval.parse::<std::num::NonZeroU64>()?;
+        if config.protection_fim_paths.is_empty() {
+            return Err(
+                "ZORVA_PROTECTION_FIM_INTERVAL_SECS requires ZORVA_PROTECTION_FIM_PATHS".into(),
+            );
+        }
+        config.protection_fim_interval_secs = Some(interval);
     }
     if let Ok(interval) = std::env::var("ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS") {
         config.protection_persistence_interval_secs = Some(interval.parse()?);
