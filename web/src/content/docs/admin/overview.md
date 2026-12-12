@@ -772,8 +772,13 @@ The tunnel address comes from the device identifier. A repeated enrolment of
 the same device therefore returns the same address.
 
 The listener does not create peers itself. Add the returned public key and
-address to the server WireGuard configuration. Automatic tunnel setup and the
-switch to the private management URL in the agent are not available yet.
+address to the server WireGuard configuration.
+
+When the signed payload verifies and the device key matches, the agent applies
+the first peer to `wg-mdm0` and stores the private management URL as its sync
+origin. It records the outcome in the `wireguard_bootstrap` fact. The agent
+does not test the private endpoint before it switches, so verify that the
+private listener is reachable before you generate codes.
 
 ## Enrol with a CA-pinned code
 

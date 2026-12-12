@@ -70,6 +70,17 @@ pub(crate) async fn enroll(
         Ok(enrolled) => enrolled,
         Err((status, detail)) => return error(status, detail),
     };
+    let bootstrap = match apply_bootstrap(&state, &bundle, &enrolled).await {
+        Ok(private_url) => private_url,
+        Err(detail) => {
+            let mut guard = state.inner.write().await;
+            guard.device.status.facts.insert(
+                "wireguard_bootstrap".to_owned(),
+                format!("failed: {detail}"),
+            );
+            None
+        }
+    };
     let mut guard = state.inner.write().await;
     if guard.isolation_active {
         return crate::isolation_configuration_conflict();
@@ -77,7 +88,14 @@ pub(crate) async fn enroll(
     if let Err(detail) = persist_certificate(&state, &enrolled.certificate) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, detail);
     }
-    guard.api_url = Some(api_url.to_owned());
+    guard.api_url = Some(bootstrap.clone().unwrap_or_else(|| api_url.to_owned()));
+    guard.device.status.facts.insert(
+        "wireguard_bootstrap".to_owned(),
+        bootstrap.map_or_else(
+            || "not-configured".to_owned(),
+            |url| format!("ready: {url}"),
+        ),
+    );
     guard.enrollment_token = None;
     guard.code_policy_keys = bundle.trusted_policy_keys;
     guard.device.enrollment = enrolled.enrollment;
@@ -94,6 +112,50 @@ pub(crate) async fn enroll(
     drop(guard);
     state.persist_current().await;
     (StatusCode::OK, Json(snapshot)).into_response()
+}
+
+/// Verifies the signed bootstrap, brings up the first peer, and probes the
+/// private endpoint. Returns the private URL only when every step succeeds.
+async fn apply_bootstrap(
+    state: &ServiceState,
+    bundle: &EnrollmentCodeBundle,
+    enrolled: &CsrEnrollResponse,
+) -> Result<Option<String>, String> {
+    let Some(signed) = &enrolled.wireguard_bootstrap else {
+        return Ok(None);
+    };
+    let ring = PolicyKeyRing::from_keys(&bundle.trusted_policy_keys)
+        .map_err(|err| format!("policy keys: {err}"))?;
+    zorva_core::enrollment::verify_wireguard_bootstrap(&ring, signed)
+        .map_err(|err| format!("signature: {err}"))?;
+    let payload = &signed.payload;
+    let device_id = state.inner.read().await.device.id;
+    if payload.device_id != device_id {
+        return Err("bootstrap names a different device".to_owned());
+    }
+    let Some(public_key) = state.enrollment_wireguard_public_key() else {
+        return Err("the agent has no WireGuard key".to_owned());
+    };
+    if payload.device_public_key_b64 != public_key {
+        return Err("bootstrap names a different device key".to_owned());
+    }
+    let server_key = payload.server_public_key_b64.clone();
+    let endpoint = payload.endpoint.clone();
+    tokio::task::spawn_blocking(move || {
+        zorva_mesh::apply_bootstrap_peer(
+            &zorva_mesh::SystemMeshDataplaneExecutor,
+            &server_key,
+            &endpoint,
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    Ok(Some(
+        payload
+            .private_management_url
+            .trim_end_matches('/')
+            .to_owned(),
+    ))
 }
 
 async fn request_certificate(

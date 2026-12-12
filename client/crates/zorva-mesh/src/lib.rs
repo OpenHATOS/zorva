@@ -111,6 +111,33 @@ pub fn render_wireguard_peers(peers: &[MeshNodeConfig]) -> Result<String, String
     Ok(out)
 }
 
+/// Renders the first `WireGuard` peer from a signed enrollment bootstrap.
+///
+/// The allowed ranges cover the whole Zorva CGNAT and ULA space so the device
+/// can reach every private management address after the tunnel is up.
+#[must_use]
+pub fn render_bootstrap_peer(server_public_key: &str, endpoint: &str) -> String {
+    format!(
+        "# Managed by Zorva bootstrap\n\n[Peer]\nPublicKey = {server_public_key}\nAllowedIPs = 100.64.0.0/10, fd7a::/32\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n"
+    )
+}
+
+/// Applies the bootstrap peer to `wg-mdm0`.
+///
+/// # Errors
+///
+/// Returns an error string if the interface update fails.
+pub fn apply_bootstrap_peer(
+    exec: &dyn MeshDataplaneExecutor,
+    server_public_key: &str,
+    endpoint: &str,
+) -> Result<(), String> {
+    exec.apply_wireguard(
+        MESH_INTERFACE_NAME,
+        &render_bootstrap_peer(server_public_key, endpoint),
+    )
+}
+
 /// Renders IPv4 and IPv6 grant filters for local and forwarded mesh traffic.
 ///
 /// # Errors
@@ -577,5 +604,20 @@ mod tests {
         assert!(nft.contains("table inet zorva"));
         assert!(!nft.contains("destroy table inet zorva"));
         assert!(nft.contains("ip daddr 100.64.0.20/32 tcp dport 5432 accept"));
+    }
+    #[test]
+    fn renders_and_applies_the_bootstrap_peer() {
+        let text = render_bootstrap_peer("c2VydmVy", "203.0.113.5:51820");
+        assert!(text.contains("PublicKey = c2VydmVy"));
+        assert!(text.contains("Endpoint = 203.0.113.5:51820"));
+        assert!(text.contains("AllowedIPs = 100.64.0.0/10, fd7a::/32"));
+        let exec = MockMeshExec {
+            wg_confs: Mutex::new(Vec::new()),
+            nft_rules: Mutex::new(Vec::new()),
+        };
+        apply_bootstrap_peer(&exec, "c2VydmVy", "203.0.113.5:51820").expect("apply");
+        let seen = exec.wg_confs.lock().expect("lock").clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("PublicKey = c2VydmVy"));
     }
 }
