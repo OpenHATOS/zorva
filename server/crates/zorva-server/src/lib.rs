@@ -1590,13 +1590,11 @@ async fn sync_device(
     )
     .await?;
 
-    let protection_events_ack =
+    let (protection_events_ack, inserted_events) =
         protection_events::record_page(&state.store, req.device_id, req.protection_events.as_ref())
             .await?;
-    if protection_events_ack.is_some()
-        && let Some(page) = req.protection_events.as_ref()
-    {
-        webhooks::notify_events(req.device_id.as_uuid(), &page.events);
+    if !inserted_events.is_empty() {
+        webhooks::notify_events(req.device_id.as_uuid(), &inserted_events);
     }
     checks_store::store_device_catalog(&state.store, req.device_id, req.check_catalog).await?;
 

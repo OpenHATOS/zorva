@@ -28,10 +28,11 @@ pub(crate) async fn record_page(
     store: &DeviceStore,
     device_id: DeviceId,
     page: Option<&ProtectionEventPage>,
-) -> Result<Option<u64>, ApiError> {
+) -> Result<(Option<u64>, Vec<ProtectionEvent>), ApiError> {
     let Some(page) = page else {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
+    let mut inserted = Vec::new();
     match store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
@@ -39,13 +40,14 @@ pub(crate) async fn record_page(
             for event in &page.events {
                 if !events.iter().any(|old| old.id == event.id) {
                     events.push(event.clone());
+                    inserted.push(event.clone());
                 }
             }
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|err| store_error(&err))?;
             for event in &page.events {
-                sqlx::query(
+                let rows = sqlx::query(
                     "INSERT INTO protection_events (device_id, event_id, event)
                      VALUES ($1, $2, $3) ON CONFLICT (device_id, event_id) DO NOTHING",
                 )
@@ -55,11 +57,14 @@ pub(crate) async fn record_page(
                 .execute(&mut *tx)
                 .await
                 .map_err(|err| store_error(&err))?;
+                if rows.rows_affected() == 1 {
+                    inserted.push(event.clone());
+                }
             }
             tx.commit().await.map_err(|err| store_error(&err))?;
         }
     }
-    Ok(Some(page.next_cursor))
+    Ok((Some(page.next_cursor), inserted))
 }
 
 pub(crate) async fn list_recent(
@@ -192,4 +197,48 @@ fn ocsf_lines(rows: &[(DeviceId, ProtectionEvent)]) -> Result<String, ApiError> 
         body.push('\n');
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::record_page;
+    use crate::DeviceStore;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+    use zorva_core::{DeviceId, ProtectionEvent, ProtectionEventPage};
+
+    fn event() -> ProtectionEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": "6c1e5b1a-0000-4000-8000-0000000000aa",
+            "kind": "file_quarantined",
+            "severity": "high",
+            "summary": "fixture",
+            "target": "/tmp/fixture",
+            "rule_name": null,
+            "occurred_at": "2026-12-01T00:00:00Z"
+        }))
+        .expect("sample event")
+    }
+
+    #[tokio::test]
+    async fn replaying_a_page_inserts_and_reports_nothing() {
+        let store = DeviceStore::Memory(Arc::new(RwLock::new(crate::MemoryStore::default())));
+        let device = DeviceId::new();
+        let page = ProtectionEventPage {
+            events: vec![event()],
+            next_cursor: 7,
+        };
+
+        let (ack, inserted) = record_page(&store, device, Some(&page))
+            .await
+            .expect("first page");
+        assert_eq!(ack, Some(7));
+        assert_eq!(inserted.len(), 1);
+
+        let (ack, inserted) = record_page(&store, device, Some(&page))
+            .await
+            .expect("replay");
+        assert_eq!(ack, Some(7));
+        assert!(inserted.is_empty(), "a replay must not notify again");
+    }
 }

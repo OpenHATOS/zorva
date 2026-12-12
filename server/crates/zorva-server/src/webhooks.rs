@@ -8,8 +8,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use hmac::{Hmac, KeyInit as _, Mac as _};
-use sha2::Sha256;
+use ring::hmac;
 
 /// Default request timeout in seconds.
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 5;
@@ -69,10 +68,14 @@ pub(crate) fn retry_delays() -> [Duration; 2] {
 /// HMAC-SHA256 signature header value for a body.
 #[must_use]
 pub(crate) fn signature_header(secret: &str, body: &[u8]) -> String {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(body);
-    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = hmac::sign(&key, body);
+    let mut hex = String::with_capacity(tag.as_ref().len() * 2);
+    for byte in tag.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("sha256={hex}")
 }
 
 async fn post_once(config: &WebhookConfig, body: &[u8]) -> Result<(), String> {
