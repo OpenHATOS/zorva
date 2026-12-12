@@ -163,6 +163,26 @@ systemctl --user start zorva-server.service
 Keep the environment files and TLS credentials across upgrades. The
 container stores its database in the `systemd-zorva-postgres` volume.
 
+### Update a running server image
+
+Build the image in the user Podman store, copy it into the root store that the
+system Quadlet uses, retag, and restart:
+
+```bash
+podman build -f server/Containerfile -t localhost/zorva-server:new .
+podman save -o /tmp/zorva-server.tar localhost/zorva-server:new
+sudo podman load -i /tmp/zorva-server.tar
+sudo podman tag localhost/zorva-server:local localhost/zorva-server:previous
+sudo podman tag localhost/zorva-server:new localhost/zorva-server:local
+sudo systemctl restart zorva-server
+curl -fsSk https://127.0.0.1:8080/readyz
+```
+
+A root `podman build` can fail with `EAI_AGAIN` because the build network
+cannot resolve `registry.npmjs.org`. Keep the previous tag to roll back. Check
+that `sudo podman inspect systemd-zorva-server --format '{{.Image}}'` matches
+the new image ID.
+
 ## Run the server on Kubernetes with Helm
 
 Build the Zorva server image from `server/Containerfile` and push it to a
