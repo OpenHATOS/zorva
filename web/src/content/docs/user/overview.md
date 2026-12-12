@@ -20,7 +20,8 @@ To match installed packages against a cached advisory feed, run
 `zorva-cli inventory vulns --advisories /etc/zorva/advisories.json`. A saved
 OSV export works too with `--osv /etc/zorva/osv.json`, and
 `--kev /etc/zorva/known-exploited.json` marks entries whose CVE appears in a
-known-exploited list. Matching includes installed Flatpak application IDs and
+known-exploited list. Use `--osv-url` and `--kev-url` with HTTPS URLs to
+fetch those documents instead of reading local files. Matching includes installed Flatpak application IDs and
 versions when the feed lists them. The
 command compares RPM versions offline and lists the fixed version and the
 upgrade command for each match. It marks advisories with known exploitation.

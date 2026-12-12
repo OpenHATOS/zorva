@@ -22,6 +22,7 @@ uuid.workspace = true
 zorva-core.workspace = true
 zorva-ipc.workspace = true
 serde_json.workspace = true
+reqwest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

@@ -136,9 +136,15 @@ pub enum InventoryAction {
         /// Path to an OSV JSON export instead of the advisory array.
         #[arg(long, value_name = "PATH")]
         osv: Option<PathBuf>,
+        /// HTTPS URL of an OSV JSON export to fetch.
+        #[arg(long, value_name = "URL")]
+        osv_url: Option<String>,
         /// Path to a known-exploited CVE list that annotates the feed.
         #[arg(long, value_name = "PATH")]
         kev: Option<PathBuf>,
+        /// HTTPS URL of a known-exploited CVE list to fetch.
+        #[arg(long, value_name = "URL")]
+        kev_url: Option<String>,
     },
 }
 
@@ -640,27 +646,43 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 InventoryAction::Vulns {
                     advisories,
                     osv,
+                    osv_url,
                     kev,
+                    kev_url,
                 },
         } => {
-            let mut feed = match (advisories, osv) {
-                (Some(path), None) => {
+            let mut feed = match (advisories, osv, osv_url) {
+                (Some(path), None, None) => {
                     let text = std::fs::read_to_string(path)?;
                     serde_json::from_str(&text)?
                 }
-                (None, Some(path)) => {
+                (None, Some(path), None) => {
                     let text = std::fs::read_to_string(path)?;
+                    zorva_core::protection::advisories::advisories_from_osv_json(&text)
+                        .map_err(CliError::InvalidArgs)?
+                }
+                (None, None, Some(url)) => {
+                    let text = fetch_feed(&url).await?;
                     zorva_core::protection::advisories::advisories_from_osv_json(&text)
                         .map_err(CliError::InvalidArgs)?
                 }
                 _ => {
                     return Err(CliError::InvalidArgs(
-                        "pass exactly one of --advisories or --osv".to_owned(),
+                        "pass exactly one of --advisories, --osv or --osv-url".to_owned(),
                     ));
                 }
             };
-            if let Some(path) = kev {
-                let text = std::fs::read_to_string(path)?;
+            let kev_text = match (kev, kev_url) {
+                (Some(path), None) => Some(std::fs::read_to_string(path)?),
+                (None, Some(url)) => Some(fetch_feed(&url).await?),
+                (None, None) => None,
+                _ => {
+                    return Err(CliError::InvalidArgs(
+                        "pass at most one of --kev or --kev-url".to_owned(),
+                    ));
+                }
+            };
+            if let Some(text) = kev_text {
                 let known = zorva_core::protection::advisories::known_exploited_from_json(&text)
                     .map_err(CliError::InvalidArgs)?;
                 zorva_core::protection::advisories::annotate_known_exploited(&mut feed, &known);
@@ -1119,6 +1141,39 @@ async fn run_rollback(
     }
 }
 
+const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
+
+async fn fetch_feed(url: &str) -> Result<String, CliError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|err| CliError::InvalidArgs(format!("invalid feed URL: {err}")))?;
+    if parsed.scheme() != "https" {
+        return Err(CliError::InvalidArgs("feed URLs must use HTTPS".to_owned()));
+    }
+    let response = reqwest::get(parsed)
+        .await
+        .map_err(|err| CliError::InvalidArgs(format!("feed download failed: {err}")))?;
+    if !response.status().is_success() {
+        return Err(CliError::InvalidArgs(format!(
+            "feed download failed: HTTP {}",
+            response.status()
+        )));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_FEED_BYTES as u64)
+    {
+        return Err(CliError::InvalidArgs("feed is too large".to_owned()));
+    }
+    let text = response
+        .text()
+        .await
+        .map_err(|err| CliError::InvalidArgs(format!("feed download failed: {err}")))?;
+    if text.len() > MAX_FEED_BYTES {
+        return Err(CliError::InvalidArgs("feed is too large".to_owned()));
+    }
+    Ok(text)
+}
+
 fn format_vulns_output(vulns: &[zorva_core::protection::advisories::VulnerablePackage]) -> String {
     if vulns.is_empty() {
         return "No vulnerable packages matched the advisory feed.\n".to_owned();
@@ -1313,11 +1368,38 @@ mod tests {
                         advisories,
                         osv,
                         kev,
+                        ..
                     },
             } => {
                 assert!(advisories.is_none());
                 assert_eq!(osv, Some(PathBuf::from("/tmp/osv.json")));
                 assert_eq!(kev, Some(PathBuf::from("/tmp/kev.json")));
+            }
+            _ => panic!("expected vulns command"),
+        }
+    }
+
+    #[test]
+    fn parses_osv_and_kev_urls() {
+        let cli = Cli::try_parse_from([
+            "mdm",
+            "inventory",
+            "vulns",
+            "--osv-url",
+            "https://example.invalid/osv.json",
+            "--kev-url",
+            "https://example.invalid/kev.json",
+        ])
+        .expect("parse vulns");
+        match cli.command {
+            Command::Inventory {
+                action:
+                    InventoryAction::Vulns {
+                        osv_url, kev_url, ..
+                    },
+            } => {
+                assert_eq!(osv_url.as_deref(), Some("https://example.invalid/osv.json"));
+                assert_eq!(kev_url.as_deref(), Some("https://example.invalid/kev.json"));
             }
             _ => panic!("expected vulns command"),
         }
