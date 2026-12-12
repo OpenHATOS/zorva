@@ -947,6 +947,10 @@ if sudo "$EXEC_FIXTURE"; then
 fi
 sudo zorva-cli protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
     any(.[]; .kind == "execution_blocked" and .target == $file)' >/dev/null
+sudo zorva-cli protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
+    any(.[]; .kind == "execution_blocked" and .target == $file and
+        .process != null and (.process.lineage | length > 0) and
+        .process.process.sha256 != null)' >/dev/null
 echo "  Execution guard blocked the fixture while standalone."
 
 # Positive-security mode: deny a clean fixture until its digest is allowlisted.

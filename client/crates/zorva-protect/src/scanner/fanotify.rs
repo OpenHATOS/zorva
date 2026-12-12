@@ -227,6 +227,7 @@ pub fn evaluate_timed_scan(
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
+    use std::fmt::Write as _;
     use std::fs::File;
     use std::os::fd::{AsFd as _, AsRawFd as _};
     use std::os::unix::fs::MetadataExt as _;
@@ -243,7 +244,9 @@ mod linux_impl {
     use tokio::sync::{RwLock, Semaphore};
     use tracing::{debug, info, warn};
     use uuid::Uuid;
-    use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
+    use zorva_core::protection::{
+        AlertSeverity, EventKind, ProcessContext, ProcessNode, SecurityEvent,
+    };
 
     use super::{
         Arc, AtomicBool, CacheKey, FanotifyDecision, FanotifyError, FanotifyHandle, FanotifyPolicy,
@@ -637,6 +640,75 @@ mod linux_impl {
         });
     }
 
+    /// Reads one `/proc` node for process lineage.
+    pub(crate) fn read_process_node(pid: u32) -> Option<ProcessNode> {
+        let base = PathBuf::from(format!("/proc/{pid}"));
+        let comm = std::fs::read_to_string(base.join("comm"))
+            .ok()?
+            .trim()
+            .to_owned();
+        let stat = std::fs::read_to_string(base.join("stat")).ok()?;
+        let parent_pid: u32 = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        let uid = std::fs::metadata(&base).ok().map(|meta| meta.uid());
+        let exe = std::fs::read_link(base.join("exe"))
+            .ok()
+            .map(|path| path.display().to_string());
+        let cmdline = std::fs::read(base.join("cmdline"))
+            .ok()
+            .map(|bytes| {
+                bytes
+                    .split(|byte| *byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|line| !line.is_empty());
+        Some(ProcessNode {
+            pid,
+            ppid: parent_pid,
+            uid,
+            comm,
+            exe,
+            cmdline,
+            sha256: None,
+            started_at: Timestamp::now(),
+        })
+    }
+
+    /// Builds the blocked process and its ancestors for an audit event.
+    pub(crate) fn process_lineage(pid: u32) -> Option<ProcessContext> {
+        let process = read_process_node(pid)?;
+        let mut ancestors = Vec::new();
+        let mut next = process.ppid;
+        for _ in 0..4 {
+            if next == 0 {
+                break;
+            }
+            let Some(node) = read_process_node(next) else {
+                break;
+            };
+            next = node.ppid;
+            ancestors.push(node);
+        }
+        let mut lineage = String::new();
+        for node in ancestors.iter().rev() {
+            let _ = write!(lineage, "{}({}) -> ", node.comm, node.pid);
+        }
+        let _ = write!(lineage, "{}({})", process.comm, process.pid);
+        Some(ProcessContext {
+            process,
+            ancestors,
+            lineage,
+        })
+    }
+
     fn respond_and_record(
         fanotify: &Fanotify,
         event: &FanotifyEvent,
@@ -659,6 +731,13 @@ mod linux_impl {
             let rule_label = rule_name
                 .clone()
                 .unwrap_or_else(|| "Fanotify.Policy".to_owned());
+            let mut process = u32::try_from(event.pid()).ok().and_then(process_lineage);
+            if let (Some(context), FanotifyDecision::Deny { sha256, .. }) =
+                (process.as_mut(), decision)
+                && !sha256.is_empty()
+            {
+                context.process.sha256 = Some(sha256.clone());
+            }
             let security_event = SecurityEvent {
                 id: Uuid::new_v4(),
                 kind: EventKind::ExecutionBlocked,
@@ -667,7 +746,7 @@ mod linux_impl {
                 target,
                 rule_name: Some(rule_label),
                 occurred_at: Timestamp::now(),
-                process: None,
+                process,
             };
             if let Err(err) = audit_tx.try_send(security_event) {
                 warn!(error = %err, path = %resolved_path.display(), "dropping fanotify execution_blocked audit event");
@@ -801,6 +880,14 @@ mod tests {
             evaluate_timed_scan(Some(Ok(report)), &policy, &|sha| sha == "ab".repeat(32));
         assert_eq!(allowed, FanotifyDecision::Allow);
         assert!(cacheable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocked_execution_carries_process_lineage() {
+        let lineage = super::linux_impl::process_lineage(std::process::id()).expect("lineage");
+        assert_eq!(lineage.process.pid, std::process::id());
+        assert!(lineage.lineage.contains(&std::process::id().to_string()));
     }
 
     #[test]
