@@ -584,9 +584,13 @@ Set `ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true` with
 directories only when the file SHA-256 is allowlisted. Add such a rule with
 `sudo zorva-cli protect rules allow sha256 <digest>`. A clean file without a
 rule is blocked and reported with the `Fanotify.Allowlist` rule name. The
-agent reads the watch list from `ZORVA_PROTECTION_WATCH_DIRS`; add `/tmp` and
-`/dev/shm` to control binaries that users drop there. The standalone protection
-service uses `EEP_FANOTIFY_ALLOWLIST_REQUIRED` and `EEP_WATCH_DIRS` instead.
+agent reads the watch list from `ZORVA_PROTECTION_WATCH_DIRS`. The packaged
+unit sets `PrivateTmp=yes`, so `/tmp` inside the agent is a private directory
+and does not contain the files that users drop in the system `/tmp`. To cover
+dropped binaries, watch a shared directory such as a user's `Downloads`
+directory, or add a unit drop-in with `PrivateTmp=no` and confirm that the
+agent sees the system `/tmp`. The standalone protection service uses
+`EEP_FANOTIFY_ALLOWLIST_REQUIRED` and `EEP_WATCH_DIRS` instead.
 
 The guard watches each configured directory and its subdirectories.
 After a directory is created or moved into a watched tree, the guard
