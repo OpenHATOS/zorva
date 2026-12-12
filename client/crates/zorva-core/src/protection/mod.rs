@@ -4,6 +4,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod advisories;
 pub mod bundle_signature;
 pub mod ocsf;
 

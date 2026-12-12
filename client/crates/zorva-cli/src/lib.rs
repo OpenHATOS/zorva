@@ -128,6 +128,12 @@ pub enum InventoryAction {
     Flatpaks,
     /// Display hardware firmware inventory, pending LVFS updates, and HSI level.
     Firmware,
+    /// Match installed packages against a cached advisory feed.
+    Vulns {
+        /// Path to a JSON array of advisory records.
+        #[arg(long, value_name = "PATH")]
+        advisories: PathBuf,
+    },
 }
 
 /// Subcommands under `zorva-cli cert`.
@@ -592,6 +598,26 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(format_firmware_output(&inv))
             }
         }
+        Command::Inventory {
+            action: InventoryAction::Vulns {
+                advisories: feed_path,
+            },
+        } => {
+            let inv = client.packages(false).await?;
+            let feed = std::fs::read_to_string(&feed_path)?;
+            let feed: Vec<zorva_core::protection::advisories::VulnAdvisory> =
+                serde_json::from_str(&feed)?;
+            let installed = inv
+                .installed
+                .iter()
+                .map(|package| (package.name.clone(), package.evr()));
+            let vulns = zorva_core::protection::advisories::match_advisories(installed, &feed);
+            if cli.json {
+                Ok(serde_json::to_string_pretty(&vulns)?)
+            } else {
+                Ok(format_vulns_output(&vulns))
+            }
+        }
         Command::Enroll { code, api_url } => {
             let status = if let Some(mut raw_code) = code {
                 if raw_code == "-" {
@@ -1025,6 +1051,38 @@ async fn run_rollback(
     }
 }
 
+fn format_vulns_output(vulns: &[zorva_core::protection::advisories::VulnerablePackage]) -> String {
+    if vulns.is_empty() {
+        return "No vulnerable packages matched the advisory feed.\n".to_owned();
+    }
+    let mut out = format!("Vulnerable packages: {}\n", vulns.len());
+    for item in vulns {
+        let exploited = if item.advisory.known_exploited {
+            " [known exploitation]"
+        } else {
+            ""
+        };
+        let cves = if item.advisory.cves.is_empty() {
+            "-".to_owned()
+        } else {
+            item.advisory.cves.join(",")
+        };
+        let _ = writeln!(
+            out,
+            "{} {} < {} | {} | {} | {}{} | {}",
+            item.package,
+            item.installed,
+            item.advisory.fixed_version,
+            item.advisory.id,
+            item.advisory.severity.as_deref().unwrap_or("unknown"),
+            cves,
+            exploited,
+            item.remediation(),
+        );
+    }
+    out
+}
+
 fn format_packages_output(inv: &zorva_core::PackageInventory) -> String {
     let mut out = format!(
         "Installed: {} | Updates: {} | Unapplied Security Advisories: {}\n",
@@ -1146,6 +1204,48 @@ mod tests {
         assert!(cli.json);
         assert_eq!(cli.service_url, DEFAULT_SERVICE_URL);
         assert!(matches!(cli.command, Command::Status));
+    }
+
+    #[test]
+    fn parses_vulns_with_a_feed_path() {
+        let cli = Cli::try_parse_from([
+            "mdm",
+            "inventory",
+            "vulns",
+            "--advisories",
+            "/tmp/feed.json",
+            "--json",
+        ])
+        .expect("parse vulns");
+        assert!(cli.json);
+        match cli.command {
+            Command::Inventory {
+                action: InventoryAction::Vulns { advisories },
+            } => assert_eq!(advisories, PathBuf::from("/tmp/feed.json")),
+            _ => panic!("expected vulns command"),
+        }
+    }
+
+    #[test]
+    fn formats_a_vulnerable_package() {
+        use zorva_core::protection::advisories::{VulnAdvisory, VulnerablePackage};
+        let vuln = VulnerablePackage {
+            package: "openssl-libs".to_owned(),
+            installed: "3.0.8-1.fc45".to_owned(),
+            advisory: VulnAdvisory {
+                id: "FEDORA-2026-x".to_owned(),
+                package: "openssl-libs".to_owned(),
+                fixed_version: "3.0.9-1.fc45".to_owned(),
+                severity: Some("important".to_owned()),
+                cves: vec!["CVE-2026-00001".to_owned()],
+                known_exploited: true,
+                remediation: None,
+            },
+        };
+        let out = format_vulns_output(std::slice::from_ref(&vuln));
+        assert!(out.contains("openssl-libs 3.0.8-1.fc45 < 3.0.9-1.fc45"));
+        assert!(out.contains("known exploitation"));
+        assert!(out.contains("sudo dnf upgrade openssl-libs"));
     }
 
     #[test]

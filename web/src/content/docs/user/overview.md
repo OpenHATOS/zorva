@@ -16,6 +16,11 @@ status. Use `zorva-cli protect status` for protection details and
 `zorva-cli inventory packages` for software updates. Existing scripts can
 continue to call `mdm`.
 
+To match installed packages against a cached advisory feed, run
+`zorva-cli inventory vulns --advisories /etc/zorva/advisories.json`. The
+command compares RPM versions offline and lists the fixed version and the
+upgrade command for each match. It marks advisories with known exploitation.
+
 Open **Zorva** from your Fedora application menu to see enrolment status,
 cached device health checks, and local protection status in one window.
 The app and the status commands work without a server.
