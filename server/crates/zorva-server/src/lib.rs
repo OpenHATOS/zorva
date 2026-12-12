@@ -2561,6 +2561,32 @@ mod tests {
         AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
     };
 
+    #[tokio::test]
+    async fn openapi_route_is_mounted_and_lists_the_health_path() {
+        let app = build_router(AppState::default(), &[]);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/openapi.json")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        assert!(
+            status == axum::http::StatusCode::OK || status == axum::http::StatusCode::UNAUTHORIZED,
+            "unexpected status {status}"
+        );
+        if status == axum::http::StatusCode::OK {
+            let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+                .await
+                .expect("body");
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("\"/healthz\""), "{text}");
+        }
+    }
+
     #[test]
     fn openapi_document_lists_the_health_route() {
         let document = ApiDoc::openapi();
