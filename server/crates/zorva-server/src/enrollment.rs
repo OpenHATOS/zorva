@@ -220,14 +220,23 @@ pub(crate) async fn enroll_code_csr(
 ) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
     verify_ca_pin_sha256(state.device_ca.ca_cert_der(), pin).map_err(ApiError::Forbidden)?;
     let (record, cert) = prepare_csr_enrollment(state, &req)?;
+    ensure_enrollment_allowed(&state.store, token, record.id).await?;
     let bootstrap = issue_bootstrap(state, record.id, req.wireguard_pubkey_b64.as_deref()).await?;
-    let record = redeem_code(
+    let device_id = record.id;
+    let record = match redeem_code(
         &state.store,
         token,
         record,
         Some((&cert, req.csr.tpm_backed)),
     )
-    .await?;
+    .await
+    {
+        Ok(record) => record,
+        Err(error) => {
+            rollback_bootstrap(state, bootstrap.as_ref(), device_id);
+            return Err(error);
+        }
+    };
     Ok((
         StatusCode::CREATED,
         Json(zorva_core::CsrEnrollResponse {
@@ -243,6 +252,7 @@ pub(crate) async fn enroll_bootstrap_csr(
     req: zorva_core::CsrEnrollRequest,
 ) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
     let (record, cert) = prepare_csr_enrollment(state, &req)?;
+    ensure_enrollment_allowed_for_token(state, record.id).await?;
     let bootstrap = issue_bootstrap(state, record.id, req.wireguard_pubkey_b64.as_deref()).await?;
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -366,6 +376,111 @@ fn check_code_availability(
         return Ok(());
     };
     Err(ApiError::Forbidden(detail.to_owned()))
+}
+
+/// Rejects an enrollment before any peer or certificate side effect happens.
+async fn ensure_enrollment_allowed(
+    store: &DeviceStore,
+    token: &str,
+    device_id: zorva_core::DeviceId,
+) -> Result<(), ApiError> {
+    let now = Utc::now();
+    let hash = hash_token_hex(token.trim());
+    match store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let code = guard
+                .enrollment
+                .codes
+                .values()
+                .find(|code| code.code_hash == hash)
+                .ok_or_else(|| ApiError::Unauthorized("invalid enrollment code".to_owned()))?;
+            check_code_availability(
+                code.view.revoked_at,
+                code.view.expires_at,
+                code.view.used_count,
+                code.view.max_uses,
+                now,
+            )?;
+            if guard.devices.contains_key(&device_id) {
+                return Err(ApiError::Forbidden(
+                    "device ID already registered".to_owned(),
+                ));
+            }
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT max_uses, used_count, expires_at, revoked_at FROM enrollment_codes WHERE code_hash = $1",
+            )
+            .bind(&hash)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or_else(|| ApiError::Unauthorized("invalid enrollment code".to_owned()))?;
+            let used: i32 = row.try_get("used_count").map_err(|_| ApiError::Internal)?;
+            let max: i32 = row.try_get("max_uses").map_err(|_| ApiError::Internal)?;
+            let expires: chrono::DateTime<Utc> =
+                row.try_get("expires_at").map_err(|_| ApiError::Internal)?;
+            let revoked: Option<chrono::DateTime<Utc>> =
+                row.try_get("revoked_at").map_err(|_| ApiError::Internal)?;
+            check_code_availability(
+                revoked,
+                expires,
+                u32::try_from(used).map_err(|_| ApiError::Internal)?,
+                u32::try_from(max).map_err(|_| ApiError::Internal)?,
+                now,
+            )?;
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1)")
+                    .bind(device_id.as_uuid())
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
+            if exists {
+                return Err(ApiError::Forbidden(
+                    "device ID already registered".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a duplicate device for token-based enrollment.
+async fn ensure_enrollment_allowed_for_token(
+    state: &AppState,
+    device_id: zorva_core::DeviceId,
+) -> Result<(), ApiError> {
+    let registered = match &state.store {
+        DeviceStore::Memory(mem) => mem.read().await.devices.contains_key(&device_id),
+        DeviceStore::Postgres(pool) => {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1)")
+                .bind(device_id.as_uuid())
+                .fetch_one(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?
+        }
+    };
+    if registered {
+        return Err(ApiError::Forbidden(
+            "device ID already registered".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a provisioned peer when the enrollment commit fails.
+fn rollback_bootstrap(
+    state: &AppState,
+    bootstrap: Option<&zorva_core::enrollment::SignedWireGuardBootstrap>,
+    device_id: zorva_core::DeviceId,
+) {
+    let (Some(signed), Some(config)) = (bootstrap, state.public_enroll()) else {
+        return;
+    };
+    if let Err(error) = crate::deprovision_peer(config, &signed.payload.device_public_key_b64) {
+        tracing::warn!(%error, device = %device_id, "peer rollback failed");
+    }
 }
 
 async fn redeem_code(
@@ -741,6 +856,58 @@ mod tests {
         assert!(matches!(
             issue_bootstrap(&state, device, Some("   ")).await,
             Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejected_enrollment_never_provisions_a_peer() {
+        let mut state = AppState::default();
+        state.set_public_enroll(std::sync::Arc::new(crate::PublicEnrollConfig {
+            bind_addr: "127.0.0.1:8443".parse().expect("addr"),
+            origin: "https://zorva.example".to_owned(),
+            server_public_key_b64: "c2VydmVy".to_owned(),
+            endpoint: "203.0.113.5:51820".to_owned(),
+            private_management_url: "https://zorva.internal".to_owned(),
+            wireguard_interface: Some("zorva-test-missing0".to_owned()),
+        }));
+        let pin = sha256_fingerprint_hex(state.device_ca.ca_cert_der());
+        let request = || zorva_core::CsrEnrollRequest {
+            hostname: "preflight-01".to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            csr: zorva_core::DeviceIdentityKey::generate(false)
+                .expect("identity")
+                .sign_csr(DeviceId::new()),
+            wireguard_pubkey_b64: Some("ZGV2aWNl".to_owned()),
+        };
+        assert!(matches!(
+            enroll_code_csr(&state, "unknown-token", &pin, request()).await,
+            Err(ApiError::Unauthorized(_))
+        ));
+
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            guard.enrollment.codes.insert(
+                "expired".to_owned(),
+                StoredEnrollmentCode {
+                    code_hash: hash_token_hex("expired-token"),
+                    view: EnrollmentCodeView {
+                        code_id: "expired".to_owned(),
+                        max_uses: 1,
+                        used_count: 0,
+                        default_pack_id: None,
+                        created_by: "test".to_owned(),
+                        created_at: Utc::now() - ChronoDuration::hours(2),
+                        expires_at: Utc::now() - ChronoDuration::hours(1),
+                        revoked_at: None,
+                        compact_code: None,
+                    },
+                },
+            );
+        }
+        assert!(matches!(
+            enroll_code_csr(&state, "expired-token", &pin, request()).await,
+            Err(ApiError::Forbidden(_))
         ));
     }
 

@@ -835,6 +835,42 @@ pub(crate) fn provision_peer(
     }
 }
 
+/// Returns the `wg set` arguments that remove one enrollment peer.
+#[must_use]
+pub fn wireguard_peer_remove_args(interface: &str, public_key: &str) -> Vec<String> {
+    vec![
+        "set".to_owned(),
+        interface.to_owned(),
+        "peer".to_owned(),
+        public_key.to_owned(),
+        "remove".to_owned(),
+    ]
+}
+
+/// Removes a provisioned enrollment peer after a failed commit.
+///
+/// # Errors
+///
+/// Returns an error when the interface is configured but `wg` fails.
+pub(crate) fn deprovision_peer(
+    config: &PublicEnrollConfig,
+    public_key: &str,
+) -> Result<(), String> {
+    let Some(interface) = &config.wireguard_interface else {
+        return Ok(());
+    };
+    let args = wireguard_peer_remove_args(interface, public_key);
+    let output = std::process::Command::new("wg")
+        .args(&args)
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
 /// Builds the enrollment-only router served on the public listener.
 ///
 /// The router exposes only the routes an unenrolled device needs: health,
