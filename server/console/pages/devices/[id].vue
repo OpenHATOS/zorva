@@ -83,7 +83,7 @@
         </ul>
       </div>
 
-      <div v-if="packs && packs.length > 0" class="card">
+      <div v-if="packs && packs.length > 0" class="card table-card" role="region" aria-label="Check pack assignment" tabindex="0">
         <h2>Check Pack Assignment</h2>
         <div class="pack-controls">
           <label>
@@ -113,8 +113,8 @@
               <td><code>{{ entry.check_id }}</code></td>
               <td>{{ entry.mode }}</td>
               <td>
-                <select v-model="modeOverrides[entry.check_id]">
-                  <option :value="entry.mode">default ({{ entry.mode }})</option>
+                <select v-model="modeOverrides[entry.check_id]" :aria-label="`Override mode for ${entry.check_id}`">
+                  <option :value="undefined">default ({{ entry.mode }})</option>
                   <option value="off">off</option>
                   <option value="report">report</option>
                   <option value="enforce">enforce</option>
@@ -137,9 +137,14 @@
         </button>
       </div>
 
-      <div v-if="failingChecks.length > 0" class="card security-card">
-        <h2>Failing Security Checks ({{ failingChecks.length }})</h2>
-        <table class="data-table">
+      <div class="card table-card" role="region" aria-labelledby="security-checks-title" tabindex="0">
+        <h2 id="security-checks-title">Security checks</h2>
+        <p v-if="checksPending" role="status">Loading security checks…</p>
+        <p v-else-if="checksError" class="error" role="alert">
+          Could not load security checks. Reload the page to try again.
+        </p>
+        <p v-else-if="!deviceChecks?.results.length">No security checks reported.</p>
+        <table v-else class="data-table">
           <thead>
             <tr>
               <th>Check</th>
@@ -149,14 +154,14 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="chk in failingChecks" :key="chk.check_id">
+            <tr v-for="chk in deviceChecks.results" :key="chk.check_id">
               <td>
                 <strong>{{ checkTitle(chk.check_id) }}</strong>
                 <div><small><code>{{ chk.check_id }}</code></small></div>
               </td>
               <td>{{ chk.status }} ({{ chk.mode }})</td>
               <td>{{ chk.summary }}</td>
-              <td>{{ chk.remediation_hint ?? 'See pack documentation.' }}</td>
+              <td>{{ chk.remediation_hint || checkFix(chk.check_id) }}</td>
             </tr>
           </tbody>
         </table>
@@ -437,7 +442,7 @@ const { data: firmware } = await useAsyncData(
   () => getDeviceFirmware(id.value),
 )
 
-const { data: deviceChecks } = await useAsyncData(
+const { data: deviceChecks, pending: checksPending, error: checksError } = await useAsyncData(
   () => `device-checks-${id.value}`,
   () => getDeviceChecks(id.value),
 )
@@ -495,12 +500,12 @@ async function saveAssignment() {
   }
 }
 
-const failingChecks = computed(() =>
-  (deviceChecks.value?.results ?? []).filter(r => r.status !== 'pass' && r.status !== 'not_applicable'),
-)
-
 function checkTitle(checkId: string): string {
   return checkCatalog.value?.find(c => c.id === checkId)?.title ?? checkId
+}
+
+function checkFix(checkId: string): string {
+  return checkCatalog.value?.find(c => c.id === checkId)?.remediation_hint || 'No fix steps reported.'
 }
 
 const filteredUpdates = computed(() => {
@@ -541,6 +546,10 @@ const filteredInstalled = computed(() => {
 .security-card {
   border-color: #dc2626;
   background: #fef2f2;
+}
+
+.table-card {
+  overflow-x: auto;
 }
 
 .title-row {

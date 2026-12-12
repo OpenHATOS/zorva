@@ -213,7 +213,8 @@ profile and HTTPS address. If you clear its site data, you lose the browser
 key. If you already have a managed Ed25519 sign-in key, select
 **Use an existing sign-in key** during setup.
 On a device page, **Protection events** shows reports already received by
-the server. **Refresh events** fetches the latest reports.
+the server. **Refresh events** fetches the latest reports. **Security checks**
+shows each reported check, its status, and available fix steps.
 
 For a source deployment, build the console with Node.js 24 and set
 `ZORVA_CONSOLE_DIR` to the absolute path to the generated directory.
