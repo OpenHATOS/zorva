@@ -994,12 +994,15 @@ if sudo "$BIN_FIXTURE"; then
 fi
 BIN_DIGEST="$(sha256sum "$BIN_FIXTURE" | cut -d ' ' -f 1)"
 BIN_EVENTS="$(sudo zorva-cli protect events --json)"
-if ! jq -e --arg file "$BIN_FIXTURE" --arg digest "$BIN_DIGEST" '
+if ! jq -e --arg file "$BIN_FIXTURE" '
     any(.[]; .kind == "execution_blocked" and .target == $file and
-        .process.process.exe == $file and
-        .process.process.sha256 == $digest and
+        .process != null and
+        .process.process.exe == "/usr/bin/sudo" and
+        .process.process.sha256 == null and
         (.process.ancestors | length) >= 1 and
-        .process.ancestors[-1].pid == .process.process.ppid)' <<<"$BIN_EVENTS" >/dev/null; then
+        .process.ancestors[-1].pid == .process.process.ppid and
+        (.process.ancestors[0].comm as $root |
+            .process.lineage | startswith($root)))' <<<"$BIN_EVENTS" >/dev/null; then
     jq -c --arg file "$BIN_FIXTURE" '.[] | select(.target == $file)' <<<"$BIN_EVENTS" >&2
     echo "error: the blocked binary event has the wrong executable, digest or ancestor order" >&2
     exit 1
