@@ -956,6 +956,7 @@ sudo chmod 0755 "$ALLOW_FIXTURE"
 sudo tee -a /etc/systemd/system/zorvad.service.d/policy-keys.conf >/dev/null <<'EOF'
 Environment=ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true
 EOF
+sudo systemctl daemon-reload
 sudo systemctl restart zorvad
 for _ in $(seq 1 30); do
     if sudo zorva-cli protect status --json 2>/dev/null |
