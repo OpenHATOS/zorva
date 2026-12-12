@@ -202,6 +202,20 @@ pub struct PublicEnrollConfig {
     pub private_management_url: String,
     /// Optional server `WireGuard` interface that receives enrollment peers.
     pub wireguard_interface: Option<String>,
+    /// Optional certificate and key for the enrollment-only listener.
+    ///
+    /// The public origin is often served by a certificate for its public name
+    /// while the main listener uses a certificate for a private address.
+    pub tls_files: Option<TlsFilePaths>,
+}
+
+/// Certificate paths for one listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsFilePaths {
+    /// PEM certificate chain.
+    pub certificate: std::path::PathBuf,
+    /// PEM private key.
+    pub private_key: std::path::PathBuf,
 }
 
 impl PublicEnrollConfig {
@@ -232,6 +246,22 @@ impl PublicEnrollConfig {
             wireguard_interface: std::env::var("ZORVA_WIREGUARD_INTERFACE")
                 .ok()
                 .filter(|name| !name.trim().is_empty()),
+            tls_files: match (
+                std::env::var("ZORVA_PUBLIC_ENROLL_TLS_CERT_PATH"),
+                std::env::var("ZORVA_PUBLIC_ENROLL_TLS_KEY_PATH"),
+            ) {
+                (Ok(certificate), Ok(private_key)) => Some(TlsFilePaths {
+                    certificate: certificate.into(),
+                    private_key: private_key.into(),
+                }),
+                (Err(_), Err(_)) => None,
+                _ => {
+                    return Err(
+                        "set both ZORVA_PUBLIC_ENROLL_TLS_CERT_PATH and ZORVA_PUBLIC_ENROLL_TLS_KEY_PATH"
+                            .to_owned(),
+                    );
+                }
+            },
         }))
     }
 }
@@ -967,8 +997,12 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
                 "ZORVA_PUBLIC_ENROLL_BIND needs ZORVA_TLS_CERT_PATH and ZORVA_TLS_KEY_PATH",
             )
         })?;
-        let cert = std::fs::read_to_string(&files.certificate)?;
-        let key = std::fs::read_to_string(&files.private_key)?;
+        let (certificate, private_key) = public.tls_files.as_ref().map_or_else(
+            || (files.certificate.clone(), files.private_key.clone()),
+            |tls| (tls.certificate.clone(), tls.private_key.clone()),
+        );
+        let cert = std::fs::read_to_string(&certificate)?;
+        let key = std::fs::read_to_string(&private_key)?;
         let public_tls = build_tls_server_config(&state.device_ca, &cert, &key, false)
             .map_err(|err| std::io::Error::other(err.to_string()))?;
         let public_state = state.clone();

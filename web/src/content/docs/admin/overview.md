@@ -824,8 +824,15 @@ Tunnel. Set these values in `/etc/zorva/server.env`, then restart `zorva-server`
 | `ZORVA_WIREGUARD_ENDPOINT` | Server WireGuard UDP endpoint, for example `203.0.113.5:51820` |
 | `ZORVA_PRIVATE_MANAGEMENT_URL` | Private HTTPS origin that the device uses after the tunnel is up |
 | `ZORVA_WIREGUARD_INTERFACE` | Optional server interface, for example `wg-srv`. Set it to add each enrollment peer with `wg set`. |
+| `ZORVA_PUBLIC_ENROLL_TLS_CERT_PATH` | Optional certificate chain for the public listener, for example a Let's Encrypt certificate for the public name |
+| `ZORVA_PUBLIC_ENROLL_TLS_KEY_PATH` | Private key for that certificate; set both or neither |
 
-The listener uses the same TLS certificate and key as the main server. It
+The public listener uses its own certificate when the two
+`ZORVA_PUBLIC_ENROLL_TLS_*` values are set, and otherwise reuses the main
+server certificate. Keep the main certificate valid for the address named in
+`ZORVA_PRIVATE_MANAGEMENT_URL`, including an IP subject alternative name when
+the private origin is a tunnel address. Give agents the matching root with
+`ZORVA_TLS_CA_PATH`; certificate hostname or IP checks still apply. It
 serves only `/healthz`, `/api/v1/ca.pem`, `/api/v1/policy-keys`,
 `/api/v1/enroll/csr`, and `/api/v1/enroll/code`. Device sync, device data and
 administrator routes return `404` on the public listener.

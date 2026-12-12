@@ -813,6 +813,7 @@ mod tests {
             endpoint: "203.0.113.5:51820".to_owned(),
             private_management_url: "https://zorva.internal".to_owned(),
             wireguard_interface: None,
+            tls_files: None,
         }));
         state
     }
@@ -869,6 +870,7 @@ mod tests {
             endpoint: "203.0.113.5:51820".to_owned(),
             private_management_url: "https://zorva.internal".to_owned(),
             wireguard_interface: Some("zorva-test-missing0".to_owned()),
+            tls_files: None,
         }));
         let pin = sha256_fingerprint_hex(state.device_ca.ca_cert_der());
         let request = || zorva_core::CsrEnrollRequest {
@@ -920,6 +922,7 @@ mod tests {
             endpoint: "203.0.113.5:51820".to_owned(),
             private_management_url: "https://zorva.internal".to_owned(),
             wireguard_interface: None,
+            tls_files: None,
         };
         crate::provision_peer(&without, "ZGV2aWNl", "100.64.0.2/32").expect("skipped");
         assert_eq!(
