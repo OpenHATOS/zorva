@@ -876,6 +876,57 @@ mod tests {
     }
 
     #[test]
+    fn opens_a_pre_techniques_database_and_migrates_the_column() {
+        let path = std::env::temp_dir().join(format!(
+            "zorva-store-migrate-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).expect("old database");
+            conn.execute_batch(
+                "CREATE TABLE events (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    rule_name TEXT,
+                    occurred_at TEXT NOT NULL,
+                    process_json TEXT
+                );",
+            )
+            .expect("old schema");
+            conn.execute(
+                "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    "\"network_fqdn_blocked\"",
+                    "\"high\"",
+                    "old row",
+                    "/tmp/old",
+                    Option::<String>::None,
+                    "2026-12-01T00:00:00Z",
+                    Option::<String>::None,
+                ],
+            )
+            .expect("old row");
+        }
+
+        let store = Store::open(&path).expect("open and migrate");
+        let events = store.list_events(10).expect("list");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].target, "/tmp/old");
+        assert_eq!(events[0].mitre_techniques.len(), 0);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn events_quarantine_and_rules_round_trip() {
         let store = Store::open_in_memory().expect("in-memory sqlite");
 

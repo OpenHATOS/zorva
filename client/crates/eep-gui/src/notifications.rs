@@ -74,7 +74,7 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
     };
 
     let mut body = format!("{}\nTarget: {}", event.summary, event.target);
-    let techniques = zorva_core::protection::mitre_techniques(event.kind);
+    let techniques = event.techniques();
     if !techniques.is_empty() {
         body.push_str("\nATT&CK: ");
         body.push_str(&techniques.join(", "));
@@ -331,6 +331,15 @@ mod tests {
         ));
         assert!(
             notification.body.contains("ATT&CK: T1059"),
+            "{}",
+            notification.body
+        );
+
+        let mut stored = sample_event(EventKind::ExecutionBlocked, AlertSeverity::High, "/tmp/x");
+        stored.mitre_techniques = vec!["T9999".to_owned()];
+        let notification = map_event_to_notification(&stored);
+        assert!(
+            notification.body.contains("ATT&CK: T9999"),
             "{}",
             notification.body
         );

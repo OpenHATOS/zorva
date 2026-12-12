@@ -330,6 +330,21 @@ pub struct SecurityEvent {
     pub mitre_techniques: Vec<String>,
 }
 
+impl SecurityEvent {
+    /// Techniques recorded on the event, falling back to the kind mapping.
+    ///
+    /// Older rows and payloads carry an empty list, so the mapping is used
+    /// until a re-scan stores the value.
+    #[must_use]
+    pub fn techniques(&self) -> Vec<String> {
+        if self.mitre_techniques.is_empty() {
+            event_techniques(self.kind)
+        } else {
+            self.mitre_techniques.clone()
+        }
+    }
+}
+
 /// Paginated insertion-order slice of security events returned by the local event feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventPage {
@@ -658,6 +673,34 @@ mod tests {
         assert_eq!(value["title"], "Bad Request");
         assert_eq!(value["detail"], "invalid payload");
     }
+    #[test]
+    fn stored_techniques_win_and_empty_lists_are_not_serialized() {
+        let mut event: SecurityEvent = serde_json::from_value(serde_json::json!({
+            "id": "6c1e5b1a-0000-4000-8000-0000000000ee",
+            "kind": "execution_blocked",
+            "severity": "high",
+            "summary": "blocked",
+            "target": "/tmp/x",
+            "rule_name": null,
+            "occurred_at": "2026-12-01T00:00:00Z"
+        }))
+        .expect("event");
+        assert_eq!(event.techniques(), vec!["T1059".to_owned()]);
+        assert!(
+            serde_json::to_value(&event)
+                .expect("json")
+                .get("mitre_techniques")
+                .is_none()
+        );
+
+        event.mitre_techniques = vec!["T9999".to_owned()];
+        assert_eq!(event.techniques(), vec!["T9999".to_owned()]);
+        assert_eq!(
+            serde_json::to_value(&event).expect("json")["mitre_techniques"],
+            serde_json::json!(["T9999"])
+        );
+    }
+
     #[test]
     fn events_without_techniques_still_parse_and_the_helper_fills_them() {
         let event: SecurityEvent = serde_json::from_value(serde_json::json!({

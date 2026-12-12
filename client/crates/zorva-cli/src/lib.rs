@@ -946,7 +946,7 @@ fn format_protection_events(events: &[zorva_core::protection::SecurityEvent]) ->
             "[{}] {:?} {:?}: {} ({})",
             event.occurred_at, event.severity, event.kind, event.summary, event.target
         );
-        let techniques = zorva_core::protection::mitre_techniques(event.kind);
+        let techniques = event.techniques();
         if !techniques.is_empty() {
             let _ = writeln!(output, "  ATT&CK: {}", techniques.join(", "));
         }
@@ -1424,6 +1424,12 @@ mod tests {
             .expect("events");
         let output = format_protection_events(&events);
         assert!(output.contains("ATT&CK: T1059"), "{output}");
+
+        let mut stored = events[0].clone();
+        stored.mitre_techniques = vec!["T9999".to_owned()];
+        let output = format_protection_events(std::slice::from_ref(&stored));
+        assert!(output.contains("ATT&CK: T9999"), "{output}");
+        assert!(!output.contains("T1059"), "{output}");
     }
 
     #[test]

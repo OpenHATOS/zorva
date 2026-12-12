@@ -289,12 +289,11 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         },
         observables,
         actor,
-        attacks: super::mitre_techniques(event.kind)
-            .iter()
+        attacks: event
+            .techniques()
+            .into_iter()
             .map(|uid| OcsfAttack {
-                technique: OcsfTechnique {
-                    uid: (*uid).to_owned(),
-                },
+                technique: OcsfTechnique { uid },
             })
             .collect(),
     }
@@ -350,6 +349,19 @@ mod tests {
 
     fn json(event: &SecurityEvent) -> serde_json::Value {
         serde_json::to_value(project(event)).expect("serialize")
+    }
+
+    #[test]
+    fn projections_use_the_stored_techniques() {
+        let mut sample = event(EventKind::ExecutionBlocked, AlertSeverity::High);
+        sample.mitre_techniques = vec!["T9999".to_owned()];
+        let projected = project(&sample);
+        assert!(
+            projected
+                .attacks
+                .iter()
+                .any(|attack| attack.technique.uid == "T9999")
+        );
     }
 
     #[test]
