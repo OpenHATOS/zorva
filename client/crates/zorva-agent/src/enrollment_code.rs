@@ -141,12 +141,14 @@ async fn apply_bootstrap(
     }
     let server_key = payload.server_public_key_b64.clone();
     let endpoint = payload.endpoint.clone();
+    let address = payload.address.clone();
+    let key = state
+        .state_path
+        .as_ref()
+        .map(|path| path.with_extension("mesh.key"))
+        .ok_or_else(|| "the agent has no state path for the WireGuard key".to_owned())?;
     tokio::task::spawn_blocking(move || {
-        zorva_mesh::apply_bootstrap_peer(
-            &zorva_mesh::SystemMeshDataplaneExecutor,
-            &server_key,
-            &endpoint,
-        )
+        zorva_mesh::apply_bootstrap_peer(&key, &address, &server_key, &endpoint)
     })
     .await
     .map_err(|err| err.to_string())??;

@@ -122,20 +122,109 @@ pub fn render_bootstrap_peer(server_public_key: &str, endpoint: &str) -> String 
     )
 }
 
-/// Applies the bootstrap peer to `wg-mdm0`.
+/// Returns the `ip` arguments that give the bootstrap interface an address
+/// and routes for the Zorva overlay ranges.
+#[must_use]
+pub fn bootstrap_ip_commands(address: &str) -> Vec<Vec<String>> {
+    let mut commands = vec![
+        vec![
+            "link".to_owned(),
+            "set".to_owned(),
+            "dev".to_owned(),
+            MESH_INTERFACE_NAME.to_owned(),
+            "up".to_owned(),
+        ],
+        vec![
+            "-4".to_owned(),
+            "address".to_owned(),
+            "flush".to_owned(),
+            "dev".to_owned(),
+            MESH_INTERFACE_NAME.to_owned(),
+            "scope".to_owned(),
+            "global".to_owned(),
+        ],
+        vec![
+            "address".to_owned(),
+            "add".to_owned(),
+            address.to_owned(),
+            "dev".to_owned(),
+            MESH_INTERFACE_NAME.to_owned(),
+        ],
+    ];
+    for destination in ["100.64.0.0/10", "fd7a::/32"] {
+        commands.push(vec![
+            "route".to_owned(),
+            "replace".to_owned(),
+            destination.to_owned(),
+            "dev".to_owned(),
+            MESH_INTERFACE_NAME.to_owned(),
+            "proto".to_owned(),
+            "99".to_owned(),
+        ]);
+    }
+    commands
+}
+
+/// Creates or reuses the agent-owned interface for the first bootstrap peer.
+fn ensure_owned_interface() -> Result<(), String> {
+    match interface_alias() {
+        Ok(alias) if alias.trim() == OWNER => Ok(()),
+        Ok(_) => Err("the mesh interface name is already in use".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ip(&[
+                "link",
+                "add",
+                "dev",
+                MESH_INTERFACE_NAME,
+                "type",
+                "wireguard",
+            ])?;
+            if let Err(error) = ip(&["link", "set", "dev", MESH_INTERFACE_NAME, "alias", OWNER]) {
+                let _ = ip(&["link", "delete", "dev", MESH_INTERFACE_NAME]);
+                return Err(error);
+            }
+            Ok(())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Applies the signed bootstrap peer to an agent-owned `wg-mdm0`.
+///
+/// The interface is created when it does not exist, the local private key is
+/// installed after `setconf`, and the device address and overlay routes are
+/// added. A failure removes the interface so the device can retry.
 ///
 /// # Errors
 ///
-/// Returns an error string if the interface update fails.
+/// Returns an error string if ownership checks, configuration, or addressing fail.
 pub fn apply_bootstrap_peer(
-    exec: &dyn MeshDataplaneExecutor,
+    key: &Path,
+    address: &str,
     server_public_key: &str,
     endpoint: &str,
 ) -> Result<(), String> {
-    exec.apply_wireguard(
-        MESH_INTERFACE_NAME,
-        &render_bootstrap_peer(server_public_key, endpoint),
-    )
+    ensure_owned_interface()?;
+    let result = (|| {
+        SystemMeshDataplaneExecutor.apply_wireguard(
+            MESH_INTERFACE_NAME,
+            &render_bootstrap_peer(server_public_key, endpoint),
+        )?;
+        run(Command::new("wg")
+            .args(["set", MESH_INTERFACE_NAME, "private-key"])
+            .arg(key))?;
+        for args in bootstrap_ip_commands(address) {
+            let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+            ip(&borrowed)?;
+        }
+        Ok(())
+    })();
+    if result.is_err()
+        && let Err(cleanup) = remove_owned_interface()
+    {
+        tracing::warn!(%cleanup, "bootstrap cleanup failed");
+    }
+    result
 }
 
 /// Renders IPv4 and IPv6 grant filters for local and forwarded mesh traffic.
@@ -606,18 +695,27 @@ mod tests {
         assert!(nft.contains("ip daddr 100.64.0.20/32 tcp dport 5432 accept"));
     }
     #[test]
-    fn renders_and_applies_the_bootstrap_peer() {
+    fn renders_the_bootstrap_peer_and_overlay_routes() {
         let text = render_bootstrap_peer("c2VydmVy", "203.0.113.5:51820");
         assert!(text.contains("PublicKey = c2VydmVy"));
         assert!(text.contains("Endpoint = 203.0.113.5:51820"));
         assert!(text.contains("AllowedIPs = 100.64.0.0/10, fd7a::/32"));
-        let exec = MockMeshExec {
-            wg_confs: Mutex::new(Vec::new()),
-            nft_rules: Mutex::new(Vec::new()),
-        };
-        apply_bootstrap_peer(&exec, "c2VydmVy", "203.0.113.5:51820").expect("apply");
-        let seen = exec.wg_confs.lock().expect("lock").clone();
-        assert_eq!(seen.len(), 1);
-        assert!(seen[0].contains("PublicKey = c2VydmVy"));
+        let commands = bootstrap_ip_commands("100.64.0.2/32");
+        assert!(
+            commands
+                .iter()
+                .any(|args| args.contains(&"100.64.0.2/32".to_owned()))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|args| args.contains(&"100.64.0.0/10".to_owned()))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|args| args.contains(&"fd7a::/32".to_owned()))
+        );
+        assert!(commands.iter().any(|args| args.contains(&"up".to_owned())));
     }
 }
