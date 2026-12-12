@@ -298,6 +298,49 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn merges_global_then_group_then_device_with_child_precedence() {
+        let global = DeviceSpec {
+            policies: BTreeMap::from([
+                ("firewall".to_owned(), "enabled".to_owned()),
+                ("selinux".to_owned(), "permissive".to_owned()),
+                ("ssh".to_owned(), "hardened".to_owned()),
+            ]),
+            packages: vec!["vim-enhanced".to_owned()],
+            ..Default::default()
+        };
+        let group = DeviceSpec {
+            policies: BTreeMap::from([
+                ("selinux".to_owned(), "enforcing".to_owned()),
+                ("ssh".to_owned(), "strict".to_owned()),
+            ]),
+            packages: vec!["tmux".to_owned()],
+            ..Default::default()
+        };
+        let device = DeviceSpec {
+            policies: BTreeMap::from([("ssh".to_owned(), "audit".to_owned())]),
+            ..Default::default()
+        };
+
+        let merged = merge_device_spec(&merge_device_spec(&global, &group), &device);
+        assert_eq!(
+            merged.policies.get("firewall").map(String::as_str),
+            Some("enabled")
+        );
+        assert_eq!(
+            merged.policies.get("selinux").map(String::as_str),
+            Some("enforcing")
+        );
+        assert_eq!(
+            merged.policies.get("ssh").map(String::as_str),
+            Some("audit")
+        );
+        assert_eq!(
+            merged.packages,
+            vec!["vim-enhanced".to_owned(), "tmux".to_owned()]
+        );
+    }
+
+    #[test]
     fn merges_group_and_device_specs_with_device_override() {
         let group = DeviceSpec {
             target_os_version: Some("fedora-45".to_owned()),
