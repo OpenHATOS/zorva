@@ -714,8 +714,10 @@ mod linux_impl {
             next = node.ppid;
             ancestors.push(node);
         }
+        // The contract is root-most first; the walk collects the immediate parent first.
+        ancestors.reverse();
         let mut lineage = String::new();
-        for node in ancestors.iter().rev() {
+        for node in &ancestors {
             let _ = write!(lineage, "{}({}) -> ", node.comm, node.pid);
         }
         let _ = write!(lineage, "{}({})", process.comm, process.pid);
@@ -741,6 +743,23 @@ mod linux_impl {
         let Some(fd) = event.fd() else {
             return;
         };
+        // Read /proc before the response releases the caller, otherwise the process
+        // can exit or exec again and the lineage describes something else.
+        let mut process = if matches!(decision, FanotifyDecision::Deny { .. }) {
+            u32::try_from(event.pid()).ok().and_then(process_lineage)
+        } else {
+            None
+        };
+        if let (Some(context), FanotifyDecision::Deny { sha256, .. }) = (process.as_mut(), decision)
+            && !sha256.is_empty()
+            && context
+                .process
+                .exe
+                .as_deref()
+                .is_some_and(|exe| same_file(exe, resolved_path))
+        {
+            context.process.sha256 = Some(sha256.clone());
+        }
         let response = if denies_execution(decision, audit_only) {
             Response::FAN_DENY
         } else {
@@ -754,13 +773,6 @@ mod linux_impl {
             let rule_label = rule_name
                 .clone()
                 .unwrap_or_else(|| "Fanotify.Policy".to_owned());
-            let mut process = u32::try_from(event.pid()).ok().and_then(process_lineage);
-            if let (Some(context), FanotifyDecision::Deny { sha256, .. }) =
-                (process.as_mut(), decision)
-                && !sha256.is_empty()
-            {
-                context.process.sha256 = Some(sha256.clone());
-            }
             let security_event = SecurityEvent {
                 id: Uuid::new_v4(),
                 kind: EventKind::ExecutionBlocked,
@@ -931,6 +943,18 @@ mod tests {
         let lineage = super::linux_impl::process_lineage(std::process::id()).expect("lineage");
         assert_eq!(lineage.process.pid, std::process::id());
         assert!(lineage.lineage.contains(&std::process::id().to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compares_the_executable_with_the_denied_target() {
+        let exe = std::env::current_exe().expect("current exe");
+        let text = exe.display().to_string();
+        assert!(super::linux_impl::same_file(&text, &exe));
+        assert!(!super::linux_impl::same_file(
+            &text,
+            Path::new("/tmp/other")
+        ));
     }
 
     #[test]

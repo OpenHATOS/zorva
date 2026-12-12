@@ -985,6 +985,23 @@ jq -n --arg digest "$ALLOW_DIGEST" '{kind:"sha256", value:$digest, action:"allow
 sudo "$ALLOW_FIXTURE"
 echo "  Allowlist mode blocked the clean fixture and allowed it after an allow rule."
 
+# A compiled binary instead of a script: the caller executable is the target.
+BIN_FIXTURE="$WATCH_DIR/exec-test/bin-fixture"
+sudo cp /usr/bin/true "$BIN_FIXTURE"
+sudo chmod 0755 "$BIN_FIXTURE"
+if sudo "$BIN_FIXTURE"; then
+    echo "error: allowlist mode allowed a clean binary without a rule" >&2
+    exit 1
+fi
+BIN_DIGEST="$(sha256sum "$BIN_FIXTURE" | cut -d ' ' -f 1)"
+sudo zorva-cli protect events --json | jq -e --arg file "$BIN_FIXTURE" --arg digest "$BIN_DIGEST" '
+    any(.[]; .kind == "execution_blocked" and .target == $file and
+        .process.process.exe == $file and
+        .process.process.sha256 == $digest and
+        (.process.ancestors | length) >= 1 and
+        .process.ancestors[-1].pid == .process.process.ppid)' >/dev/null
+echo "  The blocked binary carried its own executable hash and a root-first lineage."
+
 # The packaged unit sets PrivateTmp=yes; the drop-in above exposes the system /tmp.
 TMP_FIXTURE=/tmp/zorva-tmp-fixture.sh
 printf '#!/bin/sh\necho tmp-fixture\nexit 0\n' | sudo tee "$TMP_FIXTURE" >/dev/null
