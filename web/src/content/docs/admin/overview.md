@@ -579,6 +579,10 @@ that match a blocking rule. It allows execution if a scan times out or
 fails. It needs a Linux kernel with fanotify permission events and the
 permission to use them.
 
+Set `ZORVA_PROTECTION_AUDIT_ONLY=true` to record blocked verdicts without
+denying execution. This is the audit mode for a trial: the agent writes the
+same `execution_blocked` event with an `audit` marker and permits the run.
+
 Set `ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true` with
 `ZORVA_PROTECTION_EXEC_TIMEOUT_MS` to allow execution in the watched
 directories only when the file SHA-256 is allowlisted. Add such a rule with

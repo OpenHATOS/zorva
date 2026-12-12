@@ -118,6 +118,8 @@ pub struct ServiceConfig {
     pub protection_exec_timeout_ms: Option<NonZeroU64>,
     /// Require an allowlisted SHA-256 before execution in the watched directories.
     pub protection_allowlist_required: bool,
+    /// Record blocked verdicts without denying execution.
+    pub protection_audit_only: bool,
     /// Enable periodic persistence auditing with this interval in seconds.
     pub protection_persistence_interval_secs: Option<NonZeroU64>,
     /// Directories where the ransomware guard places decoys and observes changes.
@@ -165,6 +167,7 @@ impl Default for ServiceConfig {
             protection_watch_dirs: Vec::new(),
             protection_exec_timeout_ms: None,
             protection_allowlist_required: false,
+            protection_audit_only: false,
             protection_persistence_interval_secs: None,
             protection_canary_dirs: Vec::new(),
             protection_snapshot_paths: None,
@@ -962,6 +965,7 @@ fn embedded_protection_config(
     protection.enable_process_monitor = config.protection_process_monitor;
     protection.block_dns_bypass = config.protection_block_dns_bypass;
     protection.fanotify_allowlist_required = config.protection_allowlist_required;
+    protection.fanotify_audit_only = config.protection_audit_only;
     protection
         .feed_public_key
         .clone_from(&config.protection_feed_public_key);

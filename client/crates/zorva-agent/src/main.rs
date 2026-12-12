@@ -145,6 +145,8 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     }
     config.protection_allowlist_required = std::env::var("ZORVA_PROTECTION_ALLOWLIST_REQUIRED")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    config.protection_audit_only = std::env::var("ZORVA_PROTECTION_AUDIT_ONLY")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     if config.protection_allowlist_required && config.protection_exec_timeout_ms.is_none() {
         return Err(
             "ZORVA_PROTECTION_ALLOWLIST_REQUIRED requires ZORVA_PROTECTION_EXEC_TIMEOUT_MS".into(),

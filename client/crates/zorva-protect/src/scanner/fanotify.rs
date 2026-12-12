@@ -25,6 +25,8 @@ pub struct FanotifyPolicy {
     pub cache_capacity: usize,
     /// When `true`, a clean verdict allows execution only when its SHA-256 is allowlisted.
     pub allowlist_required: bool,
+    /// When `true`, blocked verdicts are recorded but execution still proceeds.
+    pub audit_only: bool,
 }
 
 impl Default for FanotifyPolicy {
@@ -34,6 +36,7 @@ impl Default for FanotifyPolicy {
             timeout: Duration::from_millis(2000),
             cache_capacity: 4096,
             allowlist_required: false,
+            audit_only: false,
         }
     }
 }
@@ -598,7 +601,14 @@ mod linux_impl {
         if let Ok(mut guard) = cache.lock()
             && let Some(cached) = guard.get(&cache_key).cloned()
         {
-            respond_and_record(fanotify, &event, &resolved_path, &cached, audit_tx);
+            respond_and_record(
+                fanotify,
+                &event,
+                &resolved_path,
+                &cached,
+                policy.audit_only,
+                audit_tx,
+            );
             return;
         }
 
@@ -636,7 +646,14 @@ mod linux_impl {
             if cacheable && let Ok(mut guard) = cache_c.lock() {
                 guard.insert(cache_key, decision.clone());
             }
-            respond_and_record(&fanotify_c, &event, &resolved_path, &decision, &audit_tx_c);
+            respond_and_record(
+                &fanotify_c,
+                &event,
+                &resolved_path,
+                &decision,
+                policy.audit_only,
+                &audit_tx_c,
+            );
         });
     }
 
@@ -709,19 +726,25 @@ mod linux_impl {
         })
     }
 
+    pub(crate) fn denies_execution(decision: &FanotifyDecision, audit_only: bool) -> bool {
+        matches!(decision, FanotifyDecision::Deny { .. }) && !audit_only
+    }
+
     fn respond_and_record(
         fanotify: &Fanotify,
         event: &FanotifyEvent,
         resolved_path: &Path,
         decision: &FanotifyDecision,
+        audit_only: bool,
         audit_tx: &std::sync::mpsc::SyncSender<SecurityEvent>,
     ) {
         let Some(fd) = event.fd() else {
             return;
         };
-        let response = match decision {
-            FanotifyDecision::Allow => Response::FAN_ALLOW,
-            FanotifyDecision::Deny { .. } => Response::FAN_DENY,
+        let response = if denies_execution(decision, audit_only) {
+            Response::FAN_DENY
+        } else {
+            Response::FAN_ALLOW
         };
         if let Err(err) = fanotify.write_response(FanotifyResponse::new(fd, response)) {
             warn!(error = %err, path = %resolved_path.display(), "failed to write fanotify response");
@@ -742,7 +765,13 @@ mod linux_impl {
                 id: Uuid::new_v4(),
                 kind: EventKind::ExecutionBlocked,
                 severity: AlertSeverity::Critical,
-                summary: format!("Blocked execution of malicious binary `{target}` ({rule_label})"),
+                summary: if audit_only {
+                    format!(
+                        "Observed execution of malicious binary `{target}` ({rule_label}, audit)"
+                    )
+                } else {
+                    format!("Blocked execution of malicious binary `{target}` ({rule_label})")
+                },
                 target,
                 rule_name: Some(rule_label),
                 occurred_at: Timestamp::now(),
@@ -855,6 +884,20 @@ mod tests {
             evaluate_timed_scan(Some(Ok(clean_report)), &fail_closed, &|_| false);
         assert_eq!(decision_clean, FanotifyDecision::Allow);
         assert!(cacheable_clean);
+    }
+
+    #[test]
+    fn audit_mode_records_but_does_not_deny() {
+        let deny = FanotifyDecision::Deny {
+            rule_name: Some("Fanotify.Allowlist".to_owned()),
+            sha256: "00".repeat(32),
+        };
+        assert!(super::linux_impl::denies_execution(&deny, false));
+        assert!(!super::linux_impl::denies_execution(&deny, true));
+        assert!(!super::linux_impl::denies_execution(
+            &FanotifyDecision::Allow,
+            false
+        ));
     }
 
     #[test]
