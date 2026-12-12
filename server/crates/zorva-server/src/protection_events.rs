@@ -1,7 +1,9 @@
 //! Storage for endpoint protection events received through authenticated sync.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use sqlx::types::Json as SqlJson;
 use zorva_core::{DeviceId, MAX_SYNC_PROTECTION_EVENTS, ProtectionEvent, ProtectionEventPage};
 
@@ -100,4 +102,94 @@ pub(crate) async fn list_recent(
 fn store_error(err: &sqlx::Error) -> ApiError {
     tracing::error!(%err, "protection event storage failed");
     ApiError::Internal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ocsf_lines;
+    use zorva_core::{DeviceId, ProtectionEvent};
+
+    fn sample_event() -> ProtectionEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": "6c1e5b1a-0000-4000-8000-000000000001",
+            "kind": "file_quarantined",
+            "severity": "high",
+            "summary": "Quarantined test fixture",
+            "target": "/var/lib/zorva/synthetic-test.txt",
+            "rule_name": null,
+            "occurred_at": "2026-12-01T00:00:00Z"
+        }))
+        .expect("sample event")
+    }
+
+    #[test]
+    fn exports_one_ocsf_line_per_event_with_the_device_id() {
+        let device = DeviceId::new();
+        let body = ocsf_lines(&[(device, sample_event())]).expect("render");
+
+        assert!(body.ends_with('\n'));
+        let value: serde_json::Value = serde_json::from_str(body.trim()).expect("json line");
+        assert_eq!(
+            value["device_id"],
+            serde_json::json!(device.as_uuid().to_string())
+        );
+        assert!(value.get("class_uid").is_some());
+        assert!(value.get("finding_info").is_some());
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct FleetExportQuery {
+    limit: Option<u16>,
+}
+
+/// Returns recent protection events for every device as OCSF JSON lines.
+pub(crate) async fn export_ocsf(
+    State(state): State<AppState>,
+    Query(params): Query<FleetExportQuery>,
+) -> Result<Response, ApiError> {
+    let limit = params.limit.unwrap_or(1000).clamp(1, 5000);
+    let rows: Vec<(DeviceId, ProtectionEvent)> = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let mut rows: Vec<(DeviceId, ProtectionEvent)> = guard
+                .protection_events
+                .iter()
+                .flat_map(|(id, events)| events.iter().map(move |event| (*id, event.clone())))
+                .collect();
+            rows.sort_by_key(|row| std::cmp::Reverse(row.1.occurred_at));
+            rows.truncate(usize::from(limit));
+            rows
+        }
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query_as::<_, (sqlx::types::Uuid, SqlJson<ProtectionEvent>)>(
+                "SELECT device_id, event FROM protection_events
+                 ORDER BY received_seq DESC LIMIT $1",
+            )
+            .bind(i64::from(limit))
+            .fetch_all(pool)
+            .await
+            .map_err(|err| store_error(&err))?;
+            rows.into_iter()
+                .map(|(id, SqlJson(event))| (DeviceId::from_uuid(id), event))
+                .collect()
+        }
+    };
+    let body = ocsf_lines(&rows)?;
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
+}
+
+fn ocsf_lines(rows: &[(DeviceId, ProtectionEvent)]) -> Result<String, ApiError> {
+    let mut body = String::new();
+    for (device_id, event) in rows {
+        let mut value = serde_json::to_value(zorva_core::protection::ocsf::project(event))
+            .map_err(|err| {
+                tracing::error!(%err, "serialize an OCSF protection event");
+                ApiError::Internal
+            })?;
+        value["device_id"] = serde_json::Value::String(device_id.as_uuid().to_string());
+        body.push_str(&value.to_string());
+        body.push('\n');
+    }
+    Ok(body)
 }

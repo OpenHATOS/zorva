@@ -638,6 +638,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             get(protection_events::list_recent),
         )
         .route(
+            "/api/v1/protection/events/ocsf",
+            get(protection_events::export_ocsf),
+        )
+        .route(
             "/api/v1/devices/{id}/assignment",
             axum::routing::put(packs::assign_device_pack),
         )
