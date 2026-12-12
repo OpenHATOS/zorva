@@ -121,7 +121,6 @@ cp client/deploy/rpm/zorva-agent-selinux.spec "$stage/client/deploy/rpm/"
 cp -r client/deploy/selinux "$stage/client/deploy/"
 cp client/LICENSE-MIT client/LICENSE-APACHE "$stage/client/"
 mkdir -p "$stage/out"
-chmod -R a+rwX "$stage"
 podman run --rm -v "$stage:/src:ro,z" -v "$stage/out:/out:z" fedora:45 bash -lc '
   dnf -y -q install make rpm-build selinux-policy-devel gzip tar diffutils
   rpmbuild -bb /src/client/deploy/rpm/zorva-agent-selinux.spec \
