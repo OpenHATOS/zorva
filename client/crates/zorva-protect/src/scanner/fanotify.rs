@@ -728,6 +728,13 @@ mod linux_impl {
         })
     }
 
+    pub(crate) fn same_file(exe: &str, target: &Path) -> bool {
+        let exe = Path::new(exe);
+        exe == target
+            || (exe.canonicalize().is_ok_and(|path| path == target)
+                || target.canonicalize().is_ok_and(|path| exe == path))
+    }
+
     pub(crate) fn denies_execution(decision: &FanotifyDecision, audit_only: bool) -> bool {
         matches!(decision, FanotifyDecision::Deny { .. }) && !audit_only
     }
