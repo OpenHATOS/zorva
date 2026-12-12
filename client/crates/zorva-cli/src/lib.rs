@@ -666,10 +666,19 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 zorva_core::protection::advisories::annotate_known_exploited(&mut feed, &known);
             }
             let inv = client.packages(false).await?;
-            let installed = inv
+            let mut installed: Vec<(String, String)> = inv
                 .installed
                 .iter()
-                .map(|package| (package.name.clone(), package.evr()));
+                .map(|package| (package.name.clone(), package.evr()))
+                .collect();
+            if let Ok(flatpaks) = client.flatpaks().await {
+                installed.extend(
+                    flatpaks
+                        .apps
+                        .iter()
+                        .map(|app| (app.app_id.clone(), app.version.clone())),
+                );
+            }
             let vulns = zorva_core::protection::advisories::match_advisories(installed, &feed);
             if cli.json {
                 Ok(serde_json::to_string_pretty(&vulns)?)

@@ -45,10 +45,13 @@ impl VulnerablePackage {
     /// Remediation command for this package.
     #[must_use]
     pub fn remediation(&self) -> String {
-        self.advisory
-            .remediation
-            .clone()
-            .unwrap_or_else(|| format!("sudo dnf upgrade {}", self.package))
+        self.advisory.remediation.clone().unwrap_or_else(|| {
+            if self.package.contains('.') {
+                format!("flatpak update {}", self.package)
+            } else {
+                format!("sudo dnf upgrade {}", self.package)
+            }
+        })
     }
 }
 
@@ -453,6 +456,22 @@ mod tests {
         );
         assert_eq!(matches.len(), 1);
         assert!(matches[0].advisory.known_exploited);
+    }
+
+    #[test]
+    fn matches_flatpak_style_versions() {
+        let feed = vec![advisory("org.gnome.Calculator", "1.3.0")];
+        assert!(advisory_applies("1.2.3", &feed[0]));
+        assert!(!advisory_applies("1.3.0", &feed[0]));
+        let matches = match_advisories(
+            vec![("org.gnome.Calculator".to_owned(), "1.2.3".to_owned())],
+            &feed,
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches[0].remediation(),
+            "flatpak update org.gnome.Calculator"
+        );
     }
 
     #[test]
