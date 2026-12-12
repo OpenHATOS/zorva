@@ -171,11 +171,6 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     if let Ok(mode) = std::env::var("ZORVA_PROTECTION_USB_MODE") {
         config.protection_usb_mode = Some(mode);
     }
-    tracing::info!(
-        usb_mode = ?config.protection_usb_mode,
-        usb_allowlist = ?config.protection_usb_allowlist,
-        "USB configuration"
-    );
     if let Some(list) = std::env::var_os("ZORVA_PROTECTION_USB_ALLOWLIST") {
         config.protection_usb_allowlist = list
             .to_string_lossy()
@@ -188,6 +183,11 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     if let Ok(interval) = std::env::var("ZORVA_PROTECTION_USB_INTERVAL_SECS") {
         config.protection_usb_interval_secs = Some(interval.parse::<std::num::NonZeroU64>()?);
     }
+    tracing::info!(
+        usb_mode = ?config.protection_usb_mode,
+        usb_allowlist = ?config.protection_usb_allowlist,
+        "USB configuration"
+    );
     if let Ok(interval) = std::env::var("ZORVA_PROTECTION_FIM_INTERVAL_SECS") {
         let interval = interval.parse::<std::num::NonZeroU64>()?;
         if config.protection_fim_paths.is_empty() {
