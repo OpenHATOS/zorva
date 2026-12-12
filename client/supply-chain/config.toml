@@ -20,6 +20,10 @@ url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 version = "0.2.32"
 criteria = "safe-to-deploy"
 
+[[exemptions.ab_glyph]]
+version = "0.2.33"
+criteria = "safe-to-deploy"
+
 [[exemptions.ab_glyph_rasterizer]]
 version = "0.1.10"
 criteria = "safe-to-deploy"
