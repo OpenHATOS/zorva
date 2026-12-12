@@ -1057,7 +1057,7 @@ async fn healthz() -> &'static str {
 
 /// `OpenAPI` document for the annotated routes.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(healthz))]
+#[openapi(paths(healthz, protection_events::export_ocsf))]
 struct ApiDoc;
 
 async fn openapi_document() -> Json<utoipa::openapi::OpenApi> {
@@ -2591,6 +2591,12 @@ mod tests {
     fn openapi_document_lists_the_health_route() {
         let document = ApiDoc::openapi();
         assert!(document.paths.paths.contains_key("/healthz"));
+        assert!(
+            document
+                .paths
+                .paths
+                .contains_key("/api/v1/protection/events/ocsf")
+        );
     }
 
     #[tokio::test]
