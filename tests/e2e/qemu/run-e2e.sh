@@ -993,12 +993,17 @@ if sudo "$BIN_FIXTURE"; then
     exit 1
 fi
 BIN_DIGEST="$(sha256sum "$BIN_FIXTURE" | cut -d ' ' -f 1)"
-sudo zorva-cli protect events --json | jq -e --arg file "$BIN_FIXTURE" --arg digest "$BIN_DIGEST" '
+BIN_EVENTS="$(sudo zorva-cli protect events --json)"
+if ! jq -e --arg file "$BIN_FIXTURE" --arg digest "$BIN_DIGEST" '
     any(.[]; .kind == "execution_blocked" and .target == $file and
         .process.process.exe == $file and
         .process.process.sha256 == $digest and
         (.process.ancestors | length) >= 1 and
-        .process.ancestors[-1].pid == .process.process.ppid)' >/dev/null
+        .process.ancestors[-1].pid == .process.process.ppid)' <<<"$BIN_EVENTS" >/dev/null; then
+    jq -c --arg file "$BIN_FIXTURE" '.[] | select(.target == $file)' <<<"$BIN_EVENTS" >&2
+    echo "error: the blocked binary event has the wrong executable, digest or ancestor order" >&2
+    exit 1
+fi
 echo "  The blocked binary carried its own executable hash and a root-first lineage."
 
 # The packaged unit sets PrivateTmp=yes; the drop-in above exposes the system /tmp.
