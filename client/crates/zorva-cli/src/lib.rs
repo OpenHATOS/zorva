@@ -207,6 +207,8 @@ pub enum ProtectionCommand {
         #[command(subcommand)]
         action: ProtectionRuleAction,
     },
+    /// List the bundled Sigma rules and their ATT&CK techniques.
+    Sigma,
     /// Show recent local protection events.
     Events {
         /// Maximum number of events to return.
@@ -481,6 +483,35 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n"))
+                }
+            }
+            ProtectionCommand::Sigma => {
+                let rules = zorva_core::protection::sigma::baseline_rules()
+                    .map_err(|err| CliError::InvalidArgs(err.to_string()))?;
+                if cli.json {
+                    let rendered: Vec<serde_json::Value> = rules
+                        .iter()
+                        .map(|rule| {
+                            serde_json::json!({
+                                "id": rule.id,
+                                "title": rule.title,
+                                "techniques": rule.techniques(),
+                            })
+                        })
+                        .collect();
+                    Ok(serde_json::to_string_pretty(&rendered)?)
+                } else {
+                    let mut out = String::new();
+                    for rule in &rules {
+                        let _ = writeln!(
+                            out,
+                            "{} [{}] {}",
+                            rule.id,
+                            rule.techniques().join(","),
+                            rule.title
+                        );
+                    }
+                    Ok(out)
                 }
             }
             ProtectionCommand::Feeds { action } => {

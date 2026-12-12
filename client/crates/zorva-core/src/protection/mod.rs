@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub mod advisories;
 pub mod bundle_signature;
 pub mod ocsf;
+pub mod sigma;
 
 /// Default Unix domain socket path for local IPC between CLI/GUI and `eep-service`.
 pub const DEFAULT_LOCAL_SOCKET_PATH: &str = "/run/eep/eep.sock";

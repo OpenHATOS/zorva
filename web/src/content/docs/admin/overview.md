@@ -614,6 +614,11 @@ agent socket. When reporting is enabled, the server receives the affected
 path and a general description of a startup configuration change. The
 audited file content stays on the device.
 
+Run `zorva-cli protect sigma` to list the bundled Sigma behavioural rules and
+their MITRE ATT&CK techniques. The evaluator supports equality, `contains`,
+`startswith` and `endswith` selection modifiers and conditions that combine
+selections with `and`, `or` and parentheses.
+
 Use `sudo zorva-cli protect processes --limit 25` to list recently observed
 processes and their parent IDs. Add `--json` for machine-readable output.
 
