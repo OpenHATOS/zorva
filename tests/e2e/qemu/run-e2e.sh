@@ -1713,8 +1713,12 @@ update_protection_spec() {
         -H 'Content-Type: application/json' -X PUT --data-binary @- "$spec_url" >/dev/null
 }
 jq '.protection = {dns_bypass:true,report_events:false}' "$RUN_DIR/pre-protection-spec.json" | update_protection_spec
-ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 'sudo zorva-cli sync && zorva-cli protect status --json' |
-    sed -n '/^{/,$p' | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null
+if ! ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
+    < "$ROOT_DIR/tests/e2e/qemu/protection-status.sh" 2> "$RUN_DIR/first-ipc-failure.log" |
+    sed -n '/^{/,$p' | jq -e '.engine_health.dns_bypass_protection_active' >/dev/null; then
+    cat "$RUN_DIR/first-ipc-failure.log" >&2
+    exit 1
+fi
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl stop mdm-api'
 ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_CACHED_PROTECTION'
 set -euo pipefail

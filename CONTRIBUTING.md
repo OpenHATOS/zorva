@@ -120,8 +120,10 @@ default is 90 attempts with a two-second pause between attempts. Set
 `E2E_API_READY_ATTEMPTS` to give initial PostgreSQL migrations more time.
 The default is 30 attempts, one second apart. Set `KEEP_E2E_ARTIFACTS=1` to retain the logs. On failure, look for
 `client-failure.log` in the artifact directory for the agent service state,
-socket status, and journal. The `server-failure.log` file records server
-service state, the HTTPS listener, and recent journal entries.
+socket status, and journal. A failed post-restore sync or protection
+status request also records its first failure in `first-ipc-failure.log`.
+The `server-failure.log` file records server service state, the HTTPS
+listener, and recent journal entries.
 
 Run `just vm-eep` for the inherited protection suite. It uses a separate
 Fedora guest and requires KVM and genisoimage. Set `FEDORA_IMAGE_PATH` to
