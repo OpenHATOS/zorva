@@ -171,6 +171,11 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     if let Ok(mode) = std::env::var("ZORVA_PROTECTION_USB_MODE") {
         config.protection_usb_mode = Some(mode);
     }
+    tracing::info!(
+        usb_mode = ?config.protection_usb_mode,
+        usb_allowlist = ?config.protection_usb_allowlist,
+        "USB configuration"
+    );
     if let Some(list) = std::env::var_os("ZORVA_PROTECTION_USB_ALLOWLIST") {
         config.protection_usb_allowlist = list
             .to_string_lossy()
