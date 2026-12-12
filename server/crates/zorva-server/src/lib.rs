@@ -84,6 +84,8 @@ pub struct ApiConfig {
     pub console_dir: Option<PathBuf>,
     /// Optional signer shared with the relay service.
     pub relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
+    /// Optional enrollment-only public listener settings.
+    pub public_enroll: Option<PublicEnrollConfig>,
 }
 
 impl Default for ApiConfig {
@@ -98,6 +100,7 @@ impl Default for ApiConfig {
             tls_files: None,
             console_dir: None,
             relay_signer: None,
+            public_enroll: None,
         }
     }
 }
@@ -855,7 +858,10 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
         AppState::in_memory_with_keys(config.enrollment_token.clone(), signing_key, device_ca)
     };
 
-    state.relay_signer = config.relay_signer;
+    state.relay_signer = config.relay_signer.clone();
+    if let Some(public) = &config.public_enroll {
+        state.set_public_enroll(Arc::new(public.clone()));
+    }
 
     let tls_config = if let Some(files) = &config.tls_files {
         let cert = std::fs::read_to_string(&files.certificate)?;

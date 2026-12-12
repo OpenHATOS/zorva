@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 use zorva_core::{DeviceCa, PolicySigningKey};
-use zorva_server::{ApiConfig, TlsFiles, backup, serve};
+use zorva_server::{ApiConfig, PublicEnrollConfig, TlsFiles, backup, serve};
 
 fn parse_options<'a>(
     args: &'a [String],
@@ -160,6 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.console_dir = std::env::var_os("ZORVA_CONSOLE_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
+    config.public_enroll = PublicEnrollConfig::from_env()?;
     serve(config).await?;
     Ok(())
 }
