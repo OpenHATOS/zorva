@@ -1,0 +1,409 @@
+//! Open Cybersecurity Schema Framework (OCSF) projection of [`SecurityEvent`]s.
+//!
+//! Each event maps to one OCSF class. The class set is fixed; unmapped kinds
+//! fall back to `Detection Finding` so a new kind never disappears silently.
+
+use serde::Serialize;
+
+use super::{AlertSeverity, EventKind, SecurityEvent};
+
+/// OCSF schema version used for each projected event.
+pub const OCSF_VERSION: &str = "1.4.0";
+
+/// OCSF class identifiers used by Zorva.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcsfClass {
+    /// `File System Activity` (`1001`).
+    FileSystem,
+    /// `Process Activity` (`1007`).
+    Process,
+    /// `Detection Finding` (`2004`).
+    DetectionFinding,
+    /// `Network Activity` (`4001`).
+    Network,
+    /// `DNS Activity` (`4003`).
+    Dns,
+    /// `API Activity` (`6003`).
+    Api,
+}
+
+impl OcsfClass {
+    const fn uid(self) -> u32 {
+        match self {
+            Self::FileSystem => 1001,
+            Self::Process => 1007,
+            Self::DetectionFinding => 2004,
+            Self::Network => 4001,
+            Self::Dns => 4003,
+            Self::Api => 6003,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::FileSystem => "File System Activity",
+            Self::Process => "Process Activity",
+            Self::DetectionFinding => "Detection Finding",
+            Self::Network => "Network Activity",
+            Self::Dns => "DNS Activity",
+            Self::Api => "API Activity",
+        }
+    }
+
+    const fn category_uid(self) -> u32 {
+        match self {
+            Self::FileSystem | Self::Process => 1,
+            Self::DetectionFinding => 2,
+            Self::Network | Self::Dns => 4,
+            Self::Api => 6,
+        }
+    }
+
+    const fn category_name(self) -> &'static str {
+        match self {
+            Self::FileSystem | Self::Process => "System Activity",
+            Self::DetectionFinding => "Findings",
+            Self::Network | Self::Dns => "Network Activity",
+            Self::Api => "Application Activity",
+        }
+    }
+}
+
+/// `activity_id` names used by the projected classes.
+const fn activity_name(class: OcsfClass, activity_id: u32) -> &'static str {
+    match (class, activity_id) {
+        (OcsfClass::FileSystem | OcsfClass::Api, 3) => "Update",
+        (OcsfClass::FileSystem, 5) => "Rename",
+        (OcsfClass::Process, 1) => "Launch",
+        (OcsfClass::Network, 6) => "Traffic",
+        (OcsfClass::Dns, 3) => "Query",
+        _ => "Create",
+    }
+}
+
+const fn class_and_activity(kind: EventKind) -> (OcsfClass, u32) {
+    match kind {
+        EventKind::NetworkIpBlocked => (OcsfClass::Network, 6),
+        EventKind::NetworkFqdnBlocked => (OcsfClass::Dns, 3),
+        EventKind::FileQuarantined | EventKind::FileRestored => (OcsfClass::FileSystem, 5),
+        EventKind::FeedUpdated | EventKind::FeedRollback => (OcsfClass::Api, 3),
+        EventKind::SuspiciousProcessChain => (OcsfClass::Process, 1),
+        EventKind::RansomwareCanaryTripped
+        | EventKind::RansomwareEntropyBurst
+        | EventKind::ExecutionBlocked
+        | EventKind::FileMalicious => (OcsfClass::DetectionFinding, 1),
+        EventKind::PersistenceChanged => (OcsfClass::FileSystem, 3),
+    }
+}
+
+const fn severity_id(severity: AlertSeverity) -> u32 {
+    match severity {
+        AlertSeverity::Low => 2,
+        AlertSeverity::Medium => 3,
+        AlertSeverity::High => 4,
+        AlertSeverity::Critical => 5,
+    }
+}
+
+const fn severity_name(severity: AlertSeverity) -> &'static str {
+    match severity {
+        AlertSeverity::Low => "Low",
+        AlertSeverity::Medium => "Medium",
+        AlertSeverity::High => "High",
+        AlertSeverity::Critical => "Critical",
+    }
+}
+
+/// `status_id` for a blocked or failed action.
+const fn status(kind: EventKind) -> Option<(u32, &'static str)> {
+    match kind {
+        EventKind::NetworkIpBlocked
+        | EventKind::NetworkFqdnBlocked
+        | EventKind::ExecutionBlocked
+        | EventKind::FeedRollback => Some((2, "Failure")),
+        EventKind::FileQuarantined
+        | EventKind::FileRestored
+        | EventKind::FeedUpdated
+        | EventKind::PersistenceChanged => Some((1, "Success")),
+        EventKind::SuspiciousProcessChain
+        | EventKind::RansomwareCanaryTripped
+        | EventKind::RansomwareEntropyBurst
+        | EventKind::FileMalicious => None,
+    }
+}
+
+#[derive(Serialize)]
+struct OcsfMetadata {
+    version: &'static str,
+    product: OcsfProduct,
+}
+
+#[derive(Serialize)]
+struct OcsfProduct {
+    name: &'static str,
+    vendor_name: &'static str,
+}
+
+#[derive(Serialize)]
+struct OcsfFile {
+    path: String,
+    hashes: Vec<OcsfHash>,
+}
+
+#[derive(Serialize)]
+struct OcsfHash {
+    algorithm_id: u32,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct OcsfProcess {
+    pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<OcsfFile>,
+}
+
+#[derive(Serialize)]
+struct OcsfActor {
+    process: OcsfProcess,
+}
+
+#[derive(Serialize)]
+struct OcsfObservable {
+    name: &'static str,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct OcsfFindingInfo {
+    uid: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desc: Option<String>,
+}
+
+/// One OCSF event. Field names follow the OCSF JSON encoding.
+#[derive(Serialize)]
+pub struct OcsfEvent {
+    class_uid: u32,
+    class_name: &'static str,
+    category_uid: u32,
+    category_name: &'static str,
+    activity_id: u32,
+    activity_name: &'static str,
+    type_uid: u32,
+    severity_id: u32,
+    severity: &'static str,
+    time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    metadata: OcsfMetadata,
+    message: String,
+    finding_info: OcsfFindingInfo,
+    observables: Vec<OcsfObservable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actor: Option<OcsfActor>,
+}
+
+/// Projects one local security event into an OCSF event.
+#[must_use]
+pub fn project(event: &SecurityEvent) -> OcsfEvent {
+    let (class, activity_id) = class_and_activity(event.kind);
+    let (status_id, status) = match status(event.kind) {
+        Some((id, name)) => (Some(id), Some(name)),
+        None => (None, None),
+    };
+    let mut observables = vec![OcsfObservable {
+        name: "target",
+        value: event.target.clone(),
+    }];
+    if let Some(rule) = &event.rule_name {
+        observables.push(OcsfObservable {
+            name: "rule",
+            value: rule.clone(),
+        });
+    }
+    let actor = event.process.as_ref().map(|process| OcsfActor {
+        process: OcsfProcess {
+            pid: process.process.pid,
+            file: process.process.exe.as_ref().map(|exe| OcsfFile {
+                path: exe.clone(),
+                hashes: process
+                    .process
+                    .sha256
+                    .iter()
+                    .map(|sha256| OcsfHash {
+                        algorithm_id: 3,
+                        value: sha256.clone(),
+                    })
+                    .collect(),
+            }),
+        },
+    });
+    OcsfEvent {
+        class_uid: class.uid(),
+        class_name: class.name(),
+        category_uid: class.category_uid(),
+        category_name: class.category_name(),
+        activity_id,
+        activity_name: activity_name(class, activity_id),
+        type_uid: class.uid() * 100 + activity_id,
+        severity_id: severity_id(event.severity),
+        severity: severity_name(event.severity),
+        time: event.occurred_at.as_millisecond(),
+        status_id,
+        status,
+        metadata: OcsfMetadata {
+            version: OCSF_VERSION,
+            product: OcsfProduct {
+                name: "Zorva",
+                vendor_name: "OpenHATOS",
+            },
+        },
+        message: event.summary.clone(),
+        finding_info: OcsfFindingInfo {
+            uid: event.id.to_string(),
+            title: event.summary.clone(),
+            desc: event
+                .process
+                .as_ref()
+                .map(|process| process.lineage.clone()),
+        },
+        observables,
+        actor,
+    }
+}
+
+/// Serializes events as newline-delimited OCSF JSON, one event per line.
+///
+/// # Errors
+///
+/// Returns an error if an event cannot be serialized.
+pub fn to_jsonl(events: &[SecurityEvent]) -> Result<String, serde_json::Error> {
+    let mut output = String::new();
+    for event in events {
+        output.push_str(&serde_json::to_string(&project(event))?);
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ProcessContext, ProcessNode};
+    use super::*;
+    use jiff::Timestamp;
+    use uuid::Uuid;
+
+    fn event(kind: EventKind, severity: AlertSeverity) -> SecurityEvent {
+        SecurityEvent {
+            id: Uuid::from_u128(7),
+            kind,
+            severity,
+            summary: "blocked traffic".to_owned(),
+            target: "203.0.113.10".to_owned(),
+            rule_name: Some("feed-block".to_owned()),
+            occurred_at: Timestamp::from_millisecond(1_700_000_000_000).expect("timestamp"),
+            process: Some(ProcessContext {
+                process: ProcessNode {
+                    pid: 4242,
+                    ppid: 1,
+                    uid: Some(1000),
+                    comm: "curl".to_owned(),
+                    exe: Some("/usr/bin/curl".to_owned()),
+                    cmdline: None,
+                    sha256: Some("ab".repeat(32)),
+                    started_at: Timestamp::from_millisecond(1_700_000_000_000).expect("time"),
+                },
+                ancestors: Vec::new(),
+                lineage: "systemd (1) -> curl (4242)".to_owned(),
+            }),
+        }
+    }
+
+    fn json(event: &SecurityEvent) -> serde_json::Value {
+        serde_json::to_value(project(event)).expect("serialize")
+    }
+
+    #[test]
+    fn maps_classes_severities_and_timestamps() {
+        let value = json(&event(EventKind::NetworkIpBlocked, AlertSeverity::High));
+        assert_eq!(value["class_uid"], 4001);
+        assert_eq!(value["class_name"], "Network Activity");
+        assert_eq!(value["category_uid"], 4);
+        assert_eq!(value["activity_id"], 6);
+        assert_eq!(value["type_uid"], 400_106);
+        assert_eq!(value["severity_id"], 4);
+        assert_eq!(value["severity"], "High");
+        assert_eq!(value["status_id"], 2);
+        assert_eq!(value["time"], 1_700_000_000_000_i64);
+        assert_eq!(value["metadata"]["version"], OCSF_VERSION);
+        assert_eq!(value["actor"]["process"]["pid"], 4242);
+        assert_eq!(
+            value["actor"]["process"]["file"]["hashes"][0]["algorithm_id"],
+            3
+        );
+        assert_eq!(value["actor"]["process"]["file"]["path"], "/usr/bin/curl");
+    }
+
+    #[test]
+    fn maps_every_kind_to_a_known_class() {
+        for kind in [
+            EventKind::NetworkIpBlocked,
+            EventKind::NetworkFqdnBlocked,
+            EventKind::FileMalicious,
+            EventKind::FileQuarantined,
+            EventKind::FileRestored,
+            EventKind::FeedUpdated,
+            EventKind::FeedRollback,
+            EventKind::SuspiciousProcessChain,
+            EventKind::RansomwareCanaryTripped,
+            EventKind::RansomwareEntropyBurst,
+            EventKind::PersistenceChanged,
+            EventKind::ExecutionBlocked,
+        ] {
+            let value = json(&event(kind, AlertSeverity::Critical));
+            let class_uid = value["class_uid"].as_u64().expect("class uid");
+            assert!(
+                matches!(class_uid, 1001 | 1007 | 2004 | 4001 | 4003 | 6003),
+                "{kind:?} -> {class_uid}"
+            );
+            assert_eq!(value["severity_id"], 5);
+            assert_eq!(
+                value["type_uid"].as_u64(),
+                Some(class_uid * 100 + value["activity_id"].as_u64().expect("activity"))
+            );
+        }
+        let dns = json(&event(EventKind::NetworkFqdnBlocked, AlertSeverity::Medium));
+        assert_eq!(dns["class_uid"], 4003);
+        assert_eq!(dns["severity_id"], 3);
+        let finding = json(&event(EventKind::ExecutionBlocked, AlertSeverity::Low));
+        assert_eq!(finding["class_uid"], 2004);
+        assert_eq!(finding["severity_id"], 2);
+        assert_eq!(finding["status_id"], 2);
+        assert_eq!(finding["type_uid"], 200_401);
+        let canary = json(&event(
+            EventKind::RansomwareCanaryTripped,
+            AlertSeverity::High,
+        ));
+        assert!(canary.get("status_id").is_none());
+    }
+
+    #[test]
+    fn writes_one_json_object_per_line() {
+        let events = [
+            event(EventKind::FileQuarantined, AlertSeverity::Critical),
+            event(EventKind::PersistenceChanged, AlertSeverity::Low),
+        ];
+        let jsonl = to_jsonl(&events).expect("jsonl");
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            let value: serde_json::Value = serde_json::from_str(line).expect("ocsf json");
+            assert_eq!(value["metadata"]["product"]["name"], "Zorva");
+            assert!(value["time"].as_i64().expect("time") > 0);
+        }
+    }
+}

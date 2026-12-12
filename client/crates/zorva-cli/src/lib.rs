@@ -146,6 +146,15 @@ pub enum CertAction {
     Status,
 }
 
+/// Output formats for protection events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EventFormat {
+    /// Human-readable one-line summaries.
+    Text,
+    /// Newline-delimited OCSF JSON.
+    Ocsf,
+}
+
 /// Subcommands under `zorva-cli net`.
 #[derive(Debug, Subcommand)]
 pub enum NetAction {
@@ -195,6 +204,9 @@ pub enum ProtectionCommand {
         /// Maximum number of events to return.
         #[arg(long, default_value_t = 25)]
         limit: usize,
+        /// Output format for the events.
+        #[arg(long, value_enum, default_value_t = EventFormat::Text)]
+        format: EventFormat,
     },
     /// List processes recently observed by endpoint protection.
     Processes {
@@ -415,10 +427,12 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             ProtectionCommand::Rules { action } => {
                 run_protection_rules(&client, action, cli.json).await
             }
-            ProtectionCommand::Events { limit } => {
+            ProtectionCommand::Events { limit, format } => {
                 let events = client.protection_events(limit).await?;
                 if cli.json {
                     Ok(serde_json::to_string_pretty(&events)?)
+                } else if format == EventFormat::Ocsf {
+                    Ok(zorva_core::protection::ocsf::to_jsonl(&events)?)
                 } else {
                     Ok(format_protection_events(&events))
                 }

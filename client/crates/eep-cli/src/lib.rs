@@ -75,6 +75,9 @@ pub enum Command {
         /// Maximum number of events to return.
         #[arg(long, default_value_t = 25)]
         limit: usize,
+        /// Output format for the events.
+        #[arg(long, value_enum, default_value_t = EventFormat::Text)]
+        format: EventFormat,
     },
     /// Scan a file on demand.
     Scan {
@@ -120,6 +123,15 @@ pub enum Command {
     },
     /// List monitored Linux persistence footholds (`systemd`, autostart, `cron`, `ld.so.preload`, `SSH`, profiles).
     Persistence,
+}
+
+/// Output formats for security events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EventFormat {
+    /// Human-readable one-line summaries.
+    Text,
+    /// Newline-delimited OCSF JSON.
+    Ocsf,
 }
 
 /// Btrfs snapshot rollback subcommands.
@@ -269,6 +281,22 @@ pub fn format_status(status: &ServiceStatus, as_json: bool) -> Result<String, se
     ))
 }
 
+async fn print_events(
+    client: &LocalServiceClient,
+    limit: usize,
+    format: EventFormat,
+    as_json: bool,
+) -> Result<String, CliError> {
+    let events = client.list_events(limit).await?;
+    if as_json {
+        return Ok(format_events(&events, true)?);
+    }
+    if format == EventFormat::Ocsf {
+        return Ok(zorva_core::protection::ocsf::to_jsonl(&events)?);
+    }
+    Ok(format_events(&events, false)?)
+}
+
 fn format_events(events: &[SecurityEvent], as_json: bool) -> Result<String, serde_json::Error> {
     if as_json {
         return serde_json::to_string_pretty(events);
@@ -396,6 +424,9 @@ pub enum CliError {
     /// The local service request failed.
     #[error(transparent)]
     Client(#[from] ClientError),
+    /// Event serialization failed.
+    #[error("failed to format events: {0}")]
+    Json(#[from] serde_json::Error),
     /// The local triage archive could not be written.
     #[cfg(target_os = "linux")]
     #[error(transparent)]
@@ -410,10 +441,12 @@ pub enum CliError {
 pub async fn execute(cli: &Cli) -> Result<String, CliError> {
     let client = LocalServiceClient::new(&cli.socket)?;
     let formatted = match &cli.command {
+        Command::Events { limit, format } => {
+            return print_events(&client, *limit, *format, cli.json).await;
+        }
         Command::Status => format_status(&client.status().await?, cli.json),
         #[cfg(target_os = "linux")]
         Command::Triage { output } => Ok(collect_triage(&client, output, cli.json).await?),
-        Command::Events { limit } => format_events(&client.list_events(*limit).await?, cli.json),
         Command::Scan { path, quarantine } => {
             let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             let report = client
