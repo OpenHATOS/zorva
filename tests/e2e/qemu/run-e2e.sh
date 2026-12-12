@@ -995,12 +995,16 @@ fi
 BIN_DIGEST="$(sha256sum "$BIN_FIXTURE" | cut -d ' ' -f 1)"
 BIN_EVENTS="$(sudo zorva-cli protect events --json)"
 if ! jq -e --arg file "$BIN_FIXTURE" '
+    def ordered_chain:
+        ([.process.ancestors[], .process.process]) as $chain |
+        ($chain | length) >= 2 and
+        all(range(1; ($chain | length));
+            . as $i | $chain[$i].ppid == $chain[$i - 1].pid);
     any(.[]; .kind == "execution_blocked" and .target == $file and
         .process != null and
         .process.process.exe == "/usr/bin/sudo" and
         .process.process.sha256 == null and
-        (.process.ancestors | length) >= 1 and
-        .process.ancestors[-1].pid == .process.process.ppid and
+        ordered_chain and
         (.process.ancestors[0].comm as $root |
             .process.lineage | startswith($root)))' <<<"$BIN_EVENTS" >/dev/null; then
     jq -c --arg file "$BIN_FIXTURE" '.[] | select(.target == $file)' <<<"$BIN_EVENTS" >&2
@@ -1010,8 +1014,8 @@ fi
 echo "  The blocked binary carried the pre-exec caller and a root-first lineage."
 
 # The packaged unit sets PrivateTmp=yes; the drop-in above exposes the system /tmp.
-TMP_FIXTURE=/tmp/zorva-tmp-fixture.sh
-printf '#!/bin/sh\necho tmp-fixture\nexit 0\n' | sudo tee "$TMP_FIXTURE" >/dev/null
+TMP_FIXTURE=/tmp/zorva-tmp-fixture
+sudo cp /usr/bin/true "$TMP_FIXTURE"
 sudo chmod 0755 "$TMP_FIXTURE"
 if sudo "$TMP_FIXTURE"; then
     echo "error: allowlist mode allowed a clean /tmp fixture without a rule" >&2
