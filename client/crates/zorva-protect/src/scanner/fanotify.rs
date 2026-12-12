@@ -792,13 +792,13 @@ mod tests {
             rule_name: None,
             quarantined_id: None,
         };
-        let (denied, cacheable) = evaluate_timed_scan(Some(Ok(report.clone())), &policy, &|_| false);
+        let (denied, cacheable) =
+            evaluate_timed_scan(Some(Ok(report.clone())), &policy, &|_| false);
         assert!(matches!(denied, FanotifyDecision::Deny { .. }));
         assert!(cacheable);
 
-        let (allowed, cacheable) = evaluate_timed_scan(Some(Ok(report)), &policy, &|sha| {
-            sha == "ab".repeat(32)
-        });
+        let (allowed, cacheable) =
+            evaluate_timed_scan(Some(Ok(report)), &policy, &|sha| sha == "ab".repeat(32));
         assert_eq!(allowed, FanotifyDecision::Allow);
         assert!(cacheable);
     }
