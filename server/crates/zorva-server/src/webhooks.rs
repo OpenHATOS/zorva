@@ -1,0 +1,222 @@
+//! Signed webhook delivery for protection events.
+//!
+//! Each event is posted as JSON with an `X-Zorva-Signature` header that holds
+//! `sha256=<hex HMAC>` over the exact request body, so a receiver can verify
+//! authenticity. Deliveries retry with a short backoff and log a dead letter
+//! after the final attempt.
+
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use hmac::{Hmac, KeyInit as _, Mac as _};
+use sha2::Sha256;
+
+/// Default request timeout in seconds.
+pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 5;
+/// Maximum accepted timeout in seconds.
+pub(crate) const MAX_TIMEOUT_SECS: u64 = 30;
+/// Total delivery attempts.
+pub(crate) const MAX_ATTEMPTS: u32 = 3;
+
+/// Webhook endpoint and signing secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WebhookConfig {
+    /// Destination URL.
+    pub url: String,
+    /// Shared secret used for the HMAC signature.
+    pub secret: String,
+    /// Per-attempt request timeout.
+    pub timeout: Duration,
+}
+
+impl WebhookConfig {
+    /// Builds a configuration from explicit values.
+    #[must_use]
+    pub(crate) fn new(url: String, secret: String, timeout_secs: u64) -> Self {
+        Self {
+            url,
+            secret,
+            timeout: Duration::from_secs(timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
+        }
+    }
+
+    /// Reads the configuration from the environment.
+    ///
+    /// Both `ZORVA_WEBHOOK_URL` and `ZORVA_WEBHOOK_SECRET` must be set. The
+    /// timeout comes from `ZORVA_WEBHOOK_TIMEOUT_SECS`.
+    #[must_use]
+    pub(crate) fn from_env() -> Option<Self> {
+        let url = std::env::var("ZORVA_WEBHOOK_URL").ok()?;
+        let secret = std::env::var("ZORVA_WEBHOOK_SECRET").ok()?;
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            tracing::warn!(%url, "webhook URL must use HTTP or HTTPS; delivery disabled");
+            return None;
+        }
+        let timeout = std::env::var("ZORVA_WEBHOOK_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_TIMEOUT_SECS);
+        Some(Self::new(url, secret, timeout))
+    }
+}
+
+/// Delay schedule between attempts.
+#[must_use]
+pub(crate) fn retry_delays() -> [Duration; 2] {
+    [Duration::from_secs(1), Duration::from_secs(2)]
+}
+
+/// HMAC-SHA256 signature header value for a body.
+#[must_use]
+pub(crate) fn signature_header(secret: &str, body: &[u8]) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+async fn post_once(config: &WebhookConfig, body: &[u8]) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(config.timeout)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(&config.url)
+        .header("content-type", "application/json")
+        .header("x-zorva-signature", signature_header(&config.secret, body))
+        .body(body.to_vec())
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    Ok(())
+}
+
+/// Delivers one payload, retrying with the configured backoff.
+pub(crate) async fn deliver(config: WebhookConfig, body: Vec<u8>) {
+    for attempt in 0..MAX_ATTEMPTS {
+        match post_once(&config, &body).await {
+            Ok(()) => return,
+            Err(reason) => {
+                tracing::warn!(
+                    url = %config.url,
+                    attempt = attempt + 1,
+                    %reason,
+                    "webhook delivery failed"
+                );
+                if let Some(delay) = retry_delays().get(attempt as usize) {
+                    tokio::time::sleep(*delay).await;
+                }
+            }
+        }
+    }
+    tracing::error!(
+        url = %config.url,
+        bytes = body.len(),
+        "webhook dead letter after the final attempt"
+    );
+}
+
+static CONFIG: LazyLock<Option<WebhookConfig>> = LazyLock::new(WebhookConfig::from_env);
+
+/// Queues one event per webhook delivery.
+pub(crate) fn notify_events(
+    device_id: uuid::Uuid,
+    events: &[zorva_core::protection::SecurityEvent],
+) {
+    let Some(config) = CONFIG.as_ref() else {
+        return;
+    };
+    for event in events {
+        let payload = serde_json::json!({
+            "device_id": device_id,
+            "event": event,
+        });
+        let body = match serde_json::to_vec(&payload) {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize a webhook payload");
+                continue;
+            }
+        };
+        let config = config.clone();
+        tokio::spawn(async move { deliver(config, body).await });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_TIMEOUT_SECS, WebhookConfig, retry_delays, signature_header};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[test]
+    fn signature_is_an_hmac_sha256_header() {
+        let header = signature_header("secret", b"{\"a\":1}");
+        assert!(header.starts_with("sha256="));
+        assert_eq!(header.len(), "sha256=".len() + 64);
+        assert_ne!(header, signature_header("other", b"{\"a\":1}"));
+        assert_ne!(header, signature_header("secret", b"{\"a\":2}"));
+    }
+
+    #[test]
+    fn timeout_is_bounded_and_delays_are_short() {
+        assert_eq!(
+            WebhookConfig::new("http://x".into(), "s".into(), 0).timeout,
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            WebhookConfig::new("http://x".into(), "s".into(), 999).timeout,
+            Duration::from_secs(MAX_TIMEOUT_SECS)
+        );
+        assert_eq!(retry_delays()[0], Duration::from_secs(1));
+        assert_eq!(retry_delays()[1], Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn posts_the_body_and_the_signature_header() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.expect("read");
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(header_end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                    let length = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buffer.len() - (header_end + 4) >= length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buffer).to_string();
+            assert!(
+                text.to_ascii_lowercase()
+                    .contains("x-zorva-signature: sha256="),
+                "signature header missing: {text}"
+            );
+            assert!(text.contains("{\"event\":1}"), "body missing: {text}");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .expect("respond");
+        });
+        let config = WebhookConfig::new(format!("http://{address}/hook"), "secret".to_owned(), 2);
+        super::deliver(config, b"{\"event\":1}".to_vec()).await;
+        server.await.expect("server");
+    }
+}

@@ -27,7 +27,7 @@ pub(crate) fn validate_page(page: Option<&ProtectionEventPage>) -> Result<(), Ap
 pub(crate) async fn record_page(
     store: &DeviceStore,
     device_id: DeviceId,
-    page: Option<ProtectionEventPage>,
+    page: Option<&ProtectionEventPage>,
 ) -> Result<Option<u64>, ApiError> {
     let Some(page) = page else {
         return Ok(None);
@@ -36,22 +36,22 @@ pub(crate) async fn record_page(
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
             let events = guard.protection_events.entry(device_id).or_default();
-            for event in page.events {
+            for event in &page.events {
                 if !events.iter().any(|old| old.id == event.id) {
-                    events.push(event);
+                    events.push(event.clone());
                 }
             }
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|err| store_error(&err))?;
-            for event in page.events {
+            for event in &page.events {
                 sqlx::query(
                     "INSERT INTO protection_events (device_id, event_id, event)
                      VALUES ($1, $2, $3) ON CONFLICT (device_id, event_id) DO NOTHING",
                 )
                 .bind(device_id.as_uuid())
                 .bind(event.id)
-                .bind(SqlJson(event))
+                .bind(SqlJson(event.clone()))
                 .execute(&mut *tx)
                 .await
                 .map_err(|err| store_error(&err))?;

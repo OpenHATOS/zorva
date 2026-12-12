@@ -18,6 +18,9 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+hex = "0.4"
+hmac = "0.13"
+sha2 = "0.11"
 chrono.workspace = true
 zorva-core.workspace = true
 reqwest.workspace = true
