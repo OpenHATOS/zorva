@@ -116,6 +116,8 @@ pub struct ServiceConfig {
     pub protection_watch_dirs: Vec<PathBuf>,
     /// Enable the execution guard with this scan timeout in milliseconds.
     pub protection_exec_timeout_ms: Option<NonZeroU64>,
+    /// Require an allowlisted SHA-256 before execution in the watched directories.
+    pub protection_allowlist_required: bool,
     /// Enable periodic persistence auditing with this interval in seconds.
     pub protection_persistence_interval_secs: Option<NonZeroU64>,
     /// Directories where the ransomware guard places decoys and observes changes.
@@ -162,6 +164,7 @@ impl Default for ServiceConfig {
             protection_manage_resolved: false,
             protection_watch_dirs: Vec::new(),
             protection_exec_timeout_ms: None,
+            protection_allowlist_required: false,
             protection_persistence_interval_secs: None,
             protection_canary_dirs: Vec::new(),
             protection_snapshot_paths: None,
@@ -958,6 +961,7 @@ fn embedded_protection_config(
         zorva_protect::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
     protection.enable_process_monitor = config.protection_process_monitor;
     protection.block_dns_bypass = config.protection_block_dns_bypass;
+    protection.fanotify_allowlist_required = config.protection_allowlist_required;
     protection
         .feed_public_key
         .clone_from(&config.protection_feed_public_key);
@@ -2356,6 +2360,18 @@ mod tests {
         );
         assert_eq!(build_local_checks_response(&changed).await.results, []);
         std::fs::remove_dir_all(dir).expect("remove test files");
+    }
+
+    #[test]
+    fn the_embedded_protection_config_carries_the_allowlist_requirement() {
+        let config = ServiceConfig {
+            protection_exec_timeout_ms: std::num::NonZeroU64::new(2000),
+            protection_allowlist_required: true,
+            ..ServiceConfig::default()
+        };
+        let protection =
+            embedded_protection_config(&config, std::path::Path::new("/var/lib/zorva"));
+        assert!(protection.fanotify_allowlist_required);
     }
 
     #[tokio::test]

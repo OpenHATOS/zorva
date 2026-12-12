@@ -579,12 +579,14 @@ that match a blocking rule. It allows execution if a scan times out or
 fails. It needs a Linux kernel with fanotify permission events and the
 permission to use them.
 
-Set `EEP_FANOTIFY_ALLOWLIST_REQUIRED=true` to allow execution in the watched
+Set `ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true` with
+`ZORVA_PROTECTION_EXEC_TIMEOUT_MS` to allow execution in the watched
 directories only when the file SHA-256 is allowlisted. Add such a rule with
 `sudo zorva-cli protect rules allow sha256 <digest>`. A clean file without a
 rule is blocked and reported with the `Fanotify.Allowlist` rule name. The
-service reads the watch list from `EEP_WATCH_DIRS`; add `/tmp` and `/dev/shm`
-to control binaries that users drop there.
+agent reads the watch list from `ZORVA_PROTECTION_WATCH_DIRS`; add `/tmp` and
+`/dev/shm` to control binaries that users drop there. The standalone protection
+service uses `EEP_FANOTIFY_ALLOWLIST_REQUIRED` and `EEP_WATCH_DIRS` instead.
 
 The guard watches each configured directory and its subdirectories.
 After a directory is created or moved into a watched tree, the guard
