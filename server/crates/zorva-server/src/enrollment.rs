@@ -238,8 +238,7 @@ pub(crate) async fn enroll_bootstrap_csr(
     state: &AppState,
     req: zorva_core::CsrEnrollRequest,
 ) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
-    let (mut record, cert) = prepare_csr_enrollment(state, &req)?;
-    record.status.state = DeviceState::Stale;
+    let (record, cert) = prepare_csr_enrollment(state, &req)?;
     match &state.store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
@@ -514,7 +513,7 @@ fn build_enrolled_device_record(
         spec: DeviceSpec::default(),
         status: DeviceStatus {
             os_version: "45".to_owned(),
-            compliant: true,
+            compliant: false,
             last_seen: now,
             package_summary: PackageSummary::default(),
             facts: BTreeMap::new(),
@@ -530,7 +529,7 @@ fn build_enrolled_device_record(
             protection_state: None,
             protection_summary: None,
             mesh_state: None,
-            state: DeviceState::Compliant,
+            state: DeviceState::Stale,
         },
     }
 }
@@ -731,6 +730,14 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(ok_resp.status(), StatusCode::CREATED);
+        let enrolled: DeviceRecord = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("parse enrolled device");
+        assert_eq!(enrolled.status.state, DeviceState::Stale);
+        assert!(!enrolled.status.compliant);
 
         if let DeviceStore::Memory(mem) = &state.store {
             let guard = mem.read().await;
