@@ -987,56 +987,6 @@ done
 [[ "$fim_modified" == true ]]
 echo "  File integrity monitoring reported the added and modified sudoers file."
 
-# Hotplug a QEMU USB keyboard and expect an allowlist decision.
-python3 - "$RUN_DIR/client-qmp" <<'PY'
-import json
-import socket
-import sys
-import time
-
-path = sys.argv[1]
-for _ in range(100):
-    try:
-        sock = socket.socket(socket.AF_UNIX)
-        sock.connect(path)
-        break
-    except OSError:
-        time.sleep(0.1)
-else:
-    raise SystemExit("qmp connect failed")
-stream = sock.makefile("rwb")
-
-def send(obj):
-    stream.write((json.dumps(obj) + "\n").encode())
-    stream.flush()
-    while True:
-        message = json.loads(stream.readline())
-        if "return" in message or "error" in message:
-            return message
-
-send({"execute": "qmp_capabilities"})
-reply = send({"execute": "device_add", "arguments": {
-    "driver": "usb-kbd",
-    "id": "zorva-usb-fixture",
-    "bus": "xhci.0",
-}})
-if "error" in reply:
-    raise SystemExit(reply["error"].get("desc", "device_add failed"))
-PY
-usb_found=false
-for _ in $(seq 1 20); do
-    if sudo zorva-cli protect events --json | jq -e '
-        any(.[]; .kind == "usb_device_attached" and
-            (.target | test("^0627:")) and
-            (.summary | contains("decision block")))' >/dev/null; then
-        usb_found=true
-        break
-    fi
-    sleep 1
-done
-[[ "$usb_found" == true ]]
-echo "  USB hotplug was detected and blocked by the allowlist policy."
-
 
 echo "  Execution guard blocked the fixture while standalone."
 
@@ -1168,6 +1118,59 @@ fi
 echo "  Startup configuration audit recorded the local change and exposed it to the root CLI."
 
 REMOTE_PROTECTION
+
+# Hotplug a QEMU USB keyboard and expect an allowlist decision.
+python3 - "$RUN_DIR/client-qmp" <<'PY'
+import json
+import socket
+import sys
+import time
+
+path = sys.argv[1]
+for _ in range(100):
+    try:
+        sock = socket.socket(socket.AF_UNIX)
+        sock.connect(path)
+        break
+    except OSError:
+        time.sleep(0.1)
+else:
+    raise SystemExit("qmp connect failed")
+stream = sock.makefile("rwb")
+
+def send(obj):
+    stream.write((json.dumps(obj) + "\n").encode())
+    stream.flush()
+    while True:
+        message = json.loads(stream.readline())
+        if "return" in message or "error" in message:
+            return message
+
+send({"execute": "qmp_capabilities"})
+reply = send({"execute": "device_add", "arguments": {
+    "driver": "usb-kbd",
+    "id": "zorva-usb-fixture",
+    "bus": "xhci.0",
+}})
+if "error" in reply:
+    raise SystemExit(reply["error"].get("desc", "device_add failed"))
+PY
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_USB_ASSERT'
+set -euo pipefail
+usb_found=false
+for _ in $(seq 1 30); do
+    if sudo zorva-cli protect events --json | jq -e '
+        any(.[]; .kind == "usb_device_attached" and
+            (.target | test("^0627:")) and
+            (.summary | contains("decision block")))' >/dev/null; then
+        usb_found=true
+        break
+    fi
+    sleep 1
+done
+[[ "$usb_found" == true ]]
+echo "  USB hotplug was detected and blocked by the allowlist policy."
+REMOTE_USB_ASSERT
 
 echo "  Opening the installed Zorva desktop app as the device user..."
 if ! ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
