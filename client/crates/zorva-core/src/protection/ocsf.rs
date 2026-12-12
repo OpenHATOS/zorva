@@ -76,7 +76,7 @@ const fn activity_name(class: OcsfClass, activity_id: u32) -> &'static str {
         (OcsfClass::FileSystem, 5) => "Rename",
         (OcsfClass::Process, 1) => "Launch",
         (OcsfClass::Network, 6) => "Traffic",
-        (OcsfClass::Dns, 3) => "Query",
+        (OcsfClass::Dns, 1) => "Query",
         _ => "Create",
     }
 }
@@ -84,7 +84,7 @@ const fn activity_name(class: OcsfClass, activity_id: u32) -> &'static str {
 const fn class_and_activity(kind: EventKind) -> (OcsfClass, u32) {
     match kind {
         EventKind::NetworkIpBlocked => (OcsfClass::Network, 6),
-        EventKind::NetworkFqdnBlocked => (OcsfClass::Dns, 3),
+        EventKind::NetworkFqdnBlocked => (OcsfClass::Dns, 1),
         EventKind::FileQuarantined | EventKind::FileRestored => (OcsfClass::FileSystem, 5),
         EventKind::FeedUpdated | EventKind::FeedRollback => (OcsfClass::Api, 3),
         EventKind::SuspiciousProcessChain => (OcsfClass::Process, 1),
@@ -378,6 +378,9 @@ mod tests {
         }
         let dns = json(&event(EventKind::NetworkFqdnBlocked, AlertSeverity::Medium));
         assert_eq!(dns["class_uid"], 4003);
+        assert_eq!(dns["activity_id"], 1);
+        assert_eq!(dns["activity_name"], "Query");
+        assert_eq!(dns["type_uid"], 400_301);
         assert_eq!(dns["severity_id"], 3);
         let finding = json(&event(EventKind::ExecutionBlocked, AlertSeverity::Low));
         assert_eq!(finding["class_uid"], 2004);
