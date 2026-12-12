@@ -169,6 +169,16 @@ struct OcsfActor {
 }
 
 #[derive(Serialize)]
+struct OcsfTechnique {
+    uid: String,
+}
+
+#[derive(Serialize)]
+struct OcsfAttack {
+    technique: OcsfTechnique,
+}
+
+#[derive(Serialize)]
 struct OcsfObservable {
     name: &'static str,
     value: String,
@@ -205,6 +215,8 @@ pub struct OcsfEvent {
     observables: Vec<OcsfObservable>,
     #[serde(skip_serializing_if = "Option::is_none")]
     actor: Option<OcsfActor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attacks: Vec<OcsfAttack>,
 }
 
 /// Projects one local security event into an OCSF event.
@@ -273,6 +285,14 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         },
         observables,
         actor,
+        attacks: super::mitre_techniques(event.kind)
+            .iter()
+            .map(|uid| OcsfAttack {
+                technique: OcsfTechnique {
+                    uid: (*uid).to_owned(),
+                },
+            })
+            .collect(),
     }
 }
 

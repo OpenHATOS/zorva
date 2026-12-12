@@ -234,6 +234,23 @@ pub enum EventKind {
     ExecutionBlocked,
 }
 
+/// Returns the MITRE ATT&CK Linux technique identifiers for an event kind.
+#[must_use]
+pub const fn mitre_techniques(kind: EventKind) -> &'static [&'static str] {
+    match kind {
+        EventKind::NetworkIpBlocked => &["T1071"],
+        EventKind::NetworkFqdnBlocked => &["T1071.004"],
+        EventKind::FileMalicious => &["T1204"],
+        EventKind::FileQuarantined => &["T1204", "T1587.001"],
+        EventKind::FileRestored => &[],
+        EventKind::FeedUpdated | EventKind::FeedRollback => &["T1588.007"],
+        EventKind::SuspiciousProcessChain => &["T1059.004", "T1059.005"],
+        EventKind::RansomwareCanaryTripped | EventKind::RansomwareEntropyBurst => &["T1486"],
+        EventKind::PersistenceChanged => &["T1543.002", "T1053.003"],
+        EventKind::ExecutionBlocked => &["T1059"],
+    }
+}
+
 /// Metadata for a single process observed by the runtime telemetry monitor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessNode {
@@ -620,5 +637,37 @@ mod tests {
         assert_eq!(value["status"], 400);
         assert_eq!(value["title"], "Bad Request");
         assert_eq!(value["detail"], "invalid payload");
+    }
+    #[test]
+    fn maps_every_event_kind_to_well_formed_techniques() {
+        for kind in [
+            EventKind::NetworkIpBlocked,
+            EventKind::NetworkFqdnBlocked,
+            EventKind::FileMalicious,
+            EventKind::FileQuarantined,
+            EventKind::FileRestored,
+            EventKind::FeedUpdated,
+            EventKind::FeedRollback,
+            EventKind::SuspiciousProcessChain,
+            EventKind::RansomwareCanaryTripped,
+            EventKind::RansomwareEntropyBurst,
+            EventKind::PersistenceChanged,
+            EventKind::ExecutionBlocked,
+        ] {
+            for technique in mitre_techniques(kind) {
+                assert!(technique.starts_with('T'), "{kind:?} -> {technique}");
+                assert!(
+                    technique[1..]
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.'),
+                    "{kind:?} -> {technique}"
+                );
+            }
+        }
+        assert_eq!(mitre_techniques(EventKind::FileRestored).len(), 0);
+        assert_eq!(
+            mitre_techniques(EventKind::RansomwareCanaryTripped),
+            ["T1486"]
+        );
     }
 }
