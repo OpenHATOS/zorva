@@ -132,7 +132,13 @@ pub enum InventoryAction {
     Vulns {
         /// Path to a JSON array of advisory records.
         #[arg(long, value_name = "PATH")]
-        advisories: PathBuf,
+        advisories: Option<PathBuf>,
+        /// Path to an OSV JSON export instead of the advisory array.
+        #[arg(long, value_name = "PATH")]
+        osv: Option<PathBuf>,
+        /// Path to a known-exploited CVE list that annotates the feed.
+        #[arg(long, value_name = "PATH")]
+        kev: Option<PathBuf>,
     },
 }
 
@@ -630,14 +636,36 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         }
         Command::Inventory {
-            action: InventoryAction::Vulns {
-                advisories: feed_path,
-            },
+            action:
+                InventoryAction::Vulns {
+                    advisories,
+                    osv,
+                    kev,
+                },
         } => {
+            let mut feed = match (advisories, osv) {
+                (Some(path), None) => {
+                    let text = std::fs::read_to_string(path)?;
+                    serde_json::from_str(&text)?
+                }
+                (None, Some(path)) => {
+                    let text = std::fs::read_to_string(path)?;
+                    zorva_core::protection::advisories::advisories_from_osv_json(&text)
+                        .map_err(CliError::InvalidArgs)?
+                }
+                _ => {
+                    return Err(CliError::InvalidArgs(
+                        "pass exactly one of --advisories or --osv".to_owned(),
+                    ));
+                }
+            };
+            if let Some(path) = kev {
+                let text = std::fs::read_to_string(path)?;
+                let known = zorva_core::protection::advisories::known_exploited_from_json(&text)
+                    .map_err(CliError::InvalidArgs)?;
+                zorva_core::protection::advisories::annotate_known_exploited(&mut feed, &known);
+            }
             let inv = client.packages(false).await?;
-            let feed = std::fs::read_to_string(&feed_path)?;
-            let feed: Vec<zorva_core::protection::advisories::VulnAdvisory> =
-                serde_json::from_str(&feed)?;
             let installed = inv
                 .installed
                 .iter()
@@ -1251,8 +1279,37 @@ mod tests {
         assert!(cli.json);
         match cli.command {
             Command::Inventory {
-                action: InventoryAction::Vulns { advisories },
-            } => assert_eq!(advisories, PathBuf::from("/tmp/feed.json")),
+                action: InventoryAction::Vulns { advisories, .. },
+            } => assert_eq!(advisories, Some(PathBuf::from("/tmp/feed.json"))),
+            _ => panic!("expected vulns command"),
+        }
+    }
+
+    #[test]
+    fn parses_osv_and_kev_feed_paths() {
+        let cli = Cli::try_parse_from([
+            "mdm",
+            "inventory",
+            "vulns",
+            "--osv",
+            "/tmp/osv.json",
+            "--kev",
+            "/tmp/kev.json",
+        ])
+        .expect("parse vulns");
+        match cli.command {
+            Command::Inventory {
+                action:
+                    InventoryAction::Vulns {
+                        advisories,
+                        osv,
+                        kev,
+                    },
+            } => {
+                assert!(advisories.is_none());
+                assert_eq!(osv, Some(PathBuf::from("/tmp/osv.json")));
+                assert_eq!(kev, Some(PathBuf::from("/tmp/kev.json")));
+            }
             _ => panic!("expected vulns command"),
         }
     }

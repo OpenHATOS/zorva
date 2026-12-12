@@ -222,9 +222,157 @@ where
     matches
 }
 
+/// Builds advisories from one OSV record.
+///
+/// Each affected package with a `fixed` range event becomes one advisory.
+///
+/// # Errors
+///
+/// Returns a message when the record lacks an `id` or a usable `affected`
+/// array.
+pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisory>, String> {
+    let id = record
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "OSV record has no id".to_owned())?;
+    let aliases: Vec<String> = record
+        .get("aliases")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(Vec::new, |aliases| {
+            aliases
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    let cves: Vec<String> = aliases
+        .iter()
+        .filter(|alias| alias.starts_with("CVE-"))
+        .cloned()
+        .collect();
+    let severity = record
+        .pointer("/database_specific/severity")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            record
+                .get("severity")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_ascii_lowercase)
+        });
+    let affected = record
+        .get("affected")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "OSV record has no affected packages".to_owned())?;
+    let mut advisories = Vec::new();
+    for entry in affected {
+        let Some(package) = entry
+            .pointer("/package/name")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let fixed = entry
+            .get("ranges")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|ranges| {
+                ranges
+                    .iter()
+                    .filter_map(|range| range.get("events").and_then(serde_json::Value::as_array))
+                    .flat_map(|events| events.iter())
+                    .filter_map(|event| event.get("fixed").and_then(serde_json::Value::as_str))
+                    .next_back()
+                    .map(str::to_owned)
+            });
+        let Some(fixed_version) = fixed else {
+            continue;
+        };
+        advisories.push(VulnAdvisory {
+            id: format!("{id}:{package}"),
+            package: package.to_owned(),
+            fixed_version,
+            severity: severity.clone(),
+            cves: cves.clone(),
+            known_exploited: false,
+            remediation: None,
+        });
+    }
+    if advisories.is_empty() {
+        return Err("OSV record has no fixed versions".to_owned());
+    }
+    Ok(advisories)
+}
+
+/// Parses an OSV document or export, given as a record, an array, or `{"vulns": [...]}`.
+///
+/// # Errors
+///
+/// Returns a message when the JSON is malformed or contains no usable record.
+pub fn advisories_from_osv_json(text: &str) -> Result<Vec<VulnAdvisory>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|err| format!("invalid OSV JSON: {err}"))?;
+    let records: Vec<&serde_json::Value> = if let Some(array) = value.as_array() {
+        array.iter().collect()
+    } else if let Some(array) = value.get("vulns").and_then(serde_json::Value::as_array) {
+        array.iter().collect()
+    } else if value.is_object() {
+        vec![&value]
+    } else {
+        return Err("OSV JSON is not an object or array".to_owned());
+    };
+    let mut advisories = Vec::new();
+    for record in records {
+        if let Ok(mut parsed) = advisories_from_osv(record) {
+            advisories.append(&mut parsed);
+        }
+    }
+    if advisories.is_empty() {
+        return Err("OSV JSON contains no advisory with a fixed version".to_owned());
+    }
+    Ok(advisories)
+}
+
+/// Reads a known-exploited CVE list, given as an array or `{"cve_ids": [...]}`.
+///
+/// # Errors
+///
+/// Returns a message when the JSON is malformed.
+pub fn known_exploited_from_json(text: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|err| format!("invalid KEV JSON: {err}"))?;
+    let items = value
+        .as_array()
+        .or_else(|| value.get("cve_ids").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| "KEV JSON is not an array".to_owned())?;
+    Ok(items
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Marks advisories whose CVE appears in the known-exploited set.
+pub fn annotate_known_exploited(
+    advisories: &mut [VulnAdvisory],
+    known_exploited: &std::collections::BTreeSet<String>,
+) {
+    for advisory in advisories {
+        advisory.known_exploited = advisory
+            .cves
+            .iter()
+            .any(|cve| known_exploited.contains(cve));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{VulnAdvisory, advisory_applies, evr_cmp, match_advisories, rpmvercmp};
+    use super::{
+        VulnAdvisory, advisories_from_osv_json, advisory_applies, annotate_known_exploited,
+        evr_cmp, known_exploited_from_json, match_advisories, rpmvercmp,
+    };
     use std::cmp::Ordering;
 
     fn advisory(package: &str, fixed_version: &str) -> VulnAdvisory {
@@ -270,6 +418,41 @@ mod tests {
         assert_eq!(names, ["bash", "openssl-libs"]);
         assert_eq!(matches[0].remediation(), "sudo dnf upgrade bash");
         assert_eq!(matches[1].installed, "3.0.8-1.fc45");
+    }
+
+    #[test]
+    fn converts_osv_records_and_annotates_known_exploitation() {
+        let document = serde_json::json!({
+            "vulns": [{
+                "id": "FEDORA-2026-osv-1",
+                "aliases": ["CVE-2026-12345"],
+                "database_specific": {"severity": "HIGH"},
+                "affected": [{
+                    "package": {"name": "openssl-libs", "ecosystem": "Fedora"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [
+                        {"introduced": "0"}, {"fixed": "3.0.9-1.fc45"}
+                    ]}]
+                }]
+            }]
+        });
+        let mut advisories = advisories_from_osv_json(&document.to_string()).expect("parse OSV");
+        assert_eq!(advisories.len(), 1);
+        assert_eq!(advisories[0].package, "openssl-libs");
+        assert_eq!(advisories[0].fixed_version, "3.0.9-1.fc45");
+        assert_eq!(advisories[0].severity.as_deref(), Some("high"));
+        assert_eq!(advisories[0].cves, ["CVE-2026-12345"]);
+
+        let kev =
+            known_exploited_from_json(r#"{"cve_ids": ["CVE-2026-12345"]}"#).expect("parse KEV");
+        annotate_known_exploited(&mut advisories, &kev);
+        assert!(advisories[0].known_exploited);
+
+        let matches = match_advisories(
+            vec![("openssl-libs".to_owned(), "3.0.8-1.fc45".to_owned())],
+            &advisories,
+        );
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].advisory.known_exploited);
     }
 
     #[test]
