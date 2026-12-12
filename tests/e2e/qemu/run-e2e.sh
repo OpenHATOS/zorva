@@ -1044,7 +1044,15 @@ if ! jq -e --arg file "$BIN_FIXTURE" '
         ordered_chain and
         (.process.ancestors[0].comm as $root |
             .process.lineage | startswith($root)))' <<<"$BIN_EVENTS" >/dev/null; then
-    jq -c --arg file "$BIN_FIXTURE" '.[] | select(.target == $file)' <<<"$BIN_EVENTS" >&2
+    jq -c --arg file "$BIN_FIXTURE" '
+        .[] | select(.target == $file) |
+        {target, process: (if .process == null then null else {
+            exe: .process.process.exe,
+            sha256: .process.process.sha256,
+            comm: .process.process.comm,
+            ppid: .process.process.ppid,
+            chain: ([.process.ancestors[], .process.process] | map({comm, pid, ppid}))
+        } end)}' <<<"$BIN_EVENTS" >&2
     echo "error: the blocked binary event has the wrong executable, digest or ancestor order" >&2
     exit 1
 fi
