@@ -50,6 +50,7 @@ use tower_http::{
     timeout::TimeoutLayer,
     trace::TraceLayer,
 };
+use utoipa::OpenApi as _;
 use uuid::Uuid;
 use zorva_core::{
     CertRenewRequest, CertRenewResponse, CsrEnrollRequest, CsrEnrollResponse, DeviceCa, DeviceId,
@@ -595,6 +596,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
     let device_router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/api/v1/openapi.json", get(openapi_document))
         .route("/api/v1/ca.pem", get(get_ca_pem))
         .route("/api/v1/policy-keys", get(get_policy_keys))
         .route("/api/v1/enroll/csr", post(enroll_csr))
@@ -1044,8 +1046,22 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    responses((status = 200, description = "The server accepts requests"))
+)]
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// `OpenAPI` document for the annotated routes.
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(healthz))]
+struct ApiDoc;
+
+async fn openapi_document() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
 }
 
 async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError> {
@@ -2544,6 +2560,12 @@ mod tests {
     use zorva_core::{
         AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
     };
+
+    #[test]
+    fn openapi_document_lists_the_health_route() {
+        let document = ApiDoc::openapi();
+        assert!(document.paths.paths.contains_key("/healthz"));
+    }
 
     #[tokio::test]
     async fn health_and_ready_endpoints_return_ok() {

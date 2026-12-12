@@ -25,6 +25,7 @@ reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
+utoipa = "5"
 serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
