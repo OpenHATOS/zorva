@@ -1540,6 +1540,7 @@ async fn enroll(
         let endpoint_changed = guard.api_url.as_deref() != Some(trimmed);
         if endpoint_changed {
             guard.code_policy_keys.clear();
+            guard.pending_bootstrap = None;
             guard.last_management_peer = None;
         }
         guard.api_url = Some(trimmed.to_owned());
@@ -1685,6 +1686,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.last_management_peer = None;
         guard.enrollment_token = None;
         guard.code_policy_keys.clear();
+        guard.pending_bootstrap = None;
         guard.active_bundle = None;
         guard.client_cert = None;
         guard.replace_spec(state.local_policy.clone().unwrap_or_default());
