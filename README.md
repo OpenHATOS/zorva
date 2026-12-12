@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/OpenHATOS/zorva/actions/workflows/docs.yml"><img src="https://github.com/OpenHATOS/zorva/actions/workflows/docs.yml/badge.svg" alt="Documentation website build"></a>
+  <a href="https://github.com/OpenHATOS/zorva/releases/latest"><img src="https://img.shields.io/github/v/release/OpenHATOS/zorva" alt="Latest release"></a>
   <a href="https://openhatos.github.io/zorva/"><img src="https://img.shields.io/badge/docs-openhatos.github.io%2Fzorva-4338CA" alt="Documentation"></a>
   <a href="https://github.com/OpenHATOS/zorva/wiki"><img src="https://img.shields.io/badge/design%20docs-wiki-475569" alt="Design documents in the wiki"></a>
 </p>
@@ -65,8 +66,10 @@ earlier projects and grows from there.
 
 ## 🚀 Quick Start
 
-The first part you can run today is the documentation website. You need
-Git and Node.js 24.
+Download the Fedora packages from [GitHub Releases](https://github.com/OpenHATOS/zorva/releases/latest).
+For installation and server setup, follow the
+[Administrator guide](https://openhatos.github.io/zorva/admin/overview/).
+To run the documentation website locally, install Git and Node.js 24.
 
 ```bash
 git clone https://github.com/OpenHATOS/zorva.git
@@ -107,9 +110,13 @@ protocol and the policy schema, live in `client/` so they stay permissive.
 
 ## 🛠️ Build and install
 
-Build the workspaces from source during development. See the
-[Administrator guide](https://openhatos.github.io/zorva/admin/overview/#build-and-install-the-fedora-agent-rpm)
-to build a local Fedora agent RPM.
+Download the Fedora 45 x86-64 RPMs, `SOURCE_COMMIT`, and `SHA256SUMS` from
+[GitHub Releases](https://github.com/OpenHATOS/zorva/releases/latest).
+In the download directory, check the files with `sha256sum -c SHA256SUMS`.
+For version 0.1.0, install the agent with
+`sudo dnf install ./zorva-agent-0.1.0-1.fc45.x86_64.rpm`.
+For server setup and source builds, see the
+[Administrator guide](https://openhatos.github.io/zorva/admin/overview/).
 
 <details>
 <summary><b>Documentation website</b></summary>
@@ -129,20 +136,28 @@ GitHub Pages on each push to `main`.
 <details>
 <summary><b>Client and server (Rust)</b></summary>
 
-The `client/` and `server/` folders are two separate Cargo workspaces.
-After the code moves in, you build and test each one on its own:
+The `client/` and `server/` folders are separate Cargo workspaces.
+From the repository root, build and test each workspace:
 
 ```bash
-cd client && cargo build --release && cargo test
-cd ../server && cargo build --release && cargo test
+cargo build --manifest-path client/Cargo.toml --release --locked
+cargo test --manifest-path client/Cargo.toml --locked
+cargo build --manifest-path server/Cargo.toml --release --locked
+cargo test --manifest-path server/Cargo.toml --locked
 ```
+
+The root `rust-toolchain.toml` selects the development toolchain.
+The minimum Rust version is 1.100. The agent, CLI, and desktop binaries
+are `zorvad`, `zorva-cli`, and `zorva`. The server package includes
+`zorva-server` and `zorva-relay`. To build the server console, use Node.js
+24 and run `npm --prefix server/console ci` followed by
+`npm --prefix server/console run generate`.
 
 </details>
 
 ## 📖 Usage
 
-Right now, most work in this repository is design work. These are the
-common tasks:
+Common tasks:
 
 | Task | How |
 |------|-----|

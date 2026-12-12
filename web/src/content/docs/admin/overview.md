@@ -8,6 +8,16 @@ sidebar:
 The agent applies local policy and provides endpoint protection on Fedora. Install
 the server to enrol devices and view their status in the administrator console.
 
+## Install release RPMs
+
+Download the Fedora 45 x86-64 RPMs, `SOURCE_COMMIT`, and `SHA256SUMS` from
+[GitHub Releases](https://github.com/OpenHATOS/zorva/releases/latest).
+In the download directory, run `sha256sum -c SHA256SUMS`.
+For version 0.1.0, install the agent with
+`sudo dnf install ./zorva-agent-0.1.0-1.fc45.x86_64.rpm`.
+Install the server with `sudo dnf install ./zorva-server-0.1.0-1.fc45.x86_64.rpm`.
+Follow the server configuration steps below before you start it.
+
 ## Build and install the Fedora agent RPM
 
 Build on Fedora with the project's Rust toolchain, `jq`, `rpm-build`,

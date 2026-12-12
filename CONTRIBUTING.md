@@ -84,8 +84,7 @@ lockfiles, Cargo SBOMs and the rendered Helm chart.
 
 ### Rust workspaces
 
-The Rust checks start when `client/Cargo.toml` or `server/Cargo.toml`
-exists. Use Linux and install Rust through rustup. The root
+Use Linux and install Rust through rustup. The root
 `rust-toolchain.toml` pins the development toolchain. Install
 `cargo-nextest`, `cargo-deny`, `cargo-audit` and `cargo-vet`.
 
@@ -98,10 +97,15 @@ just license-boundary
 
 Use `server` in the first three commands for the server workspace. The
 minimum-version check installs and tests with the highest declared
-minimum Rust version among the workspace members. The import must
-include a lockfile, `deny.toml` and `supply-chain/config.toml` for each
-workspace. The dependency check rejects server crates in the client
-dependency graph.
+minimum Rust version among the workspace members. Each workspace has a
+lockfile, `deny.toml` and `supply-chain/config.toml`. The dependency check
+rejects server crates in the client dependency graph. Use Node.js 24
+to build the server console:
+
+```bash
+npm --prefix server/console ci
+npm --prefix server/console run generate
+```
 
 ### Device management VM test
 
