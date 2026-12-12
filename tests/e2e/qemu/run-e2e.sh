@@ -1007,7 +1007,7 @@ if ! jq -e --arg file "$BIN_FIXTURE" '
     echo "error: the blocked binary event has the wrong executable, digest or ancestor order" >&2
     exit 1
 fi
-echo "  The blocked binary carried its own executable hash and a root-first lineage."
+echo "  The blocked binary carried the pre-exec caller and a root-first lineage."
 
 # The packaged unit sets PrivateTmp=yes; the drop-in above exposes the system /tmp.
 TMP_FIXTURE=/tmp/zorva-tmp-fixture.sh
