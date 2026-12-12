@@ -379,6 +379,7 @@ const fn lifecycle_as_str(lifecycle: CommandLifecycle) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::load_pending_commands;
     use crate::{AppState, DeviceStore, admin_auth, build_router};
     use axum::{
         body::Body,
@@ -392,6 +393,65 @@ mod tests {
         EnqueueCommandRequest, PasskeyAssertionRequest, PasskeyCredentialRecord, RemoteCommandKind,
         SignedRemoteCommand, SyncResponse, generate_random_b64,
     };
+
+    #[tokio::test]
+    async fn pending_commands_replay_until_terminal_and_expire() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let device_id = DeviceId::new();
+        let _peer = crate::tests::register_test_device(&app, device_id, "cmd-replay-01").await;
+        let (cookie, csrf) =
+            crate::tests::create_test_admin_session(&state, AdminRole::Owner).await;
+        let request = EnqueueCommandRequest {
+            kind: RemoteCommandKind::Lock,
+            expires_in_secs: Some(60),
+            wipe_confirm_hostname: None,
+            wipe_target_device: None,
+            wipe_passkey_assertion: None,
+        };
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/commands"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&request).expect("serialize command"),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("enqueue");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let first = load_pending_commands(&state.store, device_id)
+            .await
+            .expect("pending");
+        let second = load_pending_commands(&state.store, device_id)
+            .await
+            .expect("pending");
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(first[0].payload.command_id, second[0].payload.command_id);
+
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            if let Some(list) = guard.commands.get_mut(&device_id) {
+                for command in list {
+                    command.payload.expires_at = Utc::now() - ChronoDuration::seconds(1);
+                }
+            }
+        }
+        assert_eq!(
+            load_pending_commands(&state.store, device_id)
+                .await
+                .expect("pending")
+                .len(),
+            0
+        );
+    }
 
     #[tokio::test]
     #[expect(
