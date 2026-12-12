@@ -136,7 +136,8 @@ events in `selinux-avc.log` in its printed artifact directory.
 ## Dependency updates
 
 Renovate (see `renovate.json`) opens pull requests for npm, Cargo and
-GitHub Actions updates. The CI workflow must pass before a merge.
+GitHub Actions updates. It does not update the frozen source trees under
+`import/`. The CI workflow must pass before a merge.
 
 - Minor and patch updates of npm packages, Cargo crates and GitHub Actions
   merge automatically once the CI checks pass. A broken action update fails

@@ -16,6 +16,11 @@
   },
   "packageRules": [
     {
+      "description": "Do not update dependencies in the frozen source imports",
+      "matchFileNames": ["/^import\\//"],
+      "enabled": false
+    },
+    {
       "description": "Auto-merge minor, patch and digest updates of npm packages, Cargo crates and GitHub Actions after CI passes",
       "matchManagers": ["npm", "cargo", "github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest", "pin", "lockFileMaintenance"],
