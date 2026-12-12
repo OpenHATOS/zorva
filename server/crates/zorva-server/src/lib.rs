@@ -199,6 +199,8 @@ pub struct PublicEnrollConfig {
     pub endpoint: String,
     /// Private HTTPS origin used after the tunnel is up.
     pub private_management_url: String,
+    /// Optional server `WireGuard` interface that receives enrollment peers.
+    pub wireguard_interface: Option<String>,
 }
 
 impl PublicEnrollConfig {
@@ -226,6 +228,9 @@ impl PublicEnrollConfig {
             server_public_key_b64: value("ZORVA_WIREGUARD_PUBLIC_KEY")?,
             endpoint: value("ZORVA_WIREGUARD_ENDPOINT")?,
             private_management_url: value("ZORVA_PRIVATE_MANAGEMENT_URL")?,
+            wireguard_interface: std::env::var("ZORVA_WIREGUARD_INTERFACE")
+                .ok()
+                .filter(|name| !name.trim().is_empty()),
         }))
     }
 }
@@ -787,6 +792,47 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Returns the `wg set` arguments that add one enrollment peer.
+#[must_use]
+pub fn wireguard_peer_args(interface: &str, public_key: &str, address: &str) -> Vec<String> {
+    vec![
+        "set".to_owned(),
+        interface.to_owned(),
+        "peer".to_owned(),
+        public_key.to_owned(),
+        "allowed-ips".to_owned(),
+        address.to_owned(),
+    ]
+}
+
+/// Adds the enrollment peer to the configured server interface.
+///
+/// Runs before the enrollment code is consumed, so a failure leaves the code
+/// usable for a retry.
+///
+/// # Errors
+///
+/// Returns an error when the interface is configured but `wg` fails.
+pub(crate) fn provision_peer(
+    config: &PublicEnrollConfig,
+    public_key: &str,
+    address: &str,
+) -> Result<(), String> {
+    let Some(interface) = &config.wireguard_interface else {
+        return Ok(());
+    };
+    let args = wireguard_peer_args(interface, public_key, address);
+    let output = std::process::Command::new("wg")
+        .args(&args)
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
 }
 
 /// Builds the enrollment-only router served on the public listener.

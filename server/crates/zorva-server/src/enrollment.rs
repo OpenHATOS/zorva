@@ -313,6 +313,12 @@ async fn issue_bootstrap(
         private_management_url: config.private_management_url.clone(),
         issued_at: Utc::now(),
     };
+    crate::provision_peer(config, &payload.device_public_key_b64, &payload.address).map_err(
+        |err| {
+            tracing::error!(%err, "wireguard peer provisioning failed");
+            ApiError::Internal
+        },
+    )?;
     let key = state.active_signing_key().await;
     sign_wireguard_bootstrap(&key, payload)
         .map(Some)
@@ -691,6 +697,7 @@ mod tests {
             server_public_key_b64: "c2VydmVy".to_owned(),
             endpoint: "203.0.113.5:51820".to_owned(),
             private_management_url: "https://zorva.internal".to_owned(),
+            wireguard_interface: None,
         }));
         state
     }
@@ -735,6 +742,30 @@ mod tests {
             issue_bootstrap(&state, device, Some("   ")).await,
             Err(ApiError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn provision_skips_without_an_interface_and_builds_wg_arguments() {
+        let without = crate::PublicEnrollConfig {
+            bind_addr: "127.0.0.1:8443".parse().expect("addr"),
+            origin: "https://zorva.example".to_owned(),
+            server_public_key_b64: "c2VydmVy".to_owned(),
+            endpoint: "203.0.113.5:51820".to_owned(),
+            private_management_url: "https://zorva.internal".to_owned(),
+            wireguard_interface: None,
+        };
+        crate::provision_peer(&without, "ZGV2aWNl", "100.64.0.2/32").expect("skipped");
+        assert_eq!(
+            crate::wireguard_peer_args("wg-srv", "ZGV2aWNl", "100.64.0.2/32"),
+            vec![
+                "set",
+                "wg-srv",
+                "peer",
+                "ZGV2aWNl",
+                "allowed-ips",
+                "100.64.0.2/32"
+            ]
+        );
     }
 
     #[tokio::test]
