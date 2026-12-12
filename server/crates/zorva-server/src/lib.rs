@@ -3123,6 +3123,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn viewer_role_cannot_mutate_and_receives_problem_details() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+
+        let read = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/packs")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("read packs");
+        assert_eq!(read.status(), StatusCode::OK);
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/packs")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "viewer-pack",
+                            "name": "Viewer",
+                            "description": "denied",
+                            "entries": []
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("denied write");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            denied.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+        let body = axum::body::to_bytes(denied.into_body(), 16 * 1024)
+            .await
+            .expect("problem body");
+        let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem json");
+        assert_eq!(problem["status"], 403);
+        assert_eq!(
+            problem["detail"],
+            "viewer role cannot perform state-changing actions"
+        );
+    }
+
+    #[tokio::test]
     async fn recovery_key_escrow_encrypts_and_audits_reveals() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
