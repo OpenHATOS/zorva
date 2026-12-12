@@ -1168,7 +1168,12 @@ for _ in $(seq 1 30); do
     fi
     sleep 1
 done
-[[ "$usb_found" == true ]]
+if [[ "$usb_found" != true ]]; then
+    sudo zorva-cli protect events --json | jq -c '.[] | select(.kind == "usb_device_attached")' >&2 || true
+    sudo journalctl -u zorvad --no-pager -n 50 | grep -i -E 'usb|protect' >&2 || true
+    echo "error: no USB hotplug event was recorded" >&2
+    exit 1
+fi
 echo "  USB hotplug was detected and blocked by the allowlist policy."
 REMOTE_USB_ASSERT
 
