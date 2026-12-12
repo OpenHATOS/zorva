@@ -212,7 +212,8 @@ fn create_tarball(output: &Path, dir: &Path) -> io::Result<()> {
         .arg("-C")
         .arg(dir)
         .args(["-czf", "-", "--"])
-        .arg(".")
+        .args(ARTIFACTS)
+        .arg("SHA256SUMS")
         .stdin(Stdio::null())
         .stdout(Stdio::from(archive.reopen()?))
         .output()?;

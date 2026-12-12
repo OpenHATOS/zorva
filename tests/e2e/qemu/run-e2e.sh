@@ -1207,6 +1207,28 @@ admin_get "/api/v1/devices/$DEVICE_ID" |
     jq -e '.status.protection_summary == {signed_feed_version:1, quarantined_count:0}' >/dev/null
 echo "  Authenticated sync reported the signed feed version and updated the quarantine count after restore."
 
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s <<'REMOTE_TRIAGE'
+set -euo pipefail
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+sudo zorva-cli triage --output "$work/triage.tar.gz" >/dev/null
+if sudo zorva-cli triage --output "$work/triage.tar.gz" >/dev/null 2>&1; then
+    echo "error: triage overwrote an existing archive" >&2
+    exit 1
+fi
+[[ "$(stat -c %a "$work/triage.tar.gz")" == 600 ]]
+[[ "$(stat -c %U "$work/triage.tar.gz")" == root ]]
+sudo tar -xzf "$work/triage.tar.gz" -C "$work"
+cd "$work"
+sudo sha256sum -c SHA256SUMS >/dev/null
+for artifact in processes.jsonl network-sockets.txt kernel-modules.txt persistence.json \
+    nftables.txt protection-events.json quarantine.json agent-journal.txt collection-errors.txt; do
+    sudo test -f "$artifact"
+done
+sudo python3 -c 'import json; assert isinstance(json.load(open("protection-events.json")), list)'
+REMOTE_TRIAGE
+echo "  The packaged CLI wrote a private, checksum-verified triage archive inside the guest."
+
 
 COMMANDS_PATH="/api/v1/devices/$DEVICE_ID/commands"
 queue_isolation_command() {
