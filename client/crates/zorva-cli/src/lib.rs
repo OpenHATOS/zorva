@@ -946,6 +946,10 @@ fn format_protection_events(events: &[zorva_core::protection::SecurityEvent]) ->
             "[{}] {:?} {:?}: {} ({})",
             event.occurred_at, event.severity, event.kind, event.summary, event.target
         );
+        let techniques = zorva_core::protection::mitre_techniques(event.kind);
+        if !techniques.is_empty() {
+            let _ = writeln!(output, "  ATT&CK: {}", techniques.join(", "));
+        }
         if let Some(process) = &event.process {
             let _ = writeln!(output, "  Lineage: {}", process.lineage);
             if let Some(hash) = &process.process.sha256 {
@@ -1403,6 +1407,23 @@ mod tests {
             }
             _ => panic!("expected vulns command"),
         }
+    }
+
+    #[test]
+    fn protection_event_output_includes_attack_tags() {
+        let events: Vec<zorva_core::protection::SecurityEvent> =
+            serde_json::from_value(serde_json::json!([{
+                "id": "6c1e5b1a-0000-4000-8000-0000000000bb",
+                "kind": "execution_blocked",
+                "severity": "high",
+                "summary": "blocked",
+                "target": "/tmp/x",
+                "rule_name": null,
+                "occurred_at": "2026-12-01T00:00:00Z"
+            }]))
+            .expect("events");
+        let output = format_protection_events(&events);
+        assert!(output.contains("ATT&CK: T1059"), "{output}");
     }
 
     #[test]

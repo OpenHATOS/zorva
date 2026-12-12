@@ -74,6 +74,11 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
     };
 
     let mut body = format!("{}\nTarget: {}", event.summary, event.target);
+    let techniques = zorva_core::protection::mitre_techniques(event.kind);
+    if !techniques.is_empty() {
+        body.push_str("\nATT&CK: ");
+        body.push_str(&techniques.join(", "));
+    }
     if let Some(proc_ctx) = &event.process {
         body.push_str("\nLineage: ");
         body.push_str(&proc_ctx.lineage);
@@ -317,6 +322,20 @@ pub async fn send_dbus_notification(_notif: &DesktopNotification) -> Result<u32,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn maps_attack_tags_into_the_notification_body() {
+        let notification = map_event_to_notification(&sample_event(
+            EventKind::ExecutionBlocked,
+            AlertSeverity::High,
+            "/tmp/x",
+        ));
+        assert!(
+            notification.body.contains("ATT&CK: T1059"),
+            "{}",
+            notification.body
+        );
+    }
+
     use jiff::Timestamp;
 
     use super::*;
