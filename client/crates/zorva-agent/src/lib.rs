@@ -3341,4 +3341,65 @@ mod tests {
             .expect("call");
         assert_eq!(run_resp.status(), StatusCode::OK);
     }
+
+    fn test_signed_bootstrap(
+        device_id: DeviceId,
+    ) -> zorva_core::enrollment::SignedWireGuardBootstrap {
+        zorva_core::enrollment::SignedWireGuardBootstrap {
+            payload: zorva_core::enrollment::WireGuardBootstrap {
+                device_id,
+                device_public_key_b64: "device-key".to_owned(),
+                address: "100.64.0.2/32".to_owned(),
+                server_public_key_b64: "server-key".to_owned(),
+                endpoint: "203.0.113.5:51820".to_owned(),
+                private_management_url: "https://10.9.0.1".to_owned(),
+                issued_at: Utc::now(),
+            },
+            key_id: "key".to_owned(),
+            signature_b64: "signature".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_endpoint_clears_a_pending_bootstrap() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let device_id = state.inner.read().await.device.id;
+        state.inner.write().await.pending_bootstrap = Some(test_signed_bootstrap(device_id));
+
+        let _response = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/enroll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "api_url": "https://new.example.invalid",
+                            "enrollment_token": null,
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("send request");
+
+        let guard = state.inner.read().await;
+        assert!(guard.pending_bootstrap.is_none());
+        assert_eq!(
+            guard.api_url.as_deref(),
+            Some("https://new.example.invalid")
+        );
+    }
+
+    #[tokio::test]
+    async fn unenroll_clears_a_pending_bootstrap() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let device_id = state.inner.read().await.device.id;
+        state.inner.write().await.pending_bootstrap = Some(test_signed_bootstrap(device_id));
+
+        let _ = complete_local_unenroll(&state).await;
+
+        assert!(state.inner.read().await.pending_bootstrap.is_none());
+    }
 }
