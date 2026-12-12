@@ -984,6 +984,13 @@ fn embedded_protection_config(
     if let Some(interval) = config.protection_fim_interval_secs {
         protection.fim_interval_secs = interval.get();
     }
+    protection.usb_mode.clone_from(&config.protection_usb_mode);
+    protection
+        .usb_allowlist
+        .clone_from(&config.protection_usb_allowlist);
+    if let Some(interval) = config.protection_usb_interval_secs {
+        protection.usb_interval_secs = interval.get();
+    }
     protection.block_dns_bypass = config.protection_block_dns_bypass;
     protection.fanotify_allowlist_required = config.protection_allowlist_required;
     protection.fanotify_audit_only = config.protection_audit_only;
