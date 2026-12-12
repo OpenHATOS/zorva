@@ -751,6 +751,7 @@ Tunnel. Set these values in `/etc/zorva/server.env`, then restart `zorva-server`
 | `ZORVA_WIREGUARD_PUBLIC_KEY` | Server WireGuard public key in Base64 |
 | `ZORVA_WIREGUARD_ENDPOINT` | Server WireGuard UDP endpoint, for example `203.0.113.5:51820` |
 | `ZORVA_PRIVATE_MANAGEMENT_URL` | Private HTTPS origin that the device uses after the tunnel is up |
+| `ZORVA_WIREGUARD_INTERFACE` | Optional server interface, for example `wg-srv`. Set it to add each enrollment peer with `wg set`. |
 
 The listener uses the same TLS certificate and key as the main server. It
 serves only `/healthz`, `/api/v1/ca.pem`, `/api/v1/policy-keys`,
@@ -771,8 +772,10 @@ Verify it with the keys in the enrollment code.
 The tunnel address comes from the device identifier. A repeated enrolment of
 the same device therefore returns the same address.
 
-The listener does not create peers itself. Add the returned public key and
-address to the server WireGuard configuration.
+When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
+that interface before the code is consumed. A failure returns an error and the
+code stays usable for a retry. Without the setting, add the returned public key
+and address to the server WireGuard configuration by hand.
 
 When the signed payload verifies and the device key matches, the agent creates
 or reuses its own `wg-mdm0` interface, installs the local private key, adds the
