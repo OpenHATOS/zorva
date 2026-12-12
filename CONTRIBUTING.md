@@ -107,6 +107,34 @@ npm --prefix server/console ci
 npm --prefix server/console run generate
 ```
 
+### SELinux policy package
+
+The optional policy RPM needs `selinux-policy-devel`, which many hosts do not
+install. Build it in a disposable Fedora 45 container from a staged copy of the
+spec, the policy sources, and both license files:
+
+```bash
+set -euo pipefail
+stage="$(mktemp -d)"
+mkdir -p "$stage/client/deploy/rpm"
+cp client/deploy/rpm/zorva-agent-selinux.spec "$stage/client/deploy/rpm/"
+cp -r client/deploy/selinux "$stage/client/deploy/"
+cp client/LICENSE-MIT client/LICENSE-APACHE "$stage/client/"
+mkdir -p "$stage/out"
+chmod -R a+rwX "$stage"
+podman run --rm -v "$stage:/src:ro,z" -v "$stage/out:/out:z" fedora:45 bash -lc '
+  dnf -y -q install make rpm-build selinux-policy-devel gzip tar diffutils
+  rpmbuild -bb /src/client/deploy/rpm/zorva-agent-selinux.spec \
+    --define "_topdir /tmp/top" --define "_rpmdir /out" \
+    --define "debug_package %{nil}" --define "zorva_version 0.1.0" \
+    --define "zorva_workspace /src/client" \
+    --define "zorva_binaries /nonexistent"'
+rpm -qpl "$stage/out/noarch/"*.rpm
+rm -rf "$stage"
+```
+
+The package must list `mdm_serviced.pp` and both licenses.
+
 ### Device management VM test
 
 Run `just vm-mdm` on Linux with QEMU/KVM, OpenSSH, curl, jq, and either
