@@ -131,6 +131,10 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_FANOTIFY_FAIL_CLOSED", default_value_t = false)]
     pub fanotify_fail_closed: bool,
 
+    /// Allow execution in watched directories only when the SHA-256 is allowlisted.
+    #[arg(long, env = "EEP_FANOTIFY_ALLOWLIST_REQUIRED", default_value_t = false)]
+    pub fanotify_allowlist_required: bool,
+
     /// Maximum milliseconds allowed per `fanotify` scan before applying fail-open/closed policy.
     #[arg(long, env = "EEP_FANOTIFY_TIMEOUT_MS", default_value_t = 2000)]
     pub fanotify_timeout_ms: u64,
@@ -209,6 +213,7 @@ impl ServiceConfig {
             enable_watcher: false,
             enable_fanotify: false,
             fanotify_fail_closed: false,
+            fanotify_allowlist_required: false,
             fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
             enable_ransomware_guard: false,
@@ -1583,6 +1588,7 @@ fn start_fanotify_guard(
     }
     let policy = scanner::fanotify::FanotifyPolicy {
         fail_closed: config.fanotify_fail_closed,
+        allowlist_required: config.fanotify_allowlist_required,
         timeout: Duration::from_millis(config.fanotify_timeout_ms.max(50)),
         ..scanner::fanotify::FanotifyPolicy::default()
     };
@@ -1794,6 +1800,7 @@ mod tests {
             enable_watcher: false,
             enable_fanotify: false,
             fanotify_fail_closed: false,
+            fanotify_allowlist_required: false,
             fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
             enable_ransomware_guard: false,

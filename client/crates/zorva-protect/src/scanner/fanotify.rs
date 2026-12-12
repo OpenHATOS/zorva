@@ -23,6 +23,8 @@ pub struct FanotifyPolicy {
     pub timeout: Duration,
     /// Maximum number of `(dev, ino, ctime, policy_gen, masquerade_ext)` entries retained in the verdict cache.
     pub cache_capacity: usize,
+    /// When `true`, a clean verdict allows execution only when its SHA-256 is allowlisted.
+    pub allowlist_required: bool,
 }
 
 impl Default for FanotifyPolicy {
@@ -31,6 +33,7 @@ impl Default for FanotifyPolicy {
             fail_closed: false,
             timeout: Duration::from_millis(2000),
             cache_capacity: 4096,
+            allowlist_required: false,
         }
     }
 }
@@ -192,6 +195,7 @@ pub fn is_within_watched_dirs(candidate: &Path, watch_dirs: &[PathBuf]) -> bool 
 pub fn evaluate_timed_scan(
     result: Option<std::io::Result<ScanReport>>,
     policy: &FanotifyPolicy,
+    is_allowlisted: &dyn Fn(&str) -> bool,
 ) -> (FanotifyDecision, bool) {
     if let Some(Ok(report)) = result {
         let decision = match report.verdict {
@@ -199,6 +203,12 @@ pub fn evaluate_timed_scan(
                 rule_name: report.rule_name,
                 sha256: report.sha256,
             },
+            ScanVerdict::Clean if policy.allowlist_required && !is_allowlisted(&report.sha256) => {
+                FanotifyDecision::Deny {
+                    rule_name: Some("Fanotify.Allowlist".to_owned()),
+                    sha256: report.sha256,
+                }
+            }
             ScanVerdict::Clean => FanotifyDecision::Allow,
         };
         (decision, true)
@@ -601,13 +611,14 @@ mod linux_impl {
         let deadline = tokio::time::Instant::now() + policy.timeout;
 
         runtime_handle.spawn(async move {
+            let allow_index = threats_c.read().await.clone();
             let timed = tokio::time::timeout_at(deadline, async {
                 let permit = slots_c.acquire_owned().await.ok()?;
-                let threats_snapshot = threats_c.read().await.clone();
+                let scan_index = allow_index.clone();
                 let scan_path = resolved_path.clone();
                 let scan_res = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    scan_reader_with_yara(file, file_size, &scan_path, &threats_snapshot, &yara_c)
+                    scan_reader_with_yara(file, file_size, &scan_path, &scan_index, &yara_c)
                 })
                 .await
                 .ok()?;
@@ -617,7 +628,8 @@ mod linux_impl {
             .ok()
             .flatten();
 
-            let (decision, cacheable) = evaluate_timed_scan(timed, &policy);
+            let (decision, cacheable) =
+                evaluate_timed_scan(timed, &policy, &|sha| allow_index.is_hash_allowlisted(sha));
             if cacheable && let Ok(mut guard) = cache_c.lock() {
                 guard.insert(cache_key, decision.clone());
             }
@@ -736,7 +748,7 @@ mod tests {
             fail_closed: false,
             ..FanotifyPolicy::default()
         };
-        let (decision_open, cacheable_open) = evaluate_timed_scan(None, &fail_open);
+        let (decision_open, cacheable_open) = evaluate_timed_scan(None, &fail_open, &|_| false);
         assert_eq!(decision_open, FanotifyDecision::Allow);
         assert!(!cacheable_open);
 
@@ -747,6 +759,7 @@ mod tests {
         let (decision_closed, cacheable_closed) = evaluate_timed_scan(
             Some(Err(std::io::Error::other("transient read failure"))),
             &fail_closed,
+            &|_| false,
         );
         assert!(matches!(decision_closed, FanotifyDecision::Deny { .. }));
         assert!(!cacheable_closed);
@@ -760,9 +773,34 @@ mod tests {
             quarantined_id: None,
         };
         let (decision_clean, cacheable_clean) =
-            evaluate_timed_scan(Some(Ok(clean_report)), &fail_closed);
+            evaluate_timed_scan(Some(Ok(clean_report)), &fail_closed, &|_| false);
         assert_eq!(decision_clean, FanotifyDecision::Allow);
         assert!(cacheable_clean);
+    }
+
+    #[test]
+    fn allowlist_mode_denies_clean_files_that_are_not_allowlisted() {
+        let policy = FanotifyPolicy {
+            allowlist_required: true,
+            ..FanotifyPolicy::default()
+        };
+        let report = ScanReport {
+            path: "/tmp/dropped".to_owned(),
+            sha256: "ab".repeat(32),
+            file_size: 8,
+            verdict: ScanVerdict::Clean,
+            rule_name: None,
+            quarantined_id: None,
+        };
+        let (denied, cacheable) = evaluate_timed_scan(Some(Ok(report.clone())), &policy, &|_| false);
+        assert!(matches!(denied, FanotifyDecision::Deny { .. }));
+        assert!(cacheable);
+
+        let (allowed, cacheable) = evaluate_timed_scan(Some(Ok(report)), &policy, &|sha| {
+            sha == "ab".repeat(32)
+        });
+        assert_eq!(allowed, FanotifyDecision::Allow);
+        assert!(cacheable);
     }
 
     #[test]
