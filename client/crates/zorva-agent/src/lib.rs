@@ -190,6 +190,8 @@ struct PersistedState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     code_policy_keys: Vec<TrustedPolicyKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_bootstrap: Option<zorva_core::enrollment::SignedWireGuardBootstrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     check_snapshot: Option<CheckSnapshot>,
 }
 
@@ -208,6 +210,7 @@ impl PersistedState {
             last_policy_sequence: 0,
             last_management_peer: None,
             code_policy_keys: Vec::new(),
+            pending_bootstrap: None,
             check_snapshot: None,
         }
     }
@@ -237,6 +240,7 @@ struct InnerState {
     management_pin: Option<ManagementPin>,
     last_management_peer: Option<SocketAddr>,
     code_policy_keys: Vec<TrustedPolicyKey>,
+    pending_bootstrap: Option<zorva_core::enrollment::SignedWireGuardBootstrap>,
 }
 
 impl InnerState {
@@ -342,6 +346,9 @@ impl ServiceState {
         let code_policy_keys = persisted
             .filter(|saved| saved.api_url == api_url)
             .map_or_else(Vec::new, |saved| saved.code_policy_keys.clone());
+        let pending_bootstrap = persisted
+            .filter(|saved| saved.api_url == api_url)
+            .and_then(|saved| saved.pending_bootstrap.clone());
         let code_keyring = PolicyKeyRing::from_keys(&code_policy_keys)
             .ok()
             .filter(|_| policy_keyring.is_empty() && !code_policy_keys.is_empty());
@@ -447,6 +454,7 @@ impl ServiceState {
                 management_pin: None,
                 last_management_peer,
                 code_policy_keys,
+                pending_bootstrap,
             })),
             http,
             management_ca: config.management_ca.clone(),
@@ -742,6 +750,7 @@ impl ServiceState {
                     last_policy_sequence: guard.last_policy_sequence,
                     last_management_peer: guard.last_management_peer,
                     code_policy_keys: guard.code_policy_keys.clone(),
+                    pending_bootstrap: guard.pending_bootstrap.clone(),
                     check_snapshot: guard
                         .evaluated_checks
                         .as_ref()

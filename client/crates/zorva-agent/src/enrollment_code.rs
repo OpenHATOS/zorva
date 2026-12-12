@@ -27,6 +27,11 @@ pub(crate) async fn enroll(
         if guard.isolation_active {
             return crate::isolation_configuration_conflict();
         }
+        if let (Some(pending), None) = (guard.pending_bootstrap.clone(), guard.api_url.as_ref()) {
+            let keys = guard.code_policy_keys.clone();
+            drop(guard);
+            return retry_pending_bootstrap(&state, &pending, &keys).await;
+        }
         if guard.api_url.is_some() {
             return error(
                 StatusCode::CONFLICT,
@@ -70,17 +75,7 @@ pub(crate) async fn enroll(
         Ok(enrolled) => enrolled,
         Err((status, detail)) => return error(status, detail),
     };
-    let bootstrap = match apply_bootstrap(&state, &bundle, &enrolled).await {
-        Ok(private_url) => private_url,
-        Err(detail) => {
-            let mut guard = state.inner.write().await;
-            guard.device.status.facts.insert(
-                "wireguard_bootstrap".to_owned(),
-                format!("failed: {detail}"),
-            );
-            None
-        }
-    };
+    let bootstrap = apply_bootstrap(&state, &bundle, &enrolled).await;
     let mut guard = state.inner.write().await;
     if guard.isolation_active {
         return crate::isolation_configuration_conflict();
@@ -88,14 +83,17 @@ pub(crate) async fn enroll(
     if let Err(detail) = persist_certificate(&state, &enrolled.certificate) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, detail);
     }
-    guard.api_url = Some(bootstrap.clone().unwrap_or_else(|| api_url.to_owned()));
-    guard.device.status.facts.insert(
-        "wireguard_bootstrap".to_owned(),
-        bootstrap.map_or_else(
-            || "not-configured".to_owned(),
-            |url| format!("ready: {url}"),
-        ),
-    );
+    let (url, fact) = bootstrap_state(&bootstrap, api_url);
+    guard.api_url = url;
+    guard.pending_bootstrap = match &bootstrap {
+        Err(_) => enrolled.wireguard_bootstrap.clone(),
+        Ok(_) => None,
+    };
+    guard
+        .device
+        .status
+        .facts
+        .insert("wireguard_bootstrap".to_owned(), fact);
     guard.enrollment_token = None;
     guard.code_policy_keys = bundle.trusted_policy_keys;
     guard.device.enrollment = enrolled.enrollment;
@@ -158,6 +156,84 @@ async fn apply_bootstrap(
             .trim_end_matches('/')
             .to_owned(),
     ))
+}
+
+/// Retries a pending bootstrap without redeeming the enrollment code again.
+async fn retry_pending_bootstrap(
+    state: &ServiceState,
+    pending: &zorva_core::enrollment::SignedWireGuardBootstrap,
+    keys: &[zorva_core::TrustedPolicyKey],
+) -> Response {
+    let Ok(ring) = PolicyKeyRing::from_keys(keys) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "The enrolled device has no policy keys.",
+        );
+    };
+    if let Err(detail) = zorva_core::enrollment::verify_wireguard_bootstrap(&ring, pending) {
+        let message = format!("The pending bootstrap is not valid: {detail}");
+        return error(StatusCode::BAD_REQUEST, &message);
+    }
+    match apply_signed_bootstrap(state, pending).await {
+        Ok(()) => {
+            let mut guard = state.inner.write().await;
+            guard.api_url = Some(
+                pending
+                    .payload
+                    .private_management_url
+                    .trim_end_matches('/')
+                    .to_owned(),
+            );
+            guard.pending_bootstrap = None;
+            guard.device.status.facts.insert(
+                "wireguard_bootstrap".to_owned(),
+                format!("ready: {}", pending.payload.private_management_url),
+            );
+            let snapshot = LocalServiceStatus {
+                device: guard.device.clone(),
+                api_url: guard.api_url.clone(),
+                last_sync: guard.last_sync,
+            };
+            drop(guard);
+            state.persist_current().await;
+            (StatusCode::OK, Json(snapshot)).into_response()
+        }
+        Err(detail) => {
+            let message = format!("The WireGuard bootstrap still fails: {detail}");
+            error(StatusCode::BAD_GATEWAY, &message)
+        }
+    }
+}
+
+/// Verifies the signed bootstrap, applies the peer, and returns the private origin.
+async fn apply_signed_bootstrap(
+    state: &ServiceState,
+    signed: &zorva_core::enrollment::SignedWireGuardBootstrap,
+) -> Result<(), String> {
+    let payload = &signed.payload;
+    let device_id = state.inner.read().await.device.id;
+    if payload.device_id != device_id {
+        return Err("bootstrap names a different device".to_owned());
+    }
+    let Some(public_key) = state.enrollment_wireguard_public_key() else {
+        return Err("the agent has no WireGuard key".to_owned());
+    };
+    if payload.device_public_key_b64 != public_key {
+        return Err("bootstrap names a different device key".to_owned());
+    }
+    let server_key = payload.server_public_key_b64.clone();
+    let endpoint = payload.endpoint.clone();
+    let address = payload.address.clone();
+    let key = state
+        .state_path
+        .as_ref()
+        .map(|path| path.with_extension("mesh.key"))
+        .ok_or_else(|| "the agent has no state path for the WireGuard key".to_owned())?;
+    tokio::task::spawn_blocking(move || {
+        zorva_mesh::apply_bootstrap_peer(&key, &address, &server_key, &endpoint)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 async fn request_certificate(
@@ -239,7 +315,22 @@ fn persist_certificate(
     Ok(())
 }
 
-fn error(status: StatusCode, detail: &'static str) -> Response {
+/// Returns the sync origin and the status fact for an enrollment bootstrap.
+///
+/// A failed bootstrap keeps no sync origin, because the enrollment-only
+/// origin answers sync requests with 404 and the device must stay retryable.
+fn bootstrap_state(
+    outcome: &Result<Option<String>, String>,
+    enrollment_url: &str,
+) -> (Option<String>, String) {
+    match outcome {
+        Ok(Some(private_url)) => (Some(private_url.clone()), format!("ready: {private_url}")),
+        Ok(None) => (Some(enrollment_url.to_owned()), "not-configured".to_owned()),
+        Err(detail) => (None, format!("failed: {detail}")),
+    }
+}
+
+fn error(status: StatusCode, detail: impl Into<String>) -> Response {
     let problem = ProblemDetails::new(
         "https://openhatos.org/problems/enrollment-code",
         "Enrollment failed",
@@ -247,4 +338,34 @@ fn error(status: StatusCode, detail: &'static str) -> Response {
         detail,
     );
     (status, Json(problem)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bootstrap_state;
+
+    #[test]
+    fn a_failed_bootstrap_keeps_no_sync_origin() {
+        let (url, fact) =
+            bootstrap_state(&Err("wg set failed".to_owned()), "https://enrol.example");
+        assert_eq!(url, None);
+        assert_eq!(fact, "failed: wg set failed");
+    }
+
+    #[test]
+    fn a_bootstrap_without_transfer_uses_the_enrollment_origin() {
+        let (url, fact) = bootstrap_state(&Ok(None), "https://enrol.example");
+        assert_eq!(url.as_deref(), Some("https://enrol.example"));
+        assert_eq!(fact, "not-configured");
+    }
+
+    #[test]
+    fn a_ready_bootstrap_switches_to_the_private_origin() {
+        let (url, fact) = bootstrap_state(
+            &Ok(Some("https://10.9.0.1".to_owned())),
+            "https://enrol.example",
+        );
+        assert_eq!(url.as_deref(), Some("https://10.9.0.1"));
+        assert_eq!(fact, "ready: https://10.9.0.1");
+    }
 }
