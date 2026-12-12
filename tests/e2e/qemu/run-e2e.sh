@@ -559,6 +559,7 @@ FEED_PUBLIC_KEY="$(openssl pkey -in "$HOME/vm-feed.key" -pubout -outform DER |
     tail -c 32 | od -An -v -tx1 | tr -d '[:space:]')"
 sudo tee /etc/systemd/system/zorvad.service.d/policy-keys.conf >/dev/null <<EOF
 [Service]
+PrivateTmp=no
 Environment=MDM_POLICY_TRUSTED_KEYS=${TRUSTED_POLICY_KEYS}
 Environment=ZORVA_TLS_CA_PATH=/etc/mdm-e2e-ca.pem
 Environment=ZORVA_MESH_ENDPOINT=10.42.0.20:51820
@@ -568,7 +569,7 @@ Environment=ZORVA_PROTECTION_IP_FILTER=true
 Environment=ZORVA_PROTECTION_CANARY_DIRS=/var/lib/zorva/canaries
 Environment=ZORVA_PROTECTION_DNS_UPSTREAM=127.0.0.1:53
 Environment=ZORVA_PROTECTION_MANAGE_RESOLVED=true
-Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/zorva/downloads
+Environment=ZORVA_PROTECTION_WATCH_DIRS=/var/lib/zorva/downloads:/tmp
 Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000
 Environment=ZORVA_PROTECTION_PERSISTENCE_INTERVAL_SECS=2
 Environment=ZORVA_PROTECTION_SNAPSHOT_SOURCE=/var/lib/zorva/rollback-vm/documents
@@ -983,6 +984,24 @@ jq -n --arg digest "$ALLOW_DIGEST" '{kind:"sha256", value:$digest, action:"allow
         -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/protect/rules
 sudo "$ALLOW_FIXTURE"
 echo "  Allowlist mode blocked the clean fixture and allowed it after an allow rule."
+
+# The packaged unit sets PrivateTmp=yes; the drop-in above exposes the system /tmp.
+TMP_FIXTURE=/tmp/zorva-tmp-fixture.sh
+printf '#!/bin/sh\necho tmp-fixture\nexit 0\n' | sudo tee "$TMP_FIXTURE" >/dev/null
+sudo chmod 0755 "$TMP_FIXTURE"
+if sudo "$TMP_FIXTURE"; then
+    echo "error: allowlist mode allowed a clean /tmp fixture without a rule" >&2
+    exit 1
+fi
+sudo zorva-cli protect events --json | jq -e --arg file "$TMP_FIXTURE" '
+    any(.[]; .kind == "execution_blocked" and .target == $file and
+        .rule_name == "Fanotify.Allowlist")' >/dev/null
+TMP_DIGEST="$(sha256sum "$TMP_FIXTURE" | cut -d ' ' -f 1)"
+jq -n --arg digest "$TMP_DIGEST" '{kind:"sha256", value:$digest, action:"allow"}' |
+    sudo curl -fsS --unix-socket /run/zorva/zorva.sock -o /dev/null \
+        -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/protect/rules
+sudo "$TMP_FIXTURE"
+echo "  Allowlist mode blocked a clean /tmp fixture and allowed it after an allow rule."
 
 # Audit mode records a blocked verdict but lets the execution proceed.
 sudo tee -a /etc/systemd/system/zorvad.service.d/policy-keys.conf >/dev/null <<'EOF'
