@@ -80,6 +80,9 @@ pub struct CsrEnrollRequest {
     pub form_factor: FormFactor,
     /// Signed proof-of-possession CSR.
     pub csr: DeviceCsr,
+    /// `WireGuard` public key the agent generated before enrollment.
+    #[serde(default)]
+    pub wireguard_pubkey_b64: Option<String>,
 }
 
 /// Response returned by `POST /api/v1/enroll/csr`.
@@ -89,6 +92,9 @@ pub struct CsrEnrollResponse {
     pub enrollment: EnrollmentState,
     /// Issued short-lived mTLS client certificate bundle.
     pub certificate: ClientCertBundle,
+    /// Signed `WireGuard` peer settings for the first tunnel.
+    #[serde(default)]
+    pub wireguard_bootstrap: Option<crate::enrollment::SignedWireGuardBootstrap>,
 }
 
 /// Request sent by `mdm-serviced` to `POST /api/v1/enroll/renew`.

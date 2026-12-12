@@ -739,6 +739,42 @@ The rollout stage records the health decision. Use `GET /api/v1/rollouts`
 to see the stage and device counts, and `GET /api/v1/audit` for the
 transition record.
 
+## Public enrollment listener
+
+An Internet-connected device can enrol without Tailscale or a Cloudflare
+Tunnel. Set these values in `/etc/zorva/server.env`, then restart `zorva-server`:
+
+| Setting | Value |
+| --- | --- |
+| `ZORVA_PUBLIC_ENROLL_BIND` | Address for the enrollment-only listener, for example `0.0.0.0:443` |
+| `ZORVA_PUBLIC_ENROLL_ORIGIN` | Public HTTPS origin written into new enrollment codes, for example `https://zorva.example.org` |
+| `ZORVA_WIREGUARD_PUBLIC_KEY` | Server WireGuard public key in Base64 |
+| `ZORVA_WIREGUARD_ENDPOINT` | Server WireGuard UDP endpoint, for example `203.0.113.5:51820` |
+| `ZORVA_PRIVATE_MANAGEMENT_URL` | Private HTTPS origin that the device uses after the tunnel is up |
+
+The listener uses the same TLS certificate and key as the main server. It
+serves only `/healthz`, `/api/v1/ca.pem`, `/api/v1/policy-keys`,
+`/api/v1/enroll/csr`, and `/api/v1/enroll/code`. Device sync, device data and
+administrator routes return `404` on the public listener.
+
+Open the public TCP port for HTTPS and the WireGuard UDP port on the host
+firewall. Keep the administrator console, the management API and the database
+on private addresses.
+
+An agent that has `wireguard-tools` and a state path generates its WireGuard
+key locally and sends the public key with the enrollment request. The server
+signs a bootstrap payload with its active policy signing key. The payload
+carries the device identity, the device public key, the assigned tunnel
+address, the server public key and endpoint, and the private management URL.
+Verify it with the keys in the enrollment code.
+
+The tunnel address comes from the device identifier. A repeated enrolment of
+the same device therefore returns the same address.
+
+The listener does not create peers itself. Add the returned public key and
+address to the server WireGuard configuration. Automatic tunnel setup and the
+switch to the private management URL in the agent are not available yet.
+
 ## Enrol with a CA-pinned code
 
 Create a code in **Fleet Operations** in the administrator console. You

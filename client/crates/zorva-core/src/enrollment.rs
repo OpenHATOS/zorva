@@ -124,6 +124,83 @@ pub fn verify_ca_pin_sha256(ca_der: &[u8], expected_hex: &str) -> Result<(), Str
     Ok(())
 }
 
+/// `WireGuard` peer settings issued with an enrollment code.
+///
+/// The server signs this payload with its policy signing key, so the agent can
+/// verify it with the keys carried in the enrollment code before it changes any
+/// network configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardBootstrap {
+    /// Device the peer belongs to.
+    pub device_id: DeviceId,
+    /// Device `WireGuard` public key, Base64 encoded.
+    pub device_public_key_b64: String,
+    /// Assigned tunnel address in CIDR form, for example `100.64.0.2/32`.
+    pub address: String,
+    /// Server `WireGuard` public key, Base64 encoded.
+    pub server_public_key_b64: String,
+    /// Server UDP endpoint, for example `203.0.113.5:51820`.
+    pub endpoint: String,
+    /// Private HTTPS origin used for sync after the tunnel is up.
+    pub private_management_url: String,
+    /// Issue time of this payload.
+    pub issued_at: DateTime<Utc>,
+}
+
+/// Signed [`WireGuardBootstrap`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedWireGuardBootstrap {
+    /// Bootstrap payload.
+    pub payload: WireGuardBootstrap,
+    /// Signing key identifier.
+    pub key_id: String,
+    /// Base64-encoded Ed25519 signature over the canonical JSON payload.
+    pub signature_b64: String,
+}
+
+/// Returns the deterministic mesh slot for a device.
+///
+/// The slot depends only on the device identifier, so repeated enrollment of the
+/// same device cannot allocate a second peer.
+#[must_use]
+pub fn mesh_slot(device_id: DeviceId) -> u32 {
+    let uuid = device_id.as_uuid();
+    let bytes = uuid.as_bytes();
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 65_534
+}
+
+/// Signs a [`WireGuardBootstrap`].
+///
+/// # Errors
+///
+/// Returns [`crate::PolicyBundleError::SigningFailed`] if serialization fails.
+pub fn sign_wireguard_bootstrap(
+    signing_key: &crate::PolicySigningKey,
+    payload: WireGuardBootstrap,
+) -> Result<SignedWireGuardBootstrap, crate::PolicyBundleError> {
+    let bytes =
+        serde_json::to_vec(&payload).map_err(|_| crate::PolicyBundleError::SigningFailed)?;
+    Ok(SignedWireGuardBootstrap {
+        signature_b64: signing_key.sign_raw(&bytes),
+        key_id: signing_key.key_id().to_owned(),
+        payload,
+    })
+}
+
+/// Verifies a [`SignedWireGuardBootstrap`] against a key ring.
+///
+/// # Errors
+///
+/// Returns [`crate::PolicyBundleError`] if the signature does not verify.
+pub fn verify_wireguard_bootstrap(
+    keyring: &crate::PolicyKeyRing,
+    bootstrap: &SignedWireGuardBootstrap,
+) -> Result<(), crate::PolicyBundleError> {
+    let bytes = serde_json::to_vec(&bootstrap.payload)
+        .map_err(|err| crate::PolicyBundleError::InvalidPayload(err.to_string()))?;
+    keyring.verify_raw(&bootstrap.key_id, &bytes, &bootstrap.signature_b64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +224,35 @@ mod tests {
 
         assert!(verify_ca_pin_sha256(ca.ca_cert_der(), &fp).is_ok());
         assert!(verify_ca_pin_sha256(ca.ca_cert_der(), "0000").is_err());
+    }
+
+    #[test]
+    fn wireguard_bootstrap_signature_binds_the_peer() {
+        let key = PolicySigningKey::generate("wg-1").expect("key");
+        let ring = crate::PolicyKeyRing::from_keys(&[key.public_key()]).expect("ring");
+        let device = DeviceId::new();
+        let payload = WireGuardBootstrap {
+            device_id: device,
+            device_public_key_b64: "ZGV2aWNlLWtleQ==".to_owned(),
+            address: "100.64.0.2/32".to_owned(),
+            server_public_key_b64: "c2VydmVyLWtleQ==".to_owned(),
+            endpoint: "203.0.113.5:51820".to_owned(),
+            private_management_url: "https://zorva.internal".to_owned(),
+            issued_at: Utc::now(),
+        };
+        let mut signed = sign_wireguard_bootstrap(&key, payload.clone()).expect("sign");
+        assert_eq!(signed.key_id, "wg-1");
+        verify_wireguard_bootstrap(&ring, &signed).expect("verify");
+
+        signed.payload.address = "100.64.9.9/32".to_owned();
+        assert!(verify_wireguard_bootstrap(&ring, &signed).is_err());
+    }
+
+    #[test]
+    fn mesh_slot_is_stable_per_device() {
+        let device = DeviceId::new();
+        assert_eq!(mesh_slot(device), mesh_slot(device));
+        assert!(mesh_slot(device) < 65_534);
+        assert_ne!(mesh_slot(device), mesh_slot(DeviceId::new()));
     }
 }

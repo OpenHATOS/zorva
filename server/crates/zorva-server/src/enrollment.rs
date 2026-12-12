@@ -11,8 +11,9 @@ use uuid::Uuid;
 use zorva_core::{
     AdminSessionInfo, CodeEnrollRequest, CreateEnrollmentCodeRequest, DeviceAssignment,
     DeviceRecord, DeviceSpec, DeviceState, DeviceStatus, EnrollmentCodeBundle, EnrollmentCodeView,
-    EnrollmentState, FormFactor, PackageSummary, Platform, generate_random_token, hash_token_hex,
-    sha256_fingerprint_hex, validate_hostname, verify_ca_pin_sha256,
+    EnrollmentState, FormFactor, PackageSummary, Platform, WireGuardBootstrap,
+    generate_random_token, hash_token_hex, mesh_slot, sha256_fingerprint_hex,
+    sign_wireguard_bootstrap, validate_hostname, verify_ca_pin_sha256,
 };
 
 #[derive(Debug, Clone)]
@@ -77,6 +78,7 @@ pub(crate) async fn create_enrollment_code(
     let api_url = req
         .api_url
         .filter(|u| !u.trim().is_empty())
+        .or_else(|| state.public_enroll().map(|config| config.origin.clone()))
         .unwrap_or_else(|| "https://mdm.example.com".to_owned());
     let bundle = EnrollmentCodeBundle {
         api_url,
@@ -218,6 +220,7 @@ pub(crate) async fn enroll_code_csr(
 ) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
     verify_ca_pin_sha256(state.device_ca.ca_cert_der(), pin).map_err(ApiError::Forbidden)?;
     let (record, cert) = prepare_csr_enrollment(state, &req)?;
+    let bootstrap = issue_bootstrap(state, record.id, req.wireguard_pubkey_b64.as_deref()).await?;
     let record = redeem_code(
         &state.store,
         token,
@@ -230,6 +233,7 @@ pub(crate) async fn enroll_code_csr(
         Json(zorva_core::CsrEnrollResponse {
             enrollment: record.enrollment,
             certificate: cert,
+            wireguard_bootstrap: bootstrap,
         }),
     ))
 }
@@ -239,6 +243,7 @@ pub(crate) async fn enroll_bootstrap_csr(
     req: zorva_core::CsrEnrollRequest,
 ) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
     let (record, cert) = prepare_csr_enrollment(state, &req)?;
+    let bootstrap = issue_bootstrap(state, record.id, req.wireguard_pubkey_b64.as_deref()).await?;
     match &state.store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
@@ -280,8 +285,38 @@ pub(crate) async fn enroll_bootstrap_csr(
         Json(zorva_core::CsrEnrollResponse {
             enrollment: EnrollmentState::Enrolled,
             certificate: cert,
+            wireguard_bootstrap: bootstrap,
         }),
     ))
+}
+
+async fn issue_bootstrap(
+    state: &AppState,
+    device_id: zorva_core::DeviceId,
+    public_key: Option<&str>,
+) -> Result<Option<zorva_core::enrollment::SignedWireGuardBootstrap>, ApiError> {
+    let (Some(config), Some(public_key)) = (state.public_enroll(), public_key) else {
+        return Ok(None);
+    };
+    if public_key.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "wireguard_pubkey_b64 must not be empty".to_owned(),
+        ));
+    }
+    let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device_id));
+    let payload = WireGuardBootstrap {
+        device_id,
+        device_public_key_b64: public_key.trim().to_owned(),
+        address: format!("{ipv4}/32"),
+        server_public_key_b64: config.server_public_key_b64.clone(),
+        endpoint: config.endpoint.clone(),
+        private_management_url: config.private_management_url.clone(),
+        issued_at: Utc::now(),
+    };
+    let key = state.active_signing_key().await;
+    sign_wireguard_bootstrap(&key, payload)
+        .map(Some)
+        .map_err(|_| ApiError::Internal)
 }
 
 fn prepare_csr_enrollment(
@@ -607,6 +642,7 @@ mod tests {
             csr: zorva_core::DeviceIdentityKey::generate(false)
                 .expect("identity")
                 .sign_csr(DeviceId::new()),
+            wireguard_pubkey_b64: None,
         };
         assert!(matches!(
             enroll_code_csr(&state, &token, "bad-pin", request()).await,
@@ -645,6 +681,122 @@ mod tests {
                 .await
                 .expect("read usage count");
         assert_eq!(used, 1);
+    }
+
+    fn public_enroll_state() -> AppState {
+        let mut state = AppState::default();
+        state.set_public_enroll(std::sync::Arc::new(crate::PublicEnrollConfig {
+            bind_addr: "127.0.0.1:8443".parse().expect("addr"),
+            origin: "https://zorva.example".to_owned(),
+            server_public_key_b64: "c2VydmVy".to_owned(),
+            endpoint: "203.0.113.5:51820".to_owned(),
+            private_management_url: "https://zorva.internal".to_owned(),
+        }));
+        state
+    }
+
+    #[tokio::test]
+    async fn wireguard_bootstrap_binds_the_device_key_and_reuses_the_slot() {
+        use zorva_core::enrollment::verify_wireguard_bootstrap;
+        let state = public_enroll_state();
+        let device = DeviceId::new();
+        let first = issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ=="))
+            .await
+            .expect("bootstrap")
+            .expect("configured");
+        let second = issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ=="))
+            .await
+            .expect("bootstrap")
+            .expect("configured");
+        assert_eq!(first.payload.address, second.payload.address);
+        assert_eq!(first.payload.device_id, device);
+        assert_eq!(first.payload.device_public_key_b64, "ZGV2aWNlLWtleQ==");
+        assert_eq!(first.payload.server_public_key_b64, "c2VydmVy");
+        assert_eq!(first.payload.endpoint, "203.0.113.5:51820");
+        assert_eq!(
+            first.payload.private_management_url,
+            "https://zorva.internal"
+        );
+        assert!(first.payload.address.ends_with("/32"));
+
+        let ring = zorva_core::PolicyKeyRing::from_keys(&state.policy_keys().await).expect("ring");
+        verify_wireguard_bootstrap(&ring, &first).expect("verify");
+        let mut tampered = first.clone();
+        tampered.payload.address = "100.64.9.9/32".to_owned();
+        assert!(verify_wireguard_bootstrap(&ring, &tampered).is_err());
+
+        assert!(
+            issue_bootstrap(&state, device, None)
+                .await
+                .expect("none")
+                .is_none()
+        );
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("   ")).await,
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn public_router_serves_only_enrollment_routes() {
+        use crate::build_public_enroll_router;
+        let state = AppState::default();
+        let app = build_public_enroll_router(state.clone());
+        let (cookie, _) =
+            crate::tests::create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        for uri in [
+            "/api/v1/devices",
+            "/api/v1/auth/me",
+            "/api/v1/admin/audit",
+            "/api/v1/fleet/compliance",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("call");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        let sync = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(sync.status(), StatusCode::NOT_FOUND);
+
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(health.status(), StatusCode::OK);
+        let keys = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/policy-keys")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("call");
+        assert_eq!(keys.status(), StatusCode::OK);
     }
 
     #[tokio::test]

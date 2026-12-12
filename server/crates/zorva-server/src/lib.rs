@@ -180,6 +180,51 @@ pub struct AppState {
     escrow_master_key: [u8; 32],
     oidc: Option<OidcConfig>,
     relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
+    public_enroll: Option<Arc<PublicEnrollConfig>>,
+}
+
+/// Settings for the enrollment-only public listener and `WireGuard` bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicEnrollConfig {
+    /// Address the enrollment-only listener binds to.
+    pub bind_addr: SocketAddr,
+    /// Public HTTPS origin that the enrollment code advertises.
+    pub origin: String,
+    /// Server `WireGuard` public key, Base64 encoded.
+    pub server_public_key_b64: String,
+    /// Server `WireGuard` UDP endpoint, for example `203.0.113.5:51820`.
+    pub endpoint: String,
+    /// Private HTTPS origin used after the tunnel is up.
+    pub private_management_url: String,
+}
+
+impl PublicEnrollConfig {
+    /// Reads the public enrollment settings from the environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a required value is missing or malformed.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let Ok(bind) = std::env::var("ZORVA_PUBLIC_ENROLL_BIND") else {
+            return Ok(None);
+        };
+        let value = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|item| !item.trim().is_empty())
+                .ok_or_else(|| format!("{name} is required when ZORVA_PUBLIC_ENROLL_BIND is set"))
+        };
+        let bind_addr = bind
+            .parse::<SocketAddr>()
+            .map_err(|err| format!("ZORVA_PUBLIC_ENROLL_BIND: {err}"))?;
+        Ok(Some(Self {
+            bind_addr,
+            origin: value("ZORVA_PUBLIC_ENROLL_ORIGIN")?,
+            server_public_key_b64: value("ZORVA_WIREGUARD_PUBLIC_KEY")?,
+            endpoint: value("ZORVA_WIREGUARD_ENDPOINT")?,
+            private_management_url: value("ZORVA_PRIVATE_MANAGEMENT_URL")?,
+        }))
+    }
 }
 
 impl Default for AppState {
@@ -223,6 +268,7 @@ impl AppState {
             escrow_master_key: load_escrow_master_key(),
             oidc: OidcConfig::from_env(),
             relay_signer: None,
+            public_enroll: None,
         }
     }
 
@@ -267,7 +313,28 @@ impl AppState {
             escrow_master_key: load_escrow_master_key(),
             oidc: OidcConfig::from_env(),
             relay_signer: None,
+            public_enroll: None,
         })
+    }
+
+    /// Returns the enrollment-only public listener settings, when configured.
+    #[must_use]
+    pub fn public_enroll(&self) -> Option<&PublicEnrollConfig> {
+        self.public_enroll.as_deref()
+    }
+
+    /// Installs the enrollment-only public listener settings.
+    pub fn set_public_enroll(&mut self, config: Arc<PublicEnrollConfig>) {
+        self.public_enroll = Some(config);
+    }
+
+    /// Returns the most recently created policy signing key.
+    pub async fn active_signing_key(&self) -> Arc<PolicySigningKey> {
+        let guard = self.signing_keys.read().await;
+        guard
+            .last()
+            .cloned()
+            .unwrap_or_else(generate_ephemeral_signing_key)
     }
 
     /// Returns the active [`DeviceCa`] used for mTLS device certificates.
@@ -719,6 +786,27 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .with_state(state)
 }
 
+/// Builds the enrollment-only router served on the public listener.
+///
+/// The router exposes only the routes an unenrolled device needs: health,
+/// CA certificate, policy keys, and the two enrollment endpoints. Sync,
+/// device, and administrator routes are not present.
+pub fn build_public_enroll_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/api/v1/ca.pem", get(get_ca_pem))
+        .route("/api/v1/policy-keys", get(get_policy_keys))
+        .route("/api/v1/enroll/csr", post(enroll_csr))
+        .route("/api/v1/enroll/code", post(enrollment::enroll_with_code))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ))
+        .layer(RequestBodyLimitLayer::new(1024 * 1024))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
 fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
     use tower_http::services::{ServeDir, ServeFile};
 
@@ -780,6 +868,33 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
         None
     };
     let _ = ensure_bootstrap_token(&state).await?;
+    if let Some(public) = state.public_enroll() {
+        let files = config.tls_files.as_ref().ok_or_else(|| {
+            std::io::Error::other(
+                "ZORVA_PUBLIC_ENROLL_BIND needs ZORVA_TLS_CERT_PATH and ZORVA_TLS_KEY_PATH",
+            )
+        })?;
+        let cert = std::fs::read_to_string(&files.certificate)?;
+        let key = std::fs::read_to_string(&files.private_key)?;
+        let public_tls = build_tls_server_config(&state.device_ca, &cert, &key, false)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let public_state = state.clone();
+        let public_bind = public.bind_addr;
+        let public_app = build_public_enroll_router(public_state);
+        let public_listener = tokio::net::TcpListener::bind(public_bind).await?;
+        tracing::info!(bind_addr = %public_bind, "starting enrollment-only public listener");
+        tokio::spawn(async move {
+            let listener = tls::TlsListener::new(public_listener, public_tls);
+            if let Err(err) = axum::serve(
+                listener,
+                public_app.into_make_service_with_connect_info::<tls::TlsPeer>(),
+            )
+            .await
+            {
+                tracing::error!(%err, "public enrollment listener stopped");
+            }
+        });
+    }
     let mut app = build_router(state, &config.cors_origins);
     if let Some(directory) = &config.console_dir {
         app = with_console(app, directory);
@@ -2642,6 +2757,7 @@ mod tests {
                 platform: Platform::Fedora,
                 form_factor: FormFactor::Desktop,
                 csr: identity.sign_csr(device_id),
+                wireguard_pubkey_b64: None,
             },
         )
         .await;
@@ -2836,6 +2952,7 @@ mod tests {
                         platform: Platform::Fedora,
                         form_factor: FormFactor::Desktop,
                         csr: key.sign_csr(device_id),
+                        wireguard_pubkey_b64: None,
                     })
                     .expect("serialize csr"),
                 ))

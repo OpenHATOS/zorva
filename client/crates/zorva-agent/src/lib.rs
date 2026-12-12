@@ -515,6 +515,13 @@ impl ServiceState {
         self
     }
 
+    /// Returns the local `WireGuard` public key for enrollment, when the mesh is configured.
+    #[must_use]
+    pub(crate) fn enrollment_wireguard_public_key(&self) -> Option<String> {
+        let path = self.state_path.as_ref()?.with_extension("mesh.key");
+        zorva_mesh::wireguard_public_key(&path).ok()
+    }
+
     /// Overrides the [`checks::CheckEngine`] used by the evaluation loop.
     #[must_use]
     pub fn with_check_engine(mut self, engine: checks::CheckEngine) -> Self {
@@ -2031,6 +2038,7 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
         platform,
         form_factor,
         csr: state.identity_key.sign_csr(device_id),
+        wireguard_pubkey_b64: None,
     };
     let Ok(http) = device_http_client(state, None).await else {
         return;
@@ -2542,6 +2550,7 @@ mod tests {
                     Json(CsrEnrollResponse {
                         enrollment: EnrollmentState::Enrolled,
                         certificate: cert,
+                        wireguard_bootstrap: None,
                     }),
                 )
             }

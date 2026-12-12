@@ -38,6 +38,7 @@ pub(crate) async fn enroll(
             platform: guard.device.platform,
             form_factor: guard.device.form_factor,
             csr: state.identity_key.sign_csr(guard.device.id),
+            wireguard_pubkey_b64: state.enrollment_wireguard_public_key(),
         }
     };
     let Ok(url) = reqwest::Url::parse(bundle.api_url.trim()) else {
