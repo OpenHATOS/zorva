@@ -484,6 +484,7 @@ fn record_rollback_event(store: &Store, summary: &str, source: &str) {
     let event = SecurityEvent {
         id: Uuid::new_v4(),
         kind: EventKind::FeedRollback,
+        mitre_techniques: zorva_core::protection::event_techniques(EventKind::FeedRollback),
         severity: AlertSeverity::High,
         summary: summary.to_owned(),
         target: "threat_feeds".to_owned(),

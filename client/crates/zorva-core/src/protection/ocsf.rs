@@ -325,6 +325,7 @@ mod tests {
         SecurityEvent {
             id: Uuid::from_u128(7),
             kind,
+            mitre_techniques: crate::protection::event_techniques(kind),
             severity,
             summary: "blocked traffic".to_owned(),
             target: "203.0.113.10".to_owned(),

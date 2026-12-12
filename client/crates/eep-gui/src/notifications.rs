@@ -344,6 +344,7 @@ mod tests {
         SecurityEvent {
             id: Uuid::new_v4(),
             kind,
+            mitre_techniques: zorva_core::protection::event_techniques(kind),
             severity,
             summary: "Test security event".to_owned(),
             target: target.to_owned(),

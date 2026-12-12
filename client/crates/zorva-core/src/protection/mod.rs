@@ -240,7 +240,16 @@ pub enum EventKind {
     ExecutionBlocked,
 }
 
-/// Returns the MITRE ATT&CK Linux technique identifiers for an event kind.
+/// Returns owned technique identifiers for an event kind.
+#[must_use]
+pub fn event_techniques(kind: EventKind) -> Vec<String> {
+    mitre_techniques(kind)
+        .iter()
+        .map(|technique| (*technique).to_owned())
+        .collect()
+}
+
+/// MITRE ATT&CK technique identifiers for an event kind.
 #[must_use]
 pub const fn mitre_techniques(kind: EventKind) -> &'static [&'static str] {
     match kind {
@@ -316,6 +325,9 @@ pub struct SecurityEvent {
     /// Correlated process execution and parent-child lineage context, if applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessContext>,
+    /// MITRE ATT&CK technique identifiers for this event kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mitre_techniques: Vec<String>,
 }
 
 /// Paginated insertion-order slice of security events returned by the local event feed.
@@ -646,6 +658,25 @@ mod tests {
         assert_eq!(value["title"], "Bad Request");
         assert_eq!(value["detail"], "invalid payload");
     }
+    #[test]
+    fn events_without_techniques_still_parse_and_the_helper_fills_them() {
+        let event: SecurityEvent = serde_json::from_value(serde_json::json!({
+            "id": "6c1e5b1a-0000-4000-8000-0000000000dd",
+            "kind": "execution_blocked",
+            "severity": "high",
+            "summary": "blocked",
+            "target": "/tmp/x",
+            "rule_name": null,
+            "occurred_at": "2026-12-01T00:00:00Z"
+        }))
+        .expect("an event without the new field parses");
+        assert_eq!(event.mitre_techniques.len(), 0);
+        assert_eq!(
+            event_techniques(EventKind::ExecutionBlocked),
+            vec!["T1059".to_owned()]
+        );
+    }
+
     #[test]
     fn maps_every_event_kind_to_well_formed_techniques() {
         for kind in [

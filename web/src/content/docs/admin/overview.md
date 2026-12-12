@@ -449,8 +449,10 @@ Use `sudo zorva-cli protect events` to view recent events on the device. The
 text output and the desktop notification for an event include its MITRE ATT&CK
 technique IDs. Add `--format ocsf` to write newline-delimited OCSF JSON for a
 SIEM or SOAR pipeline. Use
-`--limit` to set the number of events and `--json` for structured output; the
-JSON and OCSF forms keep their existing fields. This command works before
+`--limit` to set the number of events and `--json` for structured output. Each
+event also carries a `mitre_techniques` list, which older stored events and
+older sync payloads default to empty. The JSON and OCSF forms otherwise keep
+their existing fields. This command works before
 enrolment and when the device is offline.
 
 The OCSF output uses the `Detection Finding` (2004), `Network Activity`

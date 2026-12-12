@@ -272,6 +272,9 @@ pub fn audit_once(store: &Store, roots: &PersistenceRoots) -> usize {
             SecurityEvent {
                 id: Uuid::new_v4(),
                 kind: EventKind::PersistenceChanged,
+                mitre_techniques: zorva_core::protection::event_techniques(
+                    EventKind::PersistenceChanged,
+                ),
                 severity: severity_for_vector(change.entry.vector),
                 summary: format!(
                     "Linux persistence foothold {verb} ({}): {}",

@@ -799,6 +799,9 @@ mod linux_impl {
             let security_event = SecurityEvent {
                 id: Uuid::new_v4(),
                 kind: EventKind::ExecutionBlocked,
+                mitre_techniques: zorva_core::protection::event_techniques(
+                    EventKind::ExecutionBlocked,
+                ),
                 severity: AlertSeverity::Critical,
                 summary: if audit_only {
                     format!(

@@ -479,6 +479,9 @@ async fn record_canary_trip(path: &Path, action: &str, state: &ServiceState) {
     let sec_event = SecurityEvent {
         id: Uuid::new_v4(),
         kind: EventKind::RansomwareCanaryTripped,
+        mitre_techniques: zorva_core::protection::event_techniques(
+            EventKind::RansomwareCanaryTripped,
+        ),
         severity: AlertSeverity::Critical,
         summary: format!("Ransomware canary `{}` was {action}", path.display()),
         target: path.display().to_string(),
@@ -554,6 +557,9 @@ async fn handle_fs_event(
         let sec_event = SecurityEvent {
             id: Uuid::new_v4(),
             kind: EventKind::RansomwareEntropyBurst,
+            mitre_techniques: zorva_core::protection::event_techniques(
+                EventKind::RansomwareEntropyBurst,
+            ),
             severity: AlertSeverity::Critical,
             summary,
             target: dir.display().to_string(),

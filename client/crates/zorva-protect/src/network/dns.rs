@@ -365,6 +365,9 @@ async fn handle_dns_packet(
         let event = SecurityEvent {
             id: Uuid::new_v4(),
             kind: EventKind::NetworkFqdnBlocked,
+            mitre_techniques: zorva_core::protection::event_techniques(
+                EventKind::NetworkFqdnBlocked,
+            ),
             severity: AlertSeverity::High,
             summary: format!("Blocked DNS query for malicious domain `{}`", parsed.qname),
             target: parsed.qname,

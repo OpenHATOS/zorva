@@ -65,6 +65,7 @@ pub fn quarantine_file(
     let event = SecurityEvent {
         id: Uuid::new_v4(),
         kind: EventKind::FileQuarantined,
+        mitre_techniques: zorva_core::protection::event_techniques(EventKind::FileQuarantined),
         severity: AlertSeverity::Critical,
         summary: format!("Quarantined malicious file `{}` ({rule_name})", report.path),
         target: report.path.clone(),
@@ -99,6 +100,7 @@ pub fn restore_entry(id: Uuid, store: &Store) -> Result<QuarantineEntry, Quarant
     let event = SecurityEvent {
         id: Uuid::new_v4(),
         kind: EventKind::FileRestored,
+        mitre_techniques: zorva_core::protection::event_techniques(EventKind::FileRestored),
         severity: AlertSeverity::Medium,
         summary: format!("Restored quarantined file to `{}`", entry.original_path),
         target: entry.original_path.clone(),

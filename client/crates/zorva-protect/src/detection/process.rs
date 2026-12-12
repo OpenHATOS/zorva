@@ -794,6 +794,9 @@ fn run_trace_loop(
                     let event = SecurityEvent {
                         id: Uuid::new_v4(),
                         kind: EventKind::SuspiciousProcessChain,
+                        mitre_techniques: zorva_core::protection::event_techniques(
+                            EventKind::SuspiciousProcessChain,
+                        ),
                         severity,
                         summary,
                         target,

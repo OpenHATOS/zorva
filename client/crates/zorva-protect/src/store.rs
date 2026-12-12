@@ -141,7 +141,8 @@ impl Store {
                 target TEXT NOT NULL,
                 rule_name TEXT,
                 occurred_at TEXT NOT NULL,
-                process_json TEXT
+                process_json TEXT,
+                mitre_techniques TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC);
 
@@ -195,6 +196,17 @@ impl Store {
         if !has_process_json {
             conn.execute("ALTER TABLE events ADD COLUMN process_json TEXT", [])?;
         }
+        let has_techniques = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "mitre_techniques");
+        if !has_techniques {
+            conn.execute(
+                "ALTER TABLE events ADD COLUMN mitre_techniques TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -210,7 +222,7 @@ impl Store {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "maps 8 SQLite event columns directly into SecurityEvent"
+        reason = "maps 9 SQLite event columns directly into SecurityEvent"
     )]
     fn decode_event_row(
         id_str: &str,
@@ -221,6 +233,7 @@ impl Store {
         rule_name: Option<String>,
         ts_str: &str,
         process_json: Option<&str>,
+        techniques_json: Option<&str>,
     ) -> Result<SecurityEvent, StoreError> {
         let id = Uuid::parse_str(id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         let kind: EventKind =
@@ -234,6 +247,11 @@ impl Store {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+        let mitre_techniques: Vec<String> = techniques_json
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?
+            .unwrap_or_default();
         Ok(SecurityEvent {
             id,
             kind,
@@ -243,6 +261,7 @@ impl Store {
             rule_name,
             occurred_at,
             process,
+            mitre_techniques,
         })
     }
 
@@ -255,7 +274,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json
+            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques
              FROM events
              ORDER BY occurred_at DESC
              LIMIT ?1",
@@ -269,6 +288,7 @@ impl Store {
             let rule_name: Option<String> = row.get(5)?;
             let ts_str: String = row.get(6)?;
             let process_json: Option<String> = row.get(7)?;
+            let techniques_json: Option<String> = row.get(8)?;
             Ok((
                 id_str,
                 kind_str,
@@ -278,13 +298,23 @@ impl Store {
                 rule_name,
                 ts_str,
                 process_json,
+                techniques_json,
             ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id_str, kind_str, sev_str, summary, target, rule_name, ts_str, process_json) =
-                row?;
+            let (
+                id_str,
+                kind_str,
+                sev_str,
+                summary,
+                target,
+                rule_name,
+                ts_str,
+                process_json,
+                techniques_json,
+            ) = row?;
             out.push(Self::decode_event_row(
                 &id_str,
                 &kind_str,
@@ -294,6 +324,7 @@ impl Store {
                 rule_name,
                 &ts_str,
                 process_json.as_deref(),
+                techniques_json.as_deref(),
             )?);
         }
         Ok(out)
@@ -352,7 +383,7 @@ impl Store {
         let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json
+            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques
              FROM events
              WHERE rowid > ?1
              ORDER BY rowid ASC
@@ -368,6 +399,7 @@ impl Store {
             let rule_name: Option<String> = row.get(6)?;
             let ts_str: String = row.get(7)?;
             let process_json: Option<String> = row.get(8)?;
+            let techniques_json: Option<String> = row.get(9)?;
             Ok((
                 seq,
                 id_str,
@@ -378,14 +410,25 @@ impl Store {
                 rule_name,
                 ts_str,
                 process_json,
+                techniques_json,
             ))
         })?;
 
         let mut events = Vec::new();
         let mut next_cursor = after_seq;
         for row in rows {
-            let (seq, id_str, kind_str, sev_str, summary, target, rule_name, ts_str, process_json) =
-                row?;
+            let (
+                seq,
+                id_str,
+                kind_str,
+                sev_str,
+                summary,
+                target,
+                rule_name,
+                ts_str,
+                process_json,
+                techniques_json,
+            ) = row?;
             let seq_u64 = u64::try_from(seq).unwrap_or(next_cursor);
             next_cursor = next_cursor.max(seq_u64);
             events.push(Self::decode_event_row(
@@ -397,6 +440,7 @@ impl Store {
                 rule_name,
                 &ts_str,
                 process_json.as_deref(),
+                techniques_json.as_deref(),
             )?);
         }
         Ok(EventPage {
@@ -749,9 +793,11 @@ fn insert_event_conn(conn: &Connection, event: &SecurityEvent) -> Result<(), Sto
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+    let techniques_json = serde_json::to_string(&event.mitre_techniques)
+        .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
     conn.execute(
-        "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             event.id.to_string(),
             kind,
@@ -761,6 +807,7 @@ fn insert_event_conn(conn: &Connection, event: &SecurityEvent) -> Result<(), Sto
             event.rule_name,
             event.occurred_at.to_string(),
             process_json,
+            techniques_json,
         ],
     )?;
     Ok(())
@@ -835,6 +882,9 @@ mod tests {
         let event = SecurityEvent {
             id: Uuid::new_v4(),
             kind: EventKind::NetworkFqdnBlocked,
+            mitre_techniques: zorva_core::protection::event_techniques(
+                EventKind::NetworkFqdnBlocked,
+            ),
             severity: AlertSeverity::High,
             summary: "Blocked malicious domain".to_owned(),
             target: "malware.test.invalid".to_owned(),
@@ -846,6 +896,8 @@ mod tests {
         let events = store.list_events(10).expect("list events");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].target, "malware.test.invalid");
+        assert_eq!(events[0].mitre_techniques, event.mitre_techniques);
+        assert_ne!(events[0].mitre_techniques.len(), 0);
 
         let rule = PolicyRule {
             id: Uuid::new_v4(),
@@ -875,6 +927,9 @@ mod tests {
             let event = SecurityEvent {
                 id: Uuid::new_v4(),
                 kind: EventKind::NetworkFqdnBlocked,
+                mitre_techniques: zorva_core::protection::event_techniques(
+                    EventKind::NetworkFqdnBlocked,
+                ),
                 severity: AlertSeverity::High,
                 summary: format!("event {idx}"),
                 target: format!("host-{idx}.invalid"),
@@ -940,6 +995,9 @@ mod tests {
         let event = SecurityEvent {
             id: Uuid::new_v4(),
             kind: EventKind::SuspiciousProcessChain,
+            mitre_techniques: zorva_core::protection::event_techniques(
+                EventKind::SuspiciousProcessChain,
+            ),
             severity: AlertSeverity::Critical,
             summary: "Browser spawned interactive shell".to_owned(),
             target: "/usr/bin/bash".to_owned(),
@@ -995,6 +1053,9 @@ mod tests {
         let audit_event = SecurityEvent {
             id: Uuid::new_v4(),
             kind: EventKind::PersistenceChanged,
+            mitre_techniques: zorva_core::protection::event_techniques(
+                EventKind::PersistenceChanged,
+            ),
             severity: AlertSeverity::Critical,
             summary: "Modified ld.so.preload".to_owned(),
             target: "/etc/ld.so.preload".to_owned(),

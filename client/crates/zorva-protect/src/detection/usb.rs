@@ -54,6 +54,7 @@ pub async fn run_usb_monitor(
                     let event = SecurityEvent {
                         id: Uuid::new_v4(),
                         kind: EventKind::UsbDeviceAttached,
+                        mitre_techniques: zorva_core::protection::event_techniques(EventKind::UsbDeviceAttached),
                         severity: if decision == UsbDecision::Block {
                             AlertSeverity::High
                         } else {

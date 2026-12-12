@@ -623,6 +623,7 @@ mod tests {
         SecurityEvent {
             id: uuid::Uuid::nil(),
             kind,
+            mitre_techniques: crate::protection::event_techniques(kind),
             severity: AlertSeverity::High,
             summary: "test".to_owned(),
             target: target.to_owned(),

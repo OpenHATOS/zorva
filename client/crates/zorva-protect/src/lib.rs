@@ -1080,6 +1080,7 @@ async fn post_rollback_restore(
     let event = SecurityEvent {
         id: Uuid::new_v4(),
         kind: EventKind::FileRestored,
+        mitre_techniques: zorva_core::protection::event_techniques(EventKind::FileRestored),
         severity: AlertSeverity::Medium,
         summary: format!(
             "Rolled back `{}` from Btrfs snapshot `{}`",
@@ -1284,6 +1285,7 @@ async fn post_feeds_update(
     let event = SecurityEvent {
         id: Uuid::new_v4(),
         kind: EventKind::FeedUpdated,
+        mitre_techniques: zorva_core::protection::event_techniques(EventKind::FeedUpdated),
         severity: AlertSeverity::Low,
         summary: format!(
             "Threat feeds updated ({} IPs, {} FQDNs, {} hashes)",
@@ -1334,6 +1336,7 @@ async fn post_feed_bundle(
     let event = SecurityEvent {
         id: Uuid::new_v4(),
         kind: EventKind::FeedUpdated,
+        mitre_techniques: zorva_core::protection::event_techniques(EventKind::FeedUpdated),
         severity: AlertSeverity::Low,
         summary: format!(
             "Applied signed feed v{} from `{}` ({} IPs, {} FQDNs, {} hashes)",
