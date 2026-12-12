@@ -374,7 +374,7 @@ impl ServiceState {
             spec: initial_spec,
             status: DeviceStatus {
                 os_version,
-                compliant: true,
+                compliant: false,
                 last_seen: Utc::now(),
                 package_summary: PackageSummary::default(),
                 facts,
@@ -604,20 +604,7 @@ impl ServiceState {
             .clone_from(&report.statuses);
         guard.device.status.check_results = check_results;
         guard.device.status.state = check_state;
-        guard.device.status.compliant = report.all_converged
-            && guard.device.status.package_summary.security_updates_count == 0
-            && guard
-                .device
-                .status
-                .repo_audit
-                .as_ref()
-                .is_none_or(|a| a.compliant)
-            && guard
-                .device
-                .status
-                .firmware_summary
-                .as_ref()
-                .is_none_or(|f| f.pending_security_updates == 0);
+        guard.device.status.compliant = check_state == DeviceState::Compliant;
         guard.device.status.last_seen = ctx.now;
         drop(guard);
         if self.state_db.is_some() {
@@ -2825,6 +2812,11 @@ mod tests {
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
         });
+        {
+            let initial = state.inner.read().await;
+            assert_eq!(initial.device.status.state, DeviceState::Stale);
+            assert!(!initial.device.status.compliant);
+        }
         let app = build_router(state.clone());
 
         let sync_ok = app
@@ -2856,7 +2848,8 @@ mod tests {
         assert_eq!(sync_offline.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         let guard = state.inner.read().await;
-        assert!(!guard.device.status.compliant);
+        assert!(guard.device.status.compliant);
+        assert_eq!(guard.device.status.state, DeviceState::Compliant);
         assert_eq!(guard.device.status.policy_statuses.len(), 1);
         assert!(guard.device.status.policy_statuses[0].drifted);
         let _ = std::fs::remove_dir_all(&temp_dir);

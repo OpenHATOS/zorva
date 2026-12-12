@@ -607,6 +607,10 @@ For example, this policy adds a report-only check for security updates.
 Run `zorva-cli status --json` to see the policy in `device.spec`.
 
 Use `zorva-cli checks list --json` to see the enforcement state of each check.
+The device compliance flag follows the state derived from check results.
+Policy drift and inventory do not change that flag unless a check reports them.
+If there are no active checks, the evaluated device state is compliant.
+Before the first evaluation, the state is stale.
 The packaged agent keeps its last check results in SQLite and can show them
 after an offline restart when the check configuration still matches.
 The agent reports results to the server after a fresh evaluation. The agent
