@@ -3227,6 +3227,7 @@ mod tests {
             let guard = state.inner.read().await;
             assert_eq!(guard.device.status.check_results.len(), 1);
             assert_eq!(guard.device.status.state, DeviceState::AtRisk);
+            assert!(!guard.device.status.compliant);
         }
 
         let app = build_router(state);
