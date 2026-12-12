@@ -33,6 +33,8 @@ gen_require(`
     type tracefs_t;
     type tmp_t;
     type user_tmp_t;
+    type kernel_t;
+    type unconfined_t;
 ')
 
 # Permit systemd to enter this domain with NoNewPrivileges enabled.
@@ -85,6 +87,11 @@ allow mdm_serviced_t tmp_t:lnk_file read;
 allow mdm_serviced_t user_tmp_t:dir { getattr open read search watch watch_with_perm watch_sb };
 allow mdm_serviced_t user_tmp_t:file { getattr open read watch };
 allow mdm_serviced_t user_tmp_t:lnk_file read;
+# Lineage capture reads the executable symlink and walks kernel-thread directories.
+allow mdm_serviced_t unconfined_t:lnk_file read;
+# Non-dumpable processes such as sudo need this to read their executable link.
+allow mdm_serviced_t self:capability dac_read_search;
+allow mdm_serviced_t kernel_t:dir { getattr search };
 
 # The process monitor creates a trace instance, controls its sched events,
 # and reads trace_pipe. The kernel labels these objects with tracefs_t.
