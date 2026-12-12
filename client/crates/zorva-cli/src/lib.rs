@@ -2,6 +2,8 @@
 //!
 //! Communicates with the local `zorvad` daemon over IPC.
 #[cfg(target_os = "linux")]
+mod ocsf_log;
+#[cfg(target_os = "linux")]
 mod proc_snapshot;
 #[cfg(target_os = "linux")]
 pub mod triage;
@@ -207,6 +209,9 @@ pub enum ProtectionCommand {
         /// Output format for the events.
         #[arg(long, value_enum, default_value_t = EventFormat::Text)]
         format: EventFormat,
+        /// Append OCSF JSON lines to this file, rotating at 8 MiB to `<path>.1`.
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
     /// List processes recently observed by endpoint protection.
     Processes {
@@ -427,11 +432,30 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             ProtectionCommand::Rules { action } => {
                 run_protection_rules(&client, action, cli.json).await
             }
-            ProtectionCommand::Events { limit, format } => {
+            ProtectionCommand::Events {
+                limit,
+                format,
+                output,
+            } => {
                 let events = client.protection_events(limit).await?;
                 if cli.json {
-                    Ok(serde_json::to_string_pretty(&events)?)
-                } else if format == EventFormat::Ocsf {
+                    return Ok(serde_json::to_string_pretty(&events)?);
+                }
+                if let Some(path) = output {
+                    if format != EventFormat::Ocsf {
+                        return Err(CliError::InvalidArgs(
+                            "--output requires --format ocsf".to_owned(),
+                        ));
+                    }
+                    let jsonl = zorva_core::protection::ocsf::to_jsonl(&events)?;
+                    ocsf_log::append(path.as_path(), &jsonl, ocsf_log::DEFAULT_MAX_BYTES)?;
+                    return Ok(format!(
+                        "Wrote {} OCSF events to {}",
+                        events.len(),
+                        path.display()
+                    ));
+                }
+                if format == EventFormat::Ocsf {
                     Ok(zorva_core::protection::ocsf::to_jsonl(&events)?)
                 } else {
                     Ok(format_protection_events(&events))

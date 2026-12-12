@@ -437,6 +437,10 @@ Activity` (1007), and `API Activity` (6003) classes. Each line has a
 `severity_id` from 2 (low) to 5 (critical) and a millisecond `time`. The
 standalone `sudo eep-cli events --format ocsf` command writes the same format.
 
+Add `--output PATH` with `--format ocsf` to append the events to a file. The
+command creates the file with mode `0600` and rotates it to `PATH.1` when it
+reaches 8 MiB. It keeps one previous file.
+
 ### Inspect and restore quarantined files
 
 Run `sudo zorva-cli protect quarantine list` to see quarantined files and their
