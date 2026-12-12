@@ -949,6 +949,36 @@ sudo zorva-cli protect events --json | jq -e --arg file "$EXEC_FIXTURE" '
     any(.[]; .kind == "execution_blocked" and .target == $file)' >/dev/null
 echo "  Execution guard blocked the fixture while standalone."
 
+# Positive-security mode: deny a clean fixture until its digest is allowlisted.
+ALLOW_FIXTURE="$WATCH_DIR/exec-test/allow-fixture.sh"
+printf '#!/bin/sh\necho allowlist-fixture\nexit 0\n' | sudo tee "$ALLOW_FIXTURE" >/dev/null
+sudo chmod 0755 "$ALLOW_FIXTURE"
+sudo tee -a /etc/systemd/system/zorvad.service.d/policy-keys.conf >/dev/null <<'EOF'
+Environment=ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true
+EOF
+sudo systemctl restart zorvad
+for _ in $(seq 1 30); do
+    if sudo zorva-cli protect status --json 2>/dev/null |
+        jq -e '.engine_health.fanotify_active' >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+sudo zorva-cli protect status --json | jq -e '.engine_health.fanotify_active' >/dev/null
+if sudo "$ALLOW_FIXTURE"; then
+    echo "error: allowlist mode allowed a clean fixture without a rule" >&2
+    exit 1
+fi
+sudo zorva-cli protect events --json | jq -e --arg file "$ALLOW_FIXTURE" '
+    any(.[]; .kind == "execution_blocked" and .target == $file and
+        .rule_name == "Fanotify.Allowlist")' >/dev/null
+ALLOW_DIGEST="$(sha256sum "$ALLOW_FIXTURE" | cut -d ' ' -f 1)"
+jq -n --arg digest "$ALLOW_DIGEST" '{kind:"sha256", value:$digest, action:"allow"}' |
+    sudo curl -fsS --unix-socket /run/zorva/zorva.sock -o /dev/null \
+        -H 'Content-Type: application/json' --data-binary @- http://localhost/v1/protect/rules
+sudo "$ALLOW_FIXTURE"
+echo "  Allowlist mode blocked the clean fixture and allowed it after an allow rule."
+
 for _ in $(seq 1 20); do
     if sudo zorva-cli protect persistence --json | jq -e 'length > 0' >/dev/null; then
         break
