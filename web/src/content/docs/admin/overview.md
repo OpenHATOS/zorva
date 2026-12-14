@@ -975,3 +975,10 @@ synced protection event as JSON. Each request carries
 `X-Zorva-Signature: sha256=<hex HMAC-SHA256 of the body>`, times out after
 `ZORVA_WEBHOOK_TIMEOUT_SECS` (default 5, maximum 30), and retries twice before
 the server logs a dead letter.
+
+By default, webhook JSON contains `device_id` and the native `event`. Set
+`ZORVA_WEBHOOK_FORMAT=ocsf` to send a single OCSF event with a `device_id`
+field instead. This has the same event structure as the fleet OCSF export.
+The signature covers the exact body in either format. Accepted format values
+are `native` and `ocsf`; an invalid value disables webhook delivery and writes
+a warning to the server log.

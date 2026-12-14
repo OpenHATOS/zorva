@@ -197,16 +197,24 @@ pub(crate) async fn export_ocsf(
 fn ocsf_lines(rows: &[(DeviceId, ProtectionEvent)]) -> Result<String, ApiError> {
     let mut body = String::new();
     for (device_id, event) in rows {
-        let mut value = serde_json::to_value(zorva_core::protection::ocsf::project(event))
-            .map_err(|err| {
-                tracing::error!(%err, "serialize an OCSF protection event");
-                ApiError::Internal
-            })?;
-        value["device_id"] = serde_json::Value::String(device_id.as_uuid().to_string());
+        let value = ocsf_event(device_id.as_uuid(), event).map_err(|err| {
+            tracing::error!(%err, "serialize an OCSF protection event");
+            ApiError::Internal
+        })?;
         body.push_str(&value.to_string());
         body.push('\n');
     }
     Ok(body)
+}
+
+/// Projects a protection event into the same format used by the fleet export.
+pub(crate) fn ocsf_event(
+    device_id: uuid::Uuid,
+    event: &ProtectionEvent,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(zorva_core::protection::ocsf::project(event))?;
+    value["device_id"] = serde_json::Value::String(device_id.to_string());
+    Ok(value)
 }
 
 #[cfg(test)]

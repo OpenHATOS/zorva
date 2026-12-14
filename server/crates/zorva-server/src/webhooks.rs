@@ -17,6 +17,23 @@ pub(crate) const MAX_TIMEOUT_SECS: u64 = 30;
 /// Total delivery attempts.
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
 
+/// JSON payload format for a webhook delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebhookFormat {
+    Native,
+    Ocsf,
+}
+
+impl WebhookFormat {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "native" => Some(Self::Native),
+            "ocsf" => Some(Self::Ocsf),
+            _ => None,
+        }
+    }
+}
+
 /// Webhook endpoint and signing secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WebhookConfig {
@@ -26,6 +43,7 @@ pub(crate) struct WebhookConfig {
     pub secret: String,
     /// Per-attempt request timeout.
     pub timeout: Duration,
+    format: WebhookFormat,
 }
 
 impl WebhookConfig {
@@ -36,6 +54,7 @@ impl WebhookConfig {
             url,
             secret,
             timeout: Duration::from_secs(timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
+            format: WebhookFormat::Native,
         }
     }
 
@@ -55,7 +74,14 @@ impl WebhookConfig {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
-        Some(Self::new(url, secret, timeout))
+        let format = std::env::var("ZORVA_WEBHOOK_FORMAT").unwrap_or_else(|_| "native".to_owned());
+        let Some(format) = WebhookFormat::parse(&format) else {
+            tracing::warn!("invalid webhook format; expected native or ocsf; delivery disabled");
+            return None;
+        };
+        let mut config = Self::new(url, secret, timeout);
+        config.format = format;
+        Some(config)
     }
 }
 
@@ -133,11 +159,7 @@ pub(crate) fn notify_events(
         return;
     };
     for event in events {
-        let payload = serde_json::json!({
-            "device_id": device_id,
-            "event": event,
-        });
-        let body = match serde_json::to_vec(&payload) {
+        let body = match webhook_payload(config.format, device_id, event) {
             Ok(body) => body,
             Err(error) => {
                 tracing::warn!(%error, "could not serialize a webhook payload");
@@ -149,15 +171,34 @@ pub(crate) fn notify_events(
     }
 }
 
+fn webhook_payload(
+    format: WebhookFormat,
+    device_id: uuid::Uuid,
+    event: &zorva_core::protection::SecurityEvent,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let payload = match format {
+        WebhookFormat::Native => serde_json::json!({"device_id": device_id, "event": event}),
+        WebhookFormat::Ocsf => crate::protection_events::ocsf_event(device_id, event)?,
+    };
+    serde_json::to_vec(&payload)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TIMEOUT_SECS, WebhookConfig, retry_delays, signature_header};
+    use super::{
+        MAX_TIMEOUT_SECS, WebhookConfig, WebhookFormat, retry_delays, signature_header,
+        webhook_payload,
+    };
     use std::time::Duration;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     #[test]
     fn signature_is_an_hmac_sha256_header() {
         let header = signature_header("secret", b"{\"a\":1}");
+        assert_eq!(
+            header,
+            "sha256=aa9e2e3575f5d7098b6caccd790888c36d5fdb63342a73bada2d6a51747a8494"
+        );
         assert!(header.starts_with("sha256="));
         assert_eq!(header.len(), "sha256=".len() + 64);
         assert_ne!(header, signature_header("other", b"{\"a\":1}"));
@@ -176,6 +217,40 @@ mod tests {
         );
         assert_eq!(retry_delays()[0], Duration::from_secs(1));
         assert_eq!(retry_delays()[1], Duration::from_secs(2));
+    }
+
+    #[test]
+    fn ocsf_payload_matches_fleet_projection_and_native_remains_compatible() {
+        let device_id = uuid::Uuid::new_v4();
+        let event: zorva_core::protection::SecurityEvent =
+            serde_json::from_value(serde_json::json!({
+                "id": "6c1e5b1a-0000-4000-8000-0000000000aa",
+                "kind": "file_quarantined",
+                "severity": "high",
+                "summary": "fixture",
+                "target": "/tmp/fixture",
+                "rule_name": null,
+                "occurred_at": "2026-12-01T00:00:00Z"
+            }))
+            .unwrap();
+        let ocsf: serde_json::Value = serde_json::from_slice(
+            &webhook_payload(WebhookFormat::Ocsf, device_id, &event).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ocsf,
+            crate::protection_events::ocsf_event(device_id, &event).unwrap()
+        );
+        assert_eq!(ocsf["device_id"], device_id.to_string());
+        assert!(ocsf.get("class_uid").is_some());
+        let native: serde_json::Value = serde_json::from_slice(
+            &webhook_payload(WebhookFormat::Native, device_id, &event).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(native["device_id"], device_id.to_string());
+        assert_eq!(native["event"]["summary"], "fixture");
+        assert_eq!(WebhookFormat::parse("ocsf"), Some(WebhookFormat::Ocsf));
+        assert_eq!(WebhookFormat::parse("invalid"), None);
     }
 
     #[tokio::test]
@@ -221,5 +296,21 @@ mod tests {
         let config = WebhookConfig::new(format!("http://{address}/hook"), "secret".to_owned(), 2);
         super::deliver(config, b"{\"event\":1}".to_vec()).await;
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn delivery_attempt_times_out_if_receiver_does_not_respond() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let config = WebhookConfig::new(format!("http://{address}/hook"), "secret".to_owned(), 1);
+        let result = tokio::time::timeout(Duration::from_secs(3), super::post_once(&config, b"{}"))
+            .await
+            .expect("request exceeded its timeout bound");
+        assert!(result.is_err());
+        server.abort();
     }
 }
