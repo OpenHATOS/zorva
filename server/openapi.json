@@ -1,0 +1,66 @@
+{
+  "components": {},
+  "info": {
+    "contact": {
+      "name": "OpenHATOS Contributors"
+    },
+    "description": "Zorva management API and fleet console server",
+    "license": {
+      "identifier": "AGPL-3.0-only",
+      "name": "AGPL-3.0-only"
+    },
+    "title": "zorva-server",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/protection/events/ocsf": {
+      "get": {
+        "operationId": "export_ocsf",
+        "parameters": [
+          {
+            "description": "Maximum events, 1-5000",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Newline-delimited OCSF JSON"
+          },
+          "401": {
+            "description": "Missing an administrator session"
+          }
+        },
+        "summary": "Returns recent protection events for every device as OCSF JSON lines.",
+        "tags": [
+          "protection_events"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "The server accepts requests"
+          }
+        },
+        "tags": []
+      }
+    }
+  }
+}

@@ -2599,6 +2599,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn openapi_document_matches_committed_snapshot() {
+        let actual = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../../../openapi.json"))
+                .expect("committed OpenAPI snapshot must be valid JSON");
+        assert_eq!(actual, expected, "OpenAPI snapshot is out of date");
+    }
+
+    // Run explicitly after reviewing an API change:
+    // cargo test -p zorva-server --lib update_openapi_snapshot -- --ignored
+    #[test]
+    #[ignore = "writes the committed OpenAPI snapshot"]
+    fn update_openapi_snapshot() {
+        let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let json = serde_json::to_string_pretty(&document).unwrap() + "\n";
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../openapi.json"),
+            json,
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn health_and_ready_endpoints_return_ok() {
         let app = build_router(AppState::default(), &[]);
