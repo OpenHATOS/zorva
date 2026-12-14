@@ -32,6 +32,23 @@ pub struct FlatpakApp {
     pub runtime: Option<String>,
 }
 
+/// An installed Flatpak runtime observed on a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatpakRuntime {
+    /// Runtime identifier.
+    pub runtime_id: String,
+    /// Human-readable runtime name.
+    pub name: String,
+    /// Runtime version, if Flatpak reports one.
+    pub version: Option<String>,
+    /// Installed branch.
+    pub branch: String,
+    /// Remote origin name.
+    pub origin: String,
+    /// System or user installation scope.
+    pub installation: FlatpakInstallation,
+}
+
 /// A configured Flatpak remote observed on a device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlatpakRemote {
@@ -81,6 +98,12 @@ pub struct FlatpakInventory {
     /// Installed Flatpak applications.
     #[serde(default)]
     pub apps: Vec<FlatpakApp>,
+    /// Installed runtimes observed by the agent.
+    #[serde(default)]
+    pub runtimes: Vec<FlatpakRuntime>,
+    /// Whether runtime enumeration succeeded.
+    #[serde(default)]
+    pub runtimes_collected: bool,
     /// Configured Flatpak remotes.
     #[serde(default)]
     pub remotes: Vec<FlatpakRemote>,
@@ -107,6 +130,8 @@ impl FlatpakInventory {
             collected_at,
             summary,
             apps,
+            runtimes: Vec::new(),
+            runtimes_collected: false,
             remotes,
             updates,
         }
@@ -128,4 +153,17 @@ pub struct FlatpakPolicySpec {
     /// Flatpak app IDs that must not be installed.
     #[serde(default)]
     pub prohibited_apps: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FlatpakInventory;
+
+    #[test]
+    fn older_inventory_without_runtime_fields_remains_readable() {
+        let old = r#"{"collected_at":"2026-01-01T00:00:00Z","summary":{"installed_count":0,"remotes_count":0,"updates_available_count":0},"apps":[],"remotes":[],"updates":[]}"#;
+        let inventory: FlatpakInventory = serde_json::from_str(old).unwrap();
+        assert_eq!(inventory.runtimes, Vec::new());
+        assert!(!inventory.runtimes_collected);
+    }
 }

@@ -1453,7 +1453,7 @@ async fn get_packages(
 async fn get_vulnerabilities(
     State(state): State<ServiceState>,
 ) -> Result<Json<zorva_ipc::LocalVulnerabilities>, StatusCode> {
-    let (installed, flatpak_included) = {
+    let (installed, flatpak_included, runtimes_included, runtimes_unversioned) = {
         let guard = state.inner.read().await;
         let packages = guard
             .packages
@@ -1471,21 +1471,51 @@ async fn get_vulnerabilities(
                     .iter()
                     .map(|app| (app.app_id.clone(), app.version.clone())),
             );
+            installed.extend(flatpaks.runtimes.iter().filter_map(|runtime| {
+                runtime
+                    .version
+                    .as_ref()
+                    .map(|version| (runtime.runtime_id.clone(), version.clone()))
+            }));
         }
-        (installed, guard.flatpak.is_some())
+        (
+            installed,
+            guard.flatpak.is_some(),
+            guard
+                .flatpak
+                .as_ref()
+                .is_some_and(|inventory| inventory.runtimes_collected),
+            guard.flatpak.as_ref().map_or(0, |inventory| {
+                inventory
+                    .runtimes
+                    .iter()
+                    .filter(|runtime| runtime.version.is_none())
+                    .count()
+            }),
+        )
     };
     let path = state.advisory_cache_path.clone();
-    tokio::task::spawn_blocking(move || local_vulnerabilities(&path, installed, flatpak_included))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map(Json)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    tokio::task::spawn_blocking(move || {
+        local_vulnerabilities(
+            &path,
+            installed,
+            flatpak_included,
+            runtimes_included,
+            runtimes_unversioned,
+        )
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map(Json)
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 fn local_vulnerabilities(
     path: &std::path::Path,
     installed: Vec<(String, String)>,
     flatpak_included: bool,
+    flatpak_runtimes_included: bool,
+    flatpak_runtimes_unversioned: usize,
 ) -> Result<zorva_ipc::LocalVulnerabilities, String> {
     use zorva_core::protection::advisories::{
         advisories_from_osv_json, annotate_known_exploited, known_exploited_from_json,
@@ -1507,6 +1537,8 @@ fn local_vulnerabilities(
         cache_updated_at: updated,
         kev_updated_at: kev.map(|(_, updated)| updated),
         flatpak_included,
+        flatpak_runtimes_included,
+        flatpak_runtimes_unversioned,
         findings: match_advisories(installed, &advisories),
     })
 }
@@ -2652,6 +2684,28 @@ mod tests {
         assert_eq!(report.findings[0].package, "example");
         assert!(!report.flatpak_included);
         assert!(report.kev_updated_at.is_none());
+        let mut flatpaks = FlatpakInventory::from_parts(Utc::now(), vec![], vec![], vec![]);
+        flatpaks.runtimes_collected = true;
+        flatpaks.runtimes = vec![
+            zorva_core::FlatpakRuntime {
+                runtime_id: "org.example.Platform".to_owned(),
+                name: "Platform".to_owned(),
+                version: Some("1.0".to_owned()),
+                branch: "stable".to_owned(),
+                origin: "flathub".to_owned(),
+                installation: zorva_core::FlatpakInstallation::System,
+            },
+            zorva_core::FlatpakRuntime {
+                runtime_id: "org.example.Extension".to_owned(),
+                name: "Extension".to_owned(),
+                version: None,
+                branch: "23.08".to_owned(),
+                origin: "flathub".to_owned(),
+                installation: zorva_core::FlatpakInstallation::System,
+            },
+        ];
+        state.inner.write().await.flatpak = Some(flatpaks);
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Platform"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
         std::fs::write(
             dir.join("kev.json"),
             r#"{"vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,
@@ -2664,6 +2718,14 @@ mod tests {
         let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
         assert!(report.kev_updated_at.is_some());
         assert!(report.findings[0].advisory.known_exploited);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.package == "org.example.Platform")
+        );
+        assert!(report.flatpak_runtimes_included);
+        assert_eq!(report.flatpak_runtimes_unversioned, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

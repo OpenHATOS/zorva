@@ -292,6 +292,16 @@ impl App {
                     items =
                         items.push(text("Flatpak inventory was not available for this report."));
                 }
+                if !report.flatpak_runtimes_included {
+                    items = items.push(text(
+                        "Flatpak runtime inventory was not available for this report.",
+                    ));
+                } else if report.flatpak_runtimes_unversioned > 0 {
+                    items = items.push(text(format!(
+                        "{} Flatpak runtime(s) have no reported version and were not checked.",
+                        report.flatpak_runtimes_unversioned
+                    )));
+                }
                 if let Some(updated) = report.kev_updated_at {
                     items = items.push(text(format!("Known-exploited catalog updated {updated}")));
                 } else {

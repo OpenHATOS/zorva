@@ -61,6 +61,12 @@ pub struct LocalVulnerabilities {
     pub kev_updated_at: Option<DateTime<Utc>>,
     /// Whether Flatpak inventory was available for matching.
     pub flatpak_included: bool,
+    /// Whether Flatpak runtime enumeration succeeded.
+    #[serde(default)]
+    pub flatpak_runtimes_included: bool,
+    /// Number of runtimes without a reported version.
+    #[serde(default)]
+    pub flatpak_runtimes_unversioned: usize,
     /// Packages matched against the cached advisories.
     pub findings: Vec<zorva_core::protection::advisories::VulnerablePackage>,
 }

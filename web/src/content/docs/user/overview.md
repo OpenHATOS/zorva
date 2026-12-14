@@ -20,10 +20,14 @@ To match installed packages against a cached advisory feed, run
 `zorva-cli inventory vulns --advisories /etc/zorva/advisories.json`. A saved
 OSV export works too with `--osv /etc/zorva/osv.json`, and
 `--kev /etc/zorva/known-exploited.json` marks entries whose CVE appears in a
-known-exploited list, including the CISA KEV catalog. Use `--osv-url` and `--kev-url` with HTTPS URLs to
-fetch those documents instead of reading local files. Matching includes installed Flatpak application IDs and
-versions when the feed lists them. The
-command compares RPM versions offline and lists the fixed version and the
+known-exploited list, including the CISA KEV catalog. Use `--osv-url` and
+`--kev-url` with HTTPS URLs to fetch those documents instead of reading local
+files. Matching includes installed
+Flatpak applications and runtimes when Flatpak reports a version and the feed
+lists them. Runtimes without a reported version are not checked. The
+agent sees the Flatpak installations available to its service account; it may
+not see installations in another user's home directory. The command compares
+RPM versions offline and lists the fixed version and the
 upgrade command for each match. It marks advisories with known exploitation.
 When several versions of a package are installed, it checks each distinct
 version.
@@ -46,7 +50,8 @@ Open **Zorva** from your Fedora application menu to see enrolment status,
 cached device health checks, local protection status, and vulnerability
 matches in one window. The vulnerability section shows the cache update time
 and remediation hints. It reports when the advisory cache or package inventory
-is unavailable, or when Flatpak inventory is missing. Use **Refresh** to
+is unavailable, when Flatpak runtime collection fails, or when a runtime has no
+reported version. Use **Refresh** to
 read the latest local cache and inventory.
 The app and the status commands work without a server.
 

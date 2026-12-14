@@ -742,6 +742,12 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                         .iter()
                         .map(|app| (app.app_id.clone(), app.version.clone())),
                 );
+                installed.extend(flatpaks.runtimes.iter().filter_map(|runtime| {
+                    runtime
+                        .version
+                        .as_ref()
+                        .map(|version| (runtime.runtime_id.clone(), version.clone()))
+                }));
             }
             let vulns = zorva_core::protection::advisories::match_advisories(installed, &feed);
             if cli.json {

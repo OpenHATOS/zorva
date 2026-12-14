@@ -4,7 +4,7 @@ use chrono::Utc;
 use std::process::Command;
 use zorva_core::{
     FlatpakApp, FlatpakInstallation, FlatpakInventory, FlatpakPolicySpec, FlatpakRemote,
-    FlatpakUpdate,
+    FlatpakRuntime, FlatpakUpdate,
 };
 
 /// Executes system-wide Flatpak remote and application mutations on Fedora 45.
@@ -114,6 +114,33 @@ pub fn parse_flatpak_apps(output: &str) -> Vec<FlatpakApp> {
         .collect()
 }
 
+/// Parses the tab-separated output of `flatpak list --runtime`.
+#[must_use]
+pub fn parse_flatpak_runtimes(output: &str) -> Vec<FlatpakRuntime> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
+            if cols.len() < 6 || cols[0].trim().is_empty() {
+                return None;
+            }
+            let version = cols[2].trim();
+            Some(FlatpakRuntime {
+                runtime_id: cols[0].trim().to_owned(),
+                name: cols[1].trim().to_owned(),
+                version: (!version.is_empty() && version != "-").then(|| version.to_owned()),
+                branch: cols[3].trim().to_owned(),
+                origin: cols[4].trim().to_owned(),
+                installation: if cols[5].trim().eq_ignore_ascii_case("user") {
+                    FlatpakInstallation::User
+                } else {
+                    FlatpakInstallation::System
+                },
+            })
+        })
+        .collect()
+}
+
 /// Parses `flatpak remotes --show-disabled --columns=name,url,options` output.
 #[must_use]
 pub fn parse_flatpak_remotes(output: &str) -> Vec<FlatpakRemote> {
@@ -206,7 +233,21 @@ pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
         .filter(|o| o.status.success())
         .map_or_default(|o| parse_flatpak_updates(&String::from_utf8_lossy(&o.stdout)));
 
-    FlatpakInventory::from_parts(Utc::now(), apps, remotes, updates)
+    let runtimes = Command::new("flatpak")
+        .args([
+            "list",
+            "--runtime",
+            "--columns=application,name,version,branch,origin,installation",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success());
+    let mut inventory = FlatpakInventory::from_parts(Utc::now(), apps, remotes, updates);
+    if let Some(output) = runtimes {
+        inventory.runtimes = parse_flatpak_runtimes(&String::from_utf8_lossy(&output.stdout));
+        inventory.runtimes_collected = true;
+    }
+    inventory
 }
 
 /// Outcome of reconciling [`FlatpakPolicySpec`] against observed [`FlatpakInventory`].
@@ -345,5 +386,18 @@ mod tests {
         assert_eq!(outcome.installed_apps, vec!["org.mozilla.firefox"]);
         assert_eq!(outcome.uninstalled_apps, vec!["com.example.Prohibited"]);
         assert_eq!(outcome.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn parses_runtimes_without_treating_branch_as_version() {
+        let runtimes = parse_flatpak_runtimes(
+            "org.example.Platform\tPlatform\t2.1\tstable\tflathub\tsystem\n\
+             org.example.Extension\tExtension\t\t23.08\tflathub\tuser\n",
+        );
+        assert_eq!(runtimes.len(), 2);
+        assert_eq!(runtimes[0].version.as_deref(), Some("2.1"));
+        assert_eq!(runtimes[1].version, None);
+        assert_eq!(runtimes[1].branch, "23.08");
+        assert_eq!(runtimes[1].installation, FlatpakInstallation::User);
     }
 }
