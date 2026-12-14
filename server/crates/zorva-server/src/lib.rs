@@ -1057,13 +1057,22 @@ async fn healthz() -> &'static str {
 
 /// `OpenAPI` document for the annotated routes.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(healthz, protection_events::export_ocsf))]
+#[openapi(paths(healthz, readyz, get_ca_pem, protection_events::export_ocsf))]
 struct ApiDoc;
 
 async fn openapi_document() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
 }
 
+/// Checks whether the server can access its device store.
+#[utoipa::path(
+    get,
+    path = "/readyz",
+    responses(
+        (status = 200, description = "The device store is ready", body = String, content_type = "text/plain"),
+        (status = 500, description = "The device store is unavailable", content_type = "application/problem+json")
+    )
+)]
 async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError> {
     match &state.store {
         DeviceStore::Postgres(pool) => {
@@ -1080,6 +1089,12 @@ async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError>
     }
 }
 
+/// Returns the device certificate authority certificate in PEM format.
+#[utoipa::path(
+    get,
+    path = "/api/v1/ca.pem",
+    responses((status = 200, description = "Device CA certificate", body = String, content_type = "application/x-pem-file"))
+)]
 async fn get_ca_pem(State(state): State<AppState>) -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -2596,6 +2611,32 @@ mod tests {
                 .paths
                 .paths
                 .contains_key("/api/v1/protection/events/ocsf")
+        );
+    }
+
+    #[tokio::test]
+    async fn openapi_ca_media_type_matches_public_router() {
+        let response = build_public_enroll_router(AppState::default())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ca.pem")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let media_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert!(
+            spec["paths"]["/api/v1/ca.pem"]["get"]["responses"]["200"]["content"]
+                .get(media_type)
+                .is_some()
+        );
+        assert!(
+            spec["paths"]["/api/v1/protection/events/ocsf"]["get"]["responses"]["200"]["content"]
+                .get("application/x-ndjson")
+                .is_some()
         );
     }
 

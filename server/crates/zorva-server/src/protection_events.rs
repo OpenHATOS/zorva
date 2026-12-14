@@ -155,7 +155,7 @@ pub(crate) struct FleetExportQuery {
     path = "/api/v1/protection/events/ocsf",
     params(("limit" = Option<u16>, Query, description = "Maximum events, 1-5000")),
     responses(
-        (status = 200, description = "Newline-delimited OCSF JSON", body = String),
+        (status = 200, description = "Newline-delimited OCSF JSON", body = String, content_type = "application/x-ndjson"),
         (status = 401, description = "Missing an administrator session")
     )
 )]

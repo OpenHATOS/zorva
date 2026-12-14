@@ -952,6 +952,11 @@ events of the whole fleet as newline-delimited OCSF JSON from
 `GET /api/v1/protection/events/ocsf?limit=1000`, which includes a `device_id`
 field in each line.
 
+The server publishes a partial OpenAPI document at `GET /api/v1/openapi.json`
+on its main listener. It describes the health and readiness checks, the device
+CA certificate, and the fleet OCSF export. Other API routes are not yet listed.
+The OCSF export returns the `application/x-ndjson` content type.
+
 Set `ZORVA_WEBHOOK_URL` and `ZORVA_WEBHOOK_SECRET` on the server to push every
 synced protection event as JSON. Each request carries
 `X-Zorva-Signature: sha256=<hex HMAC-SHA256 of the body>`, times out after

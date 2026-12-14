@@ -14,6 +14,25 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/ca.pem": {
+      "get": {
+        "operationId": "get_ca_pem",
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-pem-file": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Device CA certificate"
+          }
+        },
+        "summary": "Returns the device certificate authority certificate in PEM format.",
+        "tags": []
+      }
+    },
     "/api/v1/protection/events/ocsf": {
       "get": {
         "operationId": "export_ocsf",
@@ -33,7 +52,7 @@
         "responses": {
           "200": {
             "content": {
-              "text/plain": {
+              "application/x-ndjson": {
                 "schema": {
                   "type": "string"
                 }
@@ -59,6 +78,31 @@
             "description": "The server accepts requests"
           }
         },
+        "tags": []
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "readyz",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The device store is ready"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {}
+            },
+            "description": "The device store is unavailable"
+          }
+        },
+        "summary": "Checks whether the server can access its device store.",
         "tags": []
       }
     }
