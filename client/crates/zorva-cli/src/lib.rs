@@ -136,6 +136,9 @@ pub enum InventoryAction {
         /// Cache file to replace after the download validates.
         #[arg(long, value_name = "PATH")]
         output: PathBuf,
+        /// Optional HTTPS URL of a CISA KEV catalog or CVE list.
+        #[arg(long, env = "ZORVA_KEV_URL", value_name = "URL")]
+        kev_url: Option<String>,
     },
     /// Match installed packages against a cached advisory feed.
     Vulns {
@@ -651,10 +654,33 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
         }
         Command::Inventory {
-            action: InventoryAction::RefreshVulns { osv_url, output },
+            action:
+                InventoryAction::RefreshVulns {
+                    osv_url,
+                    output,
+                    kev_url,
+                },
         } => {
+            if kev_url.is_some() && output.file_name().is_some_and(|name| name == "kev.json") {
+                return Err(CliError::InvalidArgs(
+                    "OSV cache cannot be named kev.json when a KEV URL is configured".to_owned(),
+                ));
+            }
             let text = fetch_feed(&osv_url).await?;
+            zorva_core::protection::advisories::advisories_from_osv_json(&text)
+                .map_err(CliError::InvalidArgs)?;
+            let kev = if let Some(url) = kev_url {
+                let text = fetch_feed(&url).await?;
+                zorva_core::protection::advisories::known_exploited_from_json(&text)
+                    .map_err(CliError::InvalidArgs)?;
+                Some(text)
+            } else {
+                None
+            };
             write_osv_cache(&output, &text)?;
+            if let Some(kev) = kev {
+                write_atomic_cache(&output.with_file_name("kev.json"), &kev)?;
+            }
             Ok(format!("Updated advisory cache {}", output.display()))
         }
         Command::Inventory {
@@ -1208,6 +1234,10 @@ async fn fetch_feed(url: &str) -> Result<String, CliError> {
 fn write_osv_cache(path: &std::path::Path, text: &str) -> Result<(), CliError> {
     zorva_core::protection::advisories::advisories_from_osv_json(text)
         .map_err(CliError::InvalidArgs)?;
+    write_atomic_cache(path, text)
+}
+
+fn write_atomic_cache(path: &std::path::Path, text: &str) -> Result<(), CliError> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1513,6 +1543,24 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn advisory_refresh_rejects_overlapping_cache_files() {
+        let cli = Cli::try_parse_from([
+            "zorva-cli",
+            "inventory",
+            "refresh-vulns",
+            "--osv-url",
+            "https://example.test/osv",
+            "--kev-url",
+            "https://example.test/kev",
+            "--output",
+            "/tmp/kev.json",
+        ])
+        .unwrap();
+        let error = super::run(cli).await.unwrap_err().to_string();
+        assert!(error.contains("cannot be named kev.json"));
     }
 
     #[test]

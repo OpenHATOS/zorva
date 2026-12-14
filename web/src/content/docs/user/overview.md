@@ -38,6 +38,9 @@ Replace the example URL with an OSV JSON export for the packages on the device.
 The command validates the download before it replaces the cache. If the
 download fails, the previous cache remains available. Read it with
 `sudo zorva-cli inventory vulns --osv /var/lib/zorva/osv.json`.
+Add `--kev-url` to the refresh command to cache a known-exploited catalog in
+the same directory as `kev.json`. Add `--kev /var/lib/zorva/kev.json` when
+you run the inventory command to mark those matches.
 
 Open **Zorva** from your Fedora application menu to see enrolment status,
 cached device health checks, local protection status, and vulnerability

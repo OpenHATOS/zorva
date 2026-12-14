@@ -303,14 +303,16 @@ pub fn known_exploited_from_json(text: &str) -> Result<std::collections::BTreeSe
                 .and_then(serde_json::Value::as_array)
         })
         .ok_or_else(|| "KEV JSON contains no CVE list".to_owned())?;
-    Ok(items
+    items
         .iter()
-        .filter_map(|item| {
+        .map(|item| {
             item.as_str()
                 .or_else(|| item.get("cveID").and_then(serde_json::Value::as_str))
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "KEV entry has no CVE identifier".to_owned())
         })
-        .map(str::to_owned)
-        .collect())
+        .collect()
 }
 
 /// Marks advisories whose CVE appears in the known-exploited set.
@@ -489,6 +491,7 @@ mod tests {
             .unwrap();
         annotate_known_exploited(&mut feed, &kev);
         assert!(feed[0].known_exploited);
+        assert!(known_exploited_from_json(r#"{"vulnerabilities":[{}]}"#).is_err());
     }
 
     #[test]

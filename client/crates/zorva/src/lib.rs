@@ -292,11 +292,23 @@ impl App {
                     items =
                         items.push(text("Flatpak inventory was not available for this report."));
                 }
+                if let Some(updated) = report.kev_updated_at {
+                    items = items.push(text(format!("Known-exploited catalog updated {updated}")));
+                } else {
+                    items = items.push(text(
+                        "Known-exploited catalog unavailable; exploitation status is unknown.",
+                    ));
+                }
                 for finding in report.findings.iter().take(6) {
                     items = items.push(text(format!(
-                        "{}: {} — {}",
+                        "{}: {}{} — {}",
                         finding.package,
                         finding.advisory.id,
+                        if finding.advisory.known_exploited {
+                            " [known exploitation]"
+                        } else {
+                            ""
+                        },
                         finding.remediation()
                     )));
                 }

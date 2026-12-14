@@ -1487,6 +1487,31 @@ fn local_vulnerabilities(
     installed: Vec<(String, String)>,
     flatpak_included: bool,
 ) -> Result<zorva_ipc::LocalVulnerabilities, String> {
+    use zorva_core::protection::advisories::{
+        advisories_from_osv_json, annotate_known_exploited, known_exploited_from_json,
+        match_advisories,
+    };
+    let (text, updated) = read_advisory_cache(path)?;
+    let mut advisories = advisories_from_osv_json(&text)?;
+    let kev = read_advisory_cache(&path.with_file_name("kev.json"))
+        .ok()
+        .and_then(|(text, updated)| {
+            known_exploited_from_json(&text)
+                .ok()
+                .map(|known| (known, updated))
+        });
+    if let Some((known, _)) = &kev {
+        annotate_known_exploited(&mut advisories, known);
+    }
+    Ok(zorva_ipc::LocalVulnerabilities {
+        cache_updated_at: updated,
+        kev_updated_at: kev.map(|(_, updated)| updated),
+        flatpak_included,
+        findings: match_advisories(installed, &advisories),
+    })
+}
+
+fn read_advisory_cache(path: &std::path::Path) -> Result<(String, chrono::DateTime<Utc>), String> {
     use std::io::Read as _;
     const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
     let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
@@ -1501,13 +1526,8 @@ fn local_vulnerabilities(
     if bytes.len() as u64 > MAX_CACHE_BYTES {
         return Err("advisory cache is too large".to_owned());
     }
-    let text = std::str::from_utf8(&bytes).map_err(|err| err.to_string())?;
-    let advisories = zorva_core::protection::advisories::advisories_from_osv_json(text)?;
-    Ok(zorva_ipc::LocalVulnerabilities {
-        cache_updated_at: updated.into(),
-        flatpak_included,
-        findings: zorva_core::protection::advisories::match_advisories(installed, &advisories),
-    })
+    let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
+    Ok((text, updated.into()))
 }
 
 async fn get_flatpaks(State(state): State<ServiceState>) -> Json<FlatpakInventory> {
@@ -2585,7 +2605,9 @@ mod tests {
 
     #[tokio::test]
     async fn vulnerability_endpoint_reads_cache_and_reports_missing_data() {
-        let path = std::env::temp_dir().join(format!("zorva-osv-{}.json", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("zorva-osv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("osv.json");
         let config = ServiceConfig {
             advisory_cache_path: path.clone(),
             ..ServiceConfig::default()
@@ -2620,7 +2642,7 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
-        let response = app.oneshot(request()).await.unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -2629,7 +2651,20 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].package, "example");
         assert!(!report.flatpak_included);
-        std::fs::remove_file(path).unwrap();
+        assert!(report.kev_updated_at.is_none());
+        std::fs::write(
+            dir.join("kev.json"),
+            r#"{"vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,
+        )
+        .unwrap();
+        let response = app.oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert!(report.kev_updated_at.is_some());
+        assert!(report.findings[0].advisory.known_exploited);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     struct TestTlsListener {

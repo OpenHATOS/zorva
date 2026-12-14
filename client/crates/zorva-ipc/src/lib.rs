@@ -56,6 +56,9 @@ pub struct LocalServiceStatus {
 pub struct LocalVulnerabilities {
     /// Last modification time of the advisory cache.
     pub cache_updated_at: DateTime<Utc>,
+    /// Last modification time of the known-exploited catalog, if available.
+    #[serde(default)]
+    pub kev_updated_at: Option<DateTime<Utc>>,
     /// Whether Flatpak inventory was available for matching.
     pub flatpak_included: bool,
     /// Packages matched against the cached advisories.
