@@ -128,6 +128,15 @@ pub enum InventoryAction {
     Flatpaks,
     /// Display hardware firmware inventory, pending LVFS updates, and HSI level.
     Firmware,
+    /// Download and validate an OSV export for later offline use.
+    RefreshVulns {
+        /// HTTPS URL of an OSV JSON export.
+        #[arg(long, value_name = "URL")]
+        osv_url: String,
+        /// Cache file to replace after the download validates.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+    },
     /// Match installed packages against a cached advisory feed.
     Vulns {
         /// Path to a JSON array of advisory records.
@@ -392,8 +401,8 @@ pub enum CliError {
     #[error("failed to format JSON output: {0}")]
     Json(#[from] serde_json::Error),
 
-    /// Failed to collect or write the triage archive.
-    #[error("triage collection failed: {0}")]
+    /// Failed to read or write a local file.
+    #[error("file operation failed: {0}")]
     Io(#[from] std::io::Error),
 
     /// The triage collection task could not complete.
@@ -640,6 +649,13 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             } else {
                 Ok(format_firmware_output(&inv))
             }
+        }
+        Command::Inventory {
+            action: InventoryAction::RefreshVulns { osv_url, output },
+        } => {
+            let text = fetch_feed(&osv_url).await?;
+            write_osv_cache(&output, &text)?;
+            Ok(format!("Updated advisory cache {}", output.display()))
         }
         Command::Inventory {
             action:
@@ -1153,7 +1169,14 @@ async fn fetch_feed(url: &str) -> Result<String, CliError> {
     if parsed.scheme() != "https" {
         return Err(CliError::InvalidArgs("feed URLs must use HTTPS".to_owned()));
     }
-    let response = reqwest::get(parsed)
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|err| CliError::InvalidArgs(format!("feed client failed: {err}")))?;
+    let mut response = client
+        .get(parsed)
+        .send()
         .await
         .map_err(|err| CliError::InvalidArgs(format!("feed download failed: {err}")))?;
     if !response.status().is_success() {
@@ -1168,14 +1191,32 @@ async fn fetch_feed(url: &str) -> Result<String, CliError> {
     {
         return Err(CliError::InvalidArgs("feed is too large".to_owned()));
     }
-    let text = response
-        .text()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|err| CliError::InvalidArgs(format!("feed download failed: {err}")))?;
-    if text.len() > MAX_FEED_BYTES {
-        return Err(CliError::InvalidArgs("feed is too large".to_owned()));
+        .map_err(|err| CliError::InvalidArgs(format!("feed download failed: {err}")))?
+    {
+        if chunk.len() > MAX_FEED_BYTES - bytes.len() {
+            return Err(CliError::InvalidArgs("feed is too large".to_owned()));
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(text)
+    String::from_utf8(bytes).map_err(|_| CliError::InvalidArgs("feed is not UTF-8".to_owned()))
+}
+
+fn write_osv_cache(path: &std::path::Path, text: &str) -> Result<(), CliError> {
+    zorva_core::protection::advisories::advisories_from_osv_json(text)
+        .map_err(CliError::InvalidArgs)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut temporary, text.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn format_vulns_output(vulns: &[zorva_core::protection::advisories::VulnerablePackage]) -> String {
@@ -1453,6 +1494,25 @@ mod tests {
         assert!(out.contains("openssl-libs 3.0.8-1.fc45 < 3.0.9-1.fc45"));
         assert!(out.contains("known exploitation"));
         assert!(out.contains("sudo dnf upgrade openssl-libs"));
+    }
+
+    #[test]
+    fn advisory_cache_keeps_last_valid_feed_after_invalid_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("osv.json");
+        let valid = r#"{"id":"FEDORA-1","affected":[{"package":{"name":"pkg"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#;
+        super::write_osv_cache(&path, valid).unwrap();
+        assert!(super::write_osv_cache(&path, "not JSON").is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), valid);
+    }
+
+    #[tokio::test]
+    async fn advisory_fetch_rejects_plain_http() {
+        assert!(
+            super::fetch_feed("http://127.0.0.1/feed.json")
+                .await
+                .is_err()
+        );
     }
 
     #[test]

@@ -936,6 +936,15 @@ mesh state. These states come from the last authenticated device sync.
 Mesh configuration status shows whether the agent applied its network map.
 The page shows **Not reported** when a device has yet to send a state.
 
+To refresh an OSV advisory cache daily on a Fedora device, create
+`/etc/zorva/advisories.env` with `ZORVA_OSV_URL=https://example.org/osv.json`,
+using the HTTPS URL of an OSV JSON export for the device's packages. Then run
+`sudo systemctl enable --now zorva-advisory-refresh.timer`. The timer is
+disabled until an administrator enables it. It writes the validated cache to
+`/var/lib/zorva/osv.json` and retains the previous cache if a refresh fails.
+Use `systemctl status zorva-advisory-refresh.timer` and
+`journalctl -u zorva-advisory-refresh.service` to check its status.
+
 The protection panel also shows the number of files held in quarantine and
 the active signed feed version. The fleet list shows the protection state
 and flags devices with files in quarantine.

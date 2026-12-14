@@ -30,6 +30,13 @@ to, but not including, its fixed version. It skips Git commit ranges and
 ranges without both an introduced and a fixed event. The results are not a
 complete list of vulnerabilities.
 
+An administrator can refresh an OSV cache for offline use with
+`sudo zorva-cli inventory refresh-vulns --osv-url https://example.org/osv.json --output /var/lib/zorva/osv.json`.
+Replace the example URL with an OSV JSON export for the packages on the device.
+The command validates the download before it replaces the cache. If the
+download fails, the previous cache remains available. Read it with
+`sudo zorva-cli inventory vulns --osv /var/lib/zorva/osv.json`.
+
 Open **Zorva** from your Fedora application menu to see enrolment status,
 cached device health checks, and local protection status in one window.
 The app and the status commands work without a server.

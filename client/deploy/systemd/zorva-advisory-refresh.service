@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh Zorva OSV advisory cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/zorva/advisories.env
+ExecStart=/usr/bin/zorva-cli inventory refresh-vulns --osv-url ${ZORVA_OSV_URL} --output /var/lib/zorva/osv.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/zorva

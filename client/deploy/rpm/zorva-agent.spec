@@ -41,6 +41,10 @@ install -D -m 0644 "%{zorva_workspace}/deploy/desktop/org.openhatos.zorva.notifi
     "%{buildroot}%{_sysconfdir}/xdg/autostart/org.openhatos.zorva.notifier.desktop"
 install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorvad.service" \
     "%{buildroot}%{_unitdir}/zorvad.service"
+install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorva-advisory-refresh.service" \
+    "%{buildroot}%{_unitdir}/zorva-advisory-refresh.service"
+install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorva-advisory-refresh.timer" \
+    "%{buildroot}%{_unitdir}/zorva-advisory-refresh.timer"
 ln -s zorvad.service "%{buildroot}%{_unitdir}/mdm-serviced.service"
 install -D -m 0644 "%{zorva_workspace}/deploy/polkit/org.openhatos.zorva.policy" \
     "%{buildroot}%{_datadir}/polkit-1/actions/org.openhatos.zorva.policy"
@@ -64,9 +68,11 @@ fi
 
 %preun
 %systemd_preun zorvad.service
+%systemd_preun zorva-advisory-refresh.timer
 
 %postun
 %systemd_postun_with_restart zorvad.service
+%systemd_postun zorva-advisory-refresh.timer
 
 %files
 %dir %attr(0700,root,root) %{_sysconfdir}/zorva
@@ -83,5 +89,7 @@ fi
 %config(noreplace) %{_sysconfdir}/xdg/autostart/org.openhatos.zorva.notifier.desktop
 %{_unitdir}/mdm-serviced.service
 %{_unitdir}/zorvad.service
+%{_unitdir}/zorva-advisory-refresh.service
+%{_unitdir}/zorva-advisory-refresh.timer
 %{_prefix}/lib/tmpfiles.d/zorva-resolved.conf
 %{_datadir}/polkit-1/actions/org.openhatos.zorva.policy
