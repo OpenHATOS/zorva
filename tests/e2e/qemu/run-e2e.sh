@@ -649,6 +649,33 @@ if [[ "$ready" != true ]]; then
     sudo journalctl -u zorvad --no-pager -n 40
     exit 1
 fi
+
+# The packaged advisory timer is opt-in. A private, cached OSV export must be
+# usable by both the CLI and the unprivileged desktop through the local agent.
+[[ "$(systemctl is-enabled zorva-advisory-refresh.timer || true)" == disabled ]]
+sudo install -d -m 0755 /var/lib/zorva
+sudo tee /var/lib/zorva/osv.json >/dev/null <<'OSV_FIXTURE'
+{"id":"CVE-2026-99999","affected":[{"package":{"name":"hatos-test-pkg","ecosystem":"Fedora"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"1.0.1-1.fc45"}]}]}]}
+OSV_FIXTURE
+sudo chmod 0600 /var/lib/zorva/osv.json
+vulnerability_ready=false
+for _ in $(seq 1 "$4"); do
+    if curl -fsS --max-time 3 --unix-socket /run/zorva/zorva.sock \
+        http://localhost/v1/vulnerabilities > /tmp/vulnerabilities.json 2>/dev/null && \
+        jq -e '.findings[] | select(.package == "hatos-test-pkg" and .advisory.cves == ["CVE-2026-99999"])' \
+            /tmp/vulnerabilities.json >/dev/null; then
+        vulnerability_ready=true
+        break
+    fi
+    sleep 1
+done
+if [[ "$vulnerability_ready" != true ]]; then
+    echo "error: the local vulnerability report did not include the installed test package" >&2
+    exit 1
+fi
+sudo zorva-cli --json inventory vulns --osv /var/lib/zorva/osv.json |
+    jq -e '.[] | select(.package == "hatos-test-pkg")' >/dev/null
+echo "  Packaged agent and CLI matched an installed package against the private offline OSV cache."
 if [[ -f /tmp/zorva-policy-upgrade.rpm ]]; then
     old_pid="$(systemctl show --property=MainPID --value zorvad)"
     sudo dnf5 -y upgrade /tmp/zorva-policy-upgrade.rpm
