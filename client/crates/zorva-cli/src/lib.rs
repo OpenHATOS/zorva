@@ -1441,6 +1441,7 @@ mod tests {
             advisory: VulnAdvisory {
                 id: "FEDORA-2026-x".to_owned(),
                 package: "openssl-libs".to_owned(),
+                introduced_version: None,
                 fixed_version: "3.0.9-1.fc45".to_owned(),
                 severity: Some("important".to_owned()),
                 cves: vec!["CVE-2026-00001".to_owned()],
