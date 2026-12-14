@@ -1,7 +1,7 @@
 //! Offline vulnerability matching against a cached advisory feed.
 //!
 //! The feed is a JSON array of [`VulnAdvisory`] records. Matching uses RPM
-//! version comparison, so callers need no network access.
+//! RPM or `SemVer` comparison, so callers need no network access.
 
 use std::cmp::Ordering;
 
@@ -17,8 +17,18 @@ pub struct VulnAdvisory {
     /// First affected version, inclusive, when the feed provides a lower bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introduced_version: Option<String>,
-    /// Version that resolves the advisory, as `EVRA` or `NEVRA`.
+    /// Version that resolves the advisory, or an empty string when no fix is known.
+    #[serde(default)]
     pub fixed_version: String,
+    /// Last known affected version, inclusive, when no fixed version is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_affected: Option<String>,
+    /// Exact affected version, when the OSV record enumerates versions directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_version: Option<String>,
+    /// Version ordering used by this advisory.
+    #[serde(default)]
+    pub version_scheme: VersionScheme,
     /// Severity label, when the feed provides one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<String>,
@@ -31,6 +41,17 @@ pub struct VulnAdvisory {
     /// Remediation command or hint, when the feed provides one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+}
+
+/// Version ordering used for an advisory range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionScheme {
+    /// RPM epoch, version and release ordering.
+    #[default]
+    Rpm,
+    /// Semantic Versioning 2.0 precedence.
+    Semver,
 }
 
 /// An installed package that is older than an advisory's fixed version.
@@ -49,6 +70,10 @@ impl VulnerablePackage {
     #[must_use]
     pub fn remediation(&self) -> String {
         self.advisory.remediation.clone().unwrap_or_else(|| {
+            if self.advisory.fixed_version.is_empty() {
+                return "No fixed version reported; check the advisory and vendor guidance"
+                    .to_owned();
+            }
             if self.package.contains('.') {
                 format!("flatpak update {}", self.package)
             } else {
@@ -113,11 +138,39 @@ fn fixed_evr(advisory: &VulnAdvisory) -> String {
 /// Returns `true` when the installed version is in the affected version range.
 #[must_use]
 pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
+    if let Some(exact) = &advisory.exact_version {
+        return installed_evr == exact;
+    }
+    let compare = |bound: &str| match advisory.version_scheme {
+        VersionScheme::Rpm => Some(evr_cmp(installed_evr, bound)),
+        VersionScheme::Semver => Some(
+            semver::Version::parse(installed_evr)
+                .ok()?
+                .cmp_precedence(&semver::Version::parse(bound).ok()?),
+        ),
+    };
+    // Reject an unparseable SemVer even when the range has no bounds.
+    if advisory.version_scheme == VersionScheme::Semver
+        && semver::Version::parse(installed_evr).is_err()
+    {
+        return false;
+    }
+    if let Some(start) = &advisory.introduced_version
+        && !matches!(compare(start), Some(Ordering::Equal | Ordering::Greater))
+    {
+        return false;
+    }
+    if !advisory.fixed_version.is_empty() {
+        let fixed = match advisory.version_scheme {
+            VersionScheme::Rpm => fixed_evr(advisory),
+            VersionScheme::Semver => advisory.fixed_version.clone(),
+        };
+        return compare(&fixed) == Some(Ordering::Less);
+    }
     advisory
-        .introduced_version
+        .last_affected
         .as_ref()
-        .is_none_or(|introduced| evr_cmp(installed_evr, introduced) != Ordering::Less)
-        && evr_cmp(installed_evr, &fixed_evr(advisory)) == Ordering::Less
+        .is_none_or(|last| matches!(compare(last), Some(Ordering::Less | Ordering::Equal)))
 }
 
 /// Matches installed packages against a cached advisory feed.
@@ -155,22 +208,18 @@ where
             .cmp(&left.advisory.known_exploited)
             .then_with(|| left.package.cmp(&right.package))
     });
+    let mut seen = std::collections::BTreeSet::new();
+    matches.retain(|item| {
+        seen.insert((
+            item.advisory.id.clone(),
+            item.package.clone(),
+            item.installed.clone(),
+        ))
+    });
     matches
 }
 
-/// Builds advisories from one OSV record.
-///
-/// Each supported, bounded affected range becomes one advisory.
-///
-/// # Errors
-///
-/// Returns a message when the record lacks an `id` or a usable `affected`
-/// array.
-pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisory>, String> {
-    let id = record
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "OSV record has no id".to_owned())?;
+fn osv_metadata(record: &serde_json::Value, id: &str) -> (Vec<String>, Option<String>) {
     let aliases: Vec<String> = record
         .get("aliases")
         .and_then(serde_json::Value::as_array)
@@ -202,11 +251,114 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_ascii_lowercase)
         });
+    (cves, severity)
+}
+
+fn ordered_osv_events(
+    events: &[serde_json::Value],
+    scheme: VersionScheme,
+) -> Option<Vec<&serde_json::Value>> {
+    let mut ordered = Vec::with_capacity(events.len());
+    let (mut has_fixed, mut has_last, mut has_introduced) = (false, false, false);
+    for event in events {
+        let object = event.as_object()?;
+        if object.len() != 1 {
+            return None;
+        }
+        let (kind, value) = object.iter().next()?;
+        let version = value.as_str().filter(|value| !value.is_empty())?;
+        let rank = match kind.as_str() {
+            "introduced" => {
+                has_introduced = true;
+                0
+            }
+            "fixed" => {
+                has_fixed = true;
+                2
+            }
+            "last_affected" => {
+                has_last = true;
+                1
+            }
+            _ => return None,
+        };
+        let sentinel = kind == "introduced" && version == "0";
+        let parsed = if scheme == VersionScheme::Semver && !sentinel {
+            Some(semver::Version::parse(version).ok()?)
+        } else {
+            None
+        };
+        ordered.push((event, version, rank, sentinel, parsed));
+    }
+    if !has_introduced || (has_fixed && has_last) {
+        return None;
+    }
+    ordered.sort_by(|left, right| {
+        right
+            .3
+            .cmp(&left.3)
+            .then_with(|| {
+                if left.3 && right.3 {
+                    Ordering::Equal
+                } else if scheme == VersionScheme::Semver {
+                    match (&left.4, &right.4) {
+                        (Some(a), Some(b)) => a.cmp_precedence(b),
+                        _ => Ordering::Equal,
+                    }
+                } else {
+                    evr_cmp(left.1, right.1)
+                }
+            })
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    Some(ordered.into_iter().map(|(event, ..)| event).collect())
+}
+
+/// Builds advisories from one OSV record.
+///
+/// Each supported affected range or explicit version becomes one advisory.
+///
+/// # Errors
+///
+/// Returns a message when the record lacks an `id` or a usable `affected`
+/// array.
+pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisory>, String> {
+    let id = record
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "OSV record has no id".to_owned())?;
+    if let Some(withdrawn) = record.get("withdrawn").filter(|value| !value.is_null()) {
+        let date = withdrawn
+            .as_str()
+            .ok_or_else(|| "OSV withdrawn timestamp is not a string".to_owned())?;
+        let date = chrono::DateTime::parse_from_rfc3339(date)
+            .map_err(|error| format!("invalid OSV withdrawn timestamp: {error}"))?;
+        if date <= chrono::Utc::now() {
+            return Ok(Vec::new());
+        }
+    }
+    let (cves, severity) = osv_metadata(record, id);
     let affected = record
         .get("affected")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "OSV record has no affected packages".to_owned())?;
     let mut advisories = Vec::new();
+    let make_advisory =
+        |package: &str, start: &str, fixed: &str, last: Option<&str>, version_scheme| {
+            VulnAdvisory {
+                id: format!("{id}:{package}"),
+                package: package.to_owned(),
+                introduced_version: (start != "0").then(|| start.to_owned()),
+                fixed_version: fixed.to_owned(),
+                last_affected: last.map(str::to_owned),
+                exact_version: None,
+                version_scheme,
+                severity: severity.clone(),
+                cves: cves.clone(),
+                known_exploited: false,
+                remediation: None,
+            }
+        };
     for entry in affected {
         let Some(package) = entry
             .pointer("/package/name")
@@ -214,45 +366,61 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
         else {
             continue;
         };
-        let Some(ranges) = entry.get("ranges").and_then(serde_json::Value::as_array) else {
-            continue;
-        };
-        for range in ranges {
+        let ranges = entry.get("ranges").and_then(serde_json::Value::as_array);
+        for range in ranges.into_iter().flatten() {
             // Git commit hashes are not comparable to installed package versions.
-            if !matches!(
-                range.get("type").and_then(serde_json::Value::as_str),
-                Some("ECOSYSTEM" | "SEMVER")
-            ) {
-                continue;
-            }
+            let version_scheme = match range.get("type").and_then(serde_json::Value::as_str) {
+                Some("ECOSYSTEM") => VersionScheme::Rpm,
+                Some("SEMVER") => VersionScheme::Semver,
+                _ => continue,
+            };
             let Some(events) = range.get("events").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            // Reject malformed and unsupported ranges before evaluating them.
+            let Some(events) = ordered_osv_events(events, version_scheme) else {
                 continue;
             };
             let mut introduced = None;
             for event in events {
                 if let Some(start) = event.get("introduced").and_then(serde_json::Value::as_str) {
-                    introduced = Some(start);
+                    introduced.get_or_insert(start);
                 } else if let Some(fixed) = event.get("fixed").and_then(serde_json::Value::as_str) {
-                    if let Some(start) = introduced.take() {
-                        advisories.push(VulnAdvisory {
-                            id: format!("{id}:{package}"),
-                            package: package.to_owned(),
-                            introduced_version: (start != "0").then(|| start.to_owned()),
-                            fixed_version: fixed.to_owned(),
-                            severity: severity.clone(),
-                            cves: cves.clone(),
-                            known_exploited: false,
-                            remediation: None,
-                        });
+                    if let Some(start) = introduced.take().filter(|_| !fixed.is_empty()) {
+                        advisories.push(make_advisory(package, start, fixed, None, version_scheme));
                     }
-                } else if event.get("last_affected").is_some() || event.get("limit").is_some() {
-                    introduced = None;
+                } else if let Some(last) = event
+                    .get("last_affected")
+                    .and_then(serde_json::Value::as_str)
+                    && let Some(start) = introduced.take().filter(|_| !last.is_empty())
+                {
+                    advisories.push(make_advisory(
+                        package,
+                        start,
+                        "",
+                        Some(last),
+                        version_scheme,
+                    ));
                 }
+            }
+            if let Some(start) = introduced {
+                advisories.push(make_advisory(package, start, "", None, version_scheme));
+            }
+        }
+        if let Some(versions) = entry.get("versions").and_then(serde_json::Value::as_array) {
+            for version in versions
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|version| !version.is_empty())
+            {
+                let mut advisory = make_advisory(package, "0", "", None, VersionScheme::Rpm);
+                advisory.exact_version = Some(version.to_owned());
+                advisories.push(advisory);
             }
         }
     }
     if advisories.is_empty() {
-        return Err("OSV record has no fixed versions".to_owned());
+        return Err("OSV record has no supported affected ranges or versions".to_owned());
     }
     Ok(advisories)
 }
@@ -274,14 +442,16 @@ pub fn advisories_from_osv_json(text: &str) -> Result<Vec<VulnAdvisory>, String>
     } else {
         return Err("OSV JSON is not an object or array".to_owned());
     };
+    let mut usable = records.is_empty();
     let mut advisories = Vec::new();
     for record in records {
         if let Ok(mut parsed) = advisories_from_osv(record) {
+            usable = true;
             advisories.append(&mut parsed);
         }
     }
-    if advisories.is_empty() {
-        return Err("OSV JSON contains no advisory with a fixed version".to_owned());
+    if !usable {
+        return Err("OSV JSON contains no supported affected ranges or versions".to_owned());
     }
     Ok(advisories)
 }
@@ -331,8 +501,8 @@ pub fn annotate_known_exploited(
 #[cfg(test)]
 mod tests {
     use super::{
-        VulnAdvisory, advisories_from_osv_json, advisory_applies, annotate_known_exploited,
-        evr_cmp, known_exploited_from_json, match_advisories, rpmvercmp,
+        VersionScheme, VulnAdvisory, advisories_from_osv_json, advisory_applies,
+        annotate_known_exploited, evr_cmp, known_exploited_from_json, match_advisories, rpmvercmp,
     };
     use std::cmp::Ordering;
 
@@ -342,6 +512,9 @@ mod tests {
             package: package.to_owned(),
             introduced_version: None,
             fixed_version: fixed_version.to_owned(),
+            last_affected: None,
+            exact_version: None,
+            version_scheme: VersionScheme::Rpm,
             severity: Some("important".to_owned()),
             cves: vec!["CVE-2026-00001".to_owned()],
             known_exploited: false,
@@ -467,6 +640,129 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    #[test]
+    fn osv_reports_unfixed_and_last_affected_ranges_with_semver_ordering() {
+        let document = serde_json::json!({
+            "id": "CVE-2026-54321", "affected": [{
+                "package": {"name": "example"}, "ranges": [
+                    {"type": "SEMVER", "events": [{"introduced": "1.0.0-alpha.2"}, {"last_affected": "1.0.0"}]},
+                    {"type": "SEMVER", "events": [{"introduced": "2.0.0"}]}
+                ]
+            }]
+        });
+        let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+        assert_eq!(feed.len(), 2);
+        for (version, expected) in [
+            ("1.0.0-alpha.1", false),
+            ("1.0.0-alpha.2", true),
+            ("1.0.0-alpha.10", true),
+            ("1.0.0+build.4", true),
+            ("1.0.1", false),
+            ("2.0.0", true),
+            ("9.0.0", true),
+            ("not-semver", false),
+        ] {
+            assert_eq!(
+                feed.iter().any(|item| advisory_applies(version, item)),
+                expected,
+                "{version}"
+            );
+        }
+        let found = match_advisories(vec![("example".to_owned(), "2.1.0".to_owned())], &feed);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].advisory.fixed_version, "");
+        assert!(found[0].remediation().contains("No fixed version reported"));
+    }
+
+    #[test]
+    fn osv_skips_ranges_with_limits_or_empty_version_boundaries() {
+        let document = serde_json::json!({
+            "id": "FEDORA-2026-limits", "affected": [{"package": {"name": "example"}, "ranges": [
+                {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3"}, {"limit": "2"}]},
+                {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": ""}]},
+                {"type": "ECOSYSTEM", "events": [{"introduced": "4"}, {"fixed": "5"}]}
+            ]}]
+        });
+        let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+        assert_eq!(feed.len(), 1);
+        assert!(!advisory_applies("1", &feed[0]));
+        assert!(advisory_applies("4", &feed[0]));
+    }
+
+    #[test]
+    fn osv_sorts_range_events_before_matching() {
+        let document = serde_json::json!({"id":"CVE-2026-55555", "affected":[{"package":{"name":"example"}, "ranges":[
+            {"type":"SEMVER", "events":[{"fixed":"3.0.0"},{"introduced":"2.0.0"},{"fixed":"1.1.0"},{"introduced":"0"}]}
+        ]}]});
+        let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+        for (version, expected) in [
+            ("1.0.0", true),
+            ("1.1.0", false),
+            ("1.9.0", false),
+            ("2.0.0", true),
+            ("3.0.0", false),
+        ] {
+            assert_eq!(
+                feed.iter().any(|item| advisory_applies(version, item)),
+                expected,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn osv_exact_versions_match_without_ranges_and_do_not_duplicate_ranges() {
+        let document = serde_json::json!({
+            "id": "CVE-2026-56789", "affected": [{"package": {"name": "example"},
+                "versions": ["1.0", "3.0"], "ranges": [{"type": "ECOSYSTEM", "events": [
+                    {"introduced": "0"}, {"fixed": "2.0"}
+                ]}]
+            }]
+        });
+        let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+        let installed = vec![
+            ("example".to_owned(), "1.0".to_owned()),
+            ("example".to_owned(), "3.0".to_owned()),
+            ("example".to_owned(), "4.0".to_owned()),
+        ];
+        let found = match_advisories(installed, &feed);
+        assert_eq!(found.len(), 2);
+        assert!(
+            found
+                .iter()
+                .any(|item| item.installed == "1.0" && item.advisory.fixed_version == "2.0")
+        );
+        assert!(
+            found.iter().any(|item| item.installed == "3.0"
+                && item.advisory.exact_version.as_deref() == Some("3.0"))
+        );
+        let only = serde_json::json!({"id":"CVE-2026-56790", "affected":[{"package":{"name":"example"},"versions":["7.0"]}]});
+        let only_feed = advisories_from_osv_json(&only.to_string()).unwrap();
+        assert!(advisory_applies("7.0", &only_feed[0]));
+        assert!(!advisory_applies("7.0.1", &only_feed[0]));
+    }
+
+    #[test]
+    fn withdrawn_osv_records_are_not_reported() {
+        let document = serde_json::json!({"vulns": [
+            {"id":"CVE-2026-10000", "withdrawn":"2020-01-01T00:00:00Z", "affected":[{"package":{"name":"example"},"versions":["1.0"]}]},
+            {"id":"CVE-2026-10001", "affected":[{"package":{"name":"example"},"versions":["1.0"]}]}
+        ]});
+        let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+        assert_eq!(feed.len(), 1);
+        assert!(feed[0].id.starts_with("CVE-2026-10001"));
+        let withdrawn_only = serde_json::json!({"vulns": [{"id":"CVE-2026-10000", "withdrawn":"2020-01-01T00:00:00Z"}]});
+        assert_eq!(
+            advisories_from_osv_json(&withdrawn_only.to_string()).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            advisories_from_osv_json(r#"{"vulns":[]}"#).unwrap(),
+            Vec::new()
+        );
+        assert!(advisories_from_osv_json(r#"{"vulns":[{}]}"#).is_err());
     }
 
     #[test]

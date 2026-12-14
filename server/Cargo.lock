@@ -2608,6 +2608,7 @@ dependencies = [
  "ed25519-dalek",
  "jiff",
  "ring",
+ "semver",
  "serde",
  "serde_json",
  "thiserror",

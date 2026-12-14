@@ -1271,12 +1271,19 @@ fn format_vulns_output(vulns: &[zorva_core::protection::advisories::VulnerablePa
         } else {
             item.advisory.cves.join(",")
         };
+        let version_status = if !item.advisory.fixed_version.is_empty() {
+            format!("< {}", item.advisory.fixed_version)
+        } else if let Some(last) = &item.advisory.last_affected {
+            format!("<= {last} (no fix reported)")
+        } else {
+            "(no fix reported)".to_owned()
+        };
         let _ = writeln!(
             out,
-            "{} {} < {} | {} | {} | {}{} | {}",
+            "{} {} {} | {} | {} | {}{} | {}",
             item.package,
             item.installed,
-            item.advisory.fixed_version,
+            version_status,
             item.advisory.id,
             item.advisory.severity.as_deref().unwrap_or("unknown"),
             cves,
@@ -1520,6 +1527,9 @@ mod tests {
                 package: "openssl-libs".to_owned(),
                 introduced_version: None,
                 fixed_version: "3.0.9-1.fc45".to_owned(),
+                last_affected: None,
+                exact_version: None,
+                version_scheme: zorva_core::protection::advisories::VersionScheme::Rpm,
                 severity: Some("important".to_owned()),
                 cves: vec!["CVE-2026-00001".to_owned()],
                 known_exploited: true,
@@ -1533,13 +1543,40 @@ mod tests {
     }
 
     #[test]
+    fn formats_an_advisory_without_a_known_fix() {
+        use zorva_core::protection::advisories::{VersionScheme, VulnAdvisory, VulnerablePackage};
+        let finding = VulnerablePackage {
+            package: "example".to_owned(),
+            installed: "1.0.0".to_owned(),
+            advisory: VulnAdvisory {
+                id: "CVE-2026-12345".to_owned(),
+                package: "example".to_owned(),
+                introduced_version: None,
+                fixed_version: String::new(),
+                last_affected: Some("1.0.0".to_owned()),
+                exact_version: None,
+                version_scheme: VersionScheme::Semver,
+                severity: None,
+                cves: vec![],
+                known_exploited: false,
+                remediation: None,
+            },
+        };
+        let output = format_vulns_output(&[finding]);
+        assert!(output.contains("<= 1.0.0 (no fix reported)"));
+        assert!(output.contains("No fixed version reported"));
+    }
+
+    #[test]
     fn advisory_cache_keeps_last_valid_feed_after_invalid_refresh() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("osv.json");
         let valid = r#"{"id":"FEDORA-1","affected":[{"package":{"name":"pkg"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#;
         super::write_osv_cache(&path, valid).unwrap();
         assert!(super::write_osv_cache(&path, "not JSON").is_err());
-        assert_eq!(std::fs::read_to_string(path).unwrap(), valid);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
+        super::write_osv_cache(&path, r#"{"vulns":[]}"#).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), r#"{"vulns":[]}"#);
     }
 
     #[tokio::test]

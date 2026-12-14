@@ -32,9 +32,15 @@ upgrade command for each match. It marks advisories with known exploitation.
 When several versions of a package are installed, it checks each distinct
 version.
 For OSV records, it checks each affected range from its introduced version up
-to, but not including, its fixed version. It skips Git commit ranges and
-ranges without both an introduced and a fixed event. The results are not a
-complete list of vulnerabilities.
+to, but not including, its fixed version. It includes `last_affected` versions
+and open-ended ranges where no fix is reported. It uses SemVer ordering for
+`SEMVER` ranges and RPM ordering for `ECOSYSTEM` ranges. Select a feed whose
+ecosystem and package names match the device: the matcher does not validate
+the feed's ecosystem. It also checks explicitly listed OSV versions for exact
+matches. It skips Git commit ranges and ranges with `limit` events. Invalid
+SemVer versions cannot be matched as ranges. The results are
+not a complete list of vulnerabilities. The matcher excludes records whose
+withdrawal time has passed.
 
 An administrator can refresh an OSV cache for offline use with
 `sudo zorva-cli inventory refresh-vulns --osv-url https://example.org/osv.json --output /var/lib/zorva/osv.json`.
