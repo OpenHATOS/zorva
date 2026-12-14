@@ -7,7 +7,7 @@ use iced::widget::{button, column, container, operation, row, scrollable, text, 
 use iced::{Element, Length, Task};
 use zorva_ipc::{
     DEFAULT_SERVICE_URL, EnrollRequest, LocalChecksResponse, LocalServiceClient,
-    LocalServiceStatus, SyncOutcome, zorva_core,
+    LocalServiceStatus, LocalVulnerabilities, SyncOutcome, zorva_core,
 };
 
 mod protection;
@@ -36,6 +36,7 @@ pub struct App {
     enrolling_with_code: bool,
     status: Option<LocalServiceStatus>,
     health: Option<LocalChecksResponse>,
+    vulnerabilities: Option<Result<LocalVulnerabilities, String>>,
     protection: Option<Result<zorva_core::protection::ServiceStatus, String>>,
     protection_details: ProtectionDetails,
     banner: String,
@@ -59,6 +60,8 @@ pub enum Message {
     CloseProtection,
     /// Cached device health checks loaded.
     ChecksLoaded(Result<Box<LocalChecksResponse>, String>),
+    /// Cached vulnerability matches loaded from the local agent.
+    VulnerabilitiesLoaded(Result<Box<LocalVulnerabilities>, String>),
     /// User clicked "Re-run Checks".
     RunChecks,
     /// User edited the remote API URL field.
@@ -87,6 +90,7 @@ impl App {
             enrolling_with_code: false,
             status: None,
             health: None,
+            vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
             banner: "Connecting to local zorvad...".to_owned(),
@@ -114,6 +118,7 @@ impl App {
                 self.protection = Some(status.map(|status| *status));
                 Task::none()
             }
+            Message::VulnerabilitiesLoaded(result) => self.set_vulnerabilities(result),
             Message::OpenProtection(view) => {
                 self.protection_details = ProtectionDetails::Loading(view);
                 Task::perform(
@@ -259,7 +264,54 @@ impl App {
                 fetch_protection(self.service_url.clone()),
                 Message::ProtectionLoaded,
             ),
+            Task::perform(
+                fetch_vulnerabilities(self.service_url.clone()),
+                Message::VulnerabilitiesLoaded,
+            ),
         ])
+    }
+
+    fn set_vulnerabilities(
+        &mut self,
+        result: Result<Box<LocalVulnerabilities>, String>,
+    ) -> Task<Message> {
+        self.vulnerabilities = Some(result.map(|value| *value));
+        Task::none()
+    }
+
+    fn vulnerability_view(&self) -> iced::widget::Column<'_, Message> {
+        match &self.vulnerabilities {
+            Some(Ok(report)) => {
+                let mut items = column![text(format!(
+                    "Vulnerability matches: {} (advisory cache updated {})",
+                    report.findings.len(),
+                    report.cache_updated_at
+                ))]
+                .spacing(4);
+                if !report.flatpak_included {
+                    items =
+                        items.push(text("Flatpak inventory was not available for this report."));
+                }
+                for finding in report.findings.iter().take(6) {
+                    items = items.push(text(format!(
+                        "{}: {} — {}",
+                        finding.package,
+                        finding.advisory.id,
+                        finding.remediation()
+                    )));
+                }
+                if report.findings.len() > 6 {
+                    items = items.push(text(
+                        "More matches are available with zorva-cli inventory vulns.",
+                    ));
+                }
+                items
+            }
+            Some(Err(_)) => column![text(
+                "Vulnerability matches unavailable: advisory cache or package inventory is not ready."
+            )],
+            None => column![text("Vulnerability matches: loading...")],
+        }
     }
 
     fn code_controls(&self) -> Option<iced::widget::Row<'_, Message>> {
@@ -381,6 +433,7 @@ impl App {
             text(protection_summary),
             self.protection_details.view(),
             health_summary,
+            self.vulnerability_view(),
             controls,
         ]
         .spacing(16)
@@ -460,6 +513,15 @@ async fn fetch_checks(service_url: String) -> Result<Box<LocalChecksResponse>, S
         .map_err(|e| e.to_string())
 }
 
+async fn fetch_vulnerabilities(service_url: String) -> Result<Box<LocalVulnerabilities>, String> {
+    let client = LocalServiceClient::new(service_url).map_err(|err| err.to_string())?;
+    client
+        .vulnerabilities()
+        .await
+        .map(Box::new)
+        .map_err(|err| err.to_string())
+}
+
 async fn run_checks(service_url: String) -> Result<Box<LocalChecksResponse>, String> {
     let client = LocalServiceClient::new(service_url).map_err(|e| e.to_string())?;
     client
@@ -525,6 +587,7 @@ mod tests {
             enrolling_with_code: false,
             status: None,
             health: None,
+            vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
             banner: String::new(),
@@ -546,6 +609,7 @@ mod tests {
             enrolling_with_code: false,
             status: None,
             health: None,
+            vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
             banner: String::new(),

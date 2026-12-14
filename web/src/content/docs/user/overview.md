@@ -38,7 +38,11 @@ download fails, the previous cache remains available. Read it with
 `sudo zorva-cli inventory vulns --osv /var/lib/zorva/osv.json`.
 
 Open **Zorva** from your Fedora application menu to see enrolment status,
-cached device health checks, and local protection status in one window.
+cached device health checks, local protection status, and vulnerability
+matches in one window. The vulnerability section shows the cache update time
+and remediation hints. It reports when the advisory cache or package inventory
+is unavailable, or when Flatpak inventory is missing. Use **Refresh** to
+read the latest local cache and inventory.
 The app and the status commands work without a server.
 
 When an administrator configures download directories,

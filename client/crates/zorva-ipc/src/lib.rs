@@ -51,6 +51,17 @@ pub struct LocalServiceStatus {
     pub last_sync: Option<DateTime<Utc>>,
 }
 
+/// Vulnerability matches computed from the local package inventory and OSV cache.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVulnerabilities {
+    /// Last modification time of the advisory cache.
+    pub cache_updated_at: DateTime<Utc>,
+    /// Whether Flatpak inventory was available for matching.
+    pub flatpak_included: bool,
+    /// Packages matched against the cached advisories.
+    pub findings: Vec<zorva_core::protection::advisories::VulnerablePackage>,
+}
+
 /// Public metadata for the device certificate held by the local agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCertificateStatus {
@@ -208,6 +219,16 @@ impl LocalServiceClient {
         let url = format!("{}/v1/status", self.base_url);
         let resp = self.http.get(url).send().await?;
         parse_json_response(resp).await
+    }
+
+    /// Fetches local vulnerability matches from the agent's cached OSV feed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an IPC error if the cache or package inventory is unavailable.
+    pub async fn vulnerabilities(&self) -> Result<LocalVulnerabilities, IpcError> {
+        let url = format!("{}/v1/vulnerabilities", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
     }
 
     /// Fetches local endpoint protection status over the agent socket.

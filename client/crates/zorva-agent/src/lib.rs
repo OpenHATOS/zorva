@@ -96,6 +96,8 @@ pub struct ServiceConfig {
     pub state_path: Option<PathBuf>,
     /// Whether to invoke read-only `rpm`/`dnf5` commands to collect package inventory.
     pub collect_packages: bool,
+    /// Local OSV advisory cache used for vulnerability reports.
+    pub advisory_cache_path: PathBuf,
     /// Optional background sync interval in seconds (`0` disables background sync).
     pub sync_interval_secs: u64,
     /// Trusted Ed25519 public keys used to verify signed policy bundles.
@@ -166,6 +168,7 @@ impl Default for ServiceConfig {
             form_factor: FormFactor::Desktop,
             state_path: None,
             collect_packages: false,
+            advisory_cache_path: PathBuf::from("/var/lib/zorva/osv.json"),
             sync_interval_secs: 0,
             trusted_policy_keys: Vec::new(),
             reconcile_interval_secs: 0,
@@ -294,6 +297,7 @@ pub struct ServiceState {
     identity_store: Option<DeviceIdentityStore>,
     identity_key: Arc<DeviceIdentityKey>,
     collect_packages: bool,
+    advisory_cache_path: PathBuf,
     apply_package_remediation: bool,
     policy_keyring: PolicyKeyRing,
     local_policy: Option<DeviceSpec>,
@@ -500,6 +504,7 @@ impl ServiceState {
             identity_store,
             identity_key,
             collect_packages: config.collect_packages,
+            advisory_cache_path: config.advisory_cache_path.clone(),
             apply_package_remediation: config.apply_package_remediation,
             policy_keyring,
             local_policy: config.local_policy.clone(),
@@ -953,6 +958,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/mesh/certs", post(mesh_runtime::issue_certificate))
         .route("/v1/cert/status", get(get_device_certificate_status))
         .route("/v1/packages", get(get_packages))
+        .route("/v1/vulnerabilities", get(get_vulnerabilities))
         .route("/v1/flatpaks", get(get_flatpaks))
         .route("/v1/firmware", get(get_firmware))
         .route("/v1/checks", get(get_local_checks))
@@ -1442,6 +1448,66 @@ async fn get_packages(
         inv.updates.retain(|u| u.advisory_id.is_some());
     }
     Json(inv)
+}
+
+async fn get_vulnerabilities(
+    State(state): State<ServiceState>,
+) -> Result<Json<zorva_ipc::LocalVulnerabilities>, StatusCode> {
+    let (installed, flatpak_included) = {
+        let guard = state.inner.read().await;
+        let packages = guard
+            .packages
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut installed: Vec<(String, String)> = packages
+            .installed
+            .iter()
+            .map(|package| (package.name.clone(), package.evr()))
+            .collect();
+        if let Some(flatpaks) = &guard.flatpak {
+            installed.extend(
+                flatpaks
+                    .apps
+                    .iter()
+                    .map(|app| (app.app_id.clone(), app.version.clone())),
+            );
+        }
+        (installed, guard.flatpak.is_some())
+    };
+    let path = state.advisory_cache_path.clone();
+    tokio::task::spawn_blocking(move || local_vulnerabilities(&path, installed, flatpak_included))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn local_vulnerabilities(
+    path: &std::path::Path,
+    installed: Vec<(String, String)>,
+    flatpak_included: bool,
+) -> Result<zorva_ipc::LocalVulnerabilities, String> {
+    use std::io::Read as _;
+    const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let updated = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .map_err(|err| err.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_CACHE_BYTES {
+        return Err("advisory cache is too large".to_owned());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|err| err.to_string())?;
+    let advisories = zorva_core::protection::advisories::advisories_from_osv_json(text)?;
+    Ok(zorva_ipc::LocalVulnerabilities {
+        cache_updated_at: updated.into(),
+        flatpak_included,
+        findings: zorva_core::protection::advisories::match_advisories(installed, &advisories),
+    })
 }
 
 async fn get_flatpaks(State(state): State<ServiceState>) -> Json<FlatpakInventory> {
@@ -2515,6 +2581,55 @@ mod tests {
             .expect("read body");
         let inv: PackageInventory = serde_json::from_slice(&bytes).expect("parse inventory");
         assert_eq!(inv.summary.installed_count, 0);
+    }
+
+    #[tokio::test]
+    async fn vulnerability_endpoint_reads_cache_and_reports_missing_data() {
+        let path = std::env::temp_dir().join(format!("zorva-osv-{}.json", uuid::Uuid::new_v4()));
+        let config = ServiceConfig {
+            advisory_cache_path: path.clone(),
+            ..ServiceConfig::default()
+        };
+        let state = ServiceState::new(&config);
+        let app = build_router(state.clone());
+        let request = || {
+            Request::builder()
+                .uri("/v1/vulnerabilities")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let package = zorva_core::InstalledPackage {
+            name: "example".to_owned(),
+            epoch: 0,
+            version: "1.0".to_owned(),
+            release: "1".to_owned(),
+            arch: "x86_64".to_owned(),
+        };
+        state.inner.write().await.packages = Some(PackageInventory::from_parts(
+            Utc::now(),
+            vec![package],
+            vec![],
+            vec![],
+        ));
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        let response = app.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].package, "example");
+        assert!(!report.flatpak_included);
+        std::fs::remove_file(path).unwrap();
     }
 
     struct TestTlsListener {
