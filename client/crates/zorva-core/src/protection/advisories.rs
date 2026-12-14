@@ -58,95 +58,10 @@ impl VulnerablePackage {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Token {
-    Tilde,
-    Number(String),
-    Alpha(String),
-}
-
-fn tokens(value: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut digits = None;
-    for character in value.chars() {
-        if character == '~' {
-            if !current.is_empty() {
-                tokens.push(if digits == Some(true) {
-                    Token::Number(std::mem::take(&mut current))
-                } else {
-                    Token::Alpha(std::mem::take(&mut current))
-                });
-            }
-            digits = None;
-            tokens.push(Token::Tilde);
-        } else if character.is_ascii_alphanumeric() {
-            let is_digit = character.is_ascii_digit();
-            if digits != Some(is_digit) && !current.is_empty() {
-                tokens.push(if digits == Some(true) {
-                    Token::Number(std::mem::take(&mut current))
-                } else {
-                    Token::Alpha(std::mem::take(&mut current))
-                });
-            }
-            digits = Some(is_digit);
-            current.push(character);
-        } else if !current.is_empty() {
-            tokens.push(if digits == Some(true) {
-                Token::Number(std::mem::take(&mut current))
-            } else {
-                Token::Alpha(std::mem::take(&mut current))
-            });
-            digits = None;
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(if digits == Some(true) {
-            Token::Number(current)
-        } else {
-            Token::Alpha(current)
-        });
-    }
-    tokens
-}
-
-fn compare_numbers(left: &str, right: &str) -> Ordering {
-    let left = left.trim_start_matches('0');
-    let right = right.trim_start_matches('0');
-    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
-}
-
-fn compare_tokens(left: &[Token], right: &[Token]) -> Ordering {
-    for (index, left_token) in left.iter().enumerate() {
-        let Some(right_token) = right.get(index) else {
-            return if *left_token == Token::Tilde {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            };
-        };
-        let ordering = match (left_token, right_token) {
-            (Token::Tilde, Token::Tilde) => Ordering::Equal,
-            (Token::Tilde, _) | (Token::Alpha(_), Token::Number(_)) => Ordering::Less,
-            (_, Token::Tilde) | (Token::Number(_), Token::Alpha(_)) => Ordering::Greater,
-            (Token::Number(left), Token::Number(right)) => compare_numbers(left, right),
-            (Token::Alpha(left), Token::Alpha(right)) => left.cmp(right),
-        };
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-    }
-    match right.get(left.len()) {
-        None => Ordering::Equal,
-        Some(Token::Tilde) => Ordering::Greater,
-        Some(_) => Ordering::Less,
-    }
-}
-
 /// Compares two RPM version strings with the RPM segment rules.
 #[must_use]
 pub fn rpmvercmp(left: &str, right: &str) -> Ordering {
-    compare_tokens(&tokens(left), &tokens(right))
+    crate::vuln::rpm_vercmp(left, right)
 }
 
 fn split_epoch(value: &str) -> (u64, &str) {
@@ -161,9 +76,12 @@ fn split_epoch(value: &str) -> (u64, &str) {
 pub fn evr_cmp(left: &str, right: &str) -> Ordering {
     let (left_epoch, left_rest) = split_epoch(left);
     let (right_epoch, right_rest) = split_epoch(right);
+    let (left_version, left_release) = left_rest.rsplit_once('-').unwrap_or((left_rest, ""));
+    let (right_version, right_release) = right_rest.rsplit_once('-').unwrap_or((right_rest, ""));
     left_epoch
         .cmp(&right_epoch)
-        .then_with(|| rpmvercmp(left_rest, right_rest))
+        .then_with(|| rpmvercmp(left_version, right_version))
+        .then_with(|| rpmvercmp(left_release, right_release))
 }
 
 const ARCHITECTURES: [&str; 9] = [
@@ -210,16 +128,24 @@ pub fn match_advisories<I>(installed: I, advisories: &[VulnAdvisory]) -> Vec<Vul
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let installed: std::collections::BTreeMap<String, String> = installed.into_iter().collect();
+    let mut by_name: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (name, version) in installed {
+        by_name.entry(name).or_default().insert(version);
+    }
     let mut matches: Vec<VulnerablePackage> = advisories
         .iter()
-        .filter_map(|advisory| {
-            let installed_evr = installed.get(&advisory.package)?;
-            advisory_applies(installed_evr, advisory).then(|| VulnerablePackage {
-                package: advisory.package.clone(),
-                installed: installed_evr.clone(),
-                advisory: advisory.clone(),
-            })
+        .flat_map(|advisory| {
+            by_name
+                .get(&advisory.package)
+                .into_iter()
+                .flatten()
+                .filter(|version| advisory_applies(version, advisory))
+                .map(|version| VulnerablePackage {
+                    package: advisory.package.clone(),
+                    installed: version.clone(),
+                    advisory: advisory.clone(),
+                })
         })
         .collect();
     matches.sort_by(|left, right| {
@@ -432,6 +358,9 @@ mod tests {
         assert_eq!(evr_cmp("1:1.0-1", "2.0-1"), Ordering::Greater);
         assert_eq!(evr_cmp("3.0.8-1.fc45", "3.0.9-1.fc45"), Ordering::Less);
         assert_eq!(evr_cmp("2.0-10", "2.0-9"), Ordering::Greater);
+        assert_eq!(evr_cmp("1.0-9", "1.0.1-1"), Ordering::Less);
+        assert_eq!(evr_cmp("1.0^git1-1", "1.0.1-1"), Ordering::Less);
+        assert_eq!(evr_cmp("1.0^git1-1", "1.0-1"), Ordering::Greater);
     }
 
     #[test]
@@ -452,6 +381,21 @@ mod tests {
         assert_eq!(names, ["bash", "openssl-libs"]);
         assert_eq!(matches[0].remediation(), "sudo dnf upgrade bash");
         assert_eq!(matches[1].installed, "3.0.8-1.fc45");
+    }
+
+    #[test]
+    fn matches_each_distinct_installed_version_independent_of_order() {
+        let feed = vec![advisory("example", "2.0-1")];
+        let old = ("example".to_owned(), "1.0-1".to_owned());
+        let new = ("example".to_owned(), "2.0-1".to_owned());
+        for installed in [
+            vec![old.clone(), new.clone()],
+            vec![new, old.clone(), old.clone()],
+        ] {
+            let found = match_advisories(installed, &feed);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].installed, old.1);
+        }
     }
 
     #[test]

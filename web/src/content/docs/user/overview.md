@@ -25,6 +25,8 @@ fetch those documents instead of reading local files. Matching includes installe
 versions when the feed lists them. The
 command compares RPM versions offline and lists the fixed version and the
 upgrade command for each match. It marks advisories with known exploitation.
+When several versions of a package are installed, it checks each distinct
+version.
 For OSV records, it checks each affected range from its introduced version up
 to, but not including, its fixed version. It skips Git commit ranges and
 ranges without both an introduced and a fixed event. The results are not a
