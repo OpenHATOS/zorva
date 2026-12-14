@@ -42,6 +42,10 @@ pub enum CollectorError {
     /// Failed to parse JSON output from `dnf5`.
     #[error("failed to parse dnf5 JSON output: {0}")]
     InvalidJson(#[from] serde_json::Error),
+
+    /// The JSON does not contain recognisable advisory records.
+    #[error("unexpected dnf5 advisory JSON format")]
+    InvalidAdvisoryFormat,
 }
 
 /// Collects installed RPMs, available `dnf5` upgrades, and unapplied security advisories.
@@ -270,7 +274,8 @@ pub fn parse_dnf_check_upgrade<S: std::hash::BuildHasher>(
 ///
 /// # Errors
 ///
-/// Returns [`CollectorError::InvalidJson`] if `output` is non-empty and not valid JSON.
+/// Returns an error if non-empty output is invalid JSON or has an unrecognised
+/// advisory format.
 pub fn parse_dnf5_advisories_json(output: &str) -> Result<Vec<SecurityAdvisory>, CollectorError> {
     let trimmed = output.trim();
     if trimmed.is_empty() {
@@ -283,7 +288,7 @@ pub fn parse_dnf5_advisories_json(output: &str) -> Result<Vec<SecurityAdvisory>,
     } else if let Some(arr) = root.get("advisories").and_then(Value::as_array) {
         arr.as_slice()
     } else {
-        return Ok(Vec::new());
+        return Err(CollectorError::InvalidAdvisoryFormat);
     };
 
     let mut by_id: BTreeMap<String, SecurityAdvisory> = BTreeMap::new();
@@ -298,7 +303,7 @@ pub fn parse_dnf5_advisories_json(output: &str) -> Result<Vec<SecurityAdvisory>,
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            continue;
+            return Err(CollectorError::InvalidAdvisoryFormat);
         };
 
         let title = item
@@ -573,6 +578,19 @@ mod tests {
     #[test]
     fn malformed_advisory_json_returns_error_without_panic() {
         assert!(parse_dnf5_advisories_json("{not valid json").is_err());
+        assert!(parse_dnf5_advisories_json(r#"{"unexpected": []}"#).is_err());
+        assert!(parse_dnf5_advisories_json(r#"[{"unexpected": "record"}]"#).is_err());
+        assert!(parse_dnf5_advisories_json(r#"[{"name": "FEDORA-1"}, {}]"#).is_err());
+        assert!(parse_dnf5_advisories_json("[]").unwrap().is_empty());
+        let inventory = inventory_from_queries(
+            Vec::new(),
+            parse_dnf5_advisories_json(r#"{"unexpected": []}"#),
+            Ok(Vec::new()),
+        );
+        assert_eq!(
+            inventory.summary.security_advisories_status,
+            PackageDataStatus::Unavailable
+        );
         assert_eq!(
             parse_dnf5_advisories_json("").expect("empty string ok"),
             Vec::<SecurityAdvisory>::new()
