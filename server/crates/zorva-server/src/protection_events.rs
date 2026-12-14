@@ -28,6 +28,7 @@ pub(crate) async fn record_page(
     store: &DeviceStore,
     device_id: DeviceId,
     page: Option<&ProtectionEventPage>,
+    queue_webhooks: bool,
 ) -> Result<(Option<u64>, Vec<ProtectionEvent>), ApiError> {
     let Some(page) = page else {
         return Ok((None, Vec::new()));
@@ -41,6 +42,13 @@ pub(crate) async fn record_page(
                 if !events.iter().any(|old| old.id == event.id) {
                     events.push(event.clone());
                     inserted.push(event.clone());
+                }
+            }
+            if queue_webhooks {
+                for event in &inserted {
+                    let delivery =
+                        crate::webhook_outbox::MemoryDelivery::new(device_id, event.clone());
+                    guard.webhook_outbox.insert(delivery.id, delivery);
                 }
             }
         }
@@ -58,6 +66,11 @@ pub(crate) async fn record_page(
                 .await
                 .map_err(|err| store_error(&err))?;
                 if rows.rows_affected() == 1 {
+                    if queue_webhooks {
+                        sqlx::query("INSERT INTO webhook_outbox (id, device_id, event_id) VALUES ($1, $2, $3)")
+                            .bind(uuid::Uuid::new_v4()).bind(device_id.as_uuid()).bind(event.id)
+                            .execute(&mut *tx).await.map_err(|err| store_error(&err))?;
+                    }
                     inserted.push(event.clone());
                 }
             }
@@ -247,16 +260,19 @@ mod replay_tests {
             next_cursor: 7,
         };
 
-        let (ack, inserted) = record_page(&store, device, Some(&page))
+        let (ack, inserted) = record_page(&store, device, Some(&page), true)
             .await
             .expect("first page");
         assert_eq!(ack, Some(7));
         assert_eq!(inserted.len(), 1);
 
-        let (ack, inserted) = record_page(&store, device, Some(&page))
+        let (ack, inserted) = record_page(&store, device, Some(&page), true)
             .await
             .expect("replay");
         assert_eq!(ack, Some(7));
         assert!(inserted.is_empty(), "a replay must not notify again");
+        if let DeviceStore::Memory(mem) = &store {
+            assert_eq!(mem.read().await.webhook_outbox.len(), 1);
+        }
     }
 }

@@ -18,6 +18,7 @@ mod packs;
 mod protection_events;
 mod reports;
 mod tls;
+mod webhook_outbox;
 mod webhooks;
 
 pub use admin_auth::{OidcConfig, RouteZone, ensure_bootstrap_token, route_classification};
@@ -154,6 +155,7 @@ struct MemoryStore {
     unenroll_tokens: HashMap<String, StoredUnenrollToken>,
     tamper_events: HashMap<DeviceId, Vec<TamperEvent>>,
     protection_events: HashMap<DeviceId, Vec<zorva_core::ProtectionEvent>>,
+    webhook_outbox: HashMap<Uuid, webhook_outbox::MemoryDelivery>,
     certificates: HashMap<String, StoredDeviceCert>,
     recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
     recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
@@ -634,6 +636,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
 
     let admin_router = Router::new()
         .route("/api/v1/auth/me", get(admin_auth::get_me))
+        .route(
+            "/api/v1/protection/webhook-dead-letters",
+            get(webhook_outbox::list_dead),
+        )
+        .route(
+            "/api/v1/protection/webhook-dead-letters/{id}/retry",
+            post(webhook_outbox::retry_dead),
+        )
         .route("/api/v1/auth/logout", post(admin_auth::logout))
         .route(
             "/api/v1/auth/passkey/register/start",
@@ -1023,6 +1033,9 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
                 tracing::error!(%err, "public enrollment listener stopped");
             }
         });
+    }
+    if let Some(webhook) = webhooks::config() {
+        webhook_outbox::start(state.store.clone(), webhook);
     }
     let mut app = build_router(state, &config.cors_origins);
     if let Some(directory) = &config.console_dir {
@@ -1655,12 +1668,13 @@ async fn sync_device(
     )
     .await?;
 
-    let (protection_events_ack, inserted_events) =
-        protection_events::record_page(&state.store, req.device_id, req.protection_events.as_ref())
-            .await?;
-    if !inserted_events.is_empty() {
-        webhooks::notify_events(req.device_id.as_uuid(), &inserted_events);
-    }
+    let (protection_events_ack, _) = protection_events::record_page(
+        &state.store,
+        req.device_id,
+        req.protection_events.as_ref(),
+        webhooks::configured(),
+    )
+    .await?;
     checks_store::store_device_catalog(&state.store, req.device_id, req.check_catalog).await?;
 
     if !check_results.is_empty() {

@@ -2,8 +2,7 @@
 //!
 //! Each event is posted as JSON with an `X-Zorva-Signature` header that holds
 //! `sha256=<hex HMAC>` over the exact request body, so a receiver can verify
-//! authenticity. Deliveries retry with a short backoff and log a dead letter
-//! after the final attempt.
+//! authenticity. The webhook outbox manages retries and dead letters.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -104,7 +103,7 @@ pub(crate) fn signature_header(secret: &str, body: &[u8]) -> String {
     format!("sha256={hex}")
 }
 
-async fn post_once(config: &WebhookConfig, body: &[u8]) -> Result<(), String> {
+pub(crate) async fn post_once(config: &WebhookConfig, body: &[u8]) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .timeout(config.timeout)
         .build()
@@ -124,6 +123,7 @@ async fn post_once(config: &WebhookConfig, body: &[u8]) -> Result<(), String> {
 }
 
 /// Delivers one payload, retrying with the configured backoff.
+#[cfg(test)]
 pub(crate) async fn deliver(config: WebhookConfig, body: Vec<u8>) {
     for attempt in 0..MAX_ATTEMPTS {
         match post_once(&config, &body).await {
@@ -150,25 +150,20 @@ pub(crate) async fn deliver(config: WebhookConfig, body: Vec<u8>) {
 
 static CONFIG: LazyLock<Option<WebhookConfig>> = LazyLock::new(WebhookConfig::from_env);
 
-/// Queues one event per webhook delivery.
-pub(crate) fn notify_events(
+pub(crate) fn configured() -> bool {
+    CONFIG.is_some()
+}
+
+pub(crate) fn config() -> Option<WebhookConfig> {
+    CONFIG.clone()
+}
+
+pub(crate) fn payload(
+    config: &WebhookConfig,
     device_id: uuid::Uuid,
-    events: &[zorva_core::protection::SecurityEvent],
-) {
-    let Some(config) = CONFIG.as_ref() else {
-        return;
-    };
-    for event in events {
-        let body = match webhook_payload(config.format, device_id, event) {
-            Ok(body) => body,
-            Err(error) => {
-                tracing::warn!(%error, "could not serialize a webhook payload");
-                continue;
-            }
-        };
-        let config = config.clone();
-        tokio::spawn(async move { deliver(config, body).await });
-    }
+    event: &zorva_core::protection::SecurityEvent,
+) -> Result<Vec<u8>, serde_json::Error> {
+    webhook_payload(config.format, device_id, event)
 }
 
 fn webhook_payload(

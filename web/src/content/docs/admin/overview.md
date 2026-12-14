@@ -974,7 +974,24 @@ Set `ZORVA_WEBHOOK_URL` and `ZORVA_WEBHOOK_SECRET` on the server to push every
 synced protection event as JSON. Each request carries
 `X-Zorva-Signature: sha256=<hex HMAC-SHA256 of the body>`, times out after
 `ZORVA_WEBHOOK_TIMEOUT_SECS` (default 5, maximum 30), and retries twice before
-the server logs a dead letter.
+the server records a dead letter. With PostgreSQL, the server stores each
+queued delivery in the same transaction as its protection event. Pending and
+dead deliveries survive server restarts. The development-only in-memory store
+loses its queue when the server stops.
+
+Delivery is at least once: a server restart after the receiver accepts an
+event but before the server records success can cause a duplicate. Receivers
+should deduplicate events by device ID and event ID. Events received while
+the webhook is disabled are not queued. A retry uses the current webhook URL,
+secret and format. Deleting a device also deletes its queued deliveries.
+
+An authenticated administrator can list up to 100 dead deliveries with
+`GET /api/v1/protection/webhook-dead-letters` and retry one with
+`POST /api/v1/protection/webhook-dead-letters/{id}/retry`. The POST requires
+an administrator role that can change settings and the session's
+`X-CSRF-Token` header. The server records successful retries in the admin audit
+log. Dead deliveries remain in the database until retried successfully or
+their device is deleted.
 
 By default, webhook JSON contains `device_id` and the native `event`. Set
 `ZORVA_WEBHOOK_FORMAT=ocsf` to send a single OCSF event with a `device_id`
