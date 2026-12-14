@@ -67,6 +67,12 @@ pub struct LocalVulnerabilities {
     /// Number of runtimes without a reported version.
     #[serde(default)]
     pub flatpak_runtimes_unversioned: usize,
+    /// Distinct advisories whose package ecosystem is not identified.
+    #[serde(default)]
+    pub unscoped_advisories: usize,
+    /// Feed ecosystems excluded because they do not match the available sources.
+    #[serde(default)]
+    pub ignored_ecosystems: Vec<String>,
     /// Packages matched against the cached advisories.
     pub findings: Vec<zorva_core::protection::advisories::VulnerablePackage>,
 }

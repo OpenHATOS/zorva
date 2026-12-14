@@ -693,6 +693,10 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     kev_url,
                 },
         } => {
+            use zorva_core::protection::advisories::{
+                PackageSource, ecosystem_coverage, inventory_software, match_scoped_advisories,
+                rpm_source,
+            };
             let mut feed = match (advisories, osv, osv_url) {
                 (Some(path), None, None) => {
                     let text = std::fs::read_to_string(path)?;
@@ -730,26 +734,32 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 zorva_core::protection::advisories::annotate_known_exploited(&mut feed, &known);
             }
             let inv = client.packages(false).await?;
-            let mut installed: Vec<(String, String)> = inv
-                .installed
-                .iter()
-                .map(|package| (package.name.clone(), package.evr()))
-                .collect();
-            if let Ok(flatpaks) = client.flatpaks().await {
-                installed.extend(
-                    flatpaks
-                        .apps
-                        .iter()
-                        .map(|app| (app.app_id.clone(), app.version.clone())),
-                );
-                installed.extend(flatpaks.runtimes.iter().filter_map(|runtime| {
-                    runtime
-                        .version
-                        .as_ref()
-                        .map(|version| (runtime.runtime_id.clone(), version.clone()))
-                }));
+            let status = client.status().await?;
+            let flatpaks = client.flatpaks().await.ok();
+            let source = rpm_source(status.device.platform, &status.device.status.os_version);
+            let installed = inventory_software(&inv, flatpaks.as_ref(), &source);
+            let mut sources = vec![source];
+            if flatpaks.is_some() {
+                sources.push(PackageSource::Flatpak);
             }
-            let vulns = zorva_core::protection::advisories::match_advisories(installed, &feed);
+            let coverage = ecosystem_coverage(&feed, &sources);
+            if coverage.unscoped_advisories > 0 || !coverage.ignored_ecosystems.is_empty() {
+                eprintln!(
+                    "Warning: {} advisories lack ecosystem information; {} feed ecosystems do not match the available inventory.",
+                    coverage.unscoped_advisories,
+                    coverage.ignored_ecosystems.len()
+                );
+                if !coverage.ignored_ecosystems.is_empty() {
+                    let names: Vec<String> = coverage
+                        .ignored_ecosystems
+                        .iter()
+                        .take(3)
+                        .map(|name| name.chars().take(80).collect())
+                        .collect();
+                    eprintln!("Skipped ecosystem examples: {names:?}");
+                }
+            }
+            let vulns = match_scoped_advisories(installed, &feed);
             if cli.json {
                 Ok(serde_json::to_string_pretty(&vulns)?)
             } else {
@@ -1522,9 +1532,11 @@ mod tests {
         let vuln = VulnerablePackage {
             package: "openssl-libs".to_owned(),
             installed: "3.0.8-1.fc45".to_owned(),
+            source: None,
             advisory: VulnAdvisory {
                 id: "FEDORA-2026-x".to_owned(),
                 package: "openssl-libs".to_owned(),
+                ecosystem: None,
                 introduced_version: None,
                 fixed_version: "3.0.9-1.fc45".to_owned(),
                 last_affected: None,
@@ -1548,9 +1560,11 @@ mod tests {
         let finding = VulnerablePackage {
             package: "example".to_owned(),
             installed: "1.0.0".to_owned(),
+            source: None,
             advisory: VulnAdvisory {
                 id: "CVE-2026-12345".to_owned(),
                 package: "example".to_owned(),
+                ecosystem: None,
                 introduced_version: None,
                 fixed_version: String::new(),
                 last_affected: Some("1.0.0".to_owned()),

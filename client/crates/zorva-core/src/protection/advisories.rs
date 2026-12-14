@@ -1,7 +1,7 @@
 //! Offline vulnerability matching against a cached advisory feed.
 //!
 //! The feed is a JSON array of [`VulnAdvisory`] records. Matching uses RPM
-//! RPM or `SemVer` comparison, so callers need no network access.
+//! or `SemVer` comparison, so callers need no network access.
 
 use std::cmp::Ordering;
 
@@ -14,6 +14,9 @@ pub struct VulnAdvisory {
     pub id: String,
     /// Package name the advisory applies to.
     pub package: String,
+    /// OSV ecosystem, if the feed identifies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
     /// First affected version, inclusive, when the feed provides a lower bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introduced_version: Option<String>,
@@ -54,6 +57,91 @@ pub enum VersionScheme {
     Semver,
 }
 
+/// Origin of an installed package.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackageSource {
+    /// A Fedora RPM, with its release when known.
+    Fedora { release: Option<String> },
+    /// A Flatpak application or runtime.
+    Flatpak,
+    /// An RPM from an unknown or unsupported operating system.
+    OtherRpm,
+}
+
+/// One installed package with its source identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledSoftware {
+    /// Package name or Flatpak identifier.
+    pub name: String,
+    /// Installed version.
+    pub version: String,
+    /// Package source.
+    pub source: PackageSource,
+}
+
+/// Extracts a Fedora release from the agent's OS name, if recognizable.
+#[must_use]
+pub fn fedora_release(os_name: &str) -> Option<String> {
+    let mut parts = os_name.split_ascii_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("fedora") {
+        return None;
+    }
+    let next = parts.next()?;
+    let version = if next.eq_ignore_ascii_case("linux") {
+        parts.next()?
+    } else {
+        next
+    };
+    (!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| version.to_owned())
+}
+
+/// Returns the RPM source identity for a device.
+#[must_use]
+pub fn rpm_source(platform: crate::Platform, os_name: &str) -> PackageSource {
+    if platform == crate::Platform::Fedora {
+        PackageSource::Fedora {
+            release: fedora_release(os_name),
+        }
+    } else {
+        PackageSource::OtherRpm
+    }
+}
+
+/// Builds source-aware package inputs from the agent's local inventory.
+#[must_use]
+pub fn inventory_software(
+    packages: &crate::PackageInventory,
+    flatpaks: Option<&crate::FlatpakInventory>,
+    rpm_source: &PackageSource,
+) -> Vec<InstalledSoftware> {
+    let mut installed: Vec<_> = packages
+        .installed
+        .iter()
+        .map(|package| InstalledSoftware {
+            name: package.name.clone(),
+            version: package.evr(),
+            source: rpm_source.clone(),
+        })
+        .collect();
+    if let Some(flatpaks) = flatpaks {
+        installed.extend(flatpaks.apps.iter().map(|app| InstalledSoftware {
+            name: app.app_id.clone(),
+            version: app.version.clone(),
+            source: PackageSource::Flatpak,
+        }));
+        installed.extend(flatpaks.runtimes.iter().filter_map(|runtime| {
+            runtime.version.as_ref().map(|version| InstalledSoftware {
+                name: runtime.runtime_id.clone(),
+                version: version.clone(),
+                source: PackageSource::Flatpak,
+            })
+        }));
+    }
+    installed
+}
+
 /// An installed package that is older than an advisory's fixed version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VulnerablePackage {
@@ -61,6 +149,9 @@ pub struct VulnerablePackage {
     pub package: String,
     /// Installed `[epoch:]version-release`.
     pub installed: String,
+    /// Observed package source, absent in older results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PackageSource>,
     /// Advisory that applies.
     pub advisory: VulnAdvisory,
 }
@@ -74,7 +165,9 @@ impl VulnerablePackage {
                 return "No fixed version reported; check the advisory and vendor guidance"
                     .to_owned();
             }
-            if self.package.contains('.') {
+            if matches!(self.source, Some(PackageSource::Flatpak))
+                || (self.source.is_none() && self.package.contains('.'))
+            {
                 format!("flatpak update {}", self.package)
             } else {
                 format!("sudo dnf upgrade {}", self.package)
@@ -176,6 +269,8 @@ pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
 /// Matches installed packages against a cached advisory feed.
 ///
 /// Results list packages with known exploitation first.
+/// This compatibility function does not check ecosystems. New callers should
+/// use [`match_scoped_advisories`] with source-aware inventory.
 #[must_use]
 pub fn match_advisories<I>(installed: I, advisories: &[VulnAdvisory]) -> Vec<VulnerablePackage>
 where
@@ -197,6 +292,7 @@ where
                 .map(|version| VulnerablePackage {
                     package: advisory.package.clone(),
                     installed: version.clone(),
+                    source: None,
                     advisory: advisory.clone(),
                 })
         })
@@ -214,6 +310,120 @@ where
             item.advisory.id.clone(),
             item.package.clone(),
             item.installed.clone(),
+        ))
+    });
+    matches
+}
+
+fn ecosystem_matches(ecosystem: &str, source: &PackageSource) -> bool {
+    let (name, scope) = ecosystem
+        .split_once(':')
+        .map_or((ecosystem, None), |(name, scope)| (name, Some(scope)));
+    match source {
+        PackageSource::Fedora { release } if name.eq_ignore_ascii_case("fedora") => {
+            scope.is_none_or(|required| release.as_deref() == Some(required))
+        }
+        PackageSource::Flatpak if name.eq_ignore_ascii_case("flatpak") => scope.is_none(),
+        _ => false,
+    }
+}
+
+/// Summarizes advisory ecosystem data the matcher cannot verify or use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EcosystemCoverage {
+    /// Number of distinct advisories that do not identify an ecosystem.
+    pub unscoped_advisories: usize,
+    /// Ecosystems that do not match any available package source.
+    pub ignored_ecosystems: Vec<String>,
+}
+
+/// Reports unscoped and incompatible advisory ecosystems for the available sources.
+#[must_use]
+pub fn ecosystem_coverage(
+    advisories: &[VulnAdvisory],
+    sources: &[PackageSource],
+) -> EcosystemCoverage {
+    let mut unscoped = std::collections::BTreeSet::new();
+    let mut ignored = std::collections::BTreeSet::new();
+    for advisory in advisories {
+        match &advisory.ecosystem {
+            None => {
+                unscoped.insert(&advisory.id);
+            }
+            Some(ecosystem)
+                if !sources
+                    .iter()
+                    .any(|source| ecosystem_matches(ecosystem, source)) =>
+            {
+                ignored.insert(ecosystem.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    EcosystemCoverage {
+        unscoped_advisories: unscoped.len(),
+        ignored_ecosystems: ignored.into_iter().collect(),
+    }
+}
+
+/// Matches advisories only against compatible package sources.
+///
+/// Unscoped advisories are still matched, but callers should display the
+/// uncertainty returned by [`ecosystem_coverage`].
+#[must_use]
+pub fn match_scoped_advisories<I>(
+    installed: I,
+    advisories: &[VulnAdvisory],
+) -> Vec<VulnerablePackage>
+where
+    I: IntoIterator<Item = InstalledSoftware>,
+{
+    let mut by_name: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<(String, PackageSource)>,
+    > = std::collections::BTreeMap::new();
+    for item in installed {
+        by_name
+            .entry(item.name)
+            .or_default()
+            .insert((item.version, item.source));
+    }
+    let mut matches: Vec<_> = advisories
+        .iter()
+        .flat_map(|advisory| {
+            by_name
+                .get(&advisory.package)
+                .into_iter()
+                .flatten()
+                .filter(|(version, source)| {
+                    advisory
+                        .ecosystem
+                        .as_deref()
+                        .is_none_or(|scope| ecosystem_matches(scope, source))
+                        && advisory_applies(version, advisory)
+                })
+                .map(|(version, source)| VulnerablePackage {
+                    package: advisory.package.clone(),
+                    installed: version.clone(),
+                    source: Some(source.clone()),
+                    advisory: advisory.clone(),
+                })
+        })
+        .collect();
+    matches.sort_by(|left, right| {
+        right
+            .advisory
+            .known_exploited
+            .cmp(&left.advisory.known_exploited)
+            .then_with(|| left.package.cmp(&right.package))
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    matches.retain(|item| {
+        seen.insert((
+            item.advisory.id.clone(),
+            item.package.clone(),
+            item.installed.clone(),
+            item.source.clone(),
         ))
     });
     matches
@@ -343,11 +553,23 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "OSV record has no affected packages".to_owned())?;
     let mut advisories = Vec::new();
-    let make_advisory =
-        |package: &str, start: &str, fixed: &str, last: Option<&str>, version_scheme| {
-            VulnAdvisory {
+    for entry in affected {
+        let Some(package) = entry
+            .pointer("/package/name")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let ecosystem = entry
+            .pointer("/package/ecosystem")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let make_advisory =
+            |start: &str, fixed: &str, last: Option<&str>, version_scheme| VulnAdvisory {
                 id: format!("{id}:{package}"),
                 package: package.to_owned(),
+                ecosystem: ecosystem.clone(),
                 introduced_version: (start != "0").then(|| start.to_owned()),
                 fixed_version: fixed.to_owned(),
                 last_affected: last.map(str::to_owned),
@@ -357,15 +579,7 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                 cves: cves.clone(),
                 known_exploited: false,
                 remediation: None,
-            }
-        };
-    for entry in affected {
-        let Some(package) = entry
-            .pointer("/package/name")
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
+            };
         let ranges = entry.get("ranges").and_then(serde_json::Value::as_array);
         for range in ranges.into_iter().flatten() {
             // Git commit hashes are not comparable to installed package versions.
@@ -387,24 +601,18 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                     introduced.get_or_insert(start);
                 } else if let Some(fixed) = event.get("fixed").and_then(serde_json::Value::as_str) {
                     if let Some(start) = introduced.take().filter(|_| !fixed.is_empty()) {
-                        advisories.push(make_advisory(package, start, fixed, None, version_scheme));
+                        advisories.push(make_advisory(start, fixed, None, version_scheme));
                     }
                 } else if let Some(last) = event
                     .get("last_affected")
                     .and_then(serde_json::Value::as_str)
                     && let Some(start) = introduced.take().filter(|_| !last.is_empty())
                 {
-                    advisories.push(make_advisory(
-                        package,
-                        start,
-                        "",
-                        Some(last),
-                        version_scheme,
-                    ));
+                    advisories.push(make_advisory(start, "", Some(last), version_scheme));
                 }
             }
             if let Some(start) = introduced {
-                advisories.push(make_advisory(package, start, "", None, version_scheme));
+                advisories.push(make_advisory(start, "", None, version_scheme));
             }
         }
         if let Some(versions) = entry.get("versions").and_then(serde_json::Value::as_array) {
@@ -413,7 +621,7 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                 .filter_map(serde_json::Value::as_str)
                 .filter(|version| !version.is_empty())
             {
-                let mut advisory = make_advisory(package, "0", "", None, VersionScheme::Rpm);
+                let mut advisory = make_advisory("0", "", None, VersionScheme::Rpm);
                 advisory.exact_version = Some(version.to_owned());
                 advisories.push(advisory);
             }
@@ -501,8 +709,9 @@ pub fn annotate_known_exploited(
 #[cfg(test)]
 mod tests {
     use super::{
-        VersionScheme, VulnAdvisory, advisories_from_osv_json, advisory_applies,
-        annotate_known_exploited, evr_cmp, known_exploited_from_json, match_advisories, rpmvercmp,
+        InstalledSoftware, PackageSource, VersionScheme, VulnAdvisory, advisories_from_osv_json,
+        advisory_applies, annotate_known_exploited, ecosystem_coverage, evr_cmp, fedora_release,
+        known_exploited_from_json, match_advisories, match_scoped_advisories, rpmvercmp,
     };
     use std::cmp::Ordering;
 
@@ -510,6 +719,7 @@ mod tests {
         VulnAdvisory {
             id: format!("FEDORA-2026-{package}"),
             package: package.to_owned(),
+            ecosystem: None,
             introduced_version: None,
             fixed_version: fixed_version.to_owned(),
             last_affected: None,
@@ -574,6 +784,68 @@ mod tests {
     }
 
     #[test]
+    fn scoped_matching_separates_ecosystems_releases_and_package_sources() {
+        let rpm = PackageSource::Fedora {
+            release: Some("45".to_owned()),
+        };
+        let flatpak = PackageSource::Flatpak;
+        let feed: Vec<_> = [
+            Some("Fedora:45"),
+            Some("Fedora:44"),
+            Some("Debian:12"),
+            Some("Flatpak"),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, ecosystem)| {
+            let mut item = advisory("org.example.App", "2.0");
+            item.id = format!("CVE-test-{index}");
+            item.ecosystem = ecosystem.map(str::to_owned);
+            item
+        })
+        .collect();
+        let installed = vec![
+            InstalledSoftware {
+                name: "org.example.App".to_owned(),
+                version: "1.0".to_owned(),
+                source: rpm.clone(),
+            },
+            InstalledSoftware {
+                name: "org.example.App".to_owned(),
+                version: "1.0".to_owned(),
+                source: flatpak.clone(),
+            },
+        ];
+        let coverage = ecosystem_coverage(&feed, &[rpm.clone(), flatpak.clone()]);
+        assert_eq!(coverage.unscoped_advisories, 1);
+        assert_eq!(coverage.ignored_ecosystems, ["Debian:12", "Fedora:44"]);
+        let findings = match_scoped_advisories(installed, &feed);
+        assert_eq!(findings.len(), 4);
+        assert!(findings.iter().all(|item| !matches!(
+            item.advisory.ecosystem.as_deref(),
+            Some("Debian:12" | "Fedora:44")
+        )));
+        assert!(findings.iter().any(|item| item.source == Some(rpm.clone())
+            && item.remediation().starts_with("sudo dnf upgrade")));
+        assert!(
+            findings
+                .iter()
+                .any(|item| item.source == Some(flatpak.clone())
+                    && item.remediation().starts_with("flatpak update"))
+        );
+        assert_eq!(
+            fedora_release("Fedora Linux 45 (Workstation Edition)").as_deref(),
+            Some("45")
+        );
+        assert_eq!(fedora_release("Other Linux 45"), None);
+        assert!(!super::ecosystem_matches(
+            "Fedora:45",
+            &PackageSource::Fedora { release: None }
+        ));
+    }
+
+    #[test]
     fn converts_osv_records_and_annotates_known_exploitation() {
         let document = serde_json::json!({
             "vulns": [{
@@ -591,6 +863,7 @@ mod tests {
         let mut advisories = advisories_from_osv_json(&document.to_string()).expect("parse OSV");
         assert_eq!(advisories.len(), 1);
         assert_eq!(advisories[0].package, "openssl-libs");
+        assert_eq!(advisories[0].ecosystem.as_deref(), Some("Fedora"));
         assert_eq!(advisories[0].fixed_version, "3.0.9-1.fc45");
         assert_eq!(advisories[0].severity.as_deref(), Some("high"));
         assert_eq!(advisories[0].cves, ["CVE-2026-12345"]);

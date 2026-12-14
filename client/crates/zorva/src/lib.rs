@@ -292,6 +292,24 @@ impl App {
                     items =
                         items.push(text("Flatpak inventory was not available for this report."));
                 }
+                if report.unscoped_advisories > 0 {
+                    items = items.push(text(format!(
+                        "{} advisories do not identify an ecosystem; their matches are uncertain.",
+                        report.unscoped_advisories
+                    )));
+                }
+                if !report.ignored_ecosystems.is_empty() {
+                    let names: Vec<String> = report
+                        .ignored_ecosystems
+                        .iter()
+                        .take(3)
+                        .map(|name| name.chars().take(80).collect())
+                        .collect();
+                    items = items.push(text(format!(
+                        "{} feed ecosystems were skipped; examples: {names:?}.",
+                        report.ignored_ecosystems.len(),
+                    )));
+                }
                 if !report.flatpak_runtimes_included {
                     items = items.push(text(
                         "Flatpak runtime inventory was not available for this report.",

@@ -1453,33 +1453,22 @@ async fn get_packages(
 async fn get_vulnerabilities(
     State(state): State<ServiceState>,
 ) -> Result<Json<zorva_ipc::LocalVulnerabilities>, StatusCode> {
-    let (installed, flatpak_included, runtimes_included, runtimes_unversioned) = {
+    let (installed, sources, flatpak_included, runtimes_included, runtimes_unversioned) = {
+        use zorva_core::protection::advisories::{PackageSource, inventory_software, rpm_source};
         let guard = state.inner.read().await;
         let packages = guard
             .packages
             .as_ref()
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut installed: Vec<(String, String)> = packages
-            .installed
-            .iter()
-            .map(|package| (package.name.clone(), package.evr()))
-            .collect();
-        if let Some(flatpaks) = &guard.flatpak {
-            installed.extend(
-                flatpaks
-                    .apps
-                    .iter()
-                    .map(|app| (app.app_id.clone(), app.version.clone())),
-            );
-            installed.extend(flatpaks.runtimes.iter().filter_map(|runtime| {
-                runtime
-                    .version
-                    .as_ref()
-                    .map(|version| (runtime.runtime_id.clone(), version.clone()))
-            }));
+        let source = rpm_source(guard.device.platform, &guard.device.status.os_version);
+        let installed = inventory_software(packages, guard.flatpak.as_ref(), &source);
+        let mut sources = vec![source];
+        if guard.flatpak.is_some() {
+            sources.push(PackageSource::Flatpak);
         }
         (
             installed,
+            sources,
             guard.flatpak.is_some(),
             guard
                 .flatpak
@@ -1499,6 +1488,7 @@ async fn get_vulnerabilities(
         local_vulnerabilities(
             &path,
             installed,
+            &sources,
             flatpak_included,
             runtimes_included,
             runtimes_unversioned,
@@ -1512,14 +1502,15 @@ async fn get_vulnerabilities(
 
 fn local_vulnerabilities(
     path: &std::path::Path,
-    installed: Vec<(String, String)>,
+    installed: Vec<zorva_core::protection::advisories::InstalledSoftware>,
+    sources: &[zorva_core::protection::advisories::PackageSource],
     flatpak_included: bool,
     flatpak_runtimes_included: bool,
     flatpak_runtimes_unversioned: usize,
 ) -> Result<zorva_ipc::LocalVulnerabilities, String> {
     use zorva_core::protection::advisories::{
-        advisories_from_osv_json, annotate_known_exploited, known_exploited_from_json,
-        match_advisories,
+        advisories_from_osv_json, annotate_known_exploited, ecosystem_coverage,
+        known_exploited_from_json, match_scoped_advisories,
     };
     let (text, updated) = read_advisory_cache(path)?;
     let mut advisories = advisories_from_osv_json(&text)?;
@@ -1533,13 +1524,16 @@ fn local_vulnerabilities(
     if let Some((known, _)) = &kev {
         annotate_known_exploited(&mut advisories, known);
     }
+    let coverage = ecosystem_coverage(&advisories, sources);
     Ok(zorva_ipc::LocalVulnerabilities {
         cache_updated_at: updated,
         kev_updated_at: kev.map(|(_, updated)| updated),
         flatpak_included,
         flatpak_runtimes_included,
         flatpak_runtimes_unversioned,
-        findings: match_advisories(installed, &advisories),
+        unscoped_advisories: coverage.unscoped_advisories,
+        ignored_ecosystems: coverage.ignored_ecosystems,
+        findings: match_scoped_advisories(installed, &advisories),
     })
 }
 
@@ -2705,7 +2699,7 @@ mod tests {
             },
         ];
         state.inner.write().await.flatpak = Some(flatpaks);
-        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Platform"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example","ecosystem":"Fedora"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"example","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Platform","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
         std::fs::write(
             dir.join("kev.json"),
             r#"{"vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,
@@ -2726,6 +2720,9 @@ mod tests {
         );
         assert!(report.flatpak_runtimes_included);
         assert_eq!(report.flatpak_runtimes_unversioned, 1);
+        assert_eq!(report.ignored_ecosystems, ["Debian:12"]);
+        assert_eq!(report.unscoped_advisories, 0);
+        assert_eq!(report.findings.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
