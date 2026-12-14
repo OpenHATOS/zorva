@@ -7,7 +7,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 use zorva_core::{
-    AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageInventory, SecurityAdvisory,
+    AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageDataStatus, PackageInventory,
+    SecurityAdvisory,
 };
 
 /// Errors that can occur while collecting Fedora package inventory.
@@ -58,30 +59,39 @@ pub fn collect_fedora_inventory() -> Result<PackageInventory, CollectorError> {
         .map(|pkg| ((pkg.name.as_str(), pkg.arch.as_str()), pkg.evr()))
         .collect();
 
-    let security_advisories = match query_dnf5_security_advisories() {
-        Ok(list) => list,
+    let advisories = query_dnf5_security_advisories();
+    let updates = query_dnf5_check_upgrade(&installed_map);
+    Ok(inventory_from_queries(installed, advisories, updates))
+}
+
+fn inventory_from_queries(
+    installed: Vec<InstalledPackage>,
+    advisories: Result<Vec<SecurityAdvisory>, CollectorError>,
+    updates: Result<Vec<AvailableUpdate>, CollectorError>,
+) -> PackageInventory {
+    let (security_advisories, advisories_status) = match advisories {
+        Ok(list) => (list, PackageDataStatus::Available),
         Err(err) => {
             tracing::warn!(%err, "failed to query dnf5 security advisories; continuing with empty list");
-            Vec::new()
+            (Vec::new(), PackageDataStatus::Unavailable)
         }
     };
 
-    let mut updates = match query_dnf5_check_upgrade(&installed_map) {
-        Ok(list) => list,
+    let (mut updates, updates_status) = match updates {
+        Ok(list) => (list, PackageDataStatus::Available),
         Err(err) => {
             tracing::warn!(%err, "failed to query dnf5 check-upgrade; continuing with empty list");
-            Vec::new()
+            (Vec::new(), PackageDataStatus::Unavailable)
         }
     };
 
     correlate_updates_with_advisories(&mut updates, &security_advisories);
 
-    Ok(PackageInventory::from_parts(
-        Utc::now(),
-        installed,
-        updates,
-        security_advisories,
-    ))
+    let mut inventory =
+        PackageInventory::from_parts(Utc::now(), installed, updates, security_advisories);
+    inventory.summary.security_advisories_status = advisories_status;
+    inventory.summary.updates_status = updates_status;
+    inventory
 }
 
 fn query_installed_rpms() -> Result<Vec<InstalledPackage>, CollectorError> {
@@ -483,6 +493,29 @@ pub fn parse_os_release_pretty_name(contents: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_queries_are_not_reported_as_empty_successes() {
+        let failure = || CollectorError::DnfQueryDirectory(std::io::Error::other("fixture"));
+        let inventory = inventory_from_queries(Vec::new(), Err(failure()), Err(failure()));
+        assert_eq!(
+            inventory.summary.security_advisories_status,
+            PackageDataStatus::Unavailable
+        );
+        assert_eq!(
+            inventory.summary.updates_status,
+            PackageDataStatus::Unavailable
+        );
+        let inventory = inventory_from_queries(Vec::new(), Ok(Vec::new()), Ok(Vec::new()));
+        assert_eq!(
+            inventory.summary.security_advisories_status,
+            PackageDataStatus::Available
+        );
+        assert_eq!(
+            inventory.summary.updates_status,
+            PackageDataStatus::Available
+        );
+    }
 
     #[test]
     fn parses_rpm_qa_lines_and_ignores_malformed() {

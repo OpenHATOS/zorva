@@ -1308,8 +1308,14 @@ fn format_packages_output(inv: &zorva_core::PackageInventory) -> String {
     let mut out = format!(
         "Installed: {} | Updates: {} | Unapplied Security Advisories: {}\n",
         inv.summary.installed_count,
-        inv.summary.updates_available_count,
-        inv.summary.security_updates_count,
+        package_data_count(
+            inv.summary.updates_status,
+            inv.summary.updates_available_count
+        ),
+        package_data_count(
+            inv.summary.security_advisories_status,
+            inv.summary.security_updates_count
+        ),
     );
     if !inv.security_advisories.is_empty() {
         out.push_str("\nUNAPPLIED SECURITY ADVISORIES:\n");
@@ -1346,6 +1352,14 @@ fn format_packages_output(inv: &zorva_core::PackageInventory) -> String {
     out.trim_end().to_owned()
 }
 
+fn package_data_count(status: zorva_core::PackageDataStatus, count: usize) -> String {
+    if status == zorva_core::PackageDataStatus::Available {
+        count.to_string()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
 fn format_status_output(status: &zorva_ipc::LocalServiceStatus) -> String {
     let api = status.api_url.as_deref().unwrap_or("(standalone)");
     let pkg = &status.device.status.package_summary;
@@ -1359,8 +1373,8 @@ fn format_status_output(status: &zorva_ipc::LocalServiceStatus) -> String {
         status.device.status.compliant,
         status.device.status.reboot_required,
         pkg.installed_count,
-        pkg.updates_available_count,
-        pkg.security_updates_count,
+        package_data_count(pkg.updates_status, pkg.updates_available_count),
+        package_data_count(pkg.security_advisories_status, pkg.security_updates_count),
     );
     let facts = &status.device.status.facts;
     if let Some(model) = facts.get("hardware.model") {
@@ -1579,6 +1593,21 @@ mod tests {
         let output = format_vulns_output(&[finding]);
         assert!(output.contains("<= 1.0.0 (no fix reported)"));
         assert!(output.contains("No fixed version reported"));
+    }
+
+    #[test]
+    fn package_output_marks_failed_queries_unknown() {
+        let mut inventory = zorva_core::PackageInventory::from_parts(
+            "2026-01-01T00:00:00Z".parse().unwrap(),
+            vec![],
+            vec![],
+            vec![],
+        );
+        inventory.summary.updates_status = zorva_core::PackageDataStatus::Unavailable;
+        inventory.summary.security_advisories_status = zorva_core::PackageDataStatus::Unknown;
+        let output = format_packages_output(&inventory);
+        assert!(output.contains("Updates: unknown"));
+        assert!(output.contains("Unapplied Security Advisories: unknown"));
     }
 
     #[test]

@@ -23,7 +23,8 @@
           >
             {{ device.status.package_summary.security_updates_count }} Unapplied Security Patch(es)
           </span>
-          <span v-else class="badge badge-ok">No pending security patches</span>
+          <span v-else-if="device.status.package_summary.security_advisories_status === 'available'" class="badge badge-ok">No pending advisories reported</span>
+          <span v-else class="badge sev-unknown">Advisory status unknown</span>
         </div>
 
         <dl>
@@ -38,7 +39,7 @@
           <dt>Packages</dt>
           <dd>
             {{ device.status.package_summary.installed_count }} installed,
-            {{ device.status.package_summary.updates_available_count }} updates available
+            {{ device.status.package_summary.updates_status === 'available' ? `${device.status.package_summary.updates_available_count} updates available` : 'update availability unknown' }}
           </dd>
           <dt>Endpoint protection</dt>
           <dd>{{ device.status.protection_state ? protectionLabels[device.status.protection_state] : 'Not reported' }}</dd>

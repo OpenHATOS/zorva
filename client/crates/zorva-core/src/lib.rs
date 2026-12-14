@@ -252,6 +252,19 @@ pub struct SecurityAdvisory {
     pub issued_at: Option<DateTime<Utc>>,
 }
 
+/// Availability of data collected from the package manager.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageDataStatus {
+    /// The package manager returned data successfully.
+    Available,
+    /// The package manager query failed.
+    Unavailable,
+    /// The data has not been collected, or an older agent did not report status.
+    #[default]
+    Unknown,
+}
+
 /// Compact package and security posture summary embedded in fleet listings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageSummary {
@@ -263,6 +276,12 @@ pub struct PackageSummary {
     pub security_updates_count: usize,
     /// Highest severity among unapplied security advisories, if any.
     pub highest_severity: Option<AdvisorySeverity>,
+    /// Status of the available-update query.
+    #[serde(default)]
+    pub updates_status: PackageDataStatus,
+    /// Status of the security-advisory query.
+    #[serde(default)]
+    pub security_advisories_status: PackageDataStatus,
 }
 
 /// Full package and security advisory inventory collected from a device.
@@ -298,6 +317,8 @@ impl PackageInventory {
             updates_available_count: updates.len(),
             security_updates_count: security_advisories.len(),
             highest_severity,
+            updates_status: PackageDataStatus::Available,
+            security_advisories_status: PackageDataStatus::Available,
         };
         Self {
             collected_at,
@@ -681,6 +702,8 @@ mod tests {
                     updates_available_count: 3,
                     security_updates_count: 1,
                     highest_severity: Some(AdvisorySeverity::Important),
+                    updates_status: PackageDataStatus::Available,
+                    security_advisories_status: PackageDataStatus::Available,
                 },
                 facts: BTreeMap::from([("arch".to_owned(), "x86_64".to_owned())]),
                 policy_statuses: Vec::new(),
@@ -761,6 +784,16 @@ mod tests {
         assert_eq!(
             inv.summary.highest_severity,
             Some(AdvisorySeverity::Important)
+        );
+    }
+
+    #[test]
+    fn older_package_summaries_have_unknown_query_status() {
+        let summary: PackageSummary = serde_json::from_str(r#"{"installed_count":1,"updates_available_count":0,"security_updates_count":0,"highest_severity":null}"#).unwrap();
+        assert_eq!(summary.updates_status, PackageDataStatus::Unknown);
+        assert_eq!(
+            summary.security_advisories_status,
+            PackageDataStatus::Unknown
         );
     }
 

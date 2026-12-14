@@ -128,7 +128,7 @@ impl CheckProvider for PackagesCheckProvider {
                     let Some(ref inv) = guard.packages else {
                         return Ok(CheckResult {
                             check_id: check_id.clone(),
-                            status: CheckStatus::NotApplicable,
+                            status: CheckStatus::Error,
                             mode: CheckMode::Report,
                             enforcement: EnforcementOutcome::NotAttempted,
                             summary: "Package inventory not collected yet".to_owned(),
@@ -138,6 +138,24 @@ impl CheckProvider for PackagesCheckProvider {
                             duration_ms: 0,
                         });
                     };
+                    if inv.summary.security_advisories_status
+                        != zorva_core::PackageDataStatus::Available
+                    {
+                        return Ok(CheckResult {
+                            check_id: check_id.clone(),
+                            status: CheckStatus::Error,
+                            mode: CheckMode::Report,
+                            enforcement: EnforcementOutcome::NotAttempted,
+                            summary: "Security advisory data is unavailable".to_owned(),
+                            details: None,
+                            remediation_hint: Some(
+                                "Check the DNF repositories and retry the inventory refresh."
+                                    .to_owned(),
+                            ),
+                            evaluated_at: now,
+                            duration_ms: 0,
+                        });
+                    }
                     let max_age_days = match params.get("max_age_days") {
                         Some(ParamValue::Int(v)) => *v,
                         _ => 7,
@@ -661,7 +679,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn packages_provider_covers_pass_fail_and_not_applicable() {
+    async fn packages_provider_covers_pass_fail_and_unavailable_data() {
         let cache = Arc::new(RwLock::new(ProviderInventoryCache::default()));
         let provider = PackagesCheckProvider::new(Arc::clone(&cache));
         let ctx = CheckContext::system(BTreeMap::new());
@@ -671,7 +689,21 @@ mod tests {
             .evaluate(&id, &BTreeMap::new(), &ctx)
             .await
             .expect("eval");
-        assert_eq!(na.status, CheckStatus::NotApplicable);
+        assert_eq!(na.status, CheckStatus::Error);
+
+        {
+            let mut inventory =
+                PackageInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
+            inventory.summary.security_advisories_status =
+                zorva_core::PackageDataStatus::Unavailable;
+            cache.write().expect("lock").packages = Some(inventory);
+        }
+        let unavailable = provider
+            .evaluate(&id, &BTreeMap::new(), &ctx)
+            .await
+            .expect("eval");
+        assert_eq!(unavailable.status, CheckStatus::Error);
+        assert!(unavailable.summary.contains("unavailable"));
 
         {
             let mut guard = cache.write().expect("lock");

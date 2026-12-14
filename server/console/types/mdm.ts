@@ -35,6 +35,8 @@ export interface PackageSummary {
   updates_available_count: number
   security_updates_count: number
   highest_severity: AdvisorySeverity | null
+  updates_status?: 'available' | 'unavailable' | 'unknown'
+  security_advisories_status?: 'available' | 'unavailable' | 'unknown'
 }
 
 export interface PackageInventory {

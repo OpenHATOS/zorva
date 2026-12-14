@@ -377,19 +377,20 @@ impl App {
             })
     }
 
-    /// Renders the declarative GUI view.
-    #[must_use]
-    pub fn view(&self) -> Element<'_, Message> {
-        let device_summary = if let Some(status) = &self.status {
+    fn device_summary(&self) -> iced::widget::Column<'_, Message> {
+        if let Some(status) = &self.status {
             let pkg = &status.device.status.package_summary;
-            let security_line = if pkg.security_updates_count > 0 {
-                format!(
-                    "WARNING: {} unapplied security patch(es)!",
-                    pkg.security_updates_count
-                )
-            } else {
-                "Security patches: Up to date".to_owned()
-            };
+            let security_line =
+                if pkg.security_advisories_status != zorva_core::PackageDataStatus::Available {
+                    "Security patches: Unknown (advisory data unavailable)".to_owned()
+                } else if pkg.security_updates_count > 0 {
+                    format!(
+                        "WARNING: {} unapplied security patch(es)!",
+                        pkg.security_updates_count
+                    )
+                } else {
+                    "Security patches: No pending advisories reported".to_owned()
+                };
             column![
                 text(format!("Hostname: {}", status.device.hostname)),
                 text(format!("Device ID: {}", status.device.id)),
@@ -397,17 +398,30 @@ impl App {
                 text(format!("OS: {}", status.device.status.os_version)),
                 text(format!("Enrollment: {:?}", status.device.enrollment)),
                 text(format!("Compliant: {}", status.device.status.compliant)),
-                text(format!(
-                    "Packages: {} installed, {} updates available",
-                    pkg.installed_count, pkg.updates_available_count
-                )),
+                text(
+                    if pkg.updates_status == zorva_core::PackageDataStatus::Available {
+                        format!(
+                            "Packages: {} installed, {} updates available",
+                            pkg.installed_count, pkg.updates_available_count
+                        )
+                    } else {
+                        format!(
+                            "Packages: {} installed, update availability unknown",
+                            pkg.installed_count
+                        )
+                    }
+                ),
                 text(security_line),
             ]
             .spacing(6)
         } else {
             column![text("No status loaded yet.")]
-        };
+        }
+    }
 
+    /// Renders the declarative GUI view.
+    #[must_use]
+    pub fn view(&self) -> Element<'_, Message> {
         let controls = row![
             text_input("https://mdm.example.com", &self.api_url_input)
                 .on_input(Message::ApiUrlChanged)
@@ -469,7 +483,7 @@ impl App {
             text("Zorva").size(24),
             text(&self.banner),
             self.code_controls(),
-            device_summary,
+            self.device_summary(),
             text(protection_summary),
             self.protection_details.view(),
             health_summary,

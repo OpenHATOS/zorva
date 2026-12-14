@@ -750,10 +750,30 @@ impl ServiceState {
             }
             Ok((Err(err), _, _, _, _, _, _)) => {
                 tracing::warn!(%err, "package inventory collection failed");
+                self.mark_package_queries_unavailable().await;
             }
             Err(err) => {
                 tracing::error!(%err, "package inventory worker panicked");
+                self.mark_package_queries_unavailable().await;
             }
+        }
+    }
+
+    async fn mark_package_queries_unavailable(&self) {
+        use zorva_core::PackageDataStatus;
+        let mut guard = self.inner.write().await;
+        guard.device.status.package_summary.updates_status = PackageDataStatus::Unavailable;
+        guard
+            .device
+            .status
+            .package_summary
+            .security_advisories_status = PackageDataStatus::Unavailable;
+        if let Some(inventory) = &mut guard.packages {
+            inventory.summary.updates_status = PackageDataStatus::Unavailable;
+            inventory.summary.security_advisories_status = PackageDataStatus::Unavailable;
+        }
+        if let Ok(mut cache) = self.provider_cache.write() {
+            cache.packages.clone_from(&guard.packages);
         }
     }
 
@@ -1440,7 +1460,11 @@ async fn get_packages(
 ) -> Json<PackageInventory> {
     let guard = state.inner.read().await;
     let mut inv = guard.packages.clone().unwrap_or_else(|| {
-        PackageInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new())
+        let mut inventory =
+            PackageInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
+        inventory.summary.updates_status = zorva_core::PackageDataStatus::Unknown;
+        inventory.summary.security_advisories_status = zorva_core::PackageDataStatus::Unknown;
+        inventory
     });
 
     if query.security_only {
@@ -2627,6 +2651,43 @@ mod tests {
             .expect("read body");
         let inv: PackageInventory = serde_json::from_slice(&bytes).expect("parse inventory");
         assert_eq!(inv.summary.installed_count, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_inventory_refresh_marks_cached_queries_unavailable() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let inventory = PackageInventory::from_parts(Utc::now(), vec![], vec![], vec![]);
+        {
+            let mut guard = state.inner.write().await;
+            guard.device.status.package_summary = inventory.summary.clone();
+            guard.packages = Some(inventory);
+        }
+        state.mark_package_queries_unavailable().await;
+        let guard = state.inner.read().await;
+        assert_eq!(
+            guard
+                .device
+                .status
+                .package_summary
+                .security_advisories_status,
+            zorva_core::PackageDataStatus::Unavailable
+        );
+        assert_eq!(
+            guard.packages.as_ref().unwrap().summary.updates_status,
+            zorva_core::PackageDataStatus::Unavailable
+        );
+        assert_eq!(
+            state
+                .provider_cache
+                .read()
+                .unwrap()
+                .packages
+                .as_ref()
+                .unwrap()
+                .summary
+                .security_advisories_status,
+            zorva_core::PackageDataStatus::Unavailable
+        );
     }
 
     #[tokio::test]

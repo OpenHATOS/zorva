@@ -953,6 +953,11 @@ The protection panel also shows the number of files held in quarantine and
 the active signed feed version. The fleet list shows the protection state
 and flags devices with files in quarantine.
 
+The fleet list shows unknown package or advisory status when a device cannot
+query its package manager, or when an older agent does not report query
+status. Advisory counts include only data that devices reported; repository
+metadata can be out of date even when a query succeeds.
+
 Set `ZORVA_SYNC_PROTECTION_EVENTS=true` on a managed device to send local
 protection events over authenticated HTTPS sync. Reports include event
 descriptions, rule names, and targets such as file paths. Process command

@@ -35,11 +35,12 @@
         </strong>
       </div>
       <div class="kpi-card" :class="{ 'kpi-alert': devicesNeedingPatches > 0 }">
-        <span class="kpi-label">Devices Needing Security Patches</span>
+        <span class="kpi-label">Devices with Known Security Patches</span>
         <strong class="kpi-value">{{ devicesNeedingPatches }}</strong>
+        <small v-if="devicesWithUnknownAdvisories">{{ devicesWithUnknownAdvisories }} device(s) have unknown advisory status</small>
       </div>
       <div class="kpi-card" :class="{ 'kpi-alert': totalSecurityAdvisories > 0 }">
-        <span class="kpi-label">Unapplied Security Advisories</span>
+        <span class="kpi-label">Known Unapplied Security Advisories</span>
         <strong class="kpi-value">{{ totalSecurityAdvisories }}</strong>
       </div>
     </div>
@@ -103,7 +104,7 @@
           <td>{{ device.enrollment }}</td>
           <td>
             <div>{{ device.status.package_summary.installed_count }} installed</div>
-            <small class="muted">{{ device.status.package_summary.updates_available_count }} updates available</small>
+            <small class="muted">{{ device.status.package_summary.updates_status === 'available' ? `${device.status.package_summary.updates_available_count} updates available` : 'Update availability unknown' }}</small>
           </td>
           <td>
             <span
@@ -114,7 +115,8 @@
               {{ device.status.package_summary.security_updates_count }} unapplied
               ({{ device.status.package_summary.highest_severity ?? 'unknown' }})
             </span>
-            <span v-else class="badge badge-ok">Up to date</span>
+            <span v-else-if="device.status.package_summary.security_advisories_status === 'available'" class="badge badge-ok">No pending advisories reported</span>
+            <span v-else class="badge sev-unknown">Advisory status unknown</span>
             <span v-if="device.status.reboot_required" class="badge sev-important">Reboot required</span>
           </td>
           <td>{{ device.status.last_seen }}</td>
@@ -134,6 +136,9 @@ const allDevices = computed(() => devices.value ?? [])
 const totalDevices = computed(() => allDevices.value.length)
 const devicesNeedingPatches = computed(
   () => allDevices.value.filter(d => d.status.package_summary.security_updates_count > 0).length,
+)
+const devicesWithUnknownAdvisories = computed(
+  () => allDevices.value.filter(d => d.status.package_summary.security_advisories_status !== 'available').length,
 )
 const totalSecurityAdvisories = computed(
   () => allDevices.value.reduce((sum, d) => sum + d.status.package_summary.security_updates_count, 0),
