@@ -967,7 +967,8 @@ field in each line.
 
 The server publishes a partial OpenAPI document at `GET /api/v1/openapi.json`
 on its main listener. It describes the health and readiness checks, the device
-CA certificate, and the fleet OCSF export. Other API routes are not yet listed.
+CA certificate, the fleet OCSF export, and the webhook dead-letter endpoints.
+Other API routes are not yet listed.
 The OCSF export returns the `application/x-ndjson` content type.
 
 Set `ZORVA_WEBHOOK_URL` and `ZORVA_WEBHOOK_SECRET` on the server to push every
@@ -985,13 +986,15 @@ should deduplicate events by device ID and event ID. Events received while
 the webhook is disabled are not queued. A retry uses the current webhook URL,
 secret and format. Deleting a device also deletes its queued deliveries.
 
-An authenticated administrator can list up to 100 dead deliveries with
+An authenticated administrator can list dead deliveries with
 `GET /api/v1/protection/webhook-dead-letters` and retry one with
 `POST /api/v1/protection/webhook-dead-letters/{id}/retry`. The POST requires
 an administrator role that can change settings and the session's
 `X-CSRF-Token` header. The server records successful retries in the admin audit
 log. Dead deliveries remain in the database until retried successfully or
 their device is deleted.
+The list returns 100 entries per page, newest first. Add `?offset=100` for
+the next page. Pages can shift when deliveries are retried or added.
 
 By default, webhook JSON contains `device_id` and the native `event`. Set
 `ZORVA_WEBHOOK_FORMAT=ocsf` to send a single OCSF event with a `device_id`

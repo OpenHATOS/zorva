@@ -166,6 +166,7 @@ pub(crate) struct FleetExportQuery {
 #[utoipa::path(
     get,
     path = "/api/v1/protection/events/ocsf",
+    security(("admin_session" = [])),
     params(("limit" = Option<u16>, Query, description = "Maximum events, 1-5000")),
     responses(
         (status = 200, description = "Newline-delimited OCSF JSON", body = String, content_type = "application/x-ndjson"),

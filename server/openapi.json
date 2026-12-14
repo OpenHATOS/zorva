@@ -1,5 +1,52 @@
 {
-  "components": {},
+  "components": {
+    "schemas": {
+      "DeadDelivery": {
+        "properties": {
+          "attempts": {
+            "description": "Attempts made since the last retry.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "created_at": {
+            "description": "UTC time at which delivery was queued.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "device_id": {
+            "description": "Device that reported the event.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "event_id": {
+            "description": "Original protection event identifier.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "description": "Delivery identifier for retry.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "device_id",
+          "event_id",
+          "attempts",
+          "created_at"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "admin_session": {
+        "in": "cookie",
+        "name": "mdm_session",
+        "type": "apiKey"
+      }
+    }
+  },
   "info": {
     "contact": {
       "name": "OpenHATOS Contributors"
@@ -64,9 +111,120 @@
             "description": "Missing an administrator session"
           }
         },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
         "summary": "Returns recent protection events for every device as OCSF JSON lines.",
         "tags": [
           "protection_events"
+        ]
+      }
+    },
+    "/api/v1/protection/webhook-dead-letters": {
+      "get": {
+        "operationId": "list_dead",
+        "parameters": [
+          {
+            "description": "Number of records to skip; page size is 100",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeadDelivery"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Dead deliveries, newest first"
+          },
+          "400": {
+            "description": "Invalid offset"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists dead deliveries without exposing event data or credentials.",
+        "tags": [
+          "webhook_outbox"
+        ]
+      }
+    },
+    "/api/v1/protection/webhook-dead-letters/{id}/retry": {
+      "post": {
+        "operationId": "retry_dead",
+        "parameters": [
+          {
+            "description": "Dead delivery ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Delivery requeued"
+          },
+          "400": {
+            "description": "Invalid delivery ID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Dead delivery not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Requeues a dead delivery for a fresh set of attempts.",
+        "tags": [
+          "webhook_outbox"
         ]
       }
     },

@@ -2,11 +2,11 @@
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use uuid::Uuid;
 use zorva_core::{DeviceId, ProtectionEvent};
@@ -51,13 +51,29 @@ struct Claim {
     attempts: i32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub(crate) struct DeadDelivery {
+    /// Delivery identifier for retry.
+    #[schema(value_type = String, format = "uuid")]
     id: Uuid,
+    /// Device that reported the event.
+    #[schema(value_type = String, format = "uuid")]
     device_id: Uuid,
+    /// Original protection event identifier.
+    #[schema(value_type = String, format = "uuid")]
     event_id: Uuid,
+    /// Attempts made since the last retry.
     attempts: i32,
+    /// UTC time at which delivery was queued.
+    #[schema(value_type = String, format = DateTime)]
     created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DeadLetterQuery {
+    /// Number of dead deliveries to skip.
+    #[serde(default)]
+    offset: u32,
 }
 
 fn database_error(error: &sqlx::Error) -> ApiError {
@@ -185,20 +201,52 @@ pub(crate) fn start(store: DeviceStore, config: webhooks::WebhookConfig) {
     });
 }
 
-/// Lists up to 100 dead deliveries without exposing event data or credentials.
+/// Lists dead deliveries without exposing event data or credentials.
+#[utoipa::path(
+    get,
+    path = "/api/v1/protection/webhook-dead-letters",
+    security(("admin_session" = [])),
+    params(("offset" = Option<u32>, Query, description = "Number of records to skip; page size is 100")),
+    responses(
+        (status = 200, description = "Dead deliveries, newest first", body = [DeadDelivery]),
+        (status = 400, description = "Invalid offset"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn list_dead(
     State(state): State<AppState>,
+    Query(query): Query<DeadLetterQuery>,
 ) -> Result<Json<Vec<DeadDelivery>>, ApiError> {
     let mut items = match &state.store {
         DeviceStore::Memory(mem) => mem.read().await.webhook_outbox.values().filter(|item| item.dead).map(|item| DeadDelivery { id: item.id, device_id: item.device_id.as_uuid(), event_id: item.event.id, attempts: item.attempts, created_at: item.created_at }).collect::<Vec<_>>(),
-        DeviceStore::Postgres(pool) => sqlx::query("SELECT id, device_id, event_id, attempts, created_at FROM webhook_outbox WHERE state = 'dead' ORDER BY created_at DESC LIMIT 100").fetch_all(pool).await.map_err(|error| database_error(&error))?.into_iter().map(|row| Ok(DeadDelivery { id: row.try_get("id").map_err(|error| database_error(&error))?, device_id: row.try_get("device_id").map_err(|error| database_error(&error))?, event_id: row.try_get("event_id").map_err(|error| database_error(&error))?, attempts: row.try_get("attempts").map_err(|error| database_error(&error))?, created_at: row.try_get("created_at").map_err(|error| database_error(&error))? })).collect::<Result<Vec<_>, ApiError>>()?,
+        DeviceStore::Postgres(pool) => return Ok(Json(sqlx::query("SELECT id, device_id, event_id, attempts, created_at FROM webhook_outbox WHERE state = 'dead' ORDER BY created_at DESC, id DESC LIMIT 100 OFFSET $1").bind(i64::from(query.offset)).fetch_all(pool).await.map_err(|error| database_error(&error))?.into_iter().map(|row| Ok(DeadDelivery { id: row.try_get("id").map_err(|error| database_error(&error))?, device_id: row.try_get("device_id").map_err(|error| database_error(&error))?, event_id: row.try_get("event_id").map_err(|error| database_error(&error))?, attempts: row.try_get("attempts").map_err(|error| database_error(&error))?, created_at: row.try_get("created_at").map_err(|error| database_error(&error))? })).collect::<Result<Vec<_>, ApiError>>()?)),
     };
-    items.sort_by_key(|item| std::cmp::Reverse(item.created_at));
-    items.truncate(100);
-    Ok(Json(items))
+    items.sort_by_key(|item| std::cmp::Reverse((item.created_at, item.id)));
+    Ok(Json(
+        items
+            .into_iter()
+            .skip(usize::try_from(query.offset).unwrap_or(usize::MAX))
+            .take(100)
+            .collect(),
+    ))
 }
 
 /// Requeues a dead delivery for a fresh set of attempts.
+#[utoipa::path(
+    post,
+    path = "/api/v1/protection/webhook-dead-letters/{id}/retry",
+    security(("admin_session" = [])),
+    params(("id" = String, Path, format = "uuid", description = "Dead delivery ID"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses(
+        (status = 204, description = "Delivery requeued"),
+        (status = 400, description = "Invalid delivery ID"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Dead delivery not found"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn retry_dead(
     State(state): State<AppState>,
     Extension(session): Extension<zorva_core::AdminSessionInfo>,
@@ -285,12 +333,58 @@ mod tests {
             store: store.clone(),
             ..AppState::default()
         };
-        assert_eq!(list_dead(State(state.clone())).await.unwrap().0.len(), 1);
+        assert_eq!(
+            list_dead(State(state.clone()), Query(DeadLetterQuery::default()))
+                .await
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
         assert!(requeue(&state.store, delivery_id).await.unwrap());
         let item = claim(&store).await.unwrap().unwrap();
         assert_eq!(item.attempts, 1);
         finish(&store, &item, true).await.unwrap();
         assert!(claim(&store).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn dead_letter_pages_are_ordered_and_include_older_entries() {
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("expected memory store");
+        };
+        let now = Utc::now();
+        for n in 0..101 {
+            let mut item = MemoryDelivery::new(DeviceId::new(), event());
+            item.dead = true;
+            item.created_at = now + Duration::seconds(n);
+            mem.write().await.webhook_outbox.insert(item.id, item);
+        }
+        let first = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 0 }))
+            .await
+            .unwrap()
+            .0;
+        let second = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 100 }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(first.len(), 100);
+        assert_eq!(second.len(), 1);
+        assert!(
+            first
+                .windows(2)
+                .all(|pair| pair[0].created_at > pair[1].created_at)
+        );
+        assert!(first.last().unwrap().created_at > second[0].created_at);
+        assert_eq!(
+            list_dead(State(state), Query(DeadLetterQuery { offset: u32::MAX }))
+                .await
+                .unwrap()
+                .0
+                .len(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -532,12 +626,32 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(list_dead(State(state.clone())).await.unwrap().0.len(), 1);
+        assert_eq!(
+            list_dead(State(state.clone()), Query(DeadLetterQuery::default()))
+                .await
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
         assert!(requeue(&state.store, delivery_id).await.unwrap());
         let item = claim(&reconnected.store).await.unwrap().unwrap();
         assert_eq!(item.attempts, 1);
         finish(&reconnected.store, &item, true).await.unwrap();
         assert!(claim(&state.store).await.unwrap().is_none());
+        sqlx::query("WITH events AS (INSERT INTO protection_events (device_id, event_id, event) SELECT $1, gen_random_uuid(), '{}'::jsonb FROM generate_series(1, 101) RETURNING event_id) INSERT INTO webhook_outbox (id, device_id, event_id, state) SELECT gen_random_uuid(), $1, event_id, 'dead' FROM events")
+            .bind(device.as_uuid()).execute(pool).await.unwrap();
+        let first = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 0 }))
+            .await
+            .unwrap()
+            .0;
+        let second = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 100 }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(first.len(), 100);
+        assert_eq!(second.len(), 1);
+        assert!(first.iter().all(|item| item.id != second[0].id));
         sqlx::query("DELETE FROM devices WHERE id = $1")
             .bind(device.as_uuid())
             .execute(pool)

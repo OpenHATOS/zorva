@@ -1070,8 +1070,32 @@ async fn healthz() -> &'static str {
 
 /// `OpenAPI` document for the annotated routes.
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(healthz, readyz, get_ca_pem, protection_events::export_ocsf))]
+#[openapi(paths(
+    healthz,
+    readyz,
+    get_ca_pem,
+    protection_events::export_ocsf,
+    webhook_outbox::list_dead,
+    webhook_outbox::retry_dead
+), modifiers(&AdminSessionSecurity))]
 struct ApiDoc;
+
+struct AdminSessionSecurity;
+
+impl utoipa::Modify for AdminSessionSecurity {
+    fn modify(&self, document: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
+        document
+            .components
+            .get_or_insert_with(Default::default)
+            .add_security_scheme(
+                "admin_session",
+                SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(
+                    admin_auth::SESSION_COOKIE_NAME,
+                ))),
+            );
+    }
+}
 
 async fn openapi_document() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
@@ -2626,6 +2650,30 @@ mod tests {
                 .paths
                 .contains_key("/api/v1/protection/events/ocsf")
         );
+    }
+
+    #[test]
+    fn openapi_describes_admin_cookie_for_protected_routes() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert_eq!(
+            spec["components"]["securitySchemes"]["admin_session"]["name"],
+            admin_auth::SESSION_COOKIE_NAME
+        );
+        assert_eq!(
+            spec["components"]["securitySchemes"]["admin_session"]["in"],
+            "cookie"
+        );
+        for (path, method) in [
+            ("/api/v1/protection/events/ocsf", "get"),
+            ("/api/v1/protection/webhook-dead-letters", "get"),
+            ("/api/v1/protection/webhook-dead-letters/{id}/retry", "post"),
+        ] {
+            assert_eq!(
+                spec["paths"][path][method]["security"][0]["admin_session"],
+                serde_json::json!([])
+            );
+        }
+        assert!(spec["paths"]["/healthz"]["get"].get("security").is_none());
     }
 
     #[tokio::test]
