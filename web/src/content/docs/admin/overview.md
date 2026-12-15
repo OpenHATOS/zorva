@@ -1276,6 +1276,8 @@ Every event has its identifier in `metadata.uid`. Only detection findings
 include `finding_info`. Consumers of activity events that used
 `finding_info.uid` must use `metadata.uid` instead.
 DNS activity includes the queried domain in `query.hostname` when available.
+File system activity includes the target path in `file` when available, with
+the recorded SHA-256 hash when present. The file type is reported as unknown.
 When a file hash is available, `unmapped.file_sha256` carries it, with an
 observable of type ID 8 (File Hash). Older events may not contain a hash.
 

@@ -153,7 +153,10 @@ struct OcsfProduct {
 
 #[derive(Serialize)]
 struct OcsfFile {
+    name: String,
     path: String,
+    type_id: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     hashes: Vec<OcsfHash>,
 }
 
@@ -161,6 +164,22 @@ struct OcsfFile {
 struct OcsfHash {
     algorithm_id: u32,
     value: String,
+}
+
+fn file(path: &str, sha256: Option<&str>) -> Option<OcsfFile> {
+    let name = std::path::Path::new(path).file_name()?.to_str()?;
+    Some(OcsfFile {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        type_id: 0,
+        hashes: sha256
+            .map(|value| OcsfHash {
+                algorithm_id: 3,
+                value: value.to_owned(),
+            })
+            .into_iter()
+            .collect(),
+    })
 }
 
 #[derive(Serialize)]
@@ -258,6 +277,8 @@ pub struct OcsfEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     actor: Option<OcsfActor>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<OcsfFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     query: Option<OcsfDnsQuery>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attacks: Vec<OcsfAttack>,
@@ -316,18 +337,11 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
     let actor = event.process.as_ref().map(|process| OcsfActor {
         process: OcsfProcess {
             pid: process.process.pid,
-            file: process.process.exe.as_ref().map(|exe| OcsfFile {
-                path: exe.clone(),
-                hashes: process
-                    .process
-                    .sha256
-                    .iter()
-                    .map(|sha256| OcsfHash {
-                        algorithm_id: 3,
-                        value: sha256.clone(),
-                    })
-                    .collect(),
-            }),
+            file: process
+                .process
+                .exe
+                .as_deref()
+                .and_then(|exe| file(exe, process.process.sha256.as_deref())),
         },
     });
     OcsfEvent {
@@ -376,6 +390,9 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             file_sha256: event.file_sha256.clone(),
         },
         actor,
+        file: (class == OcsfClass::FileSystem)
+            .then(|| file(&event.target, event.file_sha256.as_deref()))
+            .flatten(),
         query: dns_query(event),
         attacks: event
             .techniques()
@@ -509,6 +526,8 @@ mod tests {
             3
         );
         assert_eq!(value["actor"]["process"]["file"]["path"], "/usr/bin/curl");
+        assert_eq!(value["actor"]["process"]["file"]["name"], "curl");
+        assert_eq!(value["actor"]["process"]["file"]["type_id"], 0);
     }
 
     #[test]
@@ -573,6 +592,34 @@ mod tests {
         sample.kind = EventKind::NetworkIpBlocked;
         sample.target = "203.0.113.10".to_owned();
         assert!(json(&sample).get("query").is_none());
+    }
+
+    #[test]
+    fn file_activity_uses_recorded_path_and_hash() {
+        for kind in [
+            EventKind::FileQuarantined,
+            EventKind::FileRestored,
+            EventKind::PersistenceChanged,
+        ] {
+            let mut sample = event(kind, AlertSeverity::High);
+            sample.target = "/tmp/sample".to_owned();
+            sample.file_sha256 = Some("ab".repeat(32));
+            let value = json(&sample);
+            assert_eq!(value["file"]["path"], "/tmp/sample");
+            assert_eq!(value["file"]["name"], "sample");
+            assert_eq!(value["file"]["type_id"], 0);
+            assert_eq!(value["file"]["hashes"][0]["algorithm_id"], 3);
+            assert_eq!(value["file"]["hashes"][0]["value"], "ab".repeat(32));
+            sample.file_sha256 = None;
+            assert!(json(&sample)["file"].get("hashes").is_none());
+            sample.target.clear();
+            assert!(json(&sample).get("file").is_none());
+        }
+        assert!(
+            json(&event(EventKind::NetworkIpBlocked, AlertSeverity::High))
+                .get("file")
+                .is_none()
+        );
     }
 
     #[test]
