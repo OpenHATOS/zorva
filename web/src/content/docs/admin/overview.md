@@ -1051,8 +1051,11 @@ the server has a shared, collision-safe allocation and recovery mechanism.
 The agent pauses mesh updates for a device with a saved or pending management
 bootstrap. The mesh status explains why. This prevents a mesh update from
 replacing the management peer until the agent can preserve and verify that path.
-On normal agent shutdown, the existing bootstrap interface stays present. A
-reboot can still remove the interface; automatic restoration is not yet available.
+On normal agent shutdown, the existing bootstrap interface stays present. Before
+sync, the agent tries to recreate a missing interface from the verified bootstrap
+and existing private key. It does not replace existing routes or change an
+existing interface. Recovery pauses while host isolation is active. Check the
+`wireguard_bootstrap` fact if recovery fails; the agent retries on a later sync.
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the

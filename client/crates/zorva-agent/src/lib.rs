@@ -297,6 +297,7 @@ pub struct ServiceState {
     mesh: Option<Arc<tokio::sync::Mutex<mesh_runtime::MeshRuntime>>>,
     isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
     enrollment_lock: Arc<tokio::sync::Mutex<()>>,
+    bootstrap_recovery_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: Option<PathBuf>,
     state_db: Option<zorva_protect::store::Store>,
     persistence_lock: Arc<tokio::sync::Mutex<()>>,
@@ -547,6 +548,7 @@ impl ServiceState {
                 }),
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
             enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             state_path: config.state_path.clone(),
             state_db,
             persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2440,6 +2442,22 @@ async fn apply_successful_sync(
     Ok(result)
 }
 
+async fn prepare_sync_certificate(
+    state: &ServiceState,
+    api_url: &str,
+    token: Option<&str>,
+    certificate: Option<&ClientCertBundle>,
+) {
+    if let Some(cert) = certificate {
+        enrollment_code::recover_management_bootstrap(state, api_url, cert).await;
+        if cert.needs_renewal(Utc::now()) {
+            renew_client_cert(state, api_url, cert).await;
+        }
+    } else {
+        ensure_csr_enrolled(state, api_url, token).await;
+    }
+}
+
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
@@ -2470,13 +2488,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
         );
     }
 
-    if existing_cert.is_none() {
-        ensure_csr_enrolled(state, &api_url, token.as_deref()).await;
-    } else if let Some(ref cert) = existing_cert
-        && cert.needs_renewal(Utc::now())
-    {
-        renew_client_cert(state, &api_url, cert).await;
-    }
+    prepare_sync_certificate(state, &api_url, token.as_deref(), existing_cert.as_ref()).await;
 
     let (mut payload, last_seq, cert) = build_sync_payload(state).await;
     let Some(cert) = cert else {
@@ -5173,6 +5185,45 @@ mod tests {
             enrollment_code::stage_pending_bootstrap(&reloaded, &bundle, &enrolled)
                 .await
                 .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_recovery_does_not_replace_a_missing_private_key() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let dir = std::env::temp_dir().join(format!("zorva-recovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let config = ServiceConfig {
+            state_path: Some(path.clone()),
+            ..ServiceConfig::default()
+        };
+        let state = ServiceState::new(&config);
+        let device = state.inner.read().await.device.id;
+        let policy_key = zorva_core::PolicySigningKey::generate("recovery").unwrap();
+        let signed = zorva_core::enrollment::sign_wireguard_bootstrap(
+            &policy_key,
+            test_signed_bootstrap(device).payload,
+        )
+        .unwrap();
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let public = STANDARD
+            .decode(state.identity_key.public_key_b64())
+            .unwrap();
+        let cert = ca.issue_client_cert(device, &public, 3600).unwrap();
+        let origin = signed.payload.private_management_url.clone();
+        {
+            let mut guard = state.inner.write().await;
+            guard.api_url = Some(origin.clone());
+            guard.code_policy_keys = vec![policy_key.public_key()];
+            guard.management_bootstrap = Some(signed);
+        }
+        enrollment_code::recover_management_bootstrap(&state, &origin, &cert).await;
+        assert!(!path.with_extension("mesh.key").exists());
+        assert!(
+            state.inner.read().await.device.status.facts["wireguard_bootstrap"]
+                .starts_with("failed:")
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

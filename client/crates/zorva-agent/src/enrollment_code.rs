@@ -299,6 +299,102 @@ async fn retry_pending_bootstrap(
     }
 }
 
+/// Recreates a missing management interface before sync without changing an
+/// existing interface, route, or firewall. A later sync retries a failed restore.
+pub(super) async fn recover_management_bootstrap(
+    state: &ServiceState,
+    origin: &str,
+    certificate: &ClientCertBundle,
+) {
+    let _recovery = state.bootstrap_recovery_lock.lock().await;
+    let (signed, keys, device_id) = {
+        let guard = state.inner.read().await;
+        let Some(signed) = guard.management_bootstrap.clone() else {
+            return;
+        };
+        if guard.api_url.as_deref() != Some(origin)
+            || guard.device.enrollment == zorva_core::EnrollmentState::Revoked
+        {
+            return;
+        }
+        (signed, guard.code_policy_keys.clone(), guard.device.id)
+    };
+    let result = async {
+        let ring = PolicyKeyRing::from_keys(&keys).map_err(|err| format!("policy keys: {err}"))?;
+        zorva_core::enrollment::verify_wireguard_bootstrap(&ring, &signed)
+            .map_err(|err| format!("signature: {err}"))?;
+        if signed.payload.device_id != device_id
+            || signed.payload.private_management_url.trim_end_matches('/') != origin
+        {
+            return Err("saved bootstrap identity or origin changed".to_owned());
+        }
+        private_ready_url(origin)?;
+        let key = state
+            .state_path
+            .as_ref()
+            .map(|path| path.with_extension("mesh.key"))
+            .ok_or_else(|| "the agent has no state path for the WireGuard key".to_owned())?;
+        let key_for_check = key.clone();
+        let public = tokio::task::spawn_blocking(move || {
+            zorva_mesh::wireguard_existing_public_key(&key_for_check)
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+        if public != signed.payload.device_public_key_b64 {
+            return Err("saved bootstrap names a different device key".to_owned());
+        }
+        let current = state.inner.clone().read_owned().await;
+        if current.isolation_active {
+            return Err("management recovery is paused during host isolation".to_owned());
+        }
+        if current.api_url.as_deref() != Some(origin)
+            || current.device.id != device_id
+            || current.device.enrollment == zorva_core::EnrollmentState::Revoked
+            || current.management_bootstrap.as_ref() != Some(&signed)
+        {
+            return Err("enrollment changed before management recovery".to_owned());
+        }
+        let payload = signed.payload.clone();
+        let created = tokio::task::spawn_blocking(move || {
+            // Keep the state read lock until the blocking operation has finished,
+            // including if its async caller is cancelled.
+            let _current = current;
+            zorva_mesh::restore_bootstrap_peer(
+                &key,
+                &payload.address,
+                &payload.server_public_key_b64,
+                &payload.endpoint,
+            )
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+        if created {
+            probe_private_endpoint(state, certificate, origin).await?;
+            Ok("ready: restored private management peer".to_owned())
+        } else {
+            Ok("present: private management peer not revalidated".to_owned())
+        }
+    }
+    .await;
+    let mut guard = state.inner.write().await;
+    if guard.api_url.as_deref() == Some(origin)
+        && guard.management_bootstrap.as_ref() == Some(&signed)
+    {
+        let fact = match result {
+            Ok(fact) => fact,
+            Err(error) => {
+                tracing::warn!(%error, "could not restore private management peer");
+                format!("failed: {error}")
+            }
+        };
+        guard
+            .device
+            .status
+            .facts
+            .insert("wireguard_bootstrap".to_owned(), fact);
+    }
+}
+
 fn private_ready_url(origin: &str) -> Result<reqwest::Url, String> {
     let mut url =
         reqwest::Url::parse(origin).map_err(|_| "invalid private management origin".to_owned())?;
