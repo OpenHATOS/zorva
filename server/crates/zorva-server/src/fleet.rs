@@ -191,6 +191,18 @@ pub(crate) async fn device_group_ids(
 /// # Errors
 ///
 /// Returns [`ApiError`] on invalid input or persistence failure.
+#[utoipa::path(
+    post, path = "/api/v1/groups", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::GroupCreateSchema,
+    responses(
+        (status = 201, description = "New group created", body = crate::api_schema::DeviceGroupSchema),
+        (status = 400, description = "Invalid group data"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn upsert_group(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -274,6 +286,15 @@ pub(crate) async fn upsert_group(
 /// # Errors
 ///
 /// Returns [`ApiError`] if database lookup fails.
+#[utoipa::path(
+    get, path = "/api/v1/groups", security(("admin_session" = [])),
+    responses(
+        (status = 200, description = "Device groups", body = [crate::api_schema::DeviceGroupSchema]),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn list_groups(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -346,6 +367,17 @@ pub(crate) async fn list_groups(
 /// # Errors
 ///
 /// Returns [`ApiError`] if the group does not exist or deletion fails.
+#[utoipa::path(
+    delete, path = "/api/v1/groups/{group_id}", security(("admin_session" = [])),
+    params(("group_id" = String, Path, description = "Group identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses(
+        (status = 204, description = "Group deleted"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Group not found"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn delete_group(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -387,6 +419,18 @@ pub(crate) async fn delete_group(
 /// # Errors
 ///
 /// Returns [`ApiError`] if validation fails or persistence fails.
+#[utoipa::path(
+    post, path = "/api/v1/rollouts", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::RolloutCreateSchema,
+    responses(
+        (status = 201, description = "Rollout created in the canary stage", body = crate::api_schema::RolloutRingSchema),
+        (status = 400, description = "Invalid rollout data"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn create_rollout(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -457,6 +501,15 @@ pub(crate) async fn create_rollout(
 /// # Errors
 ///
 /// Returns [`ApiError`] if database lookup fails.
+#[utoipa::path(
+    get, path = "/api/v1/rollouts", security(("admin_session" = [])),
+    responses(
+        (status = 200, description = "Staged rollouts", body = [crate::api_schema::RolloutRingSchema]),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn list_rollouts(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -516,6 +569,18 @@ fn decode_rollout(r: &sqlx::postgres::PgRow) -> Result<RolloutRing, ApiError> {
 /// # Errors
 ///
 /// Returns [`ApiError`] if the rollout does not exist or persistence fails.
+#[utoipa::path(
+    post, path = "/api/v1/rollouts/{rollout_id}/advance", security(("admin_session" = [])),
+    params(("rollout_id" = String, Path, description = "Rollout identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses(
+        (status = 200, description = "Evaluated rollout; halted or completed stages remain unchanged", body = crate::api_schema::RolloutRingSchema),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Rollout not found"),
+        (status = 422, description = "The rollout group has no reported check results"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn advance_rollout(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,

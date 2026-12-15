@@ -840,6 +840,66 @@
         ],
         "type": "object"
       },
+      "DeviceGroupSchema": {
+        "properties": {
+          "check_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/CheckOverrideSchema"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "device_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "group_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pack_version": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "priority": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SyncDeviceSpecSchema"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "group_id",
+          "name",
+          "spec",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "DeviceListResponseSchema": {
         "properties": {
           "devices": {
@@ -1118,6 +1178,61 @@
           "at_risk",
           "non_compliant",
           "stale"
+        ],
+        "type": "object"
+      },
+      "GroupCreateSchema": {
+        "properties": {
+          "check_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/CheckOverrideSchema"
+            },
+            "type": "array"
+          },
+          "device_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pack_version": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "priority": {
+            "description": "Defaults to 100 when omitted.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SyncDeviceSpecSchema"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "spec"
         ],
         "type": "object"
       },
@@ -1483,6 +1598,128 @@
           "opt_in_fix"
         ],
         "type": "object"
+      },
+      "RolloutCreateSchema": {
+        "properties": {
+          "failure_threshold_percent": {
+            "description": "Values are clamped to the range 1 through 100.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from_pack_version": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "group_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to_pack_version": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "group_id",
+          "failure_threshold_percent"
+        ],
+        "type": "object"
+      },
+      "RolloutRingSchema": {
+        "properties": {
+          "evaluated_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failure_threshold_percent": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from_pack_version": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "group_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rollout_id": {
+            "type": "string"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/RolloutStageSchema"
+          },
+          "to_pack_version": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "rollout_id",
+          "name",
+          "group_id",
+          "stage",
+          "failure_threshold_percent",
+          "evaluated_count",
+          "failed_count",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "RolloutStageSchema": {
+        "enum": [
+          "canary",
+          "pilot",
+          "broad",
+          "halted",
+          "completed"
+        ],
+        "type": "string"
       },
       "SignedPolicyBundleSchema": {
         "description": "A signed policy bundle returned to the device.",
@@ -4452,6 +4689,155 @@
         ]
       }
     },
+    "/api/v1/groups": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if database lookup fails.",
+        "operationId": "list_groups",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceGroupSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Device groups"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists all device groups (admin-only).",
+        "tags": [
+          "fleet"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] on invalid input or persistence failure.",
+        "operationId": "upsert_group",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupCreateSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceGroupSchema"
+                }
+              }
+            },
+            "description": "New group created"
+          },
+          "400": {
+            "description": "Invalid group data"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Creates or updates a device group (admin-only).",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/groups/{group_id}": {
+      "delete": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the group does not exist or deletion fails.",
+        "operationId": "delete_group",
+        "parameters": [
+          {
+            "description": "Group identifier",
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Group deleted"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Group not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Deletes a device group (admin-only).",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
     "/api/v1/packs": {
       "get": {
         "operationId": "list_packs",
@@ -4975,6 +5361,165 @@
         "summary": "`GET /api/v1/reports/questionnaire` — evaluates cyber-insurance questions against fleet checks.",
         "tags": [
           "reports"
+        ]
+      }
+    },
+    "/api/v1/rollouts": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if database lookup fails.",
+        "operationId": "list_rollouts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RolloutRingSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Staged rollouts"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists all staged rollout rings (admin-only).",
+        "tags": [
+          "fleet"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if validation fails or persistence fails.",
+        "operationId": "create_rollout",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RolloutCreateSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RolloutRingSchema"
+                }
+              }
+            },
+            "description": "Rollout created in the canary stage"
+          },
+          "400": {
+            "description": "Invalid rollout data"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Creates a staged rollout ring (canary -> pilot -> broad) supporting pack version transitions.",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/rollouts/{rollout_id}/advance": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the rollout does not exist or persistence fails.",
+        "operationId": "advance_rollout",
+        "parameters": [
+          {
+            "description": "Rollout identifier",
+            "in": "path",
+            "name": "rollout_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RolloutRingSchema"
+                }
+              }
+            },
+            "description": "Evaluated rollout; halted or completed stages remain unchanged"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Rollout not found"
+          },
+          "422": {
+            "description": "The rollout group has no reported check results"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Evaluates group check health (`Error` and `FixFailed` count as errors) and advances or halts a rollout ring.",
+        "tags": [
+          "fleet"
         ]
       }
     },

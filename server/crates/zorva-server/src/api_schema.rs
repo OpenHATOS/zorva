@@ -1159,3 +1159,80 @@ pub(crate) struct DeviceRecordSchema {
 pub(crate) struct DeviceListResponseSchema {
     devices: Vec<DeviceRecordSchema>,
 }
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes group management")]
+pub(crate) struct GroupCreateSchema {
+    name: String,
+    /// Defaults to 100 when omitted.
+    priority: Option<i32>,
+    #[serde(default)]
+    tags: Vec<String>,
+    spec: SyncDeviceSpecSchema,
+    pack_id: Option<String>,
+    pack_version: Option<u32>,
+    #[serde(default)]
+    check_overrides: Vec<CheckOverrideSchema>,
+    #[serde(default)]
+    device_ids: Vec<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes group management")]
+pub(crate) struct DeviceGroupSchema {
+    group_id: String,
+    name: String,
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    tags: Vec<String>,
+    spec: SyncDeviceSpecSchema,
+    pack_id: Option<String>,
+    pack_version: Option<u32>,
+    #[serde(default)]
+    check_overrides: Vec<CheckOverrideSchema>,
+    #[serde(default)]
+    device_ids: Vec<String>,
+    #[schema(format = DateTime)]
+    created_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes staged rollout management")]
+pub(crate) enum RolloutStageSchema {
+    Canary,
+    Pilot,
+    Broad,
+    Halted,
+    Completed,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes staged rollout management")]
+pub(crate) struct RolloutCreateSchema {
+    name: String,
+    group_id: String,
+    pack_id: Option<String>,
+    from_pack_version: Option<u32>,
+    to_pack_version: Option<u32>,
+    /// Values are clamped to the range 1 through 100.
+    failure_threshold_percent: u8,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes staged rollout management")]
+pub(crate) struct RolloutRingSchema {
+    rollout_id: String,
+    name: String,
+    group_id: String,
+    pack_id: Option<String>,
+    from_pack_version: Option<u32>,
+    to_pack_version: Option<u32>,
+    stage: RolloutStageSchema,
+    failure_threshold_percent: u8,
+    evaluated_count: u32,
+    failed_count: u32,
+    #[schema(format = DateTime)]
+    updated_at: String,
+}

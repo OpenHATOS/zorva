@@ -1090,6 +1090,12 @@ async fn healthz() -> &'static str {
     get_device_packages,
     get_device_flatpaks,
     get_device_firmware,
+    fleet::list_groups,
+    fleet::upsert_group,
+    fleet::delete_group,
+    fleet::list_rollouts,
+    fleet::create_rollout,
+    fleet::advance_rollout,
     protection_events::export_ocsf,
     protection_events::list_recent,
     enrollment::list_enrollment_codes,
@@ -3928,6 +3934,91 @@ mod tests {
             assert!(params.iter().any(|p| p["name"] == name), "{name}");
         }
         assert!(spec["paths"]["/api/v1/devices/{id}/firmware"]["get"]["responses"]["200"]["description"].as_str().unwrap().contains("does not establish"));
+    }
+
+    #[test]
+    fn group_and_rollout_openapi_matches_wire_data_and_access() {
+        fn wire<T: serde::de::DeserializeOwned + serde::Serialize>(
+            value: serde_json::Value,
+        ) -> serde_json::Value {
+            serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
+        }
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for (name, wire) in [
+            (
+                "GroupCreateSchema",
+                wire::<zorva_core::UpsertGroupRequest>(
+                    serde_json::json!({"name":"group","priority":100,"tags":[],"spec":{},"pack_id":null,"pack_version":null,"check_overrides":[],"device_ids":[]}),
+                ),
+            ),
+            (
+                "DeviceGroupSchema",
+                wire::<zorva_core::DeviceGroup>(
+                    serde_json::json!({"group_id":"group","name":"group","priority":100,"tags":[],"spec":{},"pack_id":null,"pack_version":null,"check_overrides":[],"device_ids":[],"created_at":"2026-01-01T00:00:00Z"}),
+                ),
+            ),
+            (
+                "RolloutCreateSchema",
+                wire::<zorva_core::CreateRolloutRequest>(
+                    serde_json::json!({"name":"rollout","group_id":"group","pack_id":null,"from_pack_version":null,"to_pack_version":null,"failure_threshold_percent":5}),
+                ),
+            ),
+            (
+                "RolloutRingSchema",
+                wire::<zorva_core::RolloutRing>(
+                    serde_json::json!({"rollout_id":"id","name":"rollout","group_id":"group","pack_id":null,"from_pack_version":null,"to_pack_version":null,"stage":"canary","failure_threshold_percent":5,"evaluated_count":0,"failed_count":0,"updated_at":"2026-01-01T00:00:00Z"}),
+                ),
+            ),
+        ] {
+            let properties = spec["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["RolloutStageSchema"]["enum"],
+            serde_json::to_value([
+                zorva_core::RolloutStage::Canary,
+                zorva_core::RolloutStage::Pilot,
+                zorva_core::RolloutStage::Broad,
+                zorva_core::RolloutStage::Halted,
+                zorva_core::RolloutStage::Completed
+            ])
+            .unwrap()
+        );
+        for (path, method, mutation) in [
+            ("/api/v1/groups", "get", false),
+            ("/api/v1/groups", "post", true),
+            ("/api/v1/groups/{group_id}", "delete", true),
+            ("/api/v1/rollouts", "get", false),
+            ("/api/v1/rollouts", "post", true),
+            ("/api/v1/rollouts/{rollout_id}/advance", "post", true),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert!(
+                operation["security"][0].get("admin_session").is_some(),
+                "{path} {method}"
+            );
+            if mutation {
+                assert!(
+                    operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["name"] == "x-csrf-token" && p["required"] == true),
+                    "{path} {method}"
+                );
+            }
+        }
+        assert!(
+            spec["paths"]["/api/v1/rollouts/{rollout_id}/advance"]["post"]["responses"]
+                .get("422")
+                .is_some()
+        );
     }
 
     #[test]

@@ -1170,7 +1170,8 @@ It also describes the administrator enrollment-code endpoints, including their
 session and CSRF requirements, device certificate enrollment and renewal, and
 the device sync endpoint. The sync entry describes its top-level fields and
 certificate authentication, device status, inventory, desired policy and
-signed command envelopes. It also includes device listing and package, Flatpak,
+signed command envelopes. It also includes group and rollout management, device
+listing, and package, Flatpak,
 and firmware inventory endpoints. If a device has not reported an inventory,
 the three inventory endpoints return an empty fallback with the current time;
 that time does
