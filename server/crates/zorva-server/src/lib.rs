@@ -3981,7 +3981,7 @@ mod tests {
         use serde_json::json;
         let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let node = json!({"pid": 123, "ppid": 1, "uid": 1000, "comm": "example", "exe": "/usr/bin/example", "cmdline": "example", "sha256": "abcd", "started_at": "2026-01-01T00:00:00Z"});
-        let event = json!({"id": "00000000-0000-0000-0000-000000000001", "kind": "execution_blocked", "severity": "high", "summary": "sample", "target": "/tmp/sample", "rule_name": "rule", "occurred_at": "2026-01-01T00:00:00Z", "process": {"process": node, "ancestors": [], "lineage": "example"}, "mitre_techniques": ["T1204"], "execution_outcome": "audited", "file_sha256": "ab".repeat(32)});
+        let event = json!({"id": "00000000-0000-0000-0000-000000000001", "kind": "execution_blocked", "severity": "high", "summary": "sample", "target": "/tmp/sample", "rule_name": "rule", "occurred_at": "2026-01-01T00:00:00Z", "process": {"process": node, "ancestors": [], "lineage": "example"}, "mitre_techniques": ["T1204"], "execution_outcome": "audited", "file_sha256": "ab".repeat(32), "network_src_ip": "192.0.2.20"});
         let event = serde_json::to_value(
             serde_json::from_value::<zorva_core::ProtectionEvent>(event).unwrap(),
         )
