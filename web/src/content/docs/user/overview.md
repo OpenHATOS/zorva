@@ -122,6 +122,9 @@ On Fedora desktops that support session autostart, the Zorva RPM starts
 a notifier when you sign in. It tells you when Zorva isolates the device
 or quarantines a file. On desktops with a compatible tray, the Zorva
 indicator shows protection status. Select the indicator to open Zorva.
+The legacy EEP notifier identifies execution-policy audit, block and
+unconfirmed-response events separately. Notifications are rate limited, so a
+burst of events can suppress later notifications.
 
 ## Local agent connection errors
 

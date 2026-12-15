@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
-use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
+use zorva_core::protection::{AlertSeverity, EventKind, ExecutionOutcome, SecurityEvent};
 
 /// Urgency level per the `FreeDesktop` Desktop Notifications specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +61,15 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         EventKind::RansomwareCanaryTripped => ("Ransomware Canary Tripped", "dialog-error"),
         EventKind::RansomwareEntropyBurst => ("Ransomware Entropy Burst", "dialog-error"),
         EventKind::PersistenceChanged => ("Persistence Foothold Detected", "dialog-warning"),
-        EventKind::ExecutionBlocked => ("Execution Policy Event", "dialog-error"),
+        EventKind::ExecutionBlocked => (
+            match event.execution_outcome {
+                Some(ExecutionOutcome::Blocked) => "Execution Blocked by Policy",
+                Some(ExecutionOutcome::Audited) => "Execution Policy Audit",
+                Some(ExecutionOutcome::Unconfirmed) => "Execution Policy Response Unconfirmed",
+                None => "Execution Policy Event",
+            },
+            "dialog-error",
+        ),
         EventKind::IntegrityChanged => ("System File Integrity Changed", "dialog-warning"),
         EventKind::UsbDeviceAttached => ("USB Device Attached", "drive-removable-media"),
     };
@@ -102,6 +110,7 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
 struct DedupKey {
     kind: &'static str,
     target: String,
+    execution_outcome: Option<&'static str>,
 }
 
 const fn event_kind_label(kind: EventKind) -> &'static str {
@@ -143,7 +152,7 @@ impl Default for NotificationRateLimiter {
 
 impl NotificationRateLimiter {
     /// Creates a rate limiter allowing at most `max_per_window` notifications per `window`,
-    /// with per-`(kind, target)` deduplication over `cooldown`.
+    /// with per-`(kind, target, execution outcome)` deduplication over `cooldown`.
     #[must_use]
     pub fn new(window: Duration, max_per_window: usize, cooldown: Duration) -> Self {
         Self {
@@ -174,6 +183,11 @@ impl NotificationRateLimiter {
         let key = DedupKey {
             kind: event_kind_label(event.kind),
             target: event.target.clone(),
+            execution_outcome: if event.kind == EventKind::ExecutionBlocked {
+                event.execution_outcome.map(ExecutionOutcome::as_str)
+            } else {
+                None
+            },
         };
 
         if let Some(&prev) = self.last_by_key.get(&key)
@@ -353,12 +367,31 @@ mod tests {
             "/tmp/example",
         );
         event.summary = "Observed execution request that would be blocked by policy (audit)".into();
+        event.execution_outcome = Some(ExecutionOutcome::Audited);
         let notification = map_event_to_notification(&event);
         assert_eq!(
             notification.summary,
-            "OpenHATOS EEP: Execution Policy Event"
+            "OpenHATOS EEP: Execution Policy Audit"
         );
         assert!(notification.body.contains("would be blocked"));
+        event.execution_outcome = Some(ExecutionOutcome::Blocked);
+        assert!(
+            map_event_to_notification(&event)
+                .summary
+                .contains("Execution Blocked by Policy")
+        );
+        event.execution_outcome = Some(ExecutionOutcome::Unconfirmed);
+        assert!(
+            map_event_to_notification(&event)
+                .summary
+                .contains("Response Unconfirmed")
+        );
+        event.execution_outcome = None;
+        assert!(
+            map_event_to_notification(&event)
+                .summary
+                .contains("Execution Policy Event")
+        );
     }
 
     use jiff::Timestamp;
@@ -396,6 +429,26 @@ mod tests {
         let feed = sample_event(EventKind::FeedUpdated, AlertSeverity::Low, "threat_feeds");
         let n_low = map_event_to_notification(&feed);
         assert_eq!(n_low.urgency, NotificationUrgency::Low);
+    }
+
+    #[test]
+    fn rate_limiter_distinguishes_execution_outcomes() {
+        let mut limiter =
+            NotificationRateLimiter::new(Duration::from_secs(30), 5, Duration::from_secs(60));
+        let now = Instant::now();
+        let mut event = sample_event(
+            EventKind::ExecutionBlocked,
+            AlertSeverity::High,
+            "/tmp/example",
+        );
+        event.execution_outcome = Some(ExecutionOutcome::Audited);
+        assert!(limiter.should_notify(&event, now));
+        assert!(!limiter.should_notify(&event, now));
+        event.execution_outcome = Some(ExecutionOutcome::Blocked);
+        assert!(limiter.should_notify(&event, now));
+        assert!(!limiter.should_notify(&event, now));
+        event.execution_outcome = Some(ExecutionOutcome::Unconfirmed);
+        assert!(limiter.should_notify(&event, now));
     }
 
     #[test]
