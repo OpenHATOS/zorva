@@ -2347,12 +2347,13 @@ async fn verify_unenroll_postgres(
         ));
     }
 
+    let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
     let updated = sqlx::query(
         "UPDATE unenroll_tokens SET used_at = $1 WHERE token_hash = $2 AND used_at IS NULL",
     )
     .bind(now)
     .bind(token_hash)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|_| ApiError::Internal)?;
     if updated.rows_affected() == 0 {
@@ -2362,13 +2363,18 @@ async fn verify_unenroll_postgres(
     }
 
     let revoked_json = serialize_enum(&EnrollmentState::Revoked)?;
-    sqlx::query("UPDATE devices SET enrollment = $1, updated_at = $2 WHERE id = $3")
-        .bind(&revoked_json)
-        .bind(now)
-        .bind(device_id.as_uuid())
-        .execute(pool)
-        .await
-        .map_err(|_| ApiError::Internal)?;
+    let device_update =
+        sqlx::query("UPDATE devices SET enrollment = $1, updated_at = $2 WHERE id = $3")
+            .bind(&revoked_json)
+            .bind(now)
+            .bind(device_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    if device_update.rows_affected() == 0 {
+        return Err(ApiError::NotFound(format!("device {device_id} not found")));
+    }
+    tx.commit().await.map_err(|_| ApiError::Internal)?;
 
     Ok(Json(UnenrollVerifyResponse {
         device_id,
@@ -5383,6 +5389,69 @@ mod tests {
                 .iter()
                 .all(|e| e.kind == TamperEventKind::InvalidUnenrollToken)
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_unenrollment_failure_does_not_consume_token() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "unenroll-atomic").await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/unenroll-token"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let token: UnenrollTokenResponse = serde_json::from_slice(&body).unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL store required")
+        };
+        sqlx::query("CREATE FUNCTION zorva_test_reject_unenroll() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test failure'; END $$")
+            .execute(pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER zorva_test_reject_unenroll BEFORE UPDATE OF enrollment ON devices FOR EACH ROW EXECUTE FUNCTION zorva_test_reject_unenroll()")
+            .execute(pool).await.unwrap();
+        let verify = || {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/devices/{device_id}/unenroll"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({"token": token.token}).to_string(),
+                ))
+                .unwrap()
+        };
+        let failed = app.clone().oneshot(verify()).await.unwrap();
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let unused: bool =
+            sqlx::query_scalar("SELECT used_at IS NULL FROM unenroll_tokens WHERE token_hash = $1")
+                .bind(hash_token_hex(&token.token))
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert!(unused);
+        sqlx::query("DROP TRIGGER zorva_test_reject_unenroll ON devices")
+            .execute(pool)
+            .await
+            .unwrap();
+        let retried = app.oneshot(verify()).await.unwrap();
+        assert_eq!(retried.status(), StatusCode::OK);
     }
 
     async fn post_json<T: serde::Serialize>(app: &Router, uri: &str, body: &T) -> Response {

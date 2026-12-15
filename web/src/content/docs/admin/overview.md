@@ -986,6 +986,12 @@ WireGuard apply and does not redeem the code a second time. The agent does not
 test the private endpoint before it switches, so verify that the private
 listener is reachable before you generate codes.
 
+## Retry an unenrolment
+
+For server-authorized unenrolment, a PostgreSQL failure before the device
+update commits leaves the single-use token unused. The operator can retry it
+until it expires. A successful unenrolment consumes the token.
+
 ## Enrol with a CA-pinned code
 
 Create a code in **Fleet Operations** in the administrator console. You
