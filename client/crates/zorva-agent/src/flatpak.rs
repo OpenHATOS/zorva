@@ -204,7 +204,7 @@ pub fn parse_flatpak_updates(output: &str) -> Vec<FlatpakUpdate> {
 /// Collects a read-only [`FlatpakInventory`] from the local host (gracefully empty if `flatpak` is absent).
 #[must_use]
 pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
-    let apps = Command::new("flatpak")
+    let apps_output = Command::new("flatpak")
         .args([
             "list",
             "--app",
@@ -212,8 +212,10 @@ pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
         ])
         .output()
         .ok()
-        .filter(|o| o.status.success())
-        .map_or_default(|o| parse_flatpak_apps(&String::from_utf8_lossy(&o.stdout)));
+        .filter(|o| o.status.success());
+    let apps_collected = apps_output.is_some();
+    let apps =
+        apps_output.map_or_default(|o| parse_flatpak_apps(&String::from_utf8_lossy(&o.stdout)));
 
     let remotes = Command::new("flatpak")
         .args(["remotes", "--show-disabled", "--columns=name,url,options"])
@@ -243,6 +245,7 @@ pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
         .ok()
         .filter(|output| output.status.success());
     let mut inventory = FlatpakInventory::from_parts(Utc::now(), apps, remotes, updates);
+    inventory.apps_collected = apps_collected;
     if let Some(output) = runtimes {
         inventory.runtimes = parse_flatpak_runtimes(&String::from_utf8_lossy(&output.stdout));
         inventory.runtimes_collected = true;

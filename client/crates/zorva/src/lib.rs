@@ -443,6 +443,15 @@ impl App {
                     items =
                         items.push(text("Flatpak inventory was not available for this report."));
                 }
+                if report.flatpak_included {
+                    match report.flatpak_apps_unversioned {
+                        Some(count) if count > 0 => items = items.push(text(format!(
+                            "{count} Flatpak application(s) have no reported version and were not checked."
+                        ))),
+                        None => items = items.push(text("Flatpak application inventory was unavailable or not reported.")),
+                        _ => {}
+                    }
+                }
                 if report.unscoped_advisories > 0 {
                     items = items.push(text(format!(
                         "{} advisories do not identify an ecosystem; their matches are uncertain.",

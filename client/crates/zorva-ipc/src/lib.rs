@@ -61,6 +61,9 @@ pub struct LocalVulnerabilities {
     pub kev_updated_at: Option<DateTime<Utc>>,
     /// Whether Flatpak inventory was available for matching.
     pub flatpak_included: bool,
+    /// Applications without a usable version; absent when collection failed or was not reported.
+    #[serde(default)]
+    pub flatpak_apps_unversioned: Option<usize>,
     /// Whether Flatpak runtime enumeration succeeded.
     #[serde(default)]
     pub flatpak_runtimes_included: bool,

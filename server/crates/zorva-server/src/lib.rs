@@ -1382,7 +1382,10 @@ async fn get_device_flatpaks(
     };
 
     Ok(Json(flatpak_opt.unwrap_or_else(|| {
-        FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new())
+        let mut inventory =
+            FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
+        inventory.apps_collected = false;
+        inventory
     })))
 }
 
@@ -3201,6 +3204,32 @@ mod tests {
             assert_eq!(inventory.updates, []);
             assert_eq!(inventory.security_advisories, []);
         }
+    }
+
+    #[tokio::test]
+    async fn missing_flatpak_inventory_does_not_claim_apps_were_collected() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "without-flatpaks").await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/devices/{device_id}/flatpaks"))
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let inventory: FlatpakInventory = serde_json::from_slice(&body).unwrap();
+        assert!(!inventory.apps_collected);
+        assert!(!inventory.runtimes_collected);
     }
 
     #[tokio::test]

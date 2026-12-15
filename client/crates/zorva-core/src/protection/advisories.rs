@@ -109,6 +109,13 @@ pub fn rpm_source(platform: crate::Platform, os_name: &str) -> PackageSource {
     }
 }
 
+/// Returns whether Flatpak reported a usable version rather than an empty placeholder.
+#[must_use]
+pub fn flatpak_version_known(version: &str) -> bool {
+    let version = version.trim();
+    !version.is_empty() && version != "-"
+}
+
 /// Builds source-aware package inputs from the agent's local inventory.
 #[must_use]
 pub fn inventory_software(
@@ -126,17 +133,27 @@ pub fn inventory_software(
         })
         .collect();
     if let Some(flatpaks) = flatpaks {
-        installed.extend(flatpaks.apps.iter().map(|app| InstalledSoftware {
-            name: app.app_id.clone(),
-            version: app.version.clone(),
-            source: PackageSource::Flatpak,
-        }));
+        installed.extend(
+            flatpaks
+                .apps
+                .iter()
+                .filter(|app| flatpaks.apps_collected && flatpak_version_known(&app.version))
+                .map(|app| InstalledSoftware {
+                    name: app.app_id.clone(),
+                    version: app.version.trim().to_owned(),
+                    source: PackageSource::Flatpak,
+                }),
+        );
         installed.extend(flatpaks.runtimes.iter().filter_map(|runtime| {
-            runtime.version.as_ref().map(|version| InstalledSoftware {
-                name: runtime.runtime_id.clone(),
-                version: version.clone(),
-                source: PackageSource::Flatpak,
-            })
+            runtime
+                .version
+                .as_ref()
+                .filter(|version| flatpaks.runtimes_collected && flatpak_version_known(version))
+                .map(|version| InstalledSoftware {
+                    name: runtime.runtime_id.clone(),
+                    version: version.trim().to_owned(),
+                    source: PackageSource::Flatpak,
+                })
         }));
     }
     installed
@@ -1100,6 +1117,73 @@ mod tests {
         annotate_known_exploited(&mut feed, &kev);
         assert!(feed[0].known_exploited);
         assert!(known_exploited_from_json(r#"{"vulnerabilities":[{}]}"#).is_err());
+    }
+
+    #[test]
+    fn flatpak_inventory_skips_missing_version_placeholders() {
+        use crate::{
+            FlatpakApp, FlatpakInstallation, FlatpakInventory, FlatpakRuntime, PackageInventory,
+        };
+        let packages = PackageInventory::from_parts(chrono::Utc::now(), vec![], vec![], vec![]);
+        let app = |id: &str, version: &str| FlatpakApp {
+            app_id: id.into(),
+            name: id.into(),
+            version: version.into(),
+            branch: "stable".into(),
+            origin: "flathub".into(),
+            installation: FlatpakInstallation::System,
+            runtime: None,
+        };
+        let runtime = |id: &str, version: Option<&str>| FlatpakRuntime {
+            runtime_id: id.into(),
+            name: id.into(),
+            version: version.map(str::to_owned),
+            branch: "stable".into(),
+            origin: "flathub".into(),
+            installation: FlatpakInstallation::System,
+        };
+        let mut flatpaks = FlatpakInventory::from_parts(
+            chrono::Utc::now(),
+            vec![
+                app("app.blank", ""),
+                app("app.dash", " - "),
+                app("app.ok", " 1.0 "),
+            ],
+            vec![],
+            vec![],
+        );
+        flatpaks.runtimes_collected = true;
+        flatpaks.runtimes = vec![
+            runtime("runtime.none", None),
+            runtime("runtime.dash", Some("-")),
+            runtime("runtime.ok", Some("2.0")),
+        ];
+        let installed =
+            super::inventory_software(&packages, Some(&flatpaks), &super::PackageSource::OtherRpm);
+        assert_eq!(installed.len(), 2);
+        assert!(
+            installed
+                .iter()
+                .any(|item| item.name == "app.ok" && item.version == "1.0")
+        );
+        assert!(
+            installed
+                .iter()
+                .any(|item| item.name == "runtime.ok" && item.version == "2.0")
+        );
+        flatpaks.apps_collected = false;
+        flatpaks.runtimes_collected = false;
+        assert_eq!(
+            super::inventory_software(&packages, Some(&flatpaks), &super::PackageSource::OtherRpm),
+            []
+        );
+        let mut legacy = serde_json::to_value(&flatpaks).unwrap();
+        legacy.as_object_mut().unwrap().remove("apps_collected");
+        assert!(
+            !serde_json::from_value::<FlatpakInventory>(legacy)
+                .unwrap()
+                .apps_collected
+        );
     }
 
     #[test]

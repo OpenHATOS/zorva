@@ -717,8 +717,8 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 },
         } => {
             use zorva_core::protection::advisories::{
-                PackageSource, ecosystem_coverage, inventory_software, match_scoped_advisories,
-                rpm_source,
+                PackageSource, ecosystem_coverage, flatpak_version_known, inventory_software,
+                match_scoped_advisories, rpm_source,
             };
             if advisories.is_none() && osv.is_none() && osv_url.is_none() {
                 if kev.is_some() || kev_url.is_some() {
@@ -773,6 +773,40 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             let status = client.status().await?;
             let flatpaks = client.flatpaks().await.ok();
             let source = rpm_source(status.device.platform, &status.device.status.os_version);
+            if let Some(inventory) = &flatpaks {
+                if !inventory.apps_collected {
+                    eprintln!(
+                        "Warning: Flatpak application inventory was unavailable or not reported."
+                    );
+                }
+                let apps = inventory
+                    .apps
+                    .iter()
+                    .filter(|app| !flatpak_version_known(&app.version))
+                    .count();
+                let runtimes = inventory
+                    .runtimes
+                    .iter()
+                    .filter(|runtime| {
+                        runtime
+                            .version
+                            .as_deref()
+                            .is_none_or(|version| !flatpak_version_known(version))
+                    })
+                    .count();
+                if apps > 0 || runtimes > 0 {
+                    eprintln!(
+                        "Warning: {apps} Flatpak application(s) and {runtimes} runtime(s) lack a usable version and were not checked."
+                    );
+                }
+                if !inventory.runtimes_collected {
+                    eprintln!(
+                        "Warning: Flatpak runtime inventory was not available for this report."
+                    );
+                }
+            } else {
+                eprintln!("Warning: Flatpak inventory was not available for this report.");
+            }
             let installed = inventory_software(&inv, flatpaks.as_ref(), &source);
             let mut sources = vec![source];
             if flatpaks.is_some() {

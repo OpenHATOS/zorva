@@ -1534,7 +1534,14 @@ fn package_advisory_report(
 async fn get_vulnerabilities(
     State(state): State<ServiceState>,
 ) -> Result<Json<zorva_ipc::LocalVulnerabilities>, StatusCode> {
-    let (installed, sources, flatpak_included, runtimes_included, runtimes_unversioned) = {
+    let (
+        installed,
+        sources,
+        flatpak_included,
+        apps_unversioned,
+        runtimes_included,
+        runtimes_unversioned,
+    ) = {
         use zorva_core::protection::advisories::{PackageSource, inventory_software, rpm_source};
         let guard = state.inner.read().await;
         let packages = guard
@@ -1554,12 +1561,29 @@ async fn get_vulnerabilities(
             guard
                 .flatpak
                 .as_ref()
+                .filter(|inventory| inventory.apps_collected)
+                .map(|inventory| {
+                    inventory
+                        .apps
+                        .iter()
+                        .filter(|app| {
+                            !zorva_core::protection::advisories::flatpak_version_known(&app.version)
+                        })
+                        .count()
+                }),
+            guard
+                .flatpak
+                .as_ref()
                 .is_some_and(|inventory| inventory.runtimes_collected),
             guard.flatpak.as_ref().map_or(0, |inventory| {
                 inventory
                     .runtimes
                     .iter()
-                    .filter(|runtime| runtime.version.is_none())
+                    .filter(|runtime| {
+                        runtime.version.as_deref().is_none_or(|version| {
+                            !zorva_core::protection::advisories::flatpak_version_known(version)
+                        })
+                    })
                     .count()
             }),
         )
@@ -1571,6 +1595,7 @@ async fn get_vulnerabilities(
             installed,
             &sources,
             flatpak_included,
+            apps_unversioned,
             runtimes_included,
             runtimes_unversioned,
         )
@@ -1586,6 +1611,7 @@ fn local_vulnerabilities(
     installed: Vec<zorva_core::protection::advisories::InstalledSoftware>,
     sources: &[zorva_core::protection::advisories::PackageSource],
     flatpak_included: bool,
+    flatpak_apps_unversioned: Option<usize>,
     flatpak_runtimes_included: bool,
     flatpak_runtimes_unversioned: usize,
 ) -> Result<zorva_ipc::LocalVulnerabilities, String> {
@@ -1610,6 +1636,7 @@ fn local_vulnerabilities(
         cache_updated_at: updated,
         kev_updated_at: kev.map(|(_, updated)| updated),
         flatpak_included,
+        flatpak_apps_unversioned,
         flatpak_runtimes_included,
         flatpak_runtimes_unversioned,
         unscoped_advisories: coverage.unscoped_advisories,
@@ -1640,7 +1667,10 @@ fn read_advisory_cache(path: &std::path::Path) -> Result<(String, chrono::DateTi
 async fn get_flatpaks(State(state): State<ServiceState>) -> Json<FlatpakInventory> {
     let guard = state.inner.read().await;
     let inv = guard.flatpak.clone().unwrap_or_else(|| {
-        FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new())
+        let mut inventory =
+            FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
+        inventory.apps_collected = false;
+        inventory
     });
     Json(inv)
 }
@@ -2919,7 +2949,24 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn old_vulnerability_report_marks_app_version_coverage_unknown() {
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_value(serde_json::json!({
+            "cache_updated_at": "2026-12-15T00:00:00Z", "flatpak_included": true, "findings": []
+        }))
+        .unwrap();
+        assert_eq!(report.flatpak_apps_unversioned, None);
+        let mut wire = serde_json::to_value(report).unwrap();
+        wire["flatpak_apps_unversioned"] = serde_json::json!(2);
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_value(wire).unwrap();
+        assert_eq!(report.flatpak_apps_unversioned, Some(2));
+    }
+
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers cache, ecosystem, Flatpak coverage, and known-exploited data"
+    )]
     async fn vulnerability_endpoint_reads_cache_and_reports_missing_data() {
         let dir = std::env::temp_dir().join(format!("zorva-osv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -2967,8 +3014,18 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].package, "example");
         assert!(!report.flatpak_included);
+        assert_eq!(report.flatpak_apps_unversioned, None);
         assert!(report.kev_updated_at.is_none());
         let mut flatpaks = FlatpakInventory::from_parts(Utc::now(), vec![], vec![], vec![]);
+        flatpaks.apps = vec![zorva_core::FlatpakApp {
+            app_id: "org.example.Unknown".to_owned(),
+            name: "Unknown".to_owned(),
+            version: "-".to_owned(),
+            branch: "stable".to_owned(),
+            origin: "flathub".to_owned(),
+            installation: zorva_core::FlatpakInstallation::System,
+            runtime: None,
+        }];
         flatpaks.runtimes_collected = true;
         flatpaks.runtimes = vec![
             zorva_core::FlatpakRuntime {
@@ -2989,13 +3046,13 @@ mod tests {
             },
         ];
         state.inner.write().await.flatpak = Some(flatpaks);
-        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example","ecosystem":"Fedora"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"example","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Platform","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example","ecosystem":"Fedora"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"example","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Platform","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Unknown","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
         std::fs::write(
             dir.join("kev.json"),
             r#"{"vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,
         )
         .unwrap();
-        let response = app.oneshot(request()).await.unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -3008,11 +3065,33 @@ mod tests {
                 .iter()
                 .any(|finding| finding.package == "org.example.Platform")
         );
+        assert_eq!(report.flatpak_apps_unversioned, Some(1));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.package == "org.example.Unknown")
+        );
         assert!(report.flatpak_runtimes_included);
         assert_eq!(report.flatpak_runtimes_unversioned, 1);
         assert_eq!(report.ignored_ecosystems, ["Debian:12"]);
         assert_eq!(report.unscoped_advisories, 0);
         assert_eq!(report.findings.len(), 2);
+        state
+            .inner
+            .write()
+            .await
+            .flatpak
+            .as_mut()
+            .unwrap()
+            .apps_collected = false;
+        let response = app.oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert!(report.flatpak_included);
+        assert_eq!(report.flatpak_apps_unversioned, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

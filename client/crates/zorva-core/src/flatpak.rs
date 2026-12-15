@@ -98,6 +98,9 @@ pub struct FlatpakInventory {
     /// Installed Flatpak applications.
     #[serde(default)]
     pub apps: Vec<FlatpakApp>,
+    /// Whether application enumeration succeeded.
+    #[serde(default)]
+    pub apps_collected: bool,
     /// Installed runtimes observed by the agent.
     #[serde(default)]
     pub runtimes: Vec<FlatpakRuntime>,
@@ -130,6 +133,7 @@ impl FlatpakInventory {
             collected_at,
             summary,
             apps,
+            apps_collected: true,
             runtimes: Vec::new(),
             runtimes_collected: false,
             remotes,
