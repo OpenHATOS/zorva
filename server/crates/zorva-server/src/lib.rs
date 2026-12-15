@@ -1084,6 +1084,7 @@ async fn healthz() -> &'static str {
     get_policy_keys,
     enroll_csr,
     renew_cert,
+    sync_device,
     protection_events::export_ocsf,
     protection_events::list_recent,
     enrollment::list_enrollment_codes,
@@ -1688,6 +1689,18 @@ async fn get_recovery_key_audit(
     Ok(Json(events))
 }
 
+/// Exchanges device inventory and protection events for signed policy and queued commands.
+#[utoipa::path(
+    post, path = "/api/v1/sync", security(("device_certificate" = [])),
+    request_body = api_schema::SyncRequestSchema,
+    responses(
+        (status = 200, description = "Device synchronized", body = api_schema::SyncResponseSchema),
+        (status = 400, description = "Invalid hostname or protection event page"),
+        (status = 401, description = "Missing or unrecognized device certificate"),
+        (status = 403, description = "Certificate or device is revoked, expired, or belongs to another device"),
+        (status = 500, description = "Storage, policy signing, or synchronization failure")
+    )
+)]
 #[expect(
     clippy::too_many_lines,
     reason = "Syncs posture, checks, exceptions, group inheritance, commands, and non-blocking alerts"
@@ -3391,6 +3404,87 @@ mod tests {
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn sync_openapi_matches_wire_fields_and_device_authentication() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let operation = &spec["paths"]["/api/v1/sync"]["post"];
+        assert!(operation["security"][0].get("device_certificate").is_some());
+        let request: SyncRequest = serde_json::from_value(serde_json::json!({
+            "device_id":"00000000-0000-0000-0000-000000000001", "hostname":"host", "platform":"fedora", "form_factor":"desktop",
+            "status":{"os_version":"45", "compliant":true, "last_seen":"2026-01-01T00:00:00Z"}
+        })).unwrap();
+        let response: SyncResponse = serde_json::from_value(serde_json::json!({
+            "enrollment":"enrolled", "spec":{}, "synced_at":"2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        for (name, wire) in [
+            ("SyncRequestSchema", serde_json::to_value(request).unwrap()),
+            (
+                "SyncResponseSchema",
+                serde_json::to_value(response).unwrap(),
+            ),
+        ] {
+            let properties = spec["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            for key in wire.as_object().unwrap().keys() {
+                assert!(properties.contains_key(key), "{name} missing {key}");
+            }
+        }
+        let required = spec["components"]["schemas"]["SyncRequestSchema"]["required"]
+            .as_array()
+            .unwrap();
+        for key in ["device_id", "hostname", "platform", "form_factor", "status"] {
+            assert!(required.contains(&serde_json::json!(key)));
+        }
+        assert!(!required.contains(&serde_json::json!("check_catalog")));
+        for (name, values) in [
+            (
+                "SyncPlatformSchema",
+                serde_json::to_value([
+                    Platform::Hatos,
+                    Platform::Fedora,
+                    Platform::Windows,
+                    Platform::MacOs,
+                    Platform::Ios,
+                    Platform::Android,
+                ])
+                .unwrap(),
+            ),
+            (
+                "SyncFormFactorSchema",
+                serde_json::to_value([
+                    FormFactor::Mobile,
+                    FormFactor::Iot,
+                    FormFactor::Desktop,
+                    FormFactor::Server,
+                ])
+                .unwrap(),
+            ),
+            (
+                "SyncEnrollmentSchema",
+                serde_json::to_value([
+                    EnrollmentState::Standalone,
+                    EnrollmentState::Pending,
+                    EnrollmentState::Enrolled,
+                    EnrollmentState::Revoked,
+                ])
+                .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][name]["enum"], values,
+                "{name}"
+            );
+        }
+
+        assert_eq!(
+            spec["components"]["schemas"]["SyncProtectionEventPageSchema"]["properties"]["events"]
+                ["type"],
+            "array"
+        );
     }
 
     #[test]

@@ -1433,6 +1433,26 @@
         ],
         "type": "object"
       },
+      "SignedPolicyBundleSchema": {
+        "description": "A signed policy bundle returned to the device.",
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "payload_b64": {
+            "type": "string"
+          },
+          "signature_b64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "payload_b64",
+          "signature_b64"
+        ],
+        "type": "object"
+      },
       "SignedWireGuardBootstrapSchema": {
         "properties": {
           "key_id": {
@@ -1484,6 +1504,161 @@
           "version",
           "entries",
           "builtin"
+        ],
+        "type": "object"
+      },
+      "SyncEnrollmentSchema": {
+        "enum": [
+          "standalone",
+          "pending",
+          "enrolled",
+          "revoked"
+        ],
+        "type": "string"
+      },
+      "SyncFormFactorSchema": {
+        "enum": [
+          "mobile",
+          "iot",
+          "desktop",
+          "server"
+        ],
+        "type": "string"
+      },
+      "SyncPlatformSchema": {
+        "enum": [
+          "hatos",
+          "fedora",
+          "windows",
+          "mac-os",
+          "ios",
+          "android"
+        ],
+        "type": "string"
+      },
+      "SyncProtectionEventPageSchema": {
+        "description": "A page of endpoint events delivered during device sync.",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/ProtectionEventSchema"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "events",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "SyncRequestSchema": {
+        "description": "Device sync request. Nested inventory and status objects use the shared protocol wire types.",
+        "properties": {
+          "check_catalog": {
+            "items": {
+              "$ref": "#/components/schemas/CheckDefinitionSchema"
+            },
+            "type": "array"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "firmware": {
+            "description": "Firmware inventory; detailed schema is not yet included."
+          },
+          "flatpak": {
+            "description": "Flatpak inventory; detailed schema is not yet included."
+          },
+          "form_factor": {
+            "$ref": "#/components/schemas/SyncFormFactorSchema",
+            "description": "Device form factor as defined by the shared protocol."
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "packages": {
+            "description": "Full package inventory; detailed schema is not yet included."
+          },
+          "platform": {
+            "$ref": "#/components/schemas/SyncPlatformSchema",
+            "description": "Device platform as defined by the shared protocol."
+          },
+          "protection_events": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncProtectionEventPageSchema"
+              }
+            ]
+          },
+          "status": {
+            "description": "Observed device state; its detailed schema is not yet included in this document."
+          },
+          "tamper_events": {
+            "description": "Tamper event records; detailed schema is not yet included.",
+            "items": {},
+            "type": "array"
+          }
+        },
+        "required": [
+          "device_id",
+          "hostname",
+          "platform",
+          "form_factor",
+          "status"
+        ],
+        "type": "object"
+      },
+      "SyncResponseSchema": {
+        "description": "Device sync response. Nested policy and command objects use shared protocol wire types.",
+        "properties": {
+          "enrollment": {
+            "$ref": "#/components/schemas/SyncEnrollmentSchema"
+          },
+          "pending_commands": {
+            "description": "Signed command envelopes; detailed schema is not yet included.",
+            "items": {},
+            "type": "array"
+          },
+          "protection_events_ack": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "signed_bundle": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SignedPolicyBundleSchema"
+              }
+            ]
+          },
+          "spec": {
+            "description": "Desired device policy; detailed schema is not yet included."
+          },
+          "synced_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "enrollment",
+          "spec",
+          "synced_at"
         ],
         "type": "object"
       },
@@ -3220,6 +3395,52 @@
         "tags": [
           "reports"
         ]
+      }
+    },
+    "/api/v1/sync": {
+      "post": {
+        "operationId": "sync_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyncRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncResponseSchema"
+                }
+              }
+            },
+            "description": "Device synchronized"
+          },
+          "400": {
+            "description": "Invalid hostname or protection event page"
+          },
+          "401": {
+            "description": "Missing or unrecognized device certificate"
+          },
+          "403": {
+            "description": "Certificate or device is revoked, expired, or belongs to another device"
+          },
+          "500": {
+            "description": "Storage, policy signing, or synchronization failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Exchanges device inventory and protection events for signed policy and queued commands.",
+        "tags": []
       }
     },
     "/healthz": {

@@ -535,3 +535,95 @@ pub(crate) struct FleetComplianceSchema {
     counts_by_state: FleetStateCountsSchema,
     top_failing_checks: Vec<FailingCheckSchema>,
 }
+
+/// A page of endpoint events delivered during device sync.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) struct SyncProtectionEventPageSchema {
+    events: Vec<ProtectionEventSchema>,
+    next_cursor: u64,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "kebab-case")]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) enum SyncPlatformSchema {
+    Hatos,
+    Fedora,
+    Windows,
+    MacOs,
+    Ios,
+    Android,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "kebab-case")]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) enum SyncFormFactorSchema {
+    Mobile,
+    Iot,
+    Desktop,
+    Server,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "kebab-case")]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) enum SyncEnrollmentSchema {
+    Standalone,
+    Pending,
+    Enrolled,
+    Revoked,
+}
+
+/// Device sync request. Nested inventory and status objects use the shared protocol wire types.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) struct SyncRequestSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    hostname: String,
+    /// Device platform as defined by the shared protocol.
+    platform: SyncPlatformSchema,
+    /// Device form factor as defined by the shared protocol.
+    form_factor: SyncFormFactorSchema,
+    /// Observed device state; its detailed schema is not yet included in this document.
+    status: serde_json::Value,
+    #[serde(default)]
+    check_catalog: Vec<CheckDefinitionSchema>,
+    /// Full package inventory; detailed schema is not yet included.
+    packages: Option<serde_json::Value>,
+    /// Tamper event records; detailed schema is not yet included.
+    #[serde(default)]
+    tamper_events: Vec<serde_json::Value>,
+    /// Flatpak inventory; detailed schema is not yet included.
+    flatpak: Option<serde_json::Value>,
+    /// Firmware inventory; detailed schema is not yet included.
+    firmware: Option<serde_json::Value>,
+    protection_events: Option<SyncProtectionEventPageSchema>,
+}
+
+/// A signed policy bundle returned to the device.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) struct SignedPolicyBundleSchema {
+    key_id: String,
+    payload_b64: String,
+    signature_b64: String,
+}
+
+/// Device sync response. Nested policy and command objects use shared protocol wire types.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) struct SyncResponseSchema {
+    enrollment: SyncEnrollmentSchema,
+    /// Desired device policy; detailed schema is not yet included.
+    spec: serde_json::Value,
+    #[schema(format = DateTime)]
+    synced_at: String,
+    signed_bundle: Option<SignedPolicyBundleSchema>,
+    /// Signed command envelopes; detailed schema is not yet included.
+    #[serde(default)]
+    pending_commands: Vec<serde_json::Value>,
+    protection_events_ack: Option<u64>,
+}

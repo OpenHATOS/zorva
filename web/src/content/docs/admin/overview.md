@@ -1167,8 +1167,10 @@ fleet OCSF export, the webhook dead-letter endpoints, the compliance report,
 insurance questionnaire, check-exception, check-pack and alert-delivery history
 endpoints.
 It also describes the administrator enrollment-code endpoints, including their
-session and CSRF requirements, and device certificate enrollment and renewal.
-Other API routes are not yet listed.
+session and CSRF requirements, device certificate enrollment and renewal, and
+the device sync endpoint. The sync entry describes its top-level fields and
+certificate authentication; several nested inventory, policy and command
+objects do not yet have detailed schemas. Other API routes are not yet listed.
 The OCSF export returns the `application/x-ndjson` content type.
 
 Set `ZORVA_WEBHOOK_URL` and a non-empty `ZORVA_WEBHOOK_SECRET` on the server to
