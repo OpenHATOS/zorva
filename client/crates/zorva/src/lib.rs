@@ -36,7 +36,7 @@ pub struct App {
     enrolling_with_code: bool,
     status: Option<LocalServiceStatus>,
     health: Option<LocalChecksResponse>,
-    package_advisories: Option<Result<zorva_core::PackageInventory, String>>,
+    package_advisories: Option<Result<zorva_ipc::LocalPackageAdvisories, String>>,
     vulnerabilities: Option<Result<LocalVulnerabilities, String>>,
     protection: Option<Result<zorva_core::protection::ServiceStatus, String>>,
     protection_details: ProtectionDetails,
@@ -62,7 +62,7 @@ pub enum Message {
     /// Cached device health checks loaded.
     ChecksLoaded(Result<Box<LocalChecksResponse>, String>),
     /// Local package-manager advisory inventory loaded.
-    PackageAdvisoriesLoaded(Result<Box<zorva_core::PackageInventory>, String>),
+    PackageAdvisoriesLoaded(Result<Box<zorva_ipc::LocalPackageAdvisories>, String>),
     /// Cached vulnerability matches loaded from the local agent.
     VulnerabilitiesLoaded(Result<Box<LocalVulnerabilities>, String>),
     /// User clicked "Re-run Checks".
@@ -297,7 +297,7 @@ impl App {
 
     fn set_package_advisories(
         &mut self,
-        result: Result<Box<zorva_core::PackageInventory>, String>,
+        result: Result<Box<zorva_ipc::LocalPackageAdvisories>, String>,
     ) -> Task<Message> {
         self.package_advisories = Some(result.map(|inventory| *inventory));
         Task::none()
@@ -609,41 +609,57 @@ async fn fetch_vulnerabilities(service_url: String) -> Result<Box<LocalVulnerabi
 
 async fn fetch_package_advisories(
     service_url: String,
-) -> Result<Box<zorva_core::PackageInventory>, String> {
+) -> Result<Box<zorva_ipc::LocalPackageAdvisories>, String> {
     let client = LocalServiceClient::new(service_url).map_err(|err| err.to_string())?;
     client
-        .packages(true)
+        .package_advisories()
         .await
         .map(Box::new)
         .map_err(|err| err.to_string())
 }
 
-fn package_advisory_lines(inventory: &zorva_core::PackageInventory) -> Vec<String> {
-    if inventory.summary.security_advisories_status != zorva_core::PackageDataStatus::Available {
+fn package_advisory_lines(inventory: &zorva_ipc::LocalPackageAdvisories) -> Vec<String> {
+    if inventory.status != zorva_core::PackageDataStatus::Available {
         return vec!["Package security advisories: unknown (data unavailable).".to_owned()];
     }
     let mut lines = vec![format!(
         "Package security advisories: {} (inventory collected {})",
-        inventory.security_advisories.len(),
+        inventory.advisories.len(),
         inventory.collected_at
     )];
-    for advisory in inventory.security_advisories.iter().take(6) {
+    if let Some(updated) = inventory.kev_updated_at {
+        lines.push(format!("Known-exploited catalog updated {updated}"));
+    } else {
+        lines.push(
+            "Known-exploited catalog unavailable; exploitation status is unknown.".to_owned(),
+        );
+    }
+    for entry in inventory.advisories.iter().take(6) {
+        let advisory = &entry.advisory;
         let cves = if advisory.cves.is_empty() {
             "No CVEs reported".to_owned()
         } else {
             advisory.cves.join(", ")
         };
+        let exploited = if entry.known_exploited_cves.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [known exploitation: {}]",
+                entry.known_exploited_cves.join(", ")
+            )
+        };
         lines.push(format!(
-            "{} [{}]: {} — {cves}",
+            "{} [{}]: {} — {cves}{exploited}",
             advisory.id, advisory.severity, advisory.title
         ));
     }
-    if !inventory.security_advisories.is_empty() {
+    if !inventory.advisories.is_empty() {
         lines.push(
             "Review package updates with zorva-cli inventory packages --security-only.".to_owned(),
         );
     }
-    if inventory.security_advisories.len() > 6 {
+    if inventory.advisories.len() > 6 {
         lines.push("More advisories are available in the CLI.".to_owned());
     }
     lines
@@ -700,17 +716,28 @@ mod tests {
             packages: vec!["example".into()],
             issued_at: None,
         };
-        let mut inventory = zorva_core::PackageInventory::from_parts(
-            std::time::SystemTime::now().into(),
-            vec![],
-            vec![],
-            vec![advisory],
-        );
+        let mut inventory = zorva_ipc::LocalPackageAdvisories {
+            collected_at: std::time::SystemTime::now().into(),
+            status: zorva_core::PackageDataStatus::Available,
+            kev_updated_at: Some(std::time::SystemTime::now().into()),
+            advisories: vec![zorva_ipc::LocalPackageAdvisory {
+                advisory,
+                known_exploited_cves: vec!["CVE-2026-12345".into()],
+            }],
+        };
         let lines = package_advisory_lines(&inventory).join("\n");
         assert!(lines.contains("FEDORA-2026-test"));
         assert!(lines.contains("CVE-2026-12345"));
         assert!(lines.contains("--security-only"));
-        inventory.summary.security_advisories_status = zorva_core::PackageDataStatus::Unavailable;
+        assert!(lines.contains("known exploitation"));
+        inventory.kev_updated_at = None;
+        inventory.advisories[0].known_exploited_cves.clear();
+        assert!(
+            package_advisory_lines(&inventory)
+                .join("\n")
+                .contains("exploitation status is unknown")
+        );
+        inventory.status = zorva_core::PackageDataStatus::Unavailable;
         let lines = package_advisory_lines(&inventory).join("\n");
         assert!(lines.contains("unknown"));
         assert!(!lines.contains("FEDORA-2026-test"));

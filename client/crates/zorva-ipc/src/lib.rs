@@ -77,6 +77,28 @@ pub struct LocalVulnerabilities {
     pub findings: Vec<zorva_core::protection::advisories::VulnerablePackage>,
 }
 
+/// Local package-manager advisories annotated with the cached KEV catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalPackageAdvisories {
+    /// Time the package inventory was collected.
+    pub collected_at: DateTime<Utc>,
+    /// Availability of the package-manager advisory query.
+    pub status: zorva_core::PackageDataStatus,
+    /// Last modification time of the known-exploited catalog, if usable.
+    pub kev_updated_at: Option<DateTime<Utc>>,
+    /// Advisories and matching known-exploited CVEs.
+    pub advisories: Vec<LocalPackageAdvisory>,
+}
+
+/// One package-manager advisory and the CVEs found in the KEV catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalPackageAdvisory {
+    /// Advisory as reported by the package manager.
+    pub advisory: zorva_core::SecurityAdvisory,
+    /// Matching CVEs; an empty list is meaningful only when the catalog is available.
+    pub known_exploited_cves: Vec<String>,
+}
+
 /// Public metadata for the device certificate held by the local agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCertificateStatus {
@@ -549,6 +571,17 @@ impl LocalServiceClient {
         } else {
             format!("{}/v1/packages", self.base_url)
         };
+        let resp = self.http.get(url).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetches package advisories with local known-exploited annotations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn package_advisories(&self) -> Result<LocalPackageAdvisories, IpcError> {
+        let url = format!("{}/v1/package-advisories", self.base_url);
         let resp = self.http.get(url).send().await?;
         parse_json_response(resp).await
     }

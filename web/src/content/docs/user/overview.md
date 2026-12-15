@@ -22,7 +22,11 @@ affected status as unknown. A successful query reports
 the advisories available in the local repository metadata; it does not prove
 that the metadata is current.
 
-To match installed packages against a cached advisory feed, run
+Run `zorva-cli inventory vulns` to show local package security advisories.
+It marks CVEs found in the agent's cached known-exploited catalog and reports
+when that catalog is unavailable. This report covers the package manager's
+available advisories, not Flatpak or all possible vulnerabilities. To match
+installed packages against a separate cached advisory feed, run
 `zorva-cli inventory vulns --advisories /etc/zorva/advisories.json`. A saved
 OSV export works too with `--osv /etc/zorva/osv.json`, and
 `--kev /etc/zorva/known-exploited.json` marks entries whose CVE appears in a
@@ -71,7 +75,7 @@ cached device health checks, local protection status, and vulnerability
 matches in one window. The vulnerability section shows the cache update time
 and remediation hints. The package advisory section separately shows available
 Fedora security advisories and their CVE identifiers, even without an OSV cache.
-Known-exploited flags apply to OSV matches, not the package advisory list.
+Both sections flag CVEs in the cached known-exploited catalog.
 The app reports when the advisory cache or package inventory
 is unavailable, when Flatpak runtime collection fails, or when a runtime has no
 reported version. Use **Refresh** to

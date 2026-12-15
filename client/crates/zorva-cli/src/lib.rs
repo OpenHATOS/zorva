@@ -140,7 +140,7 @@ pub enum InventoryAction {
         #[arg(long, env = "ZORVA_KEV_URL", value_name = "URL")]
         kev_url: Option<String>,
     },
-    /// Match installed packages against a cached advisory feed.
+    /// Show local package advisories, or match installed packages against a feed.
     Vulns {
         /// Path to a JSON array of advisory records.
         #[arg(long, value_name = "PATH")]
@@ -697,6 +697,19 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 PackageSource, ecosystem_coverage, inventory_software, match_scoped_advisories,
                 rpm_source,
             };
+            if advisories.is_none() && osv.is_none() && osv_url.is_none() {
+                if kev.is_some() || kev_url.is_some() {
+                    return Err(CliError::InvalidArgs(
+                        "--kev and --kev-url require an advisory feed; the local report uses the agent's cached catalog".to_owned(),
+                    ));
+                }
+                let report = client.package_advisories().await?;
+                return if cli.json {
+                    Ok(serde_json::to_string_pretty(&report)?)
+                } else {
+                    Ok(format_package_advisories(&report))
+                };
+            }
             let mut feed = match (advisories, osv, osv_url) {
                 (Some(path), None, None) => {
                     let text = std::fs::read_to_string(path)?;
@@ -1265,6 +1278,46 @@ fn write_atomic_cache(path: &std::path::Path, text: &str) -> Result<(), CliError
     Ok(())
 }
 
+fn format_package_advisories(report: &zorva_ipc::LocalPackageAdvisories) -> String {
+    if report.status != zorva_core::PackageDataStatus::Available {
+        return "Package security advisories: unknown (data unavailable).\n".to_owned();
+    }
+    let mut out = format!(
+        "Package security advisories: {} (collected {})\n",
+        report.advisories.len(),
+        report.collected_at
+    );
+    if let Some(updated) = report.kev_updated_at {
+        let _ = writeln!(out, "Known-exploited catalog updated {updated}");
+    } else {
+        out.push_str("Known-exploited catalog unavailable; exploitation status is unknown.\n");
+    }
+    for entry in &report.advisories {
+        let advisory = &entry.advisory;
+        let exploited = if entry.known_exploited_cves.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " [known exploitation: {}]",
+                entry.known_exploited_cves.join(", ")
+            )
+        };
+        let _ = writeln!(
+            out,
+            "{} [{}] {} | {}{}",
+            advisory.id,
+            advisory.severity,
+            advisory.title,
+            advisory.cves.join(", "),
+            exploited
+        );
+    }
+    if !report.advisories.is_empty() {
+        out.push_str("Review updates with zorva-cli inventory packages --security-only; apply them with sudo dnf upgrade.\n");
+    }
+    out
+}
+
 fn format_vulns_output(vulns: &[zorva_core::protection::advisories::VulnerablePackage]) -> String {
     if vulns.is_empty() {
         return "No vulnerable packages matched the advisory feed.\n".to_owned();
@@ -1432,6 +1485,34 @@ fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_package_advisory_report_distinguishes_unknown_and_known_exploitation() {
+        let mut report = zorva_ipc::LocalPackageAdvisories {
+            collected_at: std::time::SystemTime::now().into(),
+            status: zorva_core::PackageDataStatus::Available,
+            kev_updated_at: Some(std::time::SystemTime::now().into()),
+            advisories: vec![zorva_ipc::LocalPackageAdvisory {
+                advisory: zorva_core::SecurityAdvisory {
+                    id: "FEDORA-TEST".into(),
+                    title: "Security update".into(),
+                    severity: zorva_core::AdvisorySeverity::Important,
+                    cves: vec!["CVE-2026-12345".into()],
+                    packages: vec![],
+                    issued_at: None,
+                },
+                known_exploited_cves: vec!["CVE-2026-12345".into()],
+            }],
+        };
+        let output = format_package_advisories(&report);
+        assert!(output.contains("known exploitation: CVE-2026-12345"));
+        assert!(output.contains("sudo dnf upgrade"));
+        report.kev_updated_at = None;
+        report.advisories[0].known_exploited_cves.clear();
+        assert!(format_package_advisories(&report).contains("exploitation status is unknown"));
+        report.status = zorva_core::PackageDataStatus::Unavailable;
+        assert!(format_package_advisories(&report).contains("advisories: unknown"));
+    }
 
     #[test]
     fn parses_status_with_json_flag() {

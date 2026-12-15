@@ -978,6 +978,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/mesh/certs", post(mesh_runtime::issue_certificate))
         .route("/v1/cert/status", get(get_device_certificate_status))
         .route("/v1/packages", get(get_packages))
+        .route("/v1/package-advisories", get(get_package_advisories))
         .route("/v1/vulnerabilities", get(get_vulnerabilities))
         .route("/v1/flatpaks", get(get_flatpaks))
         .route("/v1/firmware", get(get_firmware))
@@ -1472,6 +1473,60 @@ async fn get_packages(
         inv.updates.retain(|u| u.advisory_id.is_some());
     }
     Json(inv)
+}
+
+async fn get_package_advisories(
+    State(state): State<ServiceState>,
+) -> Result<Json<zorva_ipc::LocalPackageAdvisories>, StatusCode> {
+    let inventory = state
+        .inner
+        .read()
+        .await
+        .packages
+        .clone()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let path = state.advisory_cache_path.with_file_name("kev.json");
+    tokio::task::spawn_blocking(move || package_advisory_report(inventory, &path))
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn package_advisory_report(
+    inventory: PackageInventory,
+    kev_path: &std::path::Path,
+) -> zorva_ipc::LocalPackageAdvisories {
+    let kev = read_advisory_cache(kev_path)
+        .ok()
+        .and_then(|(text, updated)| {
+            zorva_core::protection::advisories::known_exploited_from_json(&text)
+                .ok()
+                .map(|known| (known, updated))
+        });
+    let advisories = inventory
+        .security_advisories
+        .into_iter()
+        .map(|advisory| {
+            let known_exploited_cves = kev.as_ref().map_or_else(Vec::new, |(known, _)| {
+                advisory
+                    .cves
+                    .iter()
+                    .filter(|cve| known.contains(*cve))
+                    .cloned()
+                    .collect()
+            });
+            zorva_ipc::LocalPackageAdvisory {
+                advisory,
+                known_exploited_cves,
+            }
+        })
+        .collect();
+    zorva_ipc::LocalPackageAdvisories {
+        collected_at: inventory.collected_at,
+        status: inventory.summary.security_advisories_status,
+        kev_updated_at: kev.map(|(_, updated)| updated),
+        advisories,
+    }
 }
 
 async fn get_vulnerabilities(
@@ -2688,6 +2743,71 @@ mod tests {
                 .security_advisories_status,
             zorva_core::PackageDataStatus::Unavailable
         );
+    }
+
+    #[tokio::test]
+    async fn package_advisories_report_cached_known_exploitation() {
+        let dir = std::env::temp_dir().join(format!("zorva-kev-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ServiceConfig {
+            advisory_cache_path: dir.join("osv.json"),
+            ..ServiceConfig::default()
+        };
+        let state = ServiceState::new(&config);
+        let advisory = zorva_core::SecurityAdvisory {
+            id: "FEDORA-TEST".into(),
+            title: "Security update".into(),
+            severity: zorva_core::AdvisorySeverity::Important,
+            cves: vec!["CVE-2026-12345".into(), "CVE-2026-54321".into()],
+            packages: vec!["example".into()],
+            issued_at: None,
+        };
+        state.inner.write().await.packages = Some(PackageInventory::from_parts(
+            Utc::now(),
+            vec![],
+            vec![],
+            vec![advisory],
+        ));
+        let app = build_router(state);
+        let request = || {
+            Request::builder()
+                .uri("/v1/package-advisories")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalPackageAdvisories = serde_json::from_slice(&body).unwrap();
+        assert!(report.kev_updated_at.is_none());
+        assert_eq!(
+            report.advisories[0].known_exploited_cves,
+            Vec::<String>::new()
+        );
+        std::fs::write(
+            dir.join("kev.json"),
+            r#"{"vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,
+        )
+        .unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalPackageAdvisories = serde_json::from_slice(&body).unwrap();
+        assert!(report.kev_updated_at.is_some());
+        assert_eq!(
+            report.advisories[0].known_exploited_cves,
+            ["CVE-2026-12345"]
+        );
+        std::fs::write(dir.join("kev.json"), "invalid").unwrap();
+        let response = app.oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalPackageAdvisories = serde_json::from_slice(&body).unwrap();
+        assert!(report.kev_updated_at.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
