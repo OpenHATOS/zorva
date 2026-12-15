@@ -1049,6 +1049,14 @@ A wildcard advisory without an ecosystem is ignored.
 Use `systemctl status zorva-advisory-refresh.timer` and
 `journalctl -u zorva-advisory-refresh.service` to check its status.
 
+The `eep-cli vulnerabilities` command and the **Vulnerabilities** tab in
+`eep-gui` read local OSV matches and Fedora security advisories from the
+Zorva agent. They do not need a management server. Start `zorvad` and prepare
+the advisory cache as described above. An unavailable agent or cache is shown
+as unavailable, not as a clean report. Set `MDM_SERVICE_URL` to use a
+non-default local agent socket. The CLI also accepts `--agent` and `--json`.
+
+
 When a device sync reports a newly failed critical or high check, the server
 sends a `critical_high_check_failed` alert unless the check is off or excepted.
 When enforcement for an active check changes to suspended, it sends an

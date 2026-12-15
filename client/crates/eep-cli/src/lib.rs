@@ -61,6 +61,12 @@ impl From<CliRuleKind> for RuleKind {
 /// Supported CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Show local vulnerability matches and Fedora security advisories.
+    Vulnerabilities {
+        /// Local Zorva agent socket or URL.
+        #[arg(long, env = "MDM_SERVICE_URL", default_value = eep_client::DEFAULT_AGENT_URL)]
+        agent: String,
+    },
     /// Configure USB reporting decisions (not enforcement).
     Usb {
         /// Reporting mode: off, audit, allowlist, or `read_only`.
@@ -437,6 +443,9 @@ fn format_feeds(stats: &FeedStats, as_json: bool) -> Result<String, serde_json::
 /// Errors produced by the standalone EEP CLI.
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
+    /// Local vulnerability inventory is unavailable.
+    #[error("{0}")]
+    Inventory(String),
     /// The local service request failed.
     #[error(transparent)]
     Client(#[from] ClientError),
@@ -459,8 +468,20 @@ pub enum CliError {
     reason = "CLI command dispatcher covers local service operations"
 )]
 pub async fn execute(cli: &Cli) -> Result<String, CliError> {
+    if let Command::Vulnerabilities { agent } = &cli.command {
+        let reports = eep_client::fetch_vulnerability_reports(agent).await;
+        if reports.osv.is_err() && reports.fedora.is_err() {
+            return Err(CliError::Inventory(reports.lines().join("\n")));
+        }
+        return if cli.json {
+            Ok(serde_json::to_string_pretty(&reports)?)
+        } else {
+            Ok(reports.lines().join("\n"))
+        };
+    }
     let client = LocalServiceClient::new(&cli.socket)?;
     let formatted = match &cli.command {
+        Command::Vulnerabilities { .. } => unreachable!("handled above"),
         Command::Events { limit, format } => {
             return print_events(&client, *limit, *format, cli.json).await;
         }
@@ -678,6 +699,34 @@ mod tests {
     use zorva_core::protection::{EngineHealth, ProtectionStatus};
 
     use super::*;
+
+    #[tokio::test]
+    async fn vulnerability_command_uses_agent_without_eep_service() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        let app = Router::new()
+            .route("/v1/vulnerabilities", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/v1/package-advisories", get(|| async { Json(serde_json::json!({
+                "collected_at": "2026-01-01T00:00:00Z", "status": "available", "kev_updated_at": null, "advisories": []
+            })) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let cli = Cli::try_parse_from([
+            "eep-cli",
+            "--socket",
+            "/nonexistent/eep.sock",
+            "vulnerabilities",
+            "--agent",
+            &format!("http://{address}"),
+        ])
+        .unwrap();
+        let output = execute(&cli).await.unwrap();
+        assert!(output.contains("OSV vulnerability report unavailable"));
+        assert!(output.contains("Fedora security advisories: 0"));
+        server.abort();
+    }
 
     #[test]
     fn parses_status_and_rules_subcommands() {

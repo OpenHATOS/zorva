@@ -36,6 +36,8 @@ pub enum Tab {
     Quarantine,
     /// Custom IP/FQDN/URL allow and block rules.
     Rules,
+    /// Local package vulnerability and security advisory reports.
+    Vulnerabilities,
 }
 
 /// Snapshot bundled from a full refresh against `eep-service`.
@@ -58,6 +60,10 @@ pub enum Message {
     SelectTab(Tab),
     /// Refresh all dashboard data from `eep-service`.
     Refresh,
+    /// Refresh local package vulnerability reports.
+    RefreshVulnerabilities,
+    /// Vulnerability report refresh completed.
+    VulnerabilitiesLoaded(Box<eep_client::VulnerabilityReports>),
     /// Trigger threat feed refresh on `eep-service`.
     UpdateFeeds,
     /// Toggle host network isolation on `eep-service`.
@@ -127,6 +133,8 @@ pub struct AppModel {
     last_error: Option<String>,
     loading: bool,
     usb_form: UsbPolicyForm,
+    vulnerabilities: Option<eep_client::VulnerabilityReports>,
+    vulnerabilities_loading: bool,
 }
 
 impl AppModel {
@@ -145,6 +153,8 @@ impl AppModel {
             last_error: None,
             loading: false,
             usb_form: UsbPolicyForm::default(),
+            vulnerabilities: None,
+            vulnerabilities_loading: false,
         }
     }
 
@@ -167,13 +177,26 @@ impl AppModel {
     }
 
     /// Handles a [`Message`] and returns an optional asynchronous [`Task`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Desktop message dispatcher covers all views and actions"
+    )]
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectTab(tab) => {
                 self.active_tab = tab;
+                if tab == Tab::Vulnerabilities && self.vulnerabilities.is_none() {
+                    return self.refresh_vulnerabilities();
+                }
                 Task::none()
             }
             Message::Refresh => self.start_refresh(|_| async { Ok(()) }),
+            Message::RefreshVulnerabilities => self.refresh_vulnerabilities(),
+            Message::VulnerabilitiesLoaded(report) => {
+                self.vulnerabilities_loading = false;
+                self.vulnerabilities = Some(*report);
+                Task::none()
+            }
             Message::UpdateFeeds => self.start_refresh(|client| async move {
                 let _ = client.update_feeds().await.map_err(|e| e.to_string())?;
                 Ok(())
@@ -264,6 +287,38 @@ impl AppModel {
             Message::PreviewUsbPolicy => self.preview_usb_policy(),
             Message::UsbPolicyPreviewed(result) => self.finish_usb_preview(result),
         }
+    }
+
+    fn refresh_vulnerabilities(&mut self) -> Task<Message> {
+        if self.vulnerabilities_loading {
+            return Task::none();
+        }
+        self.vulnerabilities_loading = true;
+        let target = std::env::var("MDM_SERVICE_URL")
+            .unwrap_or_else(|_| eep_client::DEFAULT_AGENT_URL.to_owned());
+        Task::perform(
+            async move { Box::new(eep_client::fetch_vulnerability_reports(&target).await) },
+            Message::VulnerabilitiesLoaded,
+        )
+    }
+
+    fn view_vulnerabilities(&self) -> Element<'_, Message> {
+        let mut items = column![
+            text("Local vulnerability inventory"),
+            button("Refresh vulnerability report").on_press_maybe(
+                (!self.vulnerabilities_loading).then_some(Message::RefreshVulnerabilities)
+            )
+        ]
+        .spacing(6);
+        if self.vulnerabilities_loading {
+            items = items.push(text("Loading local reports…"));
+        }
+        if let Some(report) = &self.vulnerabilities {
+            for line in report.lines() {
+                items = items.push(text(line));
+            }
+        }
+        scrollable(items).height(Length::Fill).into()
     }
 
     fn set_usb_input(&mut self, value: String, mode: bool) -> Task<Message> {
@@ -439,6 +494,7 @@ impl AppModel {
                 .on_press(Message::SelectTab(Tab::Quarantine)),
             button(text(format!("Rules ({})", self.rules.len())))
                 .on_press(Message::SelectTab(Tab::Rules)),
+            button("Vulnerabilities").on_press(Message::SelectTab(Tab::Vulnerabilities)),
             button("Refresh").on_press(Message::Refresh),
         ]
         .spacing(10);
@@ -448,6 +504,7 @@ impl AppModel {
             Tab::Events => self.view_events(),
             Tab::Quarantine => self.view_quarantine(),
             Tab::Rules => self.view_rules(),
+            Tab::Vulnerabilities => self.view_vulnerabilities(),
         };
 
         let mut content = column![header, socket_line, tabs, body].spacing(16);

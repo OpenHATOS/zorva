@@ -1,0 +1,181 @@
+//! Local vulnerability inventory for the EEP interfaces.
+
+use serde::Serialize;
+use zorva_ipc::{LocalPackageAdvisories, LocalServiceClient, LocalVulnerabilities};
+
+/// Independent results from the OSV cache and Fedora advisory inventory.
+#[derive(Debug, Clone, Serialize)]
+pub struct VulnerabilityReports {
+    /// OSV matches or a reason why they are unavailable.
+    pub osv: Result<LocalVulnerabilities, String>,
+    /// Fedora package advisories or a reason why they are unavailable.
+    pub fedora: Result<LocalPackageAdvisories, String>,
+}
+
+/// Fetches both local reports. No management server connection is required.
+pub async fn fetch_vulnerability_reports(target: &str) -> VulnerabilityReports {
+    match LocalServiceClient::new(target) {
+        Ok(client) => {
+            let (osv, fedora) = tokio::join!(client.vulnerabilities(), client.package_advisories());
+            VulnerabilityReports {
+                osv: osv.map_err(|error| error.to_string()),
+                fedora: fedora.map_err(|error| error.to_string()),
+            }
+        }
+        Err(error) => {
+            let error = error.to_string();
+            VulnerabilityReports {
+                osv: Err(error.clone()),
+                fedora: Err(error),
+            }
+        }
+    }
+}
+
+impl VulnerabilityReports {
+    /// Formats findings and coverage limitations for an administrator.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match &self.osv {
+            Err(error) => lines.push(format!("OSV vulnerability report unavailable: {error}")),
+            Ok(report) => {
+                lines.push(format!(
+                    "OSV vulnerability matches: {} (cache updated {})",
+                    report.findings.len(),
+                    report.cache_updated_at
+                ));
+                if report.kev_updated_at.is_none() {
+                    lines.push(
+                        "Known-exploited catalog unavailable; exploitation status is unknown."
+                            .into(),
+                    );
+                }
+                if !report.flatpak_included {
+                    lines.push("Flatpak inventory unavailable for this report.".into());
+                }
+                if report.flatpak_included && report.flatpak_apps_unversioned.is_none() {
+                    lines.push("Flatpak application inventory unavailable or not reported.".into());
+                }
+                if let Some(count) = report.flatpak_apps_unversioned.filter(|count| *count > 0) {
+                    lines.push(format!(
+                        "{count} Flatpak application(s) lack versions and were not checked."
+                    ));
+                }
+                if !report.flatpak_runtimes_included {
+                    lines.push("Flatpak runtime inventory unavailable for this report.".into());
+                } else if report.flatpak_runtimes_unversioned > 0 {
+                    lines.push(format!(
+                        "{} Flatpak runtime(s) lack versions and were not checked.",
+                        report.flatpak_runtimes_unversioned
+                    ));
+                }
+                if report.unscoped_advisories > 0 {
+                    lines.push(format!(
+                        "{} advisories lack ecosystem information; matches are uncertain.",
+                        report.unscoped_advisories
+                    ));
+                }
+                if !report.ignored_ecosystems.is_empty() {
+                    lines.push(format!(
+                        "{} feed ecosystem(s) did not match the inventory.",
+                        report.ignored_ecosystems.len()
+                    ));
+                }
+                for finding in &report.findings {
+                    lines.push(format!(
+                        "{} {}: {}{} — {}",
+                        finding.package,
+                        finding.installed,
+                        finding.advisory.id,
+                        if finding.advisory.known_exploited {
+                            " [known exploitation]"
+                        } else {
+                            ""
+                        },
+                        finding.remediation()
+                    ));
+                }
+            }
+        }
+        append_fedora_lines(&mut lines, &self.fedora);
+        lines
+    }
+}
+
+fn append_fedora_lines(lines: &mut Vec<String>, fedora: &Result<LocalPackageAdvisories, String>) {
+    match fedora {
+        Err(error) => lines.push(format!("Fedora security advisories unavailable: {error}")),
+        Ok(report) if report.status != zorva_ipc::zorva_core::PackageDataStatus::Available => {
+            lines.push("Fedora security advisories: unknown (data unavailable).".into());
+        }
+        Ok(report) => {
+            lines.push(format!(
+                "Fedora security advisories: {} (collected {})",
+                report.advisories.len(),
+                report.collected_at
+            ));
+            if report.kev_updated_at.is_none() {
+                lines.push(
+                    "Known-exploited catalog unavailable; exploitation status is unknown.".into(),
+                );
+            }
+            for entry in &report.advisories {
+                lines.push(format!(
+                    "{} [{}]: {} | {}{}",
+                    entry.advisory.id,
+                    entry.advisory.severity,
+                    entry.advisory.title,
+                    entry.advisory.cves.join(", "),
+                    if entry.known_exploited_cves.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " [known exploitation: {}]",
+                            entry.known_exploited_cves.join(", ")
+                        )
+                    }
+                ));
+            }
+            if !report.advisories.is_empty() {
+                lines.push("Review available security updates, then run sudo dnf upgrade.".into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, http::StatusCode, routing::get};
+
+    #[tokio::test]
+    async fn keeps_fedora_results_when_osv_cache_is_unavailable() {
+        let app = Router::new()
+            .route("/v1/vulnerabilities", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/v1/package-advisories", get(|| async { Json(serde_json::json!({
+                "collected_at": "2026-01-01T00:00:00Z", "status": "available", "kev_updated_at": null, "advisories": []
+            })) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let reports = fetch_vulnerability_reports(&format!("http://{address}")).await;
+        assert!(reports.osv.is_err());
+        assert!(reports.fedora.is_ok());
+        let lines = reports.lines().join("\n");
+        assert!(lines.contains("OSV vulnerability report unavailable"));
+        assert!(lines.contains("Fedora security advisories: 0"));
+        assert!(lines.contains("exploitation status is unknown"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_agent_never_appears_as_a_clean_report() {
+        let reports = fetch_vulnerability_reports("unix:///nonexistent/zorva.sock").await;
+        assert!(reports.osv.is_err());
+        assert!(reports.fedora.is_err());
+        assert!(reports.lines().join("\n").contains("unavailable"));
+    }
+}
