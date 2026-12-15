@@ -10,13 +10,20 @@ fi
 # Set ZORVA_LINEAGE_DIAGNOSTICS=1 to expose SELinux dontaudit denials in the guest.
 # Set ZORVA_LINEAGE_AGENT_OVERRIDE to test a replacement binary in the RPM guest.
 # Set ZORVA_LINEAGE_FIM=1 to run the confined FIM check and exit before lineage.
+# Set ZORVA_LINEAGE_WORK_DIR to an existing directory for disposable guest files.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-python3 "$root/tests/e2e/qemu/check-host-capacity.py" "$root/target"
+work_base="${ZORVA_LINEAGE_WORK_DIR:-$root/target}"
+[[ -d "$work_base" ]] || { echo 'Guest work directory does not exist' >&2; exit 1; }
+work_base="$(realpath "$work_base")"
+python3 "$root/tests/e2e/qemu/check-host-capacity.py" "$work_base"
 base="$root/target/qemu-cache/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
-run_dir=$(mktemp -d "$root/target/lineage-vm-XXXXXX")
+run_dir=$(mktemp -d "$work_base/lineage-vm-XXXXXX")
 vm_pid=
+watchdog_pid=
 cleanup() {
     result=$?
+    if [[ -n "$watchdog_pid" ]]; then kill "$watchdog_pid" 2>/dev/null || true; wait "$watchdog_pid" 2>/dev/null || true; fi
+    if [[ -e "$run_dir/resource-stop" ]]; then result=1; fi
     if [[ -n "$vm_pid" ]]; then kill "$vm_pid" 2>/dev/null || true; wait "$vm_pid" 2>/dev/null || true; fi
     rm -f -- "$run_dir/id" "$run_dir/id.pub" "$run_dir/seed/user-data" "$run_dir/seed.iso" "$run_dir/guest.qcow2" "$run_dir/policy-source.tar"
     echo "Artifacts: $run_dir"
@@ -77,6 +84,17 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 1536 -smp 1 -display none -monitor n
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" \
     -device virtio-net-pci,netdev=net0 -no-reboot >"$run_dir/qemu.log" 2>&1 &
 vm_pid=$!
+(
+    if ! python3 "$root/tests/e2e/qemu/watch-host-capacity.py" "$vm_pid" "$work_base" "$run_dir/resource-stop"; then
+        # A monitor startup failure also stops the guest. The normal stop path
+        # uses a pidfd; this fallback applies only while QEMU is our child.
+        touch "$run_dir/resource-stop" || true
+        if [[ "$(ps -o ppid= -p "$vm_pid" | tr -d ' ')" == "$$" ]]; then
+            kill "$vm_pid" 2>/dev/null || true
+        fi
+    fi
+) &
+watchdog_pid=$!
 ssh_opts=(-i "$run_dir/id" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=3)
 ready=false
 for _ in $(seq 1 60); do

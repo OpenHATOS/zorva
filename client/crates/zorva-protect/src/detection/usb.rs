@@ -133,6 +133,7 @@ fn record_observations(
     devices: Vec<UsbDevice>,
 ) {
     let observed: BTreeSet<_> = devices.iter().map(device_instance).collect();
+    let mut failed_updates = Vec::new();
     for device in devices {
         let identity = device.identity();
         let instance = device_instance(&device);
@@ -181,10 +182,23 @@ fn record_observations(
             Ok(()) => {
                 known.insert(instance);
             }
-            Err(error) => tracing::warn!(%error, "could not store a USB device event; will retry"),
+            Err(error) => {
+                tracing::warn!(%error, "could not store a USB device event; will retry");
+                if details_updated {
+                    failed_updates.push(instance);
+                }
+            }
         }
     }
-    known.retain(|instance| observed.contains(instance));
+    known.retain(|instance| {
+        observed.contains(instance)
+            || failed_updates.iter().any(|failed| {
+                instance.0 == failed.0
+                    && instance.1 == failed.1
+                    && instance.2 == failed.2
+                    && instance.3 == failed.3
+            })
+    });
 }
 
 #[cfg(test)]
@@ -257,6 +271,42 @@ mod tests {
             events
                 .iter()
                 .any(|event| event.summary.contains("port 1-2"))
+        );
+        drop(conn);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retries_failed_detail_updates_without_reporting_a_new_attachment() {
+        let dir = std::env::temp_dir().join(format!("zorva-usb-retry-{}", Uuid::new_v4()));
+        let root = dir.join("sysfs");
+        std::fs::create_dir_all(&root).unwrap();
+        make_device(&root, "1-1");
+        let database = dir.join("events.db");
+        let store = Store::open(&database).unwrap();
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        let policy = UsbPolicy {
+            mode: UsbMode::ReadOnly,
+            allowlist: vec![],
+        };
+        let mut known = BTreeSet::new();
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        let interface = root.join("1-1:1.0");
+        std::fs::create_dir(&interface).unwrap();
+        std::fs::write(interface.join("bInterfaceClass"), "08").unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_usb BEFORE INSERT ON events BEGIN SELECT RAISE(FAIL, 'test failure'); END;").unwrap();
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        assert_eq!(store.list_events(10).unwrap().len(), 1);
+        conn.execute_batch("DROP TRIGGER fail_usb;").unwrap();
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        let events = store.list_events(10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.summary.contains("details updated")
+                    && event.summary.contains("decision read_only"))
         );
         drop(conn);
         drop(store);
