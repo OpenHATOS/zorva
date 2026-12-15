@@ -201,3 +201,57 @@ pub(crate) struct CheckExceptionSchema {
     #[schema(format = DateTime)]
     expires_at: String,
 }
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes check pack modes")]
+pub(crate) enum CheckModeSchema {
+    Off,
+    Report,
+    Enforce,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(untagged)]
+#[expect(dead_code, reason = "describes check pack parameters")]
+pub(crate) enum ParamValueSchema {
+    Bool(bool),
+    Int(i64),
+    String(String),
+    List(Vec<String>),
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes check pack entries")]
+pub(crate) struct PackEntrySchema {
+    check_id: String,
+    mode: CheckModeSchema,
+    #[serde(default)]
+    params: std::collections::BTreeMap<String, ParamValueSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes check pack requests")]
+pub(crate) struct UpsertCheckPackSchema {
+    /// Required for creation; ignored on update.
+    #[serde(default)]
+    id: String,
+    name: String,
+    description: String,
+    version: String,
+    copy_from: Option<String>,
+    #[serde(default)]
+    entries: Vec<PackEntrySchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes stored check packs")]
+pub(crate) struct StoredCheckPackSchema {
+    id: String,
+    name: String,
+    description: String,
+    version: String,
+    entries: Vec<PackEntrySchema>,
+    /// Built-in packs are read-only.
+    builtin: bool,
+}

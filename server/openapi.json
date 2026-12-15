@@ -74,6 +74,14 @@
         ],
         "type": "object"
       },
+      "CheckModeSchema": {
+        "enum": [
+          "off",
+          "report",
+          "enforce"
+        ],
+        "type": "string"
+      },
       "ClientCertBundleSchema": {
         "properties": {
           "ca_cert_pem": {
@@ -416,6 +424,50 @@
         ],
         "type": "object"
       },
+      "PackEntrySchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/CheckModeSchema"
+          },
+          "params": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ParamValueSchema"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "check_id",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "ParamValueSchema": {
+        "oneOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "format": "int64",
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        ]
+      },
       "PolicyKeysSchema": {
         "properties": {
           "keys": {
@@ -593,6 +645,41 @@
         ],
         "type": "object"
       },
+      "StoredCheckPackSchema": {
+        "properties": {
+          "builtin": {
+            "description": "Built-in packs are read-only.",
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/PackEntrySchema"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "version",
+          "entries",
+          "builtin"
+        ],
+        "type": "object"
+      },
       "TrustedPolicyKeySchema": {
         "properties": {
           "key_id": {
@@ -606,6 +693,41 @@
         "required": [
           "key_id",
           "public_key_b64"
+        ],
+        "type": "object"
+      },
+      "UpsertCheckPackSchema": {
+        "properties": {
+          "copy_from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/PackEntrySchema"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Required for creation; ignored on update.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "version"
         ],
         "type": "object"
       },
@@ -1195,6 +1317,271 @@
         "summary": "Deletes a check exception (admin-only) and writes an audit event.",
         "tags": [
           "exceptions"
+        ]
+      }
+    },
+    "/api/v1/packs": {
+      "get": {
+        "operationId": "list_packs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/StoredCheckPackSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Available check packs"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/packs`",
+        "tags": [
+          "packs"
+        ]
+      },
+      "post": {
+        "operationId": "create_pack",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertCheckPackSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredCheckPackSchema"
+                }
+              }
+            },
+            "description": "Custom pack created"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Source pack not found"
+          },
+          "422": {
+            "description": "Invalid pack or parameters"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`POST /api/v1/packs`",
+        "tags": [
+          "packs"
+        ]
+      }
+    },
+    "/api/v1/packs/{id}": {
+      "delete": {
+        "operationId": "delete_pack",
+        "parameters": [
+          {
+            "description": "Check pack identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Custom pack deleted"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role, invalid CSRF token, built-in pack, or pack not found in PostgreSQL"
+          },
+          "404": {
+            "description": "Pack not found in the in-memory store"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/packs/{id}`",
+        "tags": [
+          "packs"
+        ]
+      },
+      "get": {
+        "operationId": "get_pack",
+        "parameters": [
+          {
+            "description": "Check pack identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredCheckPackSchema"
+                }
+              }
+            },
+            "description": "Check pack"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "404": {
+            "description": "Pack not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/packs/{id}`",
+        "tags": [
+          "packs"
+        ]
+      },
+      "put": {
+        "operationId": "update_pack",
+        "parameters": [
+          {
+            "description": "Check pack identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertCheckPackSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredCheckPackSchema"
+                }
+              }
+            },
+            "description": "Custom pack updated"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role, invalid CSRF token, or built-in pack"
+          },
+          "404": {
+            "description": "Pack not found"
+          },
+          "422": {
+            "description": "Invalid parameters"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`PUT /api/v1/packs/{id}`",
+        "tags": [
+          "packs"
         ]
       }
     },

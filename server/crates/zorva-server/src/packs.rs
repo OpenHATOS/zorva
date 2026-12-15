@@ -180,6 +180,12 @@ fn validate_check_params(
 }
 
 /// `GET /api/v1/packs`
+#[utoipa::path(get, path = "/api/v1/packs", security(("admin_session" = [])), responses(
+    (status = 200, description = "Available check packs", body = [crate::api_schema::StoredCheckPackSchema]),
+    (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn list_packs(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<StoredCheckPack>>, ApiError> {
@@ -221,6 +227,14 @@ pub(crate) async fn list_packs(
 }
 
 /// `GET /api/v1/packs/{id}`
+#[utoipa::path(get, path = "/api/v1/packs/{id}", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Check pack identifier")), responses(
+    (status = 200, description = "Check pack", body = crate::api_schema::StoredCheckPackSchema),
+    (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role"),
+    (status = 404, description = "Pack not found"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn get_pack(
     State(state): State<AppState>,
     Path(pack_id): Path<String>,
@@ -246,6 +260,16 @@ pub(crate) async fn get_pack(
 }
 
 /// `POST /api/v1/packs`
+#[utoipa::path(post, path = "/api/v1/packs", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::UpsertCheckPackSchema, responses(
+    (status = 201, description = "Custom pack created", body = crate::api_schema::StoredCheckPackSchema),
+    (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role or invalid CSRF token"),
+    (status = 404, description = "Source pack not found"),
+    (status = 422, description = "Invalid pack or parameters"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn create_pack(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -363,6 +387,16 @@ async fn create_postgres_pack(
 }
 
 /// `PUT /api/v1/packs/{id}`
+#[utoipa::path(put, path = "/api/v1/packs/{id}", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Check pack identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::UpsertCheckPackSchema, responses(
+    (status = 200, description = "Custom pack updated", body = crate::api_schema::StoredCheckPackSchema),
+    (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role, invalid CSRF token, or built-in pack"),
+    (status = 404, description = "Pack not found"),
+    (status = 422, description = "Invalid parameters"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn update_pack(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -471,6 +505,14 @@ async fn validate_reported_pack_entries(
 }
 
 /// `DELETE /api/v1/packs/{id}`
+#[utoipa::path(delete, path = "/api/v1/packs/{id}", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Check pack identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")), responses(
+    (status = 204, description = "Custom pack deleted"),
+    (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role, invalid CSRF token, built-in pack, or pack not found in PostgreSQL"),
+    (status = 404, description = "Pack not found in the in-memory store"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn delete_pack(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,

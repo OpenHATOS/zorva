@@ -1090,7 +1090,12 @@ async fn healthz() -> &'static str {
     exceptions::list_exceptions,
     exceptions::create_exception,
     exceptions::delete_exception,
-    exceptions::get_expiring_exceptions
+    exceptions::get_expiring_exceptions,
+    packs::list_packs,
+    packs::get_pack,
+    packs::create_pack,
+    packs::update_pack,
+    packs::delete_pack
 ), modifiers(&AdminSessionSecurity))]
 struct ApiDoc;
 
@@ -2998,6 +3003,59 @@ mod tests {
             ("/api/v1/exceptions", "post"),
             ("/api/v1/exceptions/expiring", "get"),
             ("/api/v1/exceptions/{exception_id}", "delete"),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert!(operation["security"][0].get("admin_session").is_some());
+            if method != "get" {
+                assert!(
+                    operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["name"] == "x-csrf-token" && p["required"] == true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pack_openapi_matches_wire_fields_and_authentication() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let wire = serde_json::json!({"id":"custom", "name":"Custom", "description":"Example", "version":"1", "entries":[{"check_id":"boot.secure_boot", "mode":"report", "params":{"flag":true,"count":2,"text":"a","list":["a"]}}], "copy_from":"recommended"});
+        let request: zorva_core::UpsertCheckPackRequest = serde_json::from_value(wire).unwrap();
+        let request = serde_json::to_value(request).unwrap();
+        let pack = serde_json::to_value(zorva_core::builtin_check_packs().remove(0)).unwrap();
+        for (name, value) in [
+            ("UpsertCheckPackSchema", &request),
+            ("StoredCheckPackSchema", &pack),
+            ("PackEntrySchema", &request["entries"][0]),
+        ] {
+            let fields = spec["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                fields.keys().collect::<Vec<_>>(),
+                value.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["CheckModeSchema"]["enum"],
+            serde_json::json!(["off", "report", "enforce"])
+        );
+        let required = spec["components"]["schemas"]["UpsertCheckPackSchema"]["required"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !required
+                .iter()
+                .any(|field| field == "id" || field == "entries" || field == "copy_from")
+        );
+        for (path, method) in [
+            ("/api/v1/packs", "get"),
+            ("/api/v1/packs", "post"),
+            ("/api/v1/packs/{id}", "get"),
+            ("/api/v1/packs/{id}", "put"),
+            ("/api/v1/packs/{id}", "delete"),
         ] {
             let operation = &spec["paths"][path][method];
             assert!(operation["security"][0].get("admin_session").is_some());
