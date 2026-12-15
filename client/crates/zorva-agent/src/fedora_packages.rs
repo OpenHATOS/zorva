@@ -422,8 +422,8 @@ pub fn parse_dnf5_advisories_json(output: &str) -> Result<Vec<SecurityAdvisory>,
                     })
             });
 
-        let cves = extract_advisory_cves(item);
-        let packages = extract_advisory_packages(item);
+        let cves = extract_advisory_cves(item)?;
+        let packages = extract_advisory_packages(item)?;
 
         let entry = by_id
             .entry(id.to_owned())
@@ -455,84 +455,102 @@ pub fn parse_dnf5_advisories_json(output: &str) -> Result<Vec<SecurityAdvisory>,
     Ok(advisories)
 }
 
-fn extract_advisory_cves(item: &Value) -> Vec<String> {
+fn nonempty_string(value: &Value) -> Result<&str, CollectorError> {
+    value
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(CollectorError::InvalidAdvisoryFormat)
+}
+
+fn extract_advisory_cves(item: &Value) -> Result<Vec<String>, CollectorError> {
     let mut cves = Vec::new();
-    if let Some(refs) = item
-        .get("references")
-        .or_else(|| item.get("References"))
-        .and_then(Value::as_array)
-    {
-        for r in refs {
-            let ref_type = r
-                .get("Type")
-                .or_else(|| r.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if ref_type == "cve"
-                && let Some(cve_id) = r.get("Id").or_else(|| r.get("id")).and_then(Value::as_str)
-            {
-                cves.push(cve_id.to_owned());
+    if let Some(references) = item.get("references").or_else(|| item.get("References")) {
+        for reference in references
+            .as_array()
+            .ok_or(CollectorError::InvalidAdvisoryFormat)?
+        {
+            let kind = nonempty_string(
+                reference
+                    .get("Type")
+                    .or_else(|| reference.get("type"))
+                    .ok_or(CollectorError::InvalidAdvisoryFormat)?,
+            )?;
+            if kind.eq_ignore_ascii_case("cve") {
+                let id = nonempty_string(
+                    reference
+                        .get("Id")
+                        .or_else(|| reference.get("id"))
+                        .ok_or(CollectorError::InvalidAdvisoryFormat)?,
+                )?;
+                cves.push(id.to_owned());
             }
         }
     }
-    cves
+    Ok(cves)
 }
 
-fn extract_advisory_packages(item: &Value) -> Vec<String> {
+fn extract_advisory_packages(item: &Value) -> Result<Vec<String>, CollectorError> {
+    fn append(packages: &mut Vec<String>, values: &Value) -> Result<(), CollectorError> {
+        for value in values
+            .as_array()
+            .ok_or(CollectorError::InvalidAdvisoryFormat)?
+        {
+            packages.push(extract_package_label(value)?);
+        }
+        Ok(())
+    }
+    fn collection(packages: &mut Vec<String>, value: &Value) -> Result<(), CollectorError> {
+        let object = value
+            .as_object()
+            .ok_or(CollectorError::InvalidAdvisoryFormat)?;
+        if let Some(values) = object.get("packages") {
+            append(packages, values)?;
+        }
+        Ok(())
+    }
     let mut packages = Vec::new();
     if let Some(collections) = item.get("collections").or_else(|| item.get("Collections")) {
-        if let Some(arr) = collections.as_array() {
-            for col in arr {
-                if let Some(pkgs) = col.get("packages").and_then(Value::as_array) {
-                    for pkg in pkgs {
-                        if let Some(nevra) = extract_package_label(pkg) {
-                            packages.push(nevra);
-                        }
-                    }
-                }
+        if let Some(values) = collections.as_array() {
+            for value in values {
+                collection(&mut packages, value)?;
             }
-        } else if let Some(pkgs) = collections.get("packages").and_then(Value::as_array) {
-            for pkg in pkgs {
-                if let Some(nevra) = extract_package_label(pkg) {
-                    packages.push(nevra);
-                }
-            }
+        } else {
+            collection(&mut packages, collections)?;
         }
     }
-    if let Some(pkgs) = item.get("packages").and_then(Value::as_array) {
-        for pkg in pkgs {
-            if let Some(nevra) = extract_package_label(pkg) {
-                packages.push(nevra);
-            }
-        }
+    if let Some(values) = item.get("packages") {
+        append(&mut packages, values)?;
     }
-    if let Some(pkg_name) = item.get("package_name").and_then(Value::as_str) {
-        let label = match (
-            item.get("evr").and_then(Value::as_str),
-            item.get("arch").and_then(Value::as_str),
-        ) {
-            (Some(evr), Some(arch)) => format!("{pkg_name}-{evr}.{arch}"),
-            _ => pkg_name.to_owned(),
-        };
-        packages.push(label);
+    if let Some(name) = item.get("package_name") {
+        let name = nonempty_string(name)?;
+        let evr = item.get("evr").map(nonempty_string).transpose()?;
+        let arch = item.get("arch").map(nonempty_string).transpose()?;
+        packages.push(match (evr, arch) {
+            (Some(evr), Some(arch)) => format!("{name}-{evr}.{arch}"),
+            (None, None) => name.to_owned(),
+            _ => return Err(CollectorError::InvalidAdvisoryFormat),
+        });
     }
-    packages
+    Ok(packages)
 }
 
-fn extract_package_label(pkg: &Value) -> Option<String> {
-    if let Some(s) = pkg.as_str() {
-        return Some(s.to_owned());
+fn extract_package_label(pkg: &Value) -> Result<String, CollectorError> {
+    if pkg.is_string() {
+        return Ok(nonempty_string(pkg)?.to_owned());
     }
-    if let Some(nevra) = pkg.get("nevra").and_then(Value::as_str) {
-        return Some(nevra.to_owned());
+    if let Some(nevra) = pkg.get("nevra") {
+        return Ok(nonempty_string(nevra)?.to_owned());
     }
-    let name = pkg.get("name").and_then(Value::as_str)?;
-    let evr = pkg.get("evr").and_then(Value::as_str);
-    let arch = pkg.get("arch").and_then(Value::as_str);
+    let name = nonempty_string(
+        pkg.get("name")
+            .ok_or(CollectorError::InvalidAdvisoryFormat)?,
+    )?;
+    let evr = pkg.get("evr").map(nonempty_string).transpose()?;
+    let arch = pkg.get("arch").map(nonempty_string).transpose()?;
     match (evr, arch) {
-        (Some(evr), Some(arch)) => Some(format!("{name}-{evr}.{arch}")),
-        _ => Some(name.to_owned()),
+        (Some(evr), Some(arch)) => Ok(format!("{name}-{evr}.{arch}")),
+        (None, None) => Ok(name.to_owned()),
+        _ => Err(CollectorError::InvalidAdvisoryFormat),
     }
 }
 
@@ -760,6 +778,43 @@ mod tests {
             inventory.summary.updates_status,
             PackageDataStatus::Available
         );
+    }
+
+    #[test]
+    fn malformed_advisory_details_are_not_silently_omitted() {
+        let invalid = [
+            serde_json::json!({"references": {}}),
+            serde_json::json!({"references": [{"type":"cve"}]}),
+            serde_json::json!({"references": [{"type":"cve", "id":""}]}),
+            serde_json::json!({"references": [{}]}),
+            serde_json::json!({"collections": null}),
+            serde_json::json!({"collections": [3]}),
+            serde_json::json!({"collections": {"packages": "bad"}}),
+            serde_json::json!({"collections": {"packages": ["valid", {}]}}),
+            serde_json::json!({"packages": [{"name":"pkg", "evr":"1"}]}),
+            serde_json::json!({"package_name":"pkg", "arch": 7}),
+        ];
+        for details in invalid {
+            let mut row = details.as_object().unwrap().clone();
+            row.insert("name".into(), serde_json::json!("FEDORA-test"));
+            let data = serde_json::to_string(&vec![row]).unwrap();
+            let inventory = inventory_from_queries(
+                Vec::new(),
+                parse_dnf5_advisories_json(&data),
+                Ok(Vec::new()),
+            );
+            assert_eq!(
+                inventory.summary.security_advisories_status,
+                PackageDataStatus::Unavailable,
+                "{data}"
+            );
+            assert_eq!(
+                inventory.summary.updates_status,
+                PackageDataStatus::Available
+            );
+        }
+        let empty = r#"[{"name":"FEDORA-test","references":[],"collections":{}}]"#;
+        assert_eq!(parse_dnf5_advisories_json(empty).unwrap().len(), 1);
     }
 
     #[test]

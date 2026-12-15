@@ -1102,7 +1102,8 @@ retains its previous RPM inventory and marks package update and advisory queries
 unavailable. If the DNF update query fails or returns malformed data, the agent
 marks package updates unavailable. This includes DNF versions that do not support
 structured `check-upgrade --json` output. Security advisories are collected
-separately; a missing or invalid advisory response is reported as unavailable. Flatpak and firmware inventory still refresh independently. Firmware device enumeration,
+separately; a missing or invalid advisory response, including malformed CVE references or
+package lists, is reported as unavailable. Flatpak and firmware inventory still refresh independently. Firmware device enumeration,
 update lookup, and HSI lookup report their collection status. An unavailable
 or unverified update lookup is shown as unknown, not up to date. The agent uses
 `fwupdmgr get-updates --json --no-metadata-check --no-remote-check` to query
