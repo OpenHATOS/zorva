@@ -227,6 +227,9 @@ you use for the API. To create the first Owner account, go to `/setup`.
 Open **Where do I find my setup code?** for instructions to find the code in
 the server startup log. Enter the code, your name, and your email address.
 Zorva saves a sign-in key in your browser.
+After the first administrator is created, all other setup codes are rejected.
+On PostgreSQL, a failed account or sign-in key write leaves the setup code
+available for retry until it expires.
 
 For future visits, select **Sign in with this browser**. Use the same browser
 profile and HTTPS address. If you clear its site data, you lose the browser

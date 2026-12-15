@@ -242,6 +242,11 @@ pub(crate) async fn complete_bootstrap(
     match &state.store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            if !guard.admin_auth.users.is_empty() {
+                return Err(ApiError::Unauthorized(
+                    "administrator bootstrap is closed".to_owned(),
+                ));
+            }
             let Some(tok) = guard.admin_auth.bootstrap_tokens.get_mut(&token_hash) else {
                 drop(guard);
                 record_admin_audit(
@@ -283,12 +288,27 @@ pub(crate) async fn complete_bootstrap(
             );
         }
         DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            // Serialize first-admin creation with other admin inserts and concurrent bootstraps.
+            sqlx::query("LOCK TABLE admin_users IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            let has_admin: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM admin_users)")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            if has_admin {
+                return Err(ApiError::Unauthorized(
+                    "administrator bootstrap is closed".to_owned(),
+                ));
+            }
             let updated = sqlx::query(
                 "UPDATE admin_bootstrap_tokens SET used_at = $2 WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2",
             )
             .bind(&token_hash)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
             if updated.rows_affected() == 0 {
@@ -304,7 +324,7 @@ pub(crate) async fn complete_bootstrap(
             .bind(&user.display_name)
             .bind(user.role.as_str())
             .bind(user.created_at)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
             sqlx::query(
@@ -315,9 +335,10 @@ pub(crate) async fn complete_bootstrap(
             .bind(&passkey.public_key_b64)
             .bind(&passkey.label)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
 

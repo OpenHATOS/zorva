@@ -5699,8 +5699,14 @@ mod tests {
         };
         sqlx::query("CREATE FUNCTION zorva_test_reject_unenroll() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test failure'; END $$")
             .execute(pool).await.unwrap();
-        sqlx::query("CREATE TRIGGER zorva_test_reject_unenroll BEFORE UPDATE OF enrollment ON devices FOR EACH ROW EXECUTE FUNCTION zorva_test_reject_unenroll()")
-            .execute(pool).await.unwrap();
+        let trigger = format!(
+            "CREATE TRIGGER zorva_test_reject_unenroll BEFORE UPDATE OF enrollment ON devices FOR EACH ROW WHEN (OLD.id = '{device_id}'::uuid) EXECUTE FUNCTION zorva_test_reject_unenroll()"
+        );
+        // The only interpolated value is a generated UUID.
+        sqlx::query(sqlx::AssertSqlSafe(trigger))
+            .execute(pool)
+            .await
+            .unwrap();
         let verify = || {
             Request::builder()
                 .method("POST")
@@ -6360,6 +6366,10 @@ mod tests {
             .await
             .expect("bootstrap")
             .expect("token");
+        let another_token = ensure_bootstrap_token(&state)
+            .await
+            .expect("bootstrap")
+            .expect("second token");
         let app = build_router(state.clone(), &[]);
 
         let pubkey_b64 = PolicySigningKey::generate("owner-passkey")
@@ -6392,6 +6402,7 @@ mod tests {
 
         // Reuse must fail with 401.
         let second = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -6403,12 +6414,105 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+        let mut another_request = req;
+        another_request.token = another_token;
+        another_request.email = "other@example.com".into();
+        let another = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/bootstrap")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&another_request).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(another.status(), StatusCode::UNAUTHORIZED);
         assert!(
             ensure_bootstrap_token(&state)
                 .await
                 .expect("check")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_bootstrap_failure_rolls_back_and_closes_after_first_admin() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let control = PgPool::connect(&url).await.unwrap();
+        let schema = format!("zorva_bootstrap_test_{}", Uuid::new_v4().simple());
+        // The schema name contains only a fixed prefix and a generated UUID.
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&control)
+            .await
+            .unwrap();
+        let mut scoped_url = reqwest::Url::parse(&url).unwrap();
+        scoped_url
+            .query_pairs_mut()
+            .append_pair("options", &format!("-csearch_path={schema}"));
+        let state = AppState::connect_postgres(scoped_url.as_str(), None, None, None)
+            .await
+            .unwrap();
+        let first_token = ensure_bootstrap_token(&state).await.unwrap().unwrap();
+        let second_token = ensure_bootstrap_token(&state).await.unwrap().unwrap();
+        let app = build_router(state.clone(), &[]);
+        let request = zorva_core::BootstrapCompleteRequest {
+            token: first_token.clone(),
+            email: "owner@example.test".into(),
+            display_name: "Owner".into(),
+            credential_id: "owner-credential".into(),
+            public_key_b64: "test-key".into(),
+            label: None,
+        };
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL store required")
+        };
+        sqlx::query("CREATE FUNCTION zorva_test_reject_passkey() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test failure'; END $$")
+            .execute(pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER zorva_test_reject_passkey BEFORE INSERT ON admin_passkeys FOR EACH ROW EXECUTE FUNCTION zorva_test_reject_passkey()")
+            .execute(pool).await.unwrap();
+        let submit = |req: &zorva_core::BootstrapCompleteRequest| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/bootstrap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(req).unwrap()))
+                .unwrap()
+        };
+        let failed = app.clone().oneshot(submit(&request)).await.unwrap();
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let unused: bool = sqlx::query_scalar(
+            "SELECT used_at IS NULL FROM admin_bootstrap_tokens WHERE token_hash = $1",
+        )
+        .bind(hash_token_hex(&first_token))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(unused);
+        let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_users")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(admins, 0);
+        sqlx::query("DROP TRIGGER zorva_test_reject_passkey ON admin_passkeys")
+            .execute(pool)
+            .await
+            .unwrap();
+        let success = app.clone().oneshot(submit(&request)).await.unwrap();
+        assert_eq!(success.status(), StatusCode::CREATED);
+        let mut other = request;
+        other.token = second_token;
+        other.email = "other@example.test".into();
+        other.credential_id = "other-credential".into();
+        let denied = app.oneshot(submit(&other)).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&control)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
