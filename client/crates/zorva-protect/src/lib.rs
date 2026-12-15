@@ -327,6 +327,7 @@ pub struct ServiceState {
     automatic_isolation: Option<Arc<dyn AutomaticIsolation>>,
     local_dns_answers: Option<Arc<dyn dns::LocalDnsAnswers>>,
     online_feeds_enabled: bool,
+    usb_policy: Option<zorva_core::protection::UsbPolicyStatus>,
     #[cfg(feature = "standalone")]
     api_client: Option<ApiClient>,
     api_url: Option<String>,
@@ -522,6 +523,14 @@ impl ServiceState {
             automatic_isolation: None,
             local_dns_answers: None,
             online_feeds_enabled: config.enable_online_feeds,
+            usb_policy: config.usb_mode.as_ref().map(|mode| {
+                zorva_core::protection::UsbPolicyStatus {
+                    mode: mode.clone(),
+                    valid_mode: crate::usb::UsbMode::parse(mode).is_some(),
+                    allowlist: config.usb_allowlist.clone(),
+                    enforcement_active: false,
+                }
+            }),
             #[cfg(feature = "standalone")]
             api_client: None,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
@@ -562,6 +571,7 @@ impl ServiceState {
             api_url: self.api_url.clone(),
             last_sync_at: guard.last_sync_at,
             active_alerts: Vec::new(),
+            usb_policy: self.usb_policy.clone(),
         }
     }
 
@@ -1873,6 +1883,23 @@ mod tests {
 
     use super::*;
     use crate::scanner::engine::EICAR_SIGNATURE;
+
+    #[tokio::test]
+    async fn status_reports_usb_configuration_without_claiming_enforcement() {
+        let dir = tempdir().unwrap();
+        let mut config = test_config(dir.path().to_path_buf());
+        config.usb_mode = Some("allowlist".into());
+        config.usb_allowlist = vec!["1234:5678".into()];
+        let state = ServiceState::with_store(&config, Store::open_in_memory().unwrap()).unwrap();
+        let policy = state.status().await.usb_policy.unwrap();
+        assert_eq!(policy.mode, "allowlist");
+        assert!(policy.valid_mode);
+        assert_eq!(policy.allowlist, ["1234:5678"]);
+        assert!(!policy.enforcement_active);
+        config.usb_mode = Some("invalid".into());
+        let state = ServiceState::with_store(&config, Store::open_in_memory().unwrap()).unwrap();
+        assert!(!state.status().await.usb_policy.unwrap().valid_mode);
+    }
 
     fn test_config(data_dir: PathBuf) -> ServiceConfig {
         ServiceConfig {

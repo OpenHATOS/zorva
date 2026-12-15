@@ -317,6 +317,10 @@ impl AppModel {
         column![
             text(format!("Hostname: {}", status.hostname)),
             text(format!("Protection Status: {:?}", status.protection_status)),
+            text(status.usb_policy.as_ref().map_or_else(
+                || "USB policy: not reported".to_owned(),
+                zorva_core::protection::UsbPolicyStatus::summary
+            )),
             text(format!(
                 "nftables IP Blocker: {}",
                 if status.engine_health.nftables_active {
@@ -612,6 +616,7 @@ mod tests {
             api_url: None,
             last_sync_at: None,
             active_alerts: Vec::new(),
+            usb_policy: None,
         };
 
         let _ = model.update(Message::SnapshotLoaded(Ok(Box::new(DashboardSnapshot {

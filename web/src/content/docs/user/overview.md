@@ -16,6 +16,10 @@ status. Use `zorva-cli protect status` for protection details and
 `zorva-cli inventory packages` for software updates. Existing scripts can
 continue to call `mdm`.
 
+The protection status and desktop show the configured USB policy and its
+allowlist when the service reports them. USB decisions are logged only; the
+current service does not enforce them.
+
 If the package manager cannot report updates or security advisories, or its
 advisory response has an unrecognized format, the CLI and desktop show the
 affected status as unknown. A successful query reports

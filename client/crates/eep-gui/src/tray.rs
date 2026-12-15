@@ -251,6 +251,7 @@ mod tests {
             api_url: None,
             last_sync_at: None,
             active_alerts: Vec::new(),
+            usb_policy: None,
         }
     }
 

@@ -243,7 +243,7 @@ pub fn format_status(status: &ServiceStatus, as_json: bool) -> Result<String, se
          DNS Bypass Block: {}\n\
          Download Watch  : {} ({})\n\
          Threat Feeds    : {} IPs, {} FQDNs, {} hashes\n\
-         Quarantined     : {}",
+         Quarantined     : {}\n{}",
         status.endpoint_id,
         status.hostname,
         status.os,
@@ -278,6 +278,10 @@ pub fn format_status(status: &ServiceStatus, as_json: bool) -> Result<String, se
         status.feed_stats.blocked_fqdns,
         status.feed_stats.blocked_hashes,
         status.quarantined_count,
+        status.usb_policy.as_ref().map_or_else(
+            || "USB policy: not reported".to_owned(),
+            zorva_core::protection::UsbPolicyStatus::summary
+        ),
     ))
 }
 
@@ -687,12 +691,20 @@ mod tests {
             api_url: None,
             last_sync_at: None,
             active_alerts: Vec::new(),
+            usb_policy: Some(zorva_core::protection::UsbPolicyStatus {
+                mode: "allowlist".to_owned(),
+                valid_mode: true,
+                allowlist: vec!["1234:5678".to_owned()],
+                enforcement_active: false,
+            }),
         };
 
         let text = format_status(&status, false).expect("format text");
         assert!(text.contains("fedora-ws"));
         assert!(text.contains("DNS Bypass Block: active"));
         assert!(text.contains("2 IPs, 2 FQDNs, 1 hashes"));
+        assert!(text.contains("1234:5678"));
+        assert!(text.contains("inactive; decisions are logged only"));
 
         let json = format_status(&status, true).expect("format json");
         let parsed: ServiceStatus = serde_json::from_str(&json).expect("valid json");

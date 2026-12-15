@@ -438,7 +438,11 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 if cli.json {
                     Ok(serde_json::to_string_pretty(&status)?)
                 } else {
-                    Ok(format!("Protection: {:?}", status.protection_status))
+                    Ok(format!(
+                        "Protection: {:?}\n{}",
+                        status.protection_status,
+                        format_usb_policy(status.usb_policy.as_ref())
+                    ))
                 }
             }
             action @ (ProtectionCommand::Isolate | ProtectionCommand::Unisolate) => {
@@ -1055,6 +1059,11 @@ async fn run_status(client: &LocalServiceClient, json: bool) -> Result<String, C
                 "\nProtection:       {:?}",
                 protection.protection_status
             );
+            let _ = write!(
+                output,
+                "\n{}",
+                format_usb_policy(protection.usb_policy.as_ref())
+            );
         }
         Err(err) => {
             let _ = write!(output, "\nProtection:       unavailable ({err})");
@@ -1278,6 +1287,13 @@ fn write_atomic_cache(path: &std::path::Path, text: &str) -> Result<(), CliError
     Ok(())
 }
 
+fn format_usb_policy(policy: Option<&zorva_core::protection::UsbPolicyStatus>) -> String {
+    let Some(policy) = policy else {
+        return "USB policy: not reported".to_owned();
+    };
+    policy.summary()
+}
+
 fn format_package_advisories(report: &zorva_ipc::LocalPackageAdvisories) -> String {
     if report.status != zorva_core::PackageDataStatus::Available {
         return "Package security advisories: unknown (data unavailable).\n".to_owned();
@@ -1485,6 +1501,23 @@ fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_status_discloses_configuration_and_inactive_enforcement() {
+        let mut policy = zorva_core::protection::UsbPolicyStatus {
+            mode: "allowlist".into(),
+            valid_mode: true,
+            allowlist: vec!["1234:5678".into()],
+            enforcement_active: false,
+        };
+        let output = format_usb_policy(Some(&policy));
+        assert!(output.contains("allowlist"));
+        assert!(output.contains("1234:5678"));
+        assert!(output.contains("inactive; decisions are logged only"));
+        policy.valid_mode = false;
+        assert!(format_usb_policy(Some(&policy)).contains("monitor inactive"));
+        assert!(format_usb_policy(None).contains("not reported"));
+    }
 
     #[test]
     fn local_package_advisory_report_distinguishes_unknown_and_known_exploitation() {

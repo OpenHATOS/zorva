@@ -150,6 +150,45 @@ pub struct ServiceStatus {
     pub last_sync_at: Option<Timestamp>,
     /// Active local alerts.
     pub active_alerts: Vec<AlertSummary>,
+    /// Configured USB policy, when reported by the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_policy: Option<UsbPolicyStatus>,
+}
+
+/// Local USB policy configuration and enforcement availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPolicyStatus {
+    /// Configured policy mode.
+    pub mode: String,
+    /// Whether the mode is recognized by the service.
+    pub valid_mode: bool,
+    /// Configured permitted VID:PID pairs.
+    pub allowlist: Vec<String>,
+    /// Whether the service actively enforces USB decisions.
+    pub enforcement_active: bool,
+}
+
+impl UsbPolicyStatus {
+    /// Summarizes the configured policy without implying that it is enforced.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let mode = if self.valid_mode {
+            self.mode.clone()
+        } else {
+            format!("{} (unrecognized; monitor inactive)", self.mode)
+        };
+        let allowlist = if self.allowlist.is_empty() {
+            "none".to_owned()
+        } else {
+            self.allowlist.join(", ")
+        };
+        let enforcement = if self.enforcement_active {
+            "active"
+        } else {
+            "inactive; decisions are logged only"
+        };
+        format!("USB policy: {mode}\nAllowed VID:PID: {allowlist}\nUSB enforcement: {enforcement}")
+    }
 }
 
 /// Type of indicator targeted by a local policy rule.
@@ -656,12 +695,17 @@ mod tests {
             api_url: None,
             last_sync_at: None,
             active_alerts: Vec::new(),
+            usb_policy: None,
         };
 
         let encoded = serde_json::to_string(&status).expect("serialize ServiceStatus");
         let decoded: ServiceStatus =
             serde_json::from_str(&encoded).expect("deserialize ServiceStatus");
         assert_eq!(status, decoded);
+        let old_wire = serde_json::to_value(&status).unwrap();
+        assert!(old_wire.get("usb_policy").is_none());
+        let old_status: ServiceStatus = serde_json::from_value(old_wire).unwrap();
+        assert!(old_status.usb_policy.is_none());
     }
 
     #[test]

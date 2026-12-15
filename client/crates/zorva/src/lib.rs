@@ -515,6 +515,7 @@ impl App {
             self.code_controls(),
             self.device_summary(),
             text(protection_summary),
+            text(usb_policy_summary(self.protection.as_ref())),
             self.protection_details.view(),
             health_summary,
             self.package_advisory_view(),
@@ -605,6 +606,18 @@ async fn fetch_vulnerabilities(service_url: String) -> Result<Box<LocalVulnerabi
         .await
         .map(Box::new)
         .map_err(|err| err.to_string())
+}
+
+fn usb_policy_summary(
+    protection: Option<&Result<zorva_core::protection::ServiceStatus, String>>,
+) -> String {
+    let Some(Ok(status)) = protection else {
+        return "USB policy: unavailable or loading".to_owned();
+    };
+    let Some(policy) = &status.usb_policy else {
+        return "USB policy: not reported".to_owned();
+    };
+    policy.summary()
 }
 
 async fn fetch_package_advisories(
