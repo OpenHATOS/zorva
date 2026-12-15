@@ -7,6 +7,7 @@
     "dev": "nuxt dev",
     "build": "nuxt build",
     "generate": "nuxt generate",
+    "test:assignment": "node --test tests/assignment.test.mjs",
     "preview": "nuxt preview",
     "postinstall": "nuxt prepare"
   },

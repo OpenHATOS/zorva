@@ -687,7 +687,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         )
         .route(
             "/api/v1/devices/{id}/assignment",
-            axum::routing::put(packs::assign_device_pack),
+            get(packs::get_device_assignment).put(packs::assign_device_pack),
         )
         .route(
             "/api/v1/devices/{id}/spec",
@@ -1095,7 +1095,9 @@ async fn healthz() -> &'static str {
     packs::get_pack,
     packs::create_pack,
     packs::update_pack,
-    packs::delete_pack
+    packs::delete_pack,
+    packs::get_device_assignment,
+    packs::assign_device_pack
 ), modifiers(&AdminSessionSecurity))]
 struct ApiDoc;
 
@@ -3069,6 +3071,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn assignment_openapi_matches_wire_fields_and_nullable_read() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let override_wire = serde_json::json!({"check_id":"boot.secure_boot", "mode":"report", "severity":"high", "params":{"flag":true}});
+        let resolved = serde_json::json!({"check_id":"boot.secure_boot", "mode":"report", "params":{}, "auto_confirm":false, "confirmed":false, "opt_in_fix":false, "settings_key":"pack:1", "excepted_until":"2027-01-01T00:00:00Z"});
+        let request = serde_json::json!({"pack_id":"recommended", "overrides":[override_wire.clone()], "maintenance_window_utc":"02:00-04:00"});
+        let response = serde_json::json!({"device_id":"00000000-0000-0000-0000-000000000001", "pack_id":"recommended", "pack_version":"1", "overrides":[override_wire.clone()], "maintenance_window_utc":"02:00-04:00", "resolved_checks":[resolved.clone()], "updated_at":"2026-12-01T00:00:00Z"});
+        let request = serde_json::to_value(
+            serde_json::from_value::<zorva_core::DeviceAssignmentRequest>(request).unwrap(),
+        )
+        .unwrap();
+        let response = serde_json::to_value(
+            serde_json::from_value::<zorva_core::DeviceAssignment>(response).unwrap(),
+        )
+        .unwrap();
+        for (name, wire) in [
+            ("DeviceAssignmentRequestSchema", &request),
+            ("DeviceAssignmentSchema", &response),
+            ("CheckOverrideSchema", &response["overrides"][0]),
+            ("ResolvedCheckSchema", &response["resolved_checks"][0]),
+        ] {
+            let properties = spec["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        let path = &spec["paths"]["/api/v1/devices/{id}/assignment"];
+        for method in ["get", "put"] {
+            assert!(path[method]["security"][0].get("admin_session").is_some());
+        }
+        assert!(
+            path["put"]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "x-csrf-token" && p["required"] == true)
+        );
+        assert!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "null")
+        );
     }
 
     #[test]

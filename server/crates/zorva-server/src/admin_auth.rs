@@ -1205,6 +1205,7 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/devices/{id}", RouteZone::Admin),
         ("/api/v1/devices/{id}/protection/events", RouteZone::Admin),
         ("/api/v1/devices/{id}/packages", RouteZone::Admin),
+        ("/api/v1/devices/{id}/assignment", RouteZone::Admin),
         ("/api/v1/devices/{id}/flatpaks", RouteZone::Admin),
         ("/api/v1/devices/{id}/firmware", RouteZone::Admin),
         ("/api/v1/devices/{id}/unenroll-token", RouteZone::Admin),

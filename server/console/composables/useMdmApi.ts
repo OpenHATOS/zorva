@@ -147,6 +147,10 @@ export function useMdmApi() {
     return apiFetch<StoredCheckPack[]>('/api/v1/packs')
   }
 
+  async function getDeviceAssignment(id: string): Promise<DeviceAssignment | null> {
+    return apiFetch<DeviceAssignment | null>(`/api/v1/devices/${encodeURIComponent(id)}/assignment`)
+  }
+
   async function assignDevicePack(
     id: string,
     payload: DeviceAssignmentRequest,
@@ -332,6 +336,7 @@ export function useMdmApi() {
     getDeviceChecks,
     getFleetCompliance,
     listPacks,
+    getDeviceAssignment,
     assignDevicePack,
     listGroups,
     createGroup,

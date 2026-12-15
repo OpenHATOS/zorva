@@ -563,7 +563,88 @@ pub(crate) async fn delete_pack(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Returns the stored assignment, or null if this device has no assignment.
+#[utoipa::path(get, path = "/api/v1/devices/{id}/assignment", security(("admin_session" = [])),
+    params(("id" = String, Path, format = "uuid", description = "Device identifier")), responses(
+        (status = 200, description = "Current assignment, or null if none exists", body = Option<crate::api_schema::DeviceAssignmentSchema>),
+        (status = 400, description = "Invalid device identifier"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 404, description = "Device not found"),
+        (status = 500, description = "Database failure")
+    )
+)]
+pub(crate) async fn get_device_assignment(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<Option<DeviceAssignment>>, ApiError> {
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let assignment = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let device = guard
+                .devices
+                .get(&device_id)
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            guard
+                .packs
+                .assignments
+                .get(&device_id)
+                .cloned()
+                .map(|mut assignment| {
+                    assignment
+                        .resolved_checks
+                        .clone_from(&device.record.spec.checks);
+                    assignment
+                })
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("SELECT d.spec, a.pack_id, a.pack_version, a.overrides_json, a.maintenance_window_utc, a.updated_at FROM devices d LEFT JOIN device_assignments a ON a.device_id = d.id WHERE d.id = $1")
+                .bind(uuid).fetch_optional(pool).await.map_err(|_| ApiError::Internal)?
+                .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            let pack_id: Option<String> = row.try_get("pack_id").map_err(|_| ApiError::Internal)?;
+            if let Some(pack_id) = pack_id {
+                let spec: sqlx::types::Json<DeviceSpec> =
+                    row.try_get("spec").map_err(|_| ApiError::Internal)?;
+                let overrides: sqlx::types::Json<Vec<CheckOverride>> = row
+                    .try_get("overrides_json")
+                    .map_err(|_| ApiError::Internal)?;
+                Some(DeviceAssignment {
+                    device_id,
+                    pack_id,
+                    pack_version: row
+                        .try_get("pack_version")
+                        .map_err(|_| ApiError::Internal)?,
+                    overrides: overrides.0,
+                    maintenance_window_utc: row
+                        .try_get("maintenance_window_utc")
+                        .map_err(|_| ApiError::Internal)?,
+                    resolved_checks: spec.0.checks,
+                    updated_at: row.try_get("updated_at").map_err(|_| ApiError::Internal)?,
+                })
+            } else {
+                None
+            }
+        }
+    };
+    Ok(Json(assignment))
+}
+
 /// `PUT /api/v1/devices/{id}/assignment`
+#[utoipa::path(put, path = "/api/v1/devices/{id}/assignment", security(("admin_session" = [])),
+    params(("id" = String, Path, format = "uuid", description = "Device identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::DeviceAssignmentRequestSchema, responses(
+        (status = 200, description = "Saved assignment", body = crate::api_schema::DeviceAssignmentSchema),
+        (status = 400, description = "Invalid device identifier"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Device or pack not found"),
+        (status = 422, description = "Invalid override or parameters"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn assign_device_pack(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -941,6 +1022,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignment_read_returns_none_then_the_saved_assignment() {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "assignment-read").await;
+        let Json(before) = get_device_assignment(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(before, None);
+        let Json(saved) = assign_device_pack(
+            State(state.clone()),
+            Extension(owner_session(Utc::now())),
+            Path(device.to_string()),
+            Json(DeviceAssignmentRequest {
+                pack_id: "recommended".into(),
+                overrides: vec![CheckOverride {
+                    check_id: CheckId::parse("boot.secure_boot").unwrap(),
+                    mode: Some(CheckMode::Off),
+                    severity: None,
+                    params: BTreeMap::new(),
+                }],
+                maintenance_window_utc: Some("02:00-04:00".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let Json(loaded) = get_device_assignment(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(loaded, Some(saved));
+        assert!(matches!(
+            get_device_assignment(State(state), Path(DeviceId::new().to_string())).await,
+            Err(ApiError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn assignment_read_route_requires_session_and_exposes_nullable_state() {
+        use axum::{
+            body::Body,
+            http::{Request, header},
+        };
+        use tower::ServiceExt as _;
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "assignment-route").await;
+        let uri = format!("/api/v1/devices/{device}/assignment");
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let (cookie, _) =
+            crate::tests::create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(
+            serde_json::from_slice::<Option<DeviceAssignment>>(&body)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn assignment_clears_the_previous_maintenance_window() {
         let state = AppState::default();
         let app = crate::build_router(state.clone(), &[]);
@@ -1005,6 +1164,19 @@ mod tests {
             .await
             .expect("assign built-in pack");
             assert_eq!(assignment.pack_id, pack_id);
+            let Json(loaded) =
+                get_device_assignment(State(state.clone()), Path(device.to_string()))
+                    .await
+                    .expect("load assignment");
+            let loaded = loaded.expect("stored assignment");
+            assert_eq!(loaded.pack_id, assignment.pack_id);
+            assert_eq!(loaded.pack_version, assignment.pack_version);
+            assert_eq!(loaded.overrides, assignment.overrides);
+            assert_eq!(
+                loaded.maintenance_window_utc,
+                assignment.maintenance_window_utc
+            );
+            assert_eq!(loaded.resolved_checks, assignment.resolved_checks);
             let mut tx = pool.begin().await.expect("read transaction");
             let spec = lock_device_spec(&mut tx, device)
                 .await

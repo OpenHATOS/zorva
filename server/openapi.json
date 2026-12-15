@@ -82,6 +82,55 @@
         ],
         "type": "string"
       },
+      "CheckOverrideSchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CheckModeSchema"
+              }
+            ]
+          },
+          "params": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ParamValueSchema"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "severity": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CheckSeveritySchema"
+              }
+            ]
+          }
+        },
+        "required": [
+          "check_id"
+        ],
+        "type": "object"
+      },
+      "CheckSeveritySchema": {
+        "enum": [
+          "critical",
+          "high",
+          "medium",
+          "low"
+        ],
+        "type": "string"
+      },
       "ClientCertBundleSchema": {
         "properties": {
           "ca_cert_pem": {
@@ -273,6 +322,74 @@
           "event_id",
           "attempts",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "DeviceAssignmentRequestSchema": {
+        "properties": {
+          "maintenance_window_utc": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overrides": {
+            "items": {
+              "$ref": "#/components/schemas/CheckOverrideSchema"
+            },
+            "type": "array"
+          },
+          "pack_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pack_id"
+        ],
+        "type": "object"
+      },
+      "DeviceAssignmentSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "maintenance_window_utc": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overrides": {
+            "items": {
+              "$ref": "#/components/schemas/CheckOverrideSchema"
+            },
+            "type": "array"
+          },
+          "pack_id": {
+            "type": "string"
+          },
+          "pack_version": {
+            "type": "string"
+          },
+          "resolved_checks": {
+            "items": {
+              "$ref": "#/components/schemas/ResolvedCheckSchema"
+            },
+            "type": "array"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "pack_id",
+          "pack_version",
+          "overrides",
+          "resolved_checks",
+          "updated_at"
         ],
         "type": "object"
       },
@@ -626,6 +743,56 @@
         ],
         "type": "object"
       },
+      "ResolvedCheckSchema": {
+        "properties": {
+          "auto_confirm": {
+            "type": "boolean"
+          },
+          "check_id": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "excepted_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/CheckModeSchema"
+          },
+          "opt_in_fix": {
+            "type": "boolean"
+          },
+          "params": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ParamValueSchema"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "settings_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "check_id",
+          "mode",
+          "params",
+          "auto_confirm",
+          "confirmed",
+          "opt_in_fix"
+        ],
+        "type": "object"
+      },
       "SignedWireGuardBootstrapSchema": {
         "properties": {
           "key_id": {
@@ -812,6 +979,139 @@
         },
         "summary": "Returns the device certificate authority certificate in PEM format.",
         "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/assignment": {
+      "get": {
+        "operationId": "get_device_assignment",
+        "parameters": [
+          {
+            "description": "Device identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DeviceAssignmentSchema"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Current assignment, or null if none exists"
+          },
+          "400": {
+            "description": "Invalid device identifier"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns the stored assignment, or null if this device has no assignment.",
+        "tags": [
+          "packs"
+        ]
+      },
+      "put": {
+        "operationId": "assign_device_pack",
+        "parameters": [
+          {
+            "description": "Device identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceAssignmentRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAssignmentSchema"
+                }
+              }
+            },
+            "description": "Saved assignment"
+          },
+          "400": {
+            "description": "Invalid device identifier"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device or pack not found"
+          },
+          "422": {
+            "description": "Invalid override or parameters"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`PUT /api/v1/devices/{id}/assignment`",
+        "tags": [
+          "packs"
+        ]
       }
     },
     "/api/v1/devices/{id}/protection/events": {

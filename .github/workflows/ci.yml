@@ -73,6 +73,9 @@ jobs:
       - name: Audit console dependencies
         run: npm audit --audit-level=moderate
 
+      - name: Test assignment editing
+        run: npm run test:assignment
+
       - name: Generate the console
         run: npm run generate
 

@@ -255,3 +255,60 @@ pub(crate) struct StoredCheckPackSchema {
     /// Built-in packs are read-only.
     builtin: bool,
 }
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes check severity overrides")]
+pub(crate) enum CheckSeveritySchema {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes check assignment overrides")]
+pub(crate) struct CheckOverrideSchema {
+    check_id: String,
+    mode: Option<CheckModeSchema>,
+    severity: Option<CheckSeveritySchema>,
+    #[serde(default)]
+    params: std::collections::BTreeMap<String, ParamValueSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes a device assignment request")]
+pub(crate) struct DeviceAssignmentRequestSchema {
+    pack_id: String,
+    #[serde(default)]
+    overrides: Vec<CheckOverrideSchema>,
+    maintenance_window_utc: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes resolved assigned checks")]
+pub(crate) struct ResolvedCheckSchema {
+    check_id: String,
+    mode: CheckModeSchema,
+    params: std::collections::BTreeMap<String, ParamValueSchema>,
+    auto_confirm: bool,
+    confirmed: bool,
+    opt_in_fix: bool,
+    settings_key: Option<String>,
+    #[schema(format = DateTime)]
+    excepted_until: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes a saved device assignment")]
+pub(crate) struct DeviceAssignmentSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    pack_id: String,
+    pack_version: String,
+    overrides: Vec<CheckOverrideSchema>,
+    maintenance_window_utc: Option<String>,
+    resolved_checks: Vec<ResolvedCheckSchema>,
+    #[schema(format = DateTime)]
+    updated_at: String,
+}

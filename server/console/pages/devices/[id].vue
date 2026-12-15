@@ -89,7 +89,7 @@
         <div class="pack-controls">
           <label>
             Selected Pack
-            <select v-model="selectedPackId">
+            <select v-model="selectedPackId" :disabled="!assignmentReady" @change="onPackChange">
               <option v-for="p in packs" :key="p.id" :value="p.id">
                 {{ p.name }} (v{{ p.version }}){{ p.builtin ? ' [Built-in]' : ' [Custom]' }}
               </option>
@@ -97,7 +97,7 @@
           </label>
           <label>
             Maintenance Window (UTC)
-            <input v-model="maintenanceWindow" type="text" placeholder="02:00-04:00">
+            <input v-model="maintenanceWindow" type="text" placeholder="02:00-04:00" :disabled="!assignmentReady">
           </label>
         </div>
 
@@ -114,7 +114,7 @@
               <td><code>{{ entry.check_id }}</code></td>
               <td>{{ entry.mode }}</td>
               <td>
-                <select v-model="modeOverrides[entry.check_id]" :aria-label="`Override mode for ${entry.check_id}`">
+                <select v-model="modeOverrides[entry.check_id]" :disabled="!assignmentReady" :aria-label="`Override mode for ${entry.check_id}`">
                   <option :value="undefined">default ({{ entry.mode }})</option>
                   <option value="off">off</option>
                   <option value="report">report</option>
@@ -132,8 +132,10 @@
           </ul>
         </div>
 
+        <p v-if="assignmentError" class="error" role="alert">Could not load the current assignment. Reload before saving.</p>
+        <p v-else-if="assignmentReady && !selectedPack" class="error" role="alert">The assigned pack is unavailable. Select an available pack before saving.</p>
         <p v-if="assignMessage" style="margin-top: 0.5rem;">{{ assignMessage }}</p>
-        <button type="button" :disabled="savingAssignment" style="margin-top: 0.75rem;" @click="saveAssignment">
+        <button type="button" :disabled="savingAssignment || !assignmentReady || !selectedPack" style="margin-top: 0.75rem;" @click="saveAssignment">
           {{ savingAssignment ? 'Saving...' : 'Save Pack Assignment' }}
         </button>
       </div>
@@ -393,6 +395,8 @@
 </template>
 
 <script setup lang="ts">
+import { buildAssignmentOverrides } from '~/utils/assignment'
+import type { CheckMode } from '~/types/mdm'
 const route = useRoute()
 const id = computed(() => String(route.params.id))
 const {
@@ -404,6 +408,7 @@ const {
   getDeviceChecks,
   listCheckCatalog,
   listPacks,
+  getDeviceAssignment,
   assignDevicePack,
 } = useMdmApi()
 
@@ -454,12 +459,34 @@ const { data: checkCatalog } = await useAsyncData(
 )
 
 const { data: packs } = await useAsyncData('check-packs', () => listPacks())
-const selectedPackId = ref('recommended')
-const maintenanceWindow = ref(device.value?.spec.policies['patches.maintenance_window_utc'] ?? '')
-watch(device, value => {
-  maintenanceWindow.value = value?.spec.policies['patches.maintenance_window_utc'] ?? ''
-})
-const modeOverrides = reactive<Record<string, 'off' | 'report' | 'enforce'>>({})
+const { data: assignmentData, pending: assignmentPending, error: assignmentError } = await useAsyncData(
+  () => `device-assignment-${id.value}`,
+  async () => {
+    const deviceId = id.value
+    return { deviceId, assignment: await getDeviceAssignment(deviceId) }
+  },
+)
+const selectedPackId = ref('')
+const maintenanceWindow = ref('')
+const modeOverrides = reactive<Record<string, CheckMode | undefined>>({})
+const assignmentReady = computed(() => !assignmentPending.value && !assignmentError.value && assignmentData.value?.deviceId === id.value)
+
+function loadModes() {
+  for (const key of Object.keys(modeOverrides)) delete modeOverrides[key]
+  const assignment = assignmentData.value?.assignment
+  if (assignment?.pack_id === selectedPackId.value) {
+    for (const item of assignment.overrides) {
+      if (item.mode) modeOverrides[item.check_id] = item.mode
+    }
+  }
+}
+function onPackChange() { loadModes() }
+watch(assignmentData, value => {
+  if (!value || value.deviceId !== id.value) return
+  selectedPackId.value = value.assignment?.pack_id ?? (packs.value?.find(p => p.id === 'recommended')?.id ?? packs.value?.[0]?.id ?? '')
+  maintenanceWindow.value = value.assignment ? (value.assignment.maintenance_window_utc ?? '') : (device.value?.spec.policies['patches.maintenance_window_utc'] ?? '')
+  loadModes()
+}, { immediate: true })
 const savingAssignment = ref(false)
 const assignMessage = ref<string | null>(null)
 
@@ -480,22 +507,19 @@ const pendingDiff = computed(() => {
 })
 
 async function saveAssignment() {
-  if (!selectedPack.value) return
+  if (!selectedPack.value || !assignmentReady.value) return
   savingAssignment.value = true
   assignMessage.value = null
   try {
-    const overrides = selectedPack.value.entries
-      .filter(e => modeOverrides[e.check_id] && modeOverrides[e.check_id] !== e.mode)
-      .map(e => ({
-        check_id: e.check_id,
-        mode: modeOverrides[e.check_id],
-        params: {},
-      }))
-    await assignDevicePack(id.value, {
+    const overrides = buildAssignmentOverrides(selectedPack.value, assignmentData.value?.assignment ?? null, modeOverrides)
+    const deviceId = id.value
+    const saved = await assignDevicePack(deviceId, {
       pack_id: selectedPack.value.id,
       overrides,
       maintenance_window_utc: maintenanceWindow.value.trim() || null,
     })
+    if (id.value !== deviceId) return
+    assignmentData.value = { deviceId, assignment: saved }
     assignMessage.value = 'Assignment saved. Next sync will deliver the signed bundle.'
   } catch (err: unknown) {
     assignMessage.value = err instanceof Error ? err.message : 'Failed to save assignment.'
