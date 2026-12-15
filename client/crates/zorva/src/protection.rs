@@ -89,7 +89,15 @@ pub(crate) async fn fetch(
         ProtectionView::Events => client.protection_events(50).await.map(|events| {
             events
                 .into_iter()
-                .map(|event| format!("{:?} · {}\n{}", event.severity, event.summary, event.target))
+                .map(|event| {
+                    let mut line =
+                        format!("{:?} · {}\n{}", event.severity, event.summary, event.target);
+                    if let Some(hash) = event.file_sha256 {
+                        line.push_str("\nFile SHA-256: ");
+                        line.push_str(&hash);
+                    }
+                    line
+                })
                 .collect()
         }),
         ProtectionView::Quarantine => client.protection_quarantine().await.map(|entries| {

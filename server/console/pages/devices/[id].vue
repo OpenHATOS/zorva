@@ -83,6 +83,7 @@
               <time :datetime="event.occurred_at">{{ new Date(event.occurred_at).toLocaleString() }}</time>
             </div>
             <code v-if="event.target">{{ event.target }}</code>
+            <div v-if="event.file_sha256">File SHA-256: <code>{{ event.file_sha256 }}</code></div>
           </li>
         </ul>
       </div>

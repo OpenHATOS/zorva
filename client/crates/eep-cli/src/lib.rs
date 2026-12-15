@@ -333,6 +333,9 @@ fn format_events(events: &[SecurityEvent], as_json: bool) -> Result<String, serd
             "[{}] {:?} {:?} — {} ({})",
             ev.occurred_at, ev.severity, ev.kind, ev.summary, ev.target
         );
+        if let Some(hash) = &ev.file_sha256 {
+            let _ = writeln!(out, "  file SHA-256: {hash}");
+        }
         if let Some(proc_ctx) = &ev.process {
             let _ = writeln!(out, "  lineage: {}", proc_ctx.lineage);
             if let Some(sha) = &proc_ctx.process.sha256 {

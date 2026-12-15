@@ -122,6 +122,7 @@ directory.
 When an on-demand scan detects a malicious file, the agent records a protection
 event with the file path, SHA-256 hash, and matching rule. If protection event sync is enabled,
 the event can also be sent to the management server.
+The file hash appears in the local recent-events view and event command output.
 
 ## View protection details
 

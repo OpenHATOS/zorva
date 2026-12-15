@@ -1257,6 +1257,7 @@ Malicious file scan events include the scanned file's SHA-256 hash. Malicious
 results from on-demand file scans create detection events, even when the file is
 not quarantined. Download scans also record detections before
 attempting quarantine. Clean scan results do not create events.
+The device page displays the file hash for events that include it.
 
 The agent keeps queued events when the connection fails. The server
 acknowledges each stored batch. Administrators can read the recent reports
