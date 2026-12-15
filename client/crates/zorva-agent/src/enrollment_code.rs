@@ -38,12 +38,29 @@ pub(crate) async fn enroll(
                 "A management server is already configured.",
             );
         }
+        let wireguard_pubkey_b64 = state.enrollment_wireguard_public_key();
+        let wireguard_key_signature_b64 = match &wireguard_pubkey_b64 {
+            Some(key) => match state
+                .identity_key
+                .sign_wireguard_binding(guard.device.id, key)
+            {
+                Ok(signature) => Some(signature),
+                Err(_) => {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not sign the WireGuard public key.",
+                    );
+                }
+            },
+            None => None,
+        };
         CsrEnrollRequest {
             hostname: guard.device.hostname.clone(),
             platform: guard.device.platform,
             form_factor: guard.device.form_factor,
             csr: state.identity_key.sign_csr(guard.device.id),
-            wireguard_pubkey_b64: state.enrollment_wireguard_public_key(),
+            wireguard_pubkey_b64,
+            wireguard_key_signature_b64,
         }
     };
     let Ok(url) = reqwest::Url::parse(bundle.api_url.trim()) else {

@@ -4435,7 +4435,7 @@ mod tests {
         let csr = json!({"device_id": device_id, "public_key_b64": "key", "tpm_backed": false, "signature_b64": "signature"});
         let certificate = json!({"serial_hex": "01", "fingerprint_sha256": "fingerprint", "cert_pem": "cert", "ca_cert_pem": "ca", "not_before": "2026-01-01T00:00:00Z", "not_after": "2026-01-02T00:00:00Z"});
         let bootstrap = json!({"payload": {"device_id": device_id, "device_public_key_b64": "key", "address": "100.64.0.2/32", "server_public_key_b64": "server", "endpoint": "example.test:51820", "private_management_url": "https://example.test", "issued_at": "2026-01-01T00:00:00Z"}, "key_id": "key", "signature_b64": "signature"});
-        let request = json!({"hostname": "host", "platform": "fedora", "form_factor": "desktop", "csr": csr, "wireguard_pubkey_b64": "key"});
+        let request = json!({"hostname": "host", "platform": "fedora", "form_factor": "desktop", "csr": csr, "wireguard_pubkey_b64": "key", "wireguard_key_signature_b64": "signature"});
         let response = json!({"enrollment": "enrolled", "certificate": certificate, "wireguard_bootstrap": bootstrap});
         let request = serde_json::to_value(
             serde_json::from_value::<zorva_core::CsrEnrollRequest>(request).unwrap(),
@@ -6230,6 +6230,7 @@ mod tests {
                 form_factor: FormFactor::Desktop,
                 csr: identity.sign_csr(device_id),
                 wireguard_pubkey_b64: None,
+                wireguard_key_signature_b64: None,
             },
         )
         .await;
@@ -6535,6 +6536,7 @@ mod tests {
                         form_factor: FormFactor::Desktop,
                         csr: key.sign_csr(device_id),
                         wireguard_pubkey_b64: None,
+                        wireguard_key_signature_b64: None,
                     })
                     .expect("serialize csr"),
                 ))

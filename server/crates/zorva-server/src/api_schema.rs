@@ -153,6 +153,8 @@ pub(crate) struct CsrEnrollRequestSchema {
     csr: DeviceCsrSchema,
     /// Required on the public enrollment listener; base64 of a nonzero 32-byte key.
     wireguard_pubkey_b64: Option<String>,
+    /// Required with a `WireGuard` key when bootstrap is configured; signed by the device identity.
+    wireguard_key_signature_b64: Option<String>,
 }
 
 #[derive(utoipa::ToSchema)]

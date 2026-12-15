@@ -1038,7 +1038,11 @@ with `api_url` as a fallback. Without that option, an explicit `api_url`
 continues to take precedence.
 
 An agent that has `wireguard-tools` and a state path generates its WireGuard
-key locally and sends the public key with the enrollment request. The server
+key locally and signs the public key with its device identity in the enrollment
+request. The server checks that signature before it provisions the peer. Agents
+that do not send the signature cannot request a WireGuard bootstrap when public
+enrollment is configured, including through a private listener. Update agents
+before the server when you use public enrollment. The server
 signs a bootstrap payload with its active policy signing key. The payload
 carries the device identity, the device public key, the assigned tunnel
 address, the server public key and endpoint, and the private management URL.

@@ -2646,6 +2646,7 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
         form_factor,
         csr: state.identity_key.sign_csr(device_id),
         wireguard_pubkey_b64: None,
+        wireguard_key_signature_b64: None,
     };
     let Ok(http) = device_http_client(state, None).await else {
         return;
