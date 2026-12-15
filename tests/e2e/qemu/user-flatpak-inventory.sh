@@ -2,14 +2,26 @@
 # Exercise per-user Flatpak reporting and privacy in one Fedora guest.
 # Build the Fedora agent RPM first, or set ZORVA_AGENT_RPM. Override FEDORA_BASE_IMAGE if needed.
 set -euo pipefail
+if [[ "${ZORVA_USER_FLATPAK_TIMED:-}" != 1 ]]; then
+    export ZORVA_USER_FLATPAK_TIMED=1
+    exec timeout --signal=TERM --kill-after=15s 600s "$0" "$@"
+fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
-work=$(mktemp -d /tmp/zorva-user-flatpak-vm.XXXXXX)
+work_base=${ZORVA_USER_FLATPAK_WORK_DIR:-$root/target}
+[[ -d "$work_base" ]] || { echo 'Guest work directory does not exist' >&2; exit 1; }
+work_base=$(realpath "$work_base")
+python3 "$root/tests/e2e/qemu/check-host-capacity.py" "$work_base"
+work=$(mktemp -d "$work_base/zorva-user-flatpak-vm.XXXXXX")
 pid=''
+watchdog_pid=''
 cleanup() {
     result=$?
+    if [[ -n "$watchdog_pid" ]]; then kill "$watchdog_pid" 2>/dev/null || true; wait "$watchdog_pid" 2>/dev/null || true; fi
+    if [[ -e "$work/resource-stop" ]]; then result=1; fi
     if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     if (( result != 0 )); then tail -30 "$work/console.log" 2>/dev/null || true; fi
     rm -rf "$work"
+    exit "$result"
 }
 trap cleanup EXIT
 base=${FEDORA_BASE_IMAGE:-$root/target/qemu-cache/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2}
@@ -35,6 +47,15 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 1280 -smp 1 -nographic \
     -netdev "user,id=nat,hostfwd=tcp:127.0.0.1:$port-:22" \
     -device virtio-net-pci,netdev=nat >/dev/null 2>&1 &
 pid=$!
+(
+    if ! python3 "$root/tests/e2e/qemu/watch-host-capacity.py" "$pid" "$work_base" "$work/resource-stop"; then
+        touch "$work/resource-stop" || true
+        if [[ "$(ps -o ppid= -p "$pid" | tr -d ' ')" == "$$" ]]; then
+            kill "$pid" 2>/dev/null || true
+        fi
+    fi
+) &
+watchdog_pid=$!
 opts=(-i "$work/id" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2)
 ready=0
 for _ in $(seq 1 120); do
