@@ -2706,6 +2706,58 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn synced_dns_source_survives_privacy_filter_without_process_details() {
+        let directory =
+            std::env::temp_dir().join(format!("zorva-sync-test-{}", uuid::Uuid::new_v4()));
+        let config = ServiceConfig {
+            protection_event_sync: true,
+            ..ServiceConfig::default()
+        };
+        let protection_config = embedded_protection_config(&config, &directory);
+        let store = zorva_protect::store::Store::open_in_memory().unwrap();
+        let protection = zorva_protect::ServiceState::with_store(&protection_config, store.clone())
+            .expect("build protection state");
+        let mut state = ServiceState::new(&config);
+        state.protection = Some(protection);
+        let event: zorva_core::ProtectionEvent = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000007",
+            "kind": "network_fqdn_blocked", "severity": "high",
+            "summary": "Blocked DNS query", "target": "example.invalid", "rule_name": null,
+            "occurred_at": "2026-01-01T00:00:00Z", "network_src_ip": "2001:db8::20",
+            "process": {"process": {"pid": 42, "ppid": 1, "comm": "synthetic",
+                "cmdline": "private argument", "started_at": "2026-01-01T00:00:00Z"},
+                "ancestors": [], "lineage": "private lineage"}
+        }))
+        .unwrap();
+        store.insert_event(&event).unwrap();
+        let page = pending_protection_events(&state, "https://example.invalid")
+            .await
+            .expect("pending event");
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].network_src_ip, event.network_src_ip);
+        assert!(page.events[0].process.is_none());
+        assert!(store.list_events(1).unwrap()[0].process.is_some());
+        let wire = serde_json::to_string(&page).unwrap();
+        assert!(!wire.contains("private argument"));
+        assert!(!wire.contains("private lineage"));
+        assert!(wire.contains("2001:db8::20"));
+        state.inner.write().await.device.spec.protection = Some(zorva_core::ProtectionPolicy {
+            report_events: Some(false),
+            ..Default::default()
+        });
+        assert!(
+            pending_protection_events(&state, "https://example.invalid")
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            store.list_events(1).unwrap()[0].network_src_ip,
+            event.network_src_ip
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
     async fn user_flatpak_reports_are_scoped_to_socket_credentials() {
         let state = ServiceState::new(&ServiceConfig::default());
         let app = build_router(state.clone());
