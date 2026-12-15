@@ -581,7 +581,10 @@ mod tests {
         assert!(parse_dnf5_advisories_json(r#"{"unexpected": []}"#).is_err());
         assert!(parse_dnf5_advisories_json(r#"[{"unexpected": "record"}]"#).is_err());
         assert!(parse_dnf5_advisories_json(r#"[{"name": "FEDORA-1"}, {}]"#).is_err());
-        assert!(parse_dnf5_advisories_json("[]").unwrap().is_empty());
+        assert_eq!(
+            parse_dnf5_advisories_json("[]").unwrap(),
+            Vec::<SecurityAdvisory>::new()
+        );
         let inventory = inventory_from_queries(
             Vec::new(),
             parse_dnf5_advisories_json(r#"{"unexpected": []}"#),
