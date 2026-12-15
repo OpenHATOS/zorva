@@ -1922,8 +1922,11 @@ async fn sync_device(
             .await?
             .into_keys()
             .collect();
+    let status_times = checks_store::status_times(&state.store, Some(req.device_id)).await?;
     let (computed_state, _) = checks_store::score_device_results(
+        req.device_id,
         &check_results,
+        &status_times,
         &catalog_snapshot,
         &excepted_ids,
         synced_at,

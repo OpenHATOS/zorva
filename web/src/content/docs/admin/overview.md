@@ -1240,7 +1240,9 @@ has a secret, the webhook is signed.
 
 Device compliance uses the check severities reported by that device. A critical
 or high active, non-excepted failure makes the device non-compliant; a low or
-medium active, non-excepted failure makes it at risk. Stale devices are reported
+medium active, non-excepted failure makes it at risk. An active error or unknown
+status also makes it at risk after 24 hours in that status. Repeated reports, including a change between error and unknown, do not restart
+the timer. Disabling the check resets the timer. Stale devices are reported
 separately. The server retains the last reported check catalog when a later sync
 omits it. If no definition is available for a check, the server uses medium
 severity. Fleet check summaries use the highest reported severity when devices
