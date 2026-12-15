@@ -82,6 +82,27 @@ pub(crate) async fn postgres_device_catalog(
     }))
 }
 
+/// Loads the catalog reported by this device, with any in-memory baseline definitions.
+pub(crate) async fn device_catalog(
+    store: &DeviceStore,
+    device: DeviceId,
+) -> Result<BTreeMap<CheckId, CheckDefinition>, ApiError> {
+    match store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let mut catalog = guard.checks.catalog.clone();
+            if let Some(definitions) = guard.checks.device_catalogs.get(&device) {
+                catalog.extend(definitions.clone());
+            }
+            Ok(catalog)
+        }
+        DeviceStore::Postgres(pool) => {
+            let mut connection = pool.acquire().await.map_err(|_| ApiError::Internal)?;
+            postgres_device_catalog(&mut connection, device).await
+        }
+    }
+}
+
 /// Persists `results` for `device_id`, appending to `check_result_changes` only on status change.
 pub(crate) async fn persist_check_results(
     store: &DeviceStore,
@@ -270,6 +291,7 @@ pub(crate) async fn get_device_checks(
         crate::exceptions::active_excepted_map_for_device(&state.store, device_id, now).await?;
     let excepted_ids: BTreeSet<CheckId> = excepted_map.keys().cloned().collect();
     let excepted_checks: Vec<CheckId> = excepted_ids.iter().cloned().collect();
+    let catalog = device_catalog(&state.store, device_id).await?;
 
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -292,7 +314,7 @@ pub(crate) async fn get_device_checks(
             };
             let (dev_state, score) = score_device_results(
                 effective,
-                &guard.checks.catalog,
+                &catalog,
                 &excepted_ids,
                 rec.record.status.last_seen,
                 now,
@@ -354,7 +376,7 @@ pub(crate) async fn get_device_checks(
                 });
             }
             let (dev_state, score) =
-                score_device_results(&results, &BTreeMap::new(), &excepted_ids, last_seen, now);
+                score_device_results(&results, &catalog, &excepted_ids, last_seen, now);
             Ok(Json(DeviceChecksResponse {
                 device_id,
                 state: dev_state,
@@ -472,12 +494,16 @@ pub(crate) async fn get_fleet_compliance(
     }))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "combines per-device results and catalogs for both storage backends"
+)]
 pub(crate) async fn build_compliance_report_input(
     state: &AppState,
 ) -> Result<(ComplianceReportInput, BTreeMap<CheckId, CheckDefinition>), ApiError> {
     let now = Utc::now();
     let Json(definitions) = list_check_catalog(State(state.clone())).await?;
-    let catalog = definitions
+    let mut catalog: BTreeMap<CheckId, CheckDefinition> = definitions
         .into_iter()
         .map(|def| (def.id.clone(), def))
         .collect();
@@ -496,9 +522,25 @@ pub(crate) async fn build_compliance_report_input(
             .iter()
             .map(|e| e.check_id.clone())
             .collect();
+        let device_catalog: BTreeMap<_, _> = device
+            .definitions
+            .0
+            .into_iter()
+            .map(|definition| (definition.id.clone(), definition))
+            .collect();
+        // A fleet summary has one severity per check ID. Use the most severe
+        // definition when devices report different versions of that check.
+        for (id, definition) in &device_catalog {
+            let entry = catalog
+                .entry(id.clone())
+                .or_insert_with(|| definition.clone());
+            if definition.severity < entry.severity {
+                *entry = definition.clone();
+            }
+        }
         let (device_state, score) = score_device_results(
             &device.results.0,
-            &catalog,
+            &device_catalog,
             &excepted_ids,
             device.last_seen,
             now,
@@ -539,12 +581,17 @@ pub(crate) async fn build_compliance_report_input(
                     .map(|group| group.group_id.clone())
                     .collect();
                 let assignment = guard.packs.assignments.get(&id);
+                let mut definitions = guard.checks.catalog.clone();
+                if let Some(device_catalog) = guard.checks.device_catalogs.get(&id) {
+                    definitions.extend(device_catalog.clone());
+                }
                 add_device(FleetInput {
                     id: id.as_uuid(),
                     hostname: rec.record.hostname.clone(),
                     last_seen: rec.record.status.last_seen,
                     groups,
                     results: sqlx::types::Json(results.clone()),
+                    definitions: sqlx::types::Json(definitions.into_values().collect()),
                     pack_id: assignment.map(|a| a.pack_id.clone()),
                     pack_version: assignment.map(|a| a.pack_version.clone()),
                 });
@@ -581,6 +628,7 @@ struct FleetInput {
     last_seen: DateTime<Utc>,
     groups: Vec<String>,
     results: sqlx::types::Json<Vec<CheckResult>>,
+    definitions: sqlx::types::Json<Vec<CheckDefinition>>,
     pack_id: Option<String>,
     pack_version: Option<String>,
 }
@@ -596,7 +644,9 @@ async fn postgres_fleet_inputs(pool: &sqlx::PgPool) -> Result<Vec<FleetInput>, A
                          FROM check_results r WHERE r.device_id = d.id),
                         NULLIF(d.status->'check_results', 'null'::jsonb),
                         '[]'::jsonb
-                    ) AS results, a.pack_id, a.pack_version
+                    ) AS results,
+                    COALESCE((SELECT definitions FROM device_check_catalogs c WHERE c.device_id = d.id), '[]'::jsonb) AS definitions,
+                    a.pack_id, a.pack_version
                  FROM devices d
                  LEFT JOIN device_assignments a ON a.device_id = d.id",
     )
@@ -611,6 +661,109 @@ async fn postgres_fleet_inputs(pool: &sqlx::PgPool) -> Result<Vec<FleetInput>, A
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    async fn exercise_device_specific_severity(state: &AppState) {
+        let app = crate::build_router(state.clone(), &[]);
+        let check_id =
+            CheckId::parse(&format!("fixture.rule_{}", Uuid::new_v4().simple())).unwrap();
+        let mut devices = Vec::new();
+        for (severity, expected) in [
+            (Severity::Critical, DeviceState::NonCompliant),
+            (Severity::Low, DeviceState::AtRisk),
+        ] {
+            let id = DeviceId::new();
+            let peer = crate::tests::register_test_device(&app, id, "severity-fixture").await;
+            let mut request = crate::tests::build_test_sync_req(id, "severity-fixture");
+            request.check_catalog = vec![CheckDefinition {
+                id: check_id.clone(),
+                title: "Severity fixture".to_owned(),
+                description: String::new(),
+                area: "fixture".to_owned(),
+                severity,
+                default_mode: CheckMode::Report,
+                remediation_kind: zorva_core::RemediationKind::Manual,
+                remediation_hint: String::new(),
+                requires_confirmation: false,
+                reboot_required: false,
+                params: Vec::new(),
+                references: Vec::new(),
+            }];
+            request.status.check_results = vec![CheckResult {
+                check_id: check_id.clone(),
+                status: CheckStatus::Fail,
+                mode: CheckMode::Report,
+                enforcement: zorva_core::EnforcementOutcome::NotAttempted,
+                summary: "failed".to_owned(),
+                details: None,
+                remediation_hint: None,
+                evaluated_at: Utc::now(),
+                duration_ms: 0,
+            }];
+            let response = crate::tests::test_sync(&app, peer.clone(), &request).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let Json(first_record) = crate::get_device(State(state.clone()), Path(id.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(first_record.status.state, expected);
+            // An older or incremental sync may omit the catalog. The saved definitions still apply.
+            request.check_catalog.clear();
+            let response = crate::tests::test_sync(&app, peer, &request).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let Json(record) = crate::get_device(State(state.clone()), Path(id.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(record.status.state, expected);
+            let Json(checks) = get_device_checks(State(state.clone()), Path(id.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(checks.state, expected);
+            devices.push((id, expected));
+        }
+        let (report, catalog) = build_compliance_report_input(state).await.unwrap();
+        assert_eq!(catalog[&check_id].severity, Severity::Critical);
+        for (id, expected) in &devices {
+            assert_eq!(
+                report
+                    .devices
+                    .iter()
+                    .find(|row| row.device_id == *id)
+                    .unwrap()
+                    .state,
+                *expected
+            );
+        }
+        if let DeviceStore::Postgres(pool) = &state.store {
+            for (id, _) in devices {
+                sqlx::query("DELETE FROM devices WHERE id = $1")
+                    .bind(id.as_uuid())
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_compliance_uses_each_devices_reported_severity() {
+        exercise_device_specific_severity(&AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_compliance_uses_each_devices_reported_severity() {
+        use sqlx::Connection as _;
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        // Sync emits alerts; serialize with tests that inspect shared alert channels.
+        let mut test_lock = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(784632901)")
+            .execute(&mut test_lock)
+            .await
+            .unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        exercise_device_specific_severity(&state).await;
+    }
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]

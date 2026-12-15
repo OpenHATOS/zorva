@@ -1709,9 +1709,14 @@ async fn sync_device(
 
     let synced_at = Utc::now();
     let check_results = status.check_results.clone();
-    let catalog_snapshot = match &state.store {
-        DeviceStore::Memory(mem) => mem.read().await.checks.catalog.clone(),
-        DeviceStore::Postgres(_) => std::collections::BTreeMap::new(),
+    let catalog_snapshot = if req.check_catalog.is_empty() {
+        checks_store::device_catalog(&state.store, req.device_id).await?
+    } else {
+        req.check_catalog
+            .iter()
+            .cloned()
+            .map(|definition| (definition.id.clone(), definition))
+            .collect()
     };
     let excepted_ids: std::collections::BTreeSet<zorva_core::CheckId> =
         exceptions::active_excepted_map_for_device(&state.store, req.device_id, synced_at)
