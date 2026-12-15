@@ -36,6 +36,7 @@ pub struct App {
     enrolling_with_code: bool,
     status: Option<LocalServiceStatus>,
     health: Option<LocalChecksResponse>,
+    package_advisories: Option<Result<zorva_core::PackageInventory, String>>,
     vulnerabilities: Option<Result<LocalVulnerabilities, String>>,
     protection: Option<Result<zorva_core::protection::ServiceStatus, String>>,
     protection_details: ProtectionDetails,
@@ -60,6 +61,8 @@ pub enum Message {
     CloseProtection,
     /// Cached device health checks loaded.
     ChecksLoaded(Result<Box<LocalChecksResponse>, String>),
+    /// Local package-manager advisory inventory loaded.
+    PackageAdvisoriesLoaded(Result<Box<zorva_core::PackageInventory>, String>),
     /// Cached vulnerability matches loaded from the local agent.
     VulnerabilitiesLoaded(Result<Box<LocalVulnerabilities>, String>),
     /// User clicked "Re-run Checks".
@@ -90,6 +93,7 @@ impl App {
             enrolling_with_code: false,
             status: None,
             health: None,
+            package_advisories: None,
             vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
@@ -142,11 +146,8 @@ impl App {
                 self.health = Some(*health);
                 Task::none()
             }
-            Message::ChecksLoaded(Err(err)) => {
-                self.busy = false;
-                self.banner = format!("Checks unavailable: {err}");
-                Task::none()
-            }
+            Message::ChecksLoaded(Err(err)) => self.set_checks_error(&err),
+            Message::PackageAdvisoriesLoaded(result) => self.set_package_advisories(result),
             Message::RunChecks => {
                 self.busy = true;
                 "Re-evaluating local security checks...".clone_into(&mut self.banner);
@@ -268,7 +269,22 @@ impl App {
                 fetch_vulnerabilities(self.service_url.clone()),
                 Message::VulnerabilitiesLoaded,
             ),
+            Task::perform(
+                fetch_package_advisories(self.service_url.clone()),
+                Message::PackageAdvisoriesLoaded,
+            ),
         ])
+    }
+
+    fn package_advisory_view(&self) -> iced::widget::Column<'_, Message> {
+        let lines = match &self.package_advisories {
+            Some(Ok(inventory)) => package_advisory_lines(inventory),
+            Some(Err(_)) => vec!["Package security advisories unavailable.".to_owned()],
+            None => vec!["Package security advisories: loading...".to_owned()],
+        };
+        lines
+            .into_iter()
+            .fold(column![].spacing(4), |items, line| items.push(text(line)))
     }
 
     fn set_vulnerabilities(
@@ -276,6 +292,20 @@ impl App {
         result: Result<Box<LocalVulnerabilities>, String>,
     ) -> Task<Message> {
         self.vulnerabilities = Some(result.map(|value| *value));
+        Task::none()
+    }
+
+    fn set_package_advisories(
+        &mut self,
+        result: Result<Box<zorva_core::PackageInventory>, String>,
+    ) -> Task<Message> {
+        self.package_advisories = Some(result.map(|inventory| *inventory));
+        Task::none()
+    }
+
+    fn set_checks_error(&mut self, error: &str) -> Task<Message> {
+        self.busy = false;
+        self.banner = format!("Checks unavailable: {error}");
         Task::none()
     }
 
@@ -487,6 +517,7 @@ impl App {
             text(protection_summary),
             self.protection_details.view(),
             health_summary,
+            self.package_advisory_view(),
             self.vulnerability_view(),
             controls,
         ]
@@ -576,6 +607,48 @@ async fn fetch_vulnerabilities(service_url: String) -> Result<Box<LocalVulnerabi
         .map_err(|err| err.to_string())
 }
 
+async fn fetch_package_advisories(
+    service_url: String,
+) -> Result<Box<zorva_core::PackageInventory>, String> {
+    let client = LocalServiceClient::new(service_url).map_err(|err| err.to_string())?;
+    client
+        .packages(true)
+        .await
+        .map(Box::new)
+        .map_err(|err| err.to_string())
+}
+
+fn package_advisory_lines(inventory: &zorva_core::PackageInventory) -> Vec<String> {
+    if inventory.summary.security_advisories_status != zorva_core::PackageDataStatus::Available {
+        return vec!["Package security advisories: unknown (data unavailable).".to_owned()];
+    }
+    let mut lines = vec![format!(
+        "Package security advisories: {} (inventory collected {})",
+        inventory.security_advisories.len(),
+        inventory.collected_at
+    )];
+    for advisory in inventory.security_advisories.iter().take(6) {
+        let cves = if advisory.cves.is_empty() {
+            "No CVEs reported".to_owned()
+        } else {
+            advisory.cves.join(", ")
+        };
+        lines.push(format!(
+            "{} [{}]: {} — {cves}",
+            advisory.id, advisory.severity, advisory.title
+        ));
+    }
+    if !inventory.security_advisories.is_empty() {
+        lines.push(
+            "Review package updates with zorva-cli inventory packages --security-only.".to_owned(),
+        );
+    }
+    if inventory.security_advisories.len() > 6 {
+        lines.push("More advisories are available in the CLI.".to_owned());
+    }
+    lines
+}
+
 async fn run_checks(service_url: String) -> Result<Box<LocalChecksResponse>, String> {
     let client = LocalServiceClient::new(service_url).map_err(|e| e.to_string())?;
     client
@@ -618,6 +691,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn package_advisories_show_details_and_do_not_hide_unavailable_data() {
+        let advisory = zorva_core::SecurityAdvisory {
+            id: "FEDORA-2026-test".into(),
+            title: "Example update".into(),
+            severity: zorva_core::AdvisorySeverity::Important,
+            cves: vec!["CVE-2026-12345".into()],
+            packages: vec!["example".into()],
+            issued_at: None,
+        };
+        let mut inventory = zorva_core::PackageInventory::from_parts(
+            std::time::SystemTime::now().into(),
+            vec![],
+            vec![],
+            vec![advisory],
+        );
+        let lines = package_advisory_lines(&inventory).join("\n");
+        assert!(lines.contains("FEDORA-2026-test"));
+        assert!(lines.contains("CVE-2026-12345"));
+        assert!(lines.contains("--security-only"));
+        inventory.summary.security_advisories_status = zorva_core::PackageDataStatus::Unavailable;
+        let lines = package_advisory_lines(&inventory).join("\n");
+        assert!(lines.contains("unknown"));
+        assert!(!lines.contains("FEDORA-2026-test"));
+    }
+
+    #[test]
     fn enrollment_code_is_redacted_and_cleared_after_invalid_submission() {
         let (mut app, _) = App::new(DEFAULT_SERVICE_URL.to_owned());
         let input = EnrollmentCodeInput("example-secret".to_owned());
@@ -641,6 +740,7 @@ mod tests {
             enrolling_with_code: false,
             status: None,
             health: None,
+            package_advisories: None,
             vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
@@ -663,6 +763,7 @@ mod tests {
             enrolling_with_code: false,
             status: None,
             health: None,
+            package_advisories: None,
             vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
