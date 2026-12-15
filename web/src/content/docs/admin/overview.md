@@ -1251,6 +1251,8 @@ Set `ZORVA_SYNC_PROTECTION_EVENTS=true` on a managed device to send local
 protection events over authenticated HTTPS sync. Reports include event
 descriptions, rule names, and targets such as file paths. Process command
 lines and lineage stay on the device.
+Malicious results from on-demand file scans create detection events, even when
+the file is not quarantined. Clean scan results do not create events.
 
 The agent keeps queued events when the connection fails. The server
 acknowledges each stored batch. Administrators can read the recent reports

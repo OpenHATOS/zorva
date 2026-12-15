@@ -1315,6 +1315,27 @@ async fn post_scan(
             .map_err(|e| ServiceError::Internal(e.to_string()))?
             .map_err(|e| ServiceError::Internal(format!("scan failed: {e}")))?;
 
+    if report.verdict == ScanVerdict::Malicious {
+        let event = SecurityEvent {
+            execution_outcome: None,
+            id: Uuid::new_v4(),
+            kind: EventKind::FileMalicious,
+            mitre_techniques: zorva_core::protection::event_techniques(EventKind::FileMalicious),
+            severity: AlertSeverity::High,
+            summary: format!(
+                "Malicious file detected by on-demand scan: `{}`",
+                report.path
+            ),
+            target: report.path.clone(),
+            rule_name: report.rule_name.clone(),
+            occurred_at: Timestamp::now(),
+            process: None,
+        };
+        state.store.insert_event(&event).map_err(|error| {
+            ServiceError::Internal(format!("could not record scan detection: {error}"))
+        })?;
+    }
+
     if report.verdict == ScanVerdict::Malicious && req.quarantine_if_malicious {
         let q_dir = state.quarantine_dir.clone();
         let store = state.store.clone();
@@ -2120,6 +2141,53 @@ mod tests {
             sync_interval_secs: 30,
             hostname: Some("fedora-test".to_owned()),
         }
+    }
+
+    #[tokio::test]
+    async fn on_demand_malicious_scan_records_detection_without_quarantine() {
+        let dir = tempdir().unwrap();
+        let config = test_config(dir.path().to_path_buf());
+        let state = ServiceState::in_memory(&config, dir.path().join("quarantine")).unwrap();
+        let app = build_router(state.clone());
+        let file = dir.path().join("sample");
+        std::fs::write(&file, EICAR_SIGNATURE).unwrap();
+        let scan = |path: &Path| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/scan")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&ScanRequest {
+                        path: path.display().to_string(),
+                        quarantine_if_malicious: false,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(scan(&file)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(file.exists());
+        let events = state.store.list_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::FileMalicious);
+        assert_eq!(events[0].target, file.to_string_lossy());
+        assert!(events[0].rule_name.is_some());
+        let pending = state
+            .pending_event_page("https://management.example", 10)
+            .unwrap();
+        assert_eq!(pending.events.len(), 1);
+        assert_eq!(pending.events[0].id, events[0].id);
+        let projected = zorva_core::protection::ocsf::project(&events[0]);
+        assert_eq!(serde_json::to_value(projected).unwrap()["class_uid"], 2004);
+
+        let clean = dir.path().join("clean");
+        std::fs::write(&clean, b"ordinary file").unwrap();
+        assert_eq!(
+            app.oneshot(scan(&clean)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(state.store.list_events(10).unwrap().len(), 1);
     }
 
     #[tokio::test]

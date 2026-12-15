@@ -110,6 +110,9 @@ Run `sudo zorva-cli protect scan /path/to/file` to scan a file. Read the result 
 the terminal.
 
 To quarantine the file if the scan finds a threat, add `--quarantine`.
+When an on-demand scan detects a malicious file, the agent records a protection
+event with the file path and matching rule. If protection event sync is enabled,
+the event can also be sent to the management server.
 
 ## View protection details
 
