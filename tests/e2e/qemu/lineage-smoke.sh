@@ -8,6 +8,7 @@ fi
 # Build debug binaries first, or set ZORVA_LINEAGE_AGENT_RPM to an agent RPM.
 # Set ZORVA_LINEAGE_SELINUX=1 with an RPM to build and test the current policy.
 # Set ZORVA_LINEAGE_DIAGNOSTICS=1 to expose SELinux dontaudit denials in the guest.
+# Set ZORVA_LINEAGE_AGENT_OVERRIDE to test a replacement binary in the RPM guest.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 base="$root/target/qemu-cache/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
 run_dir=$(mktemp -d "$root/target/lineage-vm-XXXXXX")
@@ -29,6 +30,9 @@ fi
 rpm_path="${ZORVA_LINEAGE_AGENT_RPM:-}"
 selinux="${ZORVA_LINEAGE_SELINUX:-0}"
 diagnostics="${ZORVA_LINEAGE_DIAGNOSTICS:-0}"
+override="${ZORVA_LINEAGE_AGENT_OVERRIDE:-}"
+[[ -z "$override" || "$diagnostics" == 1 ]] || { echo "Agent override requires diagnostics mode" >&2; exit 1; }
+if [[ -n "$override" ]]; then test -f "$override"; override="$(realpath "$override")"; sha256sum "$override"; fi
 [[ "$diagnostics" == 0 || "$diagnostics" == 1 ]] || { echo 'ZORVA_LINEAGE_DIAGNOSTICS must be 0 or 1' >&2; exit 1; }
 [[ "$diagnostics" == 0 || "$selinux" == 1 ]] || { echo 'Diagnostics require SELinux mode' >&2; exit 1; }
 [[ "$selinux" == 0 || "$selinux" == 1 ]] || { echo 'ZORVA_LINEAGE_SELINUX must be 0 or 1' >&2; exit 1; }
@@ -80,6 +84,9 @@ echo 'Fedora guest ready; copying test inputs.'
 mode=debug
 if [[ -n "$rpm_path" ]]; then
     mode=rpm
+    if [[ -n "$override" ]]; then
+        scp -q "${ssh_opts[@]}" -P "$port" "$override" fedora@127.0.0.1:/tmp/zorvad-override
+    fi
     scp -q "${ssh_opts[@]}" -P "$port" "$rpm_path" fedora@127.0.0.1:/tmp/zorva-lineage.rpm
     if [[ "$selinux" == 1 ]]; then
         tar -cf "$run_dir/policy-source.tar" -C "$root/client" deploy/selinux/mdm_serviced.te \
@@ -91,7 +98,7 @@ if [[ -n "$rpm_path" ]]; then
 else
     scp -q "${ssh_opts[@]}" -P "$port" "$root/client/target/debug/zorvad" "$root/client/target/debug/zorva-cli" fedora@127.0.0.1:/tmp/
 fi
-ssh "${ssh_opts[@]}" -p "$port" fedora@127.0.0.1 "sudo bash -s -- $mode $selinux $diagnostics" <<'GUEST'
+ssh "${ssh_opts[@]}" -p "$port" fedora@127.0.0.1 "sudo bash -s -- $mode $selinux $diagnostics $([[ -n "$override" ]] && echo 1 || echo 0)" <<'GUEST'
 set -euo pipefail
 trap 'journalctl -u zorvad -u auditd -n 80 --no-pager || true; if command -v ausearch >/dev/null; then ausearch -m AVC,USER_AVC -ts boot 2>/dev/null | grep -F mdm_serviced_t | tail -50 || true; auditctl -s || true; fi' ERR
 install -d /run/zorva /var/lib/zorva /tmp/zorva-lineage-watch
@@ -117,6 +124,12 @@ if [[ "$1" == rpm ]]; then
       echo 'Guest SELinux dontaudit rules are disabled for diagnosis.'
     fi
   fi
+  if [[ "$4" == 1 ]]; then
+    install -m 0755 /tmp/zorvad-override /usr/bin/zorvad
+    restorecon /usr/bin/zorvad
+    echo 'Testing replacement agent binary in the installed RPM environment.'
+    sha256sum /usr/bin/zorvad
+  fi
   cli=/usr/bin/zorva-cli
   service=zorvad
   install -d /etc/systemd/system/zorvad.service.d
@@ -130,6 +143,9 @@ Environment=ZORVA_PROTECTION_WATCH_DIRS=/tmp/zorva-lineage-watch
 Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=5000
 Environment=ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true
 UNIT
+  if [[ "$3" == 1 ]]; then
+    echo 'Environment=RUST_LOG=zorva_protect::scanner::fanotify=debug' >> /etc/systemd/system/zorvad.service.d/lineage-test.conf
+  fi
   systemctl daemon-reload
   systemctl start "$service"
   if [[ "$2" == 1 ]]; then
@@ -215,7 +231,12 @@ sys.exit(1)
         if [[ "$3" == 1 ]]; then
           echo 'Diagnostic read from the agent mount namespace:'
           nsenter -t "$service_pid" -m -- ls -l "/proc/$parent/comm" "/proc/$parent/stat" || true
-          sed -n '/^Cap\(Inh\|Prm\|Eff\|Bnd\|Amb\):/p' "/proc/$service_pid/status" || true
+          echo 'Agent credentials and process mount:'
+          sed -n '/^\(Uid\|Gid\|Groups\|CapInh\|CapPrm\|CapEff\|CapBnd\|CapAmb\|NoNewPrivs\):/p' "/proc/$service_pid/status" || true
+          awk '$5 == "/proc" {print}' "/proc/$service_pid/mountinfo" || true
+          echo 'Agent and missing parent user namespaces:'
+          readlink "/proc/$service_pid/ns/user" "/proc/$parent/ns/user" || true
+          sed -n '/^\(Uid\|Gid\):/p' "/proc/$parent/status" || true
         fi
       fi
       break

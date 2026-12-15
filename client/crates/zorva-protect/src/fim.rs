@@ -227,6 +227,25 @@ pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
                 format!("FIM path {} is not absolute", root.display()),
             ));
         }
+        // Checking only the final component would silently follow a symlink
+        // in a configured root's parent path. Reject it without advancing the
+        // baseline so that a path change cannot hide earlier monitored files.
+        for parent in root.ancestors().skip(1) {
+            match fs::symlink_metadata(parent) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "FIM path {} has a symbolic link in its parent path",
+                            root.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         match record(root, &mut baseline, 0) {
             Ok(()) => {}
             Err(error)
@@ -430,6 +449,20 @@ mod tests {
     fn rejects_relative_roots() {
         let error = capture(&[PathBuf::from("relative/path")]).expect_err("reject relative root");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn rejects_a_symbolic_link_in_a_configured_roots_parent_path() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("linked-parent");
+        let actual = dir.join("actual");
+        fs::create_dir(&actual).unwrap();
+        fs::write(actual.join("config"), b"data").unwrap();
+        let link = dir.join("link");
+        symlink(&actual, &link).unwrap();
+        let error = capture(&[link.join("config")]).expect_err("reject linked parent");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

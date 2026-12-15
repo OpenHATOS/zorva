@@ -715,10 +715,17 @@ mod linux_impl {
     fn read_process_node(pid: u32, include_cmdline: bool) -> Option<ProcessNode> {
         let base = PathBuf::from(format!("/proc/{pid}"));
         let comm = std::fs::read_to_string(base.join("comm"))
+            .map_err(
+                |error| debug!(pid, %error, "could not read process comm for execution lineage"),
+            )
             .ok()?
             .trim()
             .to_owned();
-        let stat = std::fs::read_to_string(base.join("stat")).ok()?;
+        let stat = std::fs::read_to_string(base.join("stat"))
+            .map_err(
+                |error| debug!(pid, %error, "could not read process stat for execution lineage"),
+            )
+            .ok()?;
         let parent_pid: u32 = stat
             .rsplit_once(')')?
             .1
