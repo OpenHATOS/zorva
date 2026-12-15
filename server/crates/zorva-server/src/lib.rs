@@ -1111,6 +1111,11 @@ async fn healthz() -> &'static str {
     mesh::list_resources,
     mesh::list_mesh_nodes,
     mesh::approve_mesh_subnets,
+    mesh::register_mesh_node,
+    mesh::get_network_map,
+    mesh::issue_relay_ticket,
+    mesh::issue_mesh_cert,
+    mesh::list_mesh_certs,
     mesh::upsert_resource,
     mesh::delete_resource,
     mesh::list_grants,
@@ -3145,6 +3150,136 @@ mod tests {
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks related mesh wire types and authentication"
+    )]
+    fn mesh_device_openapi_matches_wire_types_and_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let device_id = DeviceId::new();
+        let now = Utc::now();
+        let node = zorva_core::MeshNodeConfig {
+            device_id,
+            ipv4_cgnat: "100.64.0.1".parse().unwrap(),
+            ipv6_ula: None,
+            wireguard_pubkey: "key".into(),
+            endpoints: vec![],
+            advertised_subnets: vec![],
+            magic_dns_label: "node".into(),
+        };
+        let registration = zorva_core::MeshRegisterRequest {
+            device_id,
+            wireguard_pubkey: "key".into(),
+            endpoints: vec![],
+            advertised_subnets: vec![],
+            magic_dns_label: None,
+        };
+        let dns = zorva_core::DnsRecord {
+            fqdn: "node.mesh.internal".into(),
+            ipv4: node.ipv4_cgnat,
+            ipv6: None,
+        };
+        let rule = zorva_core::CompiledPacketRule {
+            grant_id: "grant".into(),
+            destination: "100.64.0.1/32".into(),
+            ports: vec![],
+        };
+        let ingress = zorva_core::MeshIngressRule {
+            source: "100.64.0.2".parse().unwrap(),
+            ports: vec![],
+        };
+        let payload = zorva_core::NetworkMapPayload {
+            self_node: node,
+            peers: vec![],
+            dns_records: vec![dns.clone()],
+            packet_rules: vec![rule.clone()],
+            ingress_rules: vec![ingress.clone()],
+            compiled_at: now,
+        };
+        let signed = zorva_core::SignedNetworkMap {
+            payload: payload.clone(),
+            key_id: "key".into(),
+            signature_b64: "signature".into(),
+        };
+        let cert_request = zorva_core::MeshCertRequest {
+            device_id,
+            fqdn: "node.mesh.internal".into(),
+            public_key_b64: "key".into(),
+            ttl_hours: None,
+        };
+        let cert = zorva_core::MeshCertResponse {
+            cert_id: "cert".into(),
+            device_id,
+            fqdn: "node.mesh.internal".into(),
+            cert_pem: "pem".into(),
+            ca_pem: "ca".into(),
+            expires_at: now,
+        };
+        let ticket = zorva_core::relay::RelayTicket {
+            token: "ticket".into(),
+            expires_at: 42,
+        };
+        for (schema, wire) in [
+            (
+                "MeshRegisterRequestSchema",
+                serde_json::to_value(registration).unwrap(),
+            ),
+            ("MeshDnsRecordSchema", serde_json::to_value(dns).unwrap()),
+            ("MeshPacketRuleSchema", serde_json::to_value(rule).unwrap()),
+            (
+                "MeshIngressRuleSchema",
+                serde_json::to_value(ingress).unwrap(),
+            ),
+            (
+                "NetworkMapPayloadSchema",
+                serde_json::to_value(payload).unwrap(),
+            ),
+            (
+                "SignedNetworkMapSchema",
+                serde_json::to_value(signed).unwrap(),
+            ),
+            (
+                "MeshCertRequestSchema",
+                serde_json::to_value(cert_request).unwrap(),
+            ),
+            (
+                "MeshCertResponseSchema",
+                serde_json::to_value(cert).unwrap(),
+            ),
+            ("RelayTicketSchema", serde_json::to_value(ticket).unwrap()),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][schema]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        for (path, method) in [
+            ("/api/v1/mesh/register", "post"),
+            ("/api/v1/mesh/map/{id}", "get"),
+            ("/api/v1/mesh/relay-ticket/{id}", "post"),
+            ("/api/v1/mesh/certs", "post"),
+        ] {
+            assert_eq!(
+                spec["paths"][path][method]["security"][0]["device_certificate"],
+                serde_json::json!([])
+            );
+        }
+        assert_eq!(
+            spec["paths"]["/api/v1/mesh/certs"]["get"]["security"][0]["admin_session"],
+            serde_json::json!([])
+        );
+        assert!(
+            spec["paths"]["/api/v1/mesh/relay-ticket/{id}"]["post"]["responses"]["200"]["headers"]
+                .get("Cache-Control")
+                .is_some()
+        );
     }
 
     #[test]

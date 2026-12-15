@@ -1257,6 +1257,7 @@ certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
 audit and sink configuration, administrator session, user, role and audit APIs,
 mesh node, resource and access-grant administration,
+device mesh registration, signed maps, certificates and relay tickets,
 desired host-isolation state endpoints, signed-command queue and result APIs,
 recovery-key escrow, reveal and audit APIs,
 device unenrolment, revocation and tamper-event APIs,

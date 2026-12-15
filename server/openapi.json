@@ -1740,6 +1740,107 @@
         ],
         "type": "object"
       },
+      "MeshCertRequestSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "fqdn": {
+            "type": "string"
+          },
+          "public_key_b64": {
+            "type": "string"
+          },
+          "ttl_hours": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "device_id",
+          "fqdn",
+          "public_key_b64"
+        ],
+        "type": "object"
+      },
+      "MeshCertResponseSchema": {
+        "properties": {
+          "ca_pem": {
+            "type": "string"
+          },
+          "cert_id": {
+            "type": "string"
+          },
+          "cert_pem": {
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "fqdn": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cert_id",
+          "device_id",
+          "fqdn",
+          "cert_pem",
+          "ca_pem",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "MeshDnsRecordSchema": {
+        "properties": {
+          "fqdn": {
+            "type": "string"
+          },
+          "ipv4": {
+            "format": "ipv4",
+            "type": "string"
+          },
+          "ipv6": {
+            "format": "ipv6",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "fqdn",
+          "ipv4"
+        ],
+        "type": "object"
+      },
+      "MeshIngressRuleSchema": {
+        "properties": {
+          "ports": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "ports"
+        ],
+        "type": "object"
+      },
       "MeshNodeConfigSchema": {
         "properties": {
           "advertised_subnets": {
@@ -1781,6 +1882,105 @@
           "ipv4_cgnat",
           "wireguard_pubkey",
           "magic_dns_label"
+        ],
+        "type": "object"
+      },
+      "MeshPacketRuleSchema": {
+        "properties": {
+          "destination": {
+            "type": "string"
+          },
+          "grant_id": {
+            "type": "string"
+          },
+          "ports": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "grant_id",
+          "destination",
+          "ports"
+        ],
+        "type": "object"
+      },
+      "MeshRegisterRequestSchema": {
+        "properties": {
+          "advertised_subnets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "endpoints": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "magic_dns_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wireguard_pubkey": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "wireguard_pubkey"
+        ],
+        "type": "object"
+      },
+      "NetworkMapPayloadSchema": {
+        "properties": {
+          "compiled_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "dns_records": {
+            "items": {
+              "$ref": "#/components/schemas/MeshDnsRecordSchema"
+            },
+            "type": "array"
+          },
+          "ingress_rules": {
+            "items": {
+              "$ref": "#/components/schemas/MeshIngressRuleSchema"
+            },
+            "type": "array"
+          },
+          "packet_rules": {
+            "items": {
+              "$ref": "#/components/schemas/MeshPacketRuleSchema"
+            },
+            "type": "array"
+          },
+          "peers": {
+            "items": {
+              "$ref": "#/components/schemas/MeshNodeConfigSchema"
+            },
+            "type": "array"
+          },
+          "self_node": {
+            "$ref": "#/components/schemas/MeshNodeConfigSchema"
+          }
+        },
+        "required": [
+          "self_node",
+          "peers",
+          "dns_records",
+          "packet_rules",
+          "compiled_at"
         ],
         "type": "object"
       },
@@ -2163,6 +2363,23 @@
         ],
         "type": "object"
       },
+      "RelayTicketSchema": {
+        "properties": {
+          "expires_at": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "token": {
+            "format": "password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "RemediationKindSchema": {
         "enum": [
           "automatic",
@@ -2476,6 +2693,25 @@
           "completed"
         ],
         "type": "string"
+      },
+      "SignedNetworkMapSchema": {
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NetworkMapPayloadSchema"
+          },
+          "signature_b64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "payload",
+          "key_id",
+          "signature_b64"
+        ],
+        "type": "object"
       },
       "SignedPolicyBundleSchema": {
         "description": "A signed policy bundle returned to the device.",
@@ -7082,6 +7318,91 @@
         ]
       }
     },
+    "/api/v1/mesh/certs": {
+      "get": {
+        "operationId": "list_mesh_certs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MeshCertResponseSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Issued mesh certificates"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists issued short-lived internal TLS certificates (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError::Forbidden`] if the device is not authorized for `req.fqdn`.",
+        "operationId": "issue_mesh_cert",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MeshCertRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshCertResponseSchema"
+                }
+              }
+            },
+            "description": "Issued mesh certificate"
+          },
+          "400": {
+            "description": "Invalid certificate request"
+          },
+          "401": {
+            "description": "Missing or unrecognized device certificate"
+          },
+          "403": {
+            "description": "Device is not authorized for the certificate or its identity is invalid"
+          },
+          "404": {
+            "description": "Mesh node not found"
+          },
+          "500": {
+            "description": "Store or signing failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Issues a short-lived internal TLS certificate for an authorized `MagicDNS` FQDN (`POST /api/v1/mesh/certs`).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
     "/api/v1/mesh/grants": {
       "get": {
         "operationId": "list_grants",
@@ -7228,6 +7549,59 @@
         ]
       }
     },
+    "/api/v1/mesh/map/{id}": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the node is not registered or signing fails.",
+        "operationId": "get_network_map",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedNetworkMapSchema"
+                }
+              }
+            },
+            "description": "Signed network map"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing or unrecognized device certificate"
+          },
+          "403": {
+            "description": "Certificate or device is revoked, expired, or belongs to another device"
+          },
+          "404": {
+            "description": "Device or mesh node not found"
+          },
+          "500": {
+            "description": "Store or signing failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Compiles and Ed25519-signs the device's posture-gated Network Map (`GET /api/v1/mesh/map/{id}`).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
     "/api/v1/mesh/nodes": {
       "get": {
         "operationId": "list_mesh_nodes",
@@ -7329,6 +7703,118 @@
           }
         ],
         "summary": "Approves advertised subnet router CIDRs for a mesh node (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
+    "/api/v1/mesh/register": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the device is unknown or validation fails.",
+        "operationId": "register_mesh_node",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MeshRegisterRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshNodeConfigSchema"
+                }
+              }
+            },
+            "description": "Registered mesh node"
+          },
+          "400": {
+            "description": "Invalid node configuration"
+          },
+          "401": {
+            "description": "Missing or unrecognized device certificate"
+          },
+          "403": {
+            "description": "Certificate or device is revoked, expired, or belongs to another device"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Registers a device's `WireGuard` public key and endpoints and allocates overlay IPs (`POST /api/v1/mesh/register`).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
+    "/api/v1/mesh/relay-ticket/{id}": {
+      "post": {
+        "operationId": "issue_relay_ticket",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelayTicketSchema"
+                }
+              }
+            },
+            "description": "Short-lived relay ticket; Cache-Control is no-store",
+            "headers": {
+              "Cache-Control": {
+                "description": "no-store",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing or unrecognized device certificate"
+          },
+          "403": {
+            "description": "Certificate or device is revoked, expired, or belongs to another device"
+          },
+          "404": {
+            "description": "Relay disabled or mesh node not found"
+          },
+          "500": {
+            "description": "Store or signing failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Issues a mailbox credential for the enrolled device's registered mesh key.",
         "tags": [
           "mesh"
         ]

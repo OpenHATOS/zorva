@@ -115,6 +115,96 @@ struct MeshNodeConfigSchema {
 }
 
 #[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe mesh registration")]
+struct MeshRegisterRequestSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    wireguard_pubkey: String,
+    #[serde(default)]
+    endpoints: Vec<String>,
+    #[serde(default)]
+    advertised_subnets: Vec<String>,
+    magic_dns_label: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe network maps")]
+struct MeshDnsRecordSchema {
+    fqdn: String,
+    #[schema(format = Ipv4)]
+    ipv4: String,
+    #[schema(format = Ipv6)]
+    ipv6: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe network maps")]
+struct MeshPacketRuleSchema {
+    grant_id: String,
+    destination: String,
+    ports: Vec<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe network maps")]
+struct MeshIngressRuleSchema {
+    source: String,
+    ports: Vec<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe network maps")]
+struct NetworkMapPayloadSchema {
+    self_node: MeshNodeConfigSchema,
+    peers: Vec<MeshNodeConfigSchema>,
+    dns_records: Vec<MeshDnsRecordSchema>,
+    packet_rules: Vec<MeshPacketRuleSchema>,
+    #[serde(default)]
+    ingress_rules: Vec<MeshIngressRuleSchema>,
+    #[schema(format = DateTime)]
+    compiled_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe signed network maps")]
+struct SignedNetworkMapSchema {
+    payload: NetworkMapPayloadSchema,
+    key_id: String,
+    signature_b64: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe mesh certificates")]
+struct MeshCertRequestSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    fqdn: String,
+    public_key_b64: String,
+    ttl_hours: Option<i64>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe mesh certificates")]
+struct MeshCertResponseSchema {
+    cert_id: String,
+    #[schema(format = "uuid")]
+    device_id: String,
+    fqdn: String,
+    cert_pem: String,
+    ca_pem: String,
+    #[schema(format = DateTime)]
+    expires_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe relay tickets")]
+struct RelayTicketSchema {
+    #[schema(format = Password)]
+    token: String,
+    expires_at: i64,
+}
+
+#[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "used to generate the OpenAPI schema")]
 struct ApproveSubnetsRequestSchema {
     /// IPv4 or IPv6 CIDRs approved for the node.
@@ -126,6 +216,14 @@ struct ApproveSubnetsRequestSchema {
 /// # Errors
 ///
 /// Returns [`ApiError`] if the device is unknown or validation fails.
+#[utoipa::path(post, path = "/api/v1/mesh/register", security(("device_certificate" = [])),
+    request_body = MeshRegisterRequestSchema,
+    responses((status = 200, description = "Registered mesh node", body = MeshNodeConfigSchema),
+              (status = 400, description = "Invalid node configuration"),
+              (status = 401, description = "Missing or unrecognized device certificate"),
+              (status = 403, description = "Certificate or device is revoked, expired, or belongs to another device"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn register_mesh_node(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<TlsPeer>>>,
@@ -244,6 +342,14 @@ async fn register_postgres_node(
 /// # Errors
 ///
 /// Returns [`ApiError`] if the node is not registered or signing fails.
+#[utoipa::path(get, path = "/api/v1/mesh/map/{id}", security(("device_certificate" = [])),
+    params(("id" = String, Path, description = "Device UUID")),
+    responses((status = 200, description = "Signed network map", body = SignedNetworkMapSchema),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 401, description = "Missing or unrecognized device certificate"),
+              (status = 403, description = "Certificate or device is revoked, expired, or belongs to another device"),
+              (status = 404, description = "Device or mesh node not found"),
+              (status = 500, description = "Store or signing failure")))]
 pub(crate) async fn get_network_map(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<TlsPeer>>>,
@@ -907,6 +1013,15 @@ pub(crate) async fn delete_grant(
 }
 
 /// Issues a mailbox credential for the enrolled device's registered mesh key.
+#[utoipa::path(post, path = "/api/v1/mesh/relay-ticket/{id}", security(("device_certificate" = [])),
+    params(("id" = String, Path, description = "Device UUID")),
+    responses((status = 200, description = "Short-lived relay ticket; Cache-Control is no-store", body = RelayTicketSchema,
+               headers(("Cache-Control" = String, description = "no-store"))),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 401, description = "Missing or unrecognized device certificate"),
+              (status = 403, description = "Certificate or device is revoked, expired, or belongs to another device"),
+              (status = 404, description = "Relay disabled or mesh node not found"),
+              (status = 500, description = "Store or signing failure")))]
 pub(crate) async fn issue_relay_ticket(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<TlsPeer>>>,
@@ -955,6 +1070,14 @@ pub(crate) async fn issue_relay_ticket(
 /// # Errors
 ///
 /// Returns [`ApiError::Forbidden`] if the device is not authorized for `req.fqdn`.
+#[utoipa::path(post, path = "/api/v1/mesh/certs", security(("device_certificate" = [])),
+    request_body = MeshCertRequestSchema,
+    responses((status = 201, description = "Issued mesh certificate", body = MeshCertResponseSchema),
+              (status = 400, description = "Invalid certificate request"),
+              (status = 401, description = "Missing or unrecognized device certificate"),
+              (status = 403, description = "Device is not authorized for the certificate or its identity is invalid"),
+              (status = 404, description = "Mesh node not found"),
+              (status = 500, description = "Store or signing failure")))]
 pub(crate) async fn issue_mesh_cert(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<TlsPeer>>>,
@@ -1049,6 +1172,10 @@ fn sign_mesh_cert(
 }
 
 /// Lists issued short-lived internal TLS certificates (admin-only).
+#[utoipa::path(get, path = "/api/v1/mesh/certs", security(("admin_session" = [])),
+    responses((status = 200, description = "Issued mesh certificates", body = [MeshCertResponseSchema]),
+              (status = 401, description = "Missing administrator session"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn list_mesh_certs(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
