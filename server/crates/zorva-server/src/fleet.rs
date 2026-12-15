@@ -131,10 +131,6 @@ pub(crate) async fn apply_group_inheritance(
     device_spec: &DeviceSpec,
 ) -> Result<DeviceSpec, ApiError> {
     let groups = list_groups_for_device(store, device_id).await?;
-    if groups.is_empty() {
-        return Ok(device_spec.clone());
-    }
-
     let mut sorted = groups;
     sorted.sort_by(|a, b| {
         a.priority
@@ -143,11 +139,15 @@ pub(crate) async fn apply_group_inheritance(
             .then_with(|| a.group_id.cmp(&b.group_id))
     });
 
-    let mut effective_spec = DeviceSpec::default();
-    for g in &sorted {
-        effective_spec = merge_device_spec(&effective_spec, &g.spec);
-    }
-    effective_spec = merge_device_spec(&effective_spec, device_spec);
+    let mut effective_spec = if sorted.is_empty() {
+        device_spec.clone()
+    } else {
+        let mut merged = DeviceSpec::default();
+        for group in &sorted {
+            merged = merge_device_spec(&merged, &group.spec);
+        }
+        merge_device_spec(&merged, device_spec)
+    };
 
     let refs: Vec<&DeviceGroup> = sorted.iter().collect();
     let (pack_opt, overrides) = resolve_group_and_device_assignment(&refs, None, &[]);
@@ -167,9 +167,7 @@ pub(crate) async fn apply_group_inheritance(
     let excepted_map =
         crate::exceptions::active_excepted_map_for_device(store, device_id, Utc::now()).await?;
     for c in &mut effective_spec.checks {
-        if let Some(exp) = excepted_map.get(&c.check_id) {
-            c.excepted_until = Some(*exp);
-        }
+        c.excepted_until = excepted_map.get(&c.check_id).copied();
     }
 
     Ok(effective_spec)
@@ -1009,6 +1007,147 @@ mod tests {
         DeviceSpec, EnforcementOutcome, FleetAuditEvent, RolloutRing, RolloutStage,
         UpsertGroupRequest,
     };
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers scoped, expired and removed exceptions in both stores"
+    )]
+    async fn exercise_ungrouped_check_exceptions(state: &AppState) {
+        use zorva_core::{CheckException, ExceptionScope, ResolvedCheck};
+        let device = DeviceId::new();
+        let id =
+            CheckId::parse(&format!("fixture.check_{}", uuid::Uuid::new_v4().simple())).unwrap();
+        let now = chrono::DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+        let expiry = now + chrono::Duration::days(3);
+        let spec = DeviceSpec {
+            checks: vec![ResolvedCheck {
+                check_id: id.clone(),
+                mode: CheckMode::Report,
+                params: std::collections::BTreeMap::new(),
+                auto_confirm: false,
+                confirmed: false,
+                opt_in_fix: false,
+                settings_key: None,
+                excepted_until: Some(now + chrono::Duration::days(30)),
+            }],
+            ..DeviceSpec::default()
+        };
+        let policy = super::apply_group_inheritance(&state.store, device, &spec)
+            .await
+            .unwrap();
+        assert_eq!(policy.checks[0].excepted_until, None);
+        let exception = CheckException {
+            exception_id: uuid::Uuid::new_v4().to_string(),
+            check_id: id,
+            scope_kind: ExceptionScope::Device,
+            scope_target_id: Some(device.to_string()),
+            reason: "fixture".into(),
+            created_by: "fixture".into(),
+            created_at: now,
+            expires_at: expiry,
+        };
+        match &state.store {
+            crate::DeviceStore::Memory(mem) => {
+                mem.write()
+                    .await
+                    .exceptions
+                    .exceptions
+                    .insert(exception.exception_id.clone(), exception.clone());
+            }
+            crate::DeviceStore::Postgres(pool) => {
+                sqlx::query("INSERT INTO check_exceptions (exception_id, check_id, scope_kind, scope_target_id, reason, created_by, created_at, expires_at) VALUES ($1, $2, 'device', $3, $4, $5, $6, $7)")
+                    .bind(&exception.exception_id).bind(exception.check_id.as_str()).bind(&exception.scope_target_id)
+                    .bind(&exception.reason).bind(&exception.created_by).bind(now).bind(expiry).execute(pool).await.unwrap();
+            }
+        }
+        let policy = super::apply_group_inheritance(&state.store, device, &spec)
+            .await
+            .unwrap();
+        assert_eq!(policy.checks[0].excepted_until, Some(expiry));
+        let other = super::apply_group_inheritance(&state.store, DeviceId::new(), &spec)
+            .await
+            .unwrap();
+        assert_eq!(other.checks[0].excepted_until, None);
+        match &state.store {
+            crate::DeviceStore::Memory(mem) => {
+                mem.write()
+                    .await
+                    .exceptions
+                    .exceptions
+                    .get_mut(&exception.exception_id)
+                    .unwrap()
+                    .expires_at = now - chrono::Duration::seconds(1);
+            }
+            crate::DeviceStore::Postgres(pool) => {
+                sqlx::query("UPDATE check_exceptions SET expires_at = $2 WHERE exception_id = $1")
+                    .bind(&exception.exception_id)
+                    .bind(now - chrono::Duration::seconds(1))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        let expired = super::apply_group_inheritance(&state.store, device, &spec)
+            .await
+            .unwrap();
+        assert_eq!(expired.checks[0].excepted_until, None);
+        match &state.store {
+            crate::DeviceStore::Memory(mem) => {
+                let mut guard = mem.write().await;
+                let stored = guard
+                    .exceptions
+                    .exceptions
+                    .get_mut(&exception.exception_id)
+                    .unwrap();
+                stored.scope_kind = ExceptionScope::Fleet;
+                stored.scope_target_id = None;
+                stored.expires_at = expiry;
+            }
+            crate::DeviceStore::Postgres(pool) => {
+                sqlx::query("UPDATE check_exceptions SET scope_kind = 'fleet', scope_target_id = NULL, expires_at = $2 WHERE exception_id = $1")
+                    .bind(&exception.exception_id).bind(expiry).execute(pool).await.unwrap();
+            }
+        }
+        let fleet = super::apply_group_inheritance(&state.store, DeviceId::new(), &spec)
+            .await
+            .unwrap();
+        assert_eq!(fleet.checks[0].excepted_until, Some(expiry));
+        match &state.store {
+            crate::DeviceStore::Memory(mem) => {
+                mem.write()
+                    .await
+                    .exceptions
+                    .exceptions
+                    .remove(&exception.exception_id);
+            }
+            crate::DeviceStore::Postgres(pool) => {
+                sqlx::query("DELETE FROM check_exceptions WHERE exception_id = $1")
+                    .bind(&exception.exception_id)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        let removed = super::apply_group_inheritance(&state.store, device, &spec)
+            .await
+            .unwrap();
+        assert_eq!(removed.checks[0].excepted_until, None);
+    }
+
+    #[tokio::test]
+    async fn ungrouped_devices_receive_only_active_check_exceptions() {
+        exercise_ungrouped_check_exceptions(&AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_ungrouped_devices_receive_only_active_check_exceptions() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        exercise_ungrouped_check_exceptions(&state).await;
+    }
 
     #[tokio::test]
     async fn groups_rollout_auto_halts_on_error_and_records_audit_events() {

@@ -889,6 +889,9 @@ Confirm a check with `POST /api/v1/devices/{id}/checks/{check}/confirm-enforceme
 Use `GET /api/v1/fleet/compliance` for the fleet score, device counts by
 compliance state, and the five checks that fail on the most devices. Active
 check exceptions are excluded from scoring and failure counts until they expire.
+The signed policy includes each applicable exception's expiry, including for
+devices without a group. Exceptions do not turn off local checks or their
+configured enforcement mode.
 
 With an administrator session, use `GET /api/v1/reports/compliance?format=csv`
 to download device checks, assigned pack versions, and active exception reasons.
