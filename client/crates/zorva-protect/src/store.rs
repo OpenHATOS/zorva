@@ -178,6 +178,13 @@ impl Store {
                 gid INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS fim_state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1)
+            );
+
+            INSERT OR IGNORE INTO fim_state (singleton)
+                SELECT 1 WHERE EXISTS (SELECT 1 FROM fim_baseline);
+
             CREATE TABLE IF NOT EXISTS persistence_baseline (
                 path TEXT PRIMARY KEY,
                 vector TEXT NOT NULL,
@@ -713,6 +720,20 @@ impl Store {
         Ok(baseline)
     }
 
+    /// Returns whether a file integrity baseline has been recorded, including an empty one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails.
+    pub fn fim_baseline_initialized(&self) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM fim_state WHERE singleton = 1)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Replaces the file integrity baseline in one transaction.
     ///
     /// # Errors
@@ -725,6 +746,7 @@ impl Store {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM fim_baseline", [])?;
+        tx.execute("INSERT OR IGNORE INTO fim_state (singleton) VALUES (1)", [])?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO fim_baseline (path, sha256, mode, uid, gid)
@@ -855,6 +877,11 @@ mod tests {
     #[test]
     fn fim_baseline_round_trips_and_replaces() {
         let store = Store::open_in_memory().expect("in-memory sqlite");
+        assert!(!store.fim_baseline_initialized().unwrap());
+        store
+            .replace_fim_baseline(&crate::fim::FimBaseline::new())
+            .unwrap();
+        assert!(store.fim_baseline_initialized().unwrap());
         let mut baseline = crate::fim::FimBaseline::new();
         baseline.insert(
             "/etc/sudoers.d/example".to_owned(),
@@ -873,6 +900,26 @@ mod tests {
         let empty = crate::fim::FimBaseline::new();
         store.replace_fim_baseline(&empty).expect("clear baseline");
         assert_eq!(store.load_fim_baseline().expect("load").len(), 0);
+    }
+
+    #[test]
+    fn existing_fim_baseline_is_marked_initialized_on_upgrade() {
+        let dir = std::env::temp_dir().join(format!("zorva-fim-upgrade-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE fim_baseline (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, mode INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL); INSERT INTO fim_baseline VALUES ('/etc/example', 'abc', 420, 0, 0);").unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        assert!(store.fim_baseline_initialized().unwrap());
+        assert!(
+            store
+                .load_fim_baseline()
+                .unwrap()
+                .contains_key("/etc/example")
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

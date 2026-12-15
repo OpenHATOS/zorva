@@ -106,7 +106,9 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error when a configured root cannot be read. Symbolic links and
+/// Returns an error when a configured root cannot be read, except when it does
+/// not exist. Missing roots are captured as empty so their removal or later
+/// creation can be reported. Symbolic links and
 /// non-regular files are skipped, and files beyond [`MAX_HASH_BYTES`] are
 /// recorded without a digest.
 pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
@@ -118,7 +120,14 @@ pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
                 format!("FIM path {} is not absolute", root.display()),
             ));
         }
-        record(root, &mut baseline, 0)?;
+        match record(root, &mut baseline, 0) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && matches!(fs::symlink_metadata(root), Err(ref root_error) if root_error.kind() == io::ErrorKind::NotFound) =>
+                {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(baseline)
 }
@@ -228,5 +237,22 @@ mod tests {
     fn rejects_relative_roots() {
         let error = capture(&[PathBuf::from("relative/path")]).expect_err("reject relative root");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn missing_root_can_be_compared_for_removal_and_recreation() {
+        let dir = scratch("missing-root");
+        let root = dir.join("watched");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("example"), b"content").unwrap();
+        let before = capture(std::slice::from_ref(&root)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let missing = capture(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(diff(&before, &missing)[0].kind, FimChangeKind::Removed);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("example"), b"content").unwrap();
+        let restored = capture(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(diff(&missing, &restored)[0].kind, FimChangeKind::Added);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
