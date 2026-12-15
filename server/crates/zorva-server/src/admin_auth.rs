@@ -25,6 +25,55 @@ const SESSION_IDLE_MINUTES: i64 = 30;
 /// Bootstrap setup token lifetime (1 hour).
 const BOOTSTRAP_TTL_HOURS: i64 = 1;
 
+// Server-only schema copies describe shared wire types without a client dependency on utoipa.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used for OpenAPI")]
+#[serde(rename_all = "snake_case")]
+enum AdminRoleSchema {
+    Owner,
+    Admin,
+    Viewer,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used for OpenAPI")]
+struct AdminUserSchema {
+    #[schema(format = "uuid")]
+    id: String,
+    email: String,
+    display_name: String,
+    role: AdminRoleSchema,
+    #[schema(format = DateTime)]
+    created_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used for OpenAPI")]
+struct AdminSessionSchema {
+    user: AdminUserSchema,
+    csrf_token: String,
+    #[schema(format = DateTime)]
+    expires_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used for OpenAPI")]
+struct AdminRoleUpdateSchema {
+    role: AdminRoleSchema,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used for OpenAPI")]
+struct AdminAuditEventSchema {
+    event_id: String,
+    actor: Option<String>,
+    action: String,
+    outcome: String,
+    detail: String,
+    #[schema(format = DateTime)]
+    occurred_at: String,
+}
+
 /// Classification of every route in `zorva-server` for deny-by-default router auditing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteZone {
@@ -696,12 +745,20 @@ async fn upsert_oidc_admin(
     }
 }
 
+#[utoipa::path(get, path = "/api/v1/auth/me", security(("admin_session" = [])),
+    responses((status = 200, description = "Current administrator session", body = AdminSessionSchema),
+              (status = 401, description = "Missing administrator session")))]
 pub(crate) async fn get_me(
     Extension(session): Extension<AdminSessionInfo>,
 ) -> Json<AdminSessionInfo> {
     Json(session)
 }
 
+#[utoipa::path(post, path = "/api/v1/auth/logout", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses((status = 204, description = "Session ended; session cookie cleared"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token")))]
 pub(crate) async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -738,6 +795,10 @@ pub(crate) async fn logout(
     Ok(resp)
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/users", security(("admin_session" = [])),
+    responses((status = 200, description = "Administrator users", body = [AdminUserSchema]),
+              (status = 401, description = "Missing administrator session"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn list_admin_users(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AdminUser>>, ApiError> {
@@ -774,6 +835,16 @@ pub(crate) async fn list_admin_users(
     Ok(Json(users))
 }
 
+#[utoipa::path(post, path = "/api/v1/admin/users/{id}/role", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Administrator UUID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = AdminRoleUpdateSchema,
+    responses((status = 200, description = "Updated administrator", body = AdminUserSchema),
+              (status = 400, description = "Invalid administrator UUID"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Owner role required or invalid CSRF token"),
+              (status = 404, description = "Administrator not found"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn update_admin_role(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -830,6 +901,10 @@ pub(crate) async fn update_admin_role(
     Ok(Json(updated))
 }
 
+#[utoipa::path(get, path = "/api/v1/admin/audit", security(("admin_session" = [])),
+    responses((status = 200, description = "Administrator audit events", body = [AdminAuditEventSchema]),
+              (status = 401, description = "Missing administrator session"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn list_admin_audit(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AdminAuditEvent>>, ApiError> {

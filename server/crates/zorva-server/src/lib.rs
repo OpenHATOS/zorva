@@ -1088,6 +1088,11 @@ async fn healthz() -> &'static str {
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
     healthz,
+    admin_auth::get_me,
+    admin_auth::logout,
+    admin_auth::list_admin_users,
+    admin_auth::update_admin_role,
+    admin_auth::list_admin_audit,
     readyz,
     get_ca_pem,
     get_policy_keys,
@@ -3060,6 +3065,79 @@ mod tests {
                     .iter()
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
             );
+        }
+    }
+
+    #[test]
+    fn admin_session_and_users_openapi_match_wire_types_and_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let now = Utc::now();
+        let user = zorva_core::AdminUser {
+            id: uuid::Uuid::new_v4(),
+            email: "owner@example.test".into(),
+            display_name: "Owner".into(),
+            role: zorva_core::AdminRole::Owner,
+            created_at: now,
+        };
+        let session = zorva_core::AdminSessionInfo {
+            user: user.clone(),
+            csrf_token: "token".into(),
+            expires_at: now,
+        };
+        let audit = zorva_core::AdminAuditEvent {
+            event_id: "event".into(),
+            actor: None,
+            action: "logout".into(),
+            outcome: "success".into(),
+            detail: "done".into(),
+            occurred_at: now,
+        };
+        let role = zorva_core::AdminRoleUpdateRequest {
+            role: zorva_core::AdminRole::Viewer,
+        };
+        for (schema, wire) in [
+            ("AdminUserSchema", serde_json::to_value(user).unwrap()),
+            ("AdminSessionSchema", serde_json::to_value(session).unwrap()),
+            (
+                "AdminAuditEventSchema",
+                serde_json::to_value(audit).unwrap(),
+            ),
+            ("AdminRoleUpdateSchema", serde_json::to_value(role).unwrap()),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][schema]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["AdminRoleSchema"]["enum"],
+            serde_json::json!(["owner", "admin", "viewer"])
+        );
+        for (path, method) in [
+            ("/api/v1/auth/me", "get"),
+            ("/api/v1/auth/logout", "post"),
+            ("/api/v1/admin/users", "get"),
+            ("/api/v1/admin/users/{id}/role", "post"),
+            ("/api/v1/admin/audit", "get"),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert_eq!(
+                operation["security"][0]["admin_session"],
+                serde_json::json!([])
+            );
+            if method == "post" {
+                assert!(
+                    operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+                );
+            }
         }
     }
 

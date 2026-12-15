@@ -44,6 +44,108 @@
         ],
         "type": "object"
       },
+      "AdminAuditEventSchema": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "action",
+          "outcome",
+          "detail",
+          "occurred_at"
+        ],
+        "type": "object"
+      },
+      "AdminRoleSchema": {
+        "enum": [
+          "owner",
+          "admin",
+          "viewer"
+        ],
+        "type": "string"
+      },
+      "AdminRoleUpdateSchema": {
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/AdminRoleSchema"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "type": "object"
+      },
+      "AdminSessionSchema": {
+        "properties": {
+          "csrf_token": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/AdminUserSchema"
+          }
+        },
+        "required": [
+          "user",
+          "csrf_token",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "AdminUserSchema": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/AdminRoleSchema"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "display_name",
+          "role",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "AlertChannelKindSchema": {
         "enum": [
           "smtp",
@@ -3815,6 +3917,144 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/admin/audit": {
+      "get": {
+        "operationId": "list_admin_audit",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AdminAuditEventSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Administrator audit events"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/admin/users": {
+      "get": {
+        "operationId": "list_admin_users",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AdminUserSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Administrator users"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/admin/users/{id}/role": {
+      "post": {
+        "operationId": "update_admin_role",
+        "parameters": [
+          {
+            "description": "Administrator UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdminRoleUpdateSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminUserSchema"
+                }
+              }
+            },
+            "description": "Updated administrator"
+          },
+          "400": {
+            "description": "Invalid administrator UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Owner role required or invalid CSRF token"
+          },
+          "404": {
+            "description": "Administrator not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
     "/api/v1/alerts/channels": {
       "get": {
         "description": "# Errors\n\nReturns [`ApiError`] if database lookup fails.",
@@ -4198,6 +4438,69 @@
         "summary": "Registers an RFC 5425 syslog or webhook audit sink (admin-only).",
         "tags": [
           "fleet"
+        ]
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Session ended; session cookie cleared"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "operationId": "get_me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSessionSchema"
+                }
+              }
+            },
+            "description": "Current administrator session"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "admin_auth"
         ]
       }
     },

@@ -1243,7 +1243,8 @@ and renewal, and the device sync endpoint. Code redemption creates a device
 record; it does not issue a device certificate. The sync entry describes its top-level fields and
 certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
-audit and sink configuration, mesh node, resource and access-grant administration,
+audit and sink configuration, administrator session, user, role and audit APIs,
+mesh node, resource and access-grant administration,
 desired host-isolation state endpoints,
 device listing, policy updates and check
 enforcement confirmation, and package, Flatpak,
