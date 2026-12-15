@@ -163,8 +163,8 @@ pub struct SignedWireGuardBootstrap {
 
 /// Returns the deterministic mesh slot for a device.
 ///
-/// The slot depends only on the device identifier, so repeated enrollment of the
-/// same device cannot allocate a second peer.
+/// This hash does not reserve an address and different devices can have the same slot.
+/// Do not use it as a uniqueness guarantee for peer provisioning.
 #[must_use]
 pub fn mesh_slot(device_id: DeviceId) -> u32 {
     let uuid = device_id.as_uuid();

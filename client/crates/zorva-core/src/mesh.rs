@@ -370,13 +370,19 @@ pub struct SignedNetworkMap {
     pub signature_b64: String,
 }
 
+/// Number of usable IPv4 host slots in the `100.64.0.0/10` overlay.
+pub const MESH_OVERLAY_HOST_COUNT: u32 = (1 << 22) - 2;
+
 /// Deterministically allocates a CGNAT IPv4 (`100.64.x.y`) and ULA IPv6 (`fd7a::...`) from an index.
+///
+/// Indices below [`MESH_OVERLAY_HOST_COUNT`] map to distinct usable IPv4 addresses.
+/// Callers must reserve addresses separately when multiple devices can allocate concurrently.
 #[must_use]
 pub fn allocate_overlay_ips(slot_index: u32) -> (Ipv4Addr, Ipv6Addr) {
     let offset = slot_index.saturating_add(1);
     let b = u8::try_from(64 + ((offset >> 16) & 0x3f)).unwrap_or(64);
     let c = u8::try_from((offset >> 8) & 0xff).unwrap_or(0);
-    let d = u8::try_from((offset & 0xff).max(1)).unwrap_or(1);
+    let d = u8::try_from(offset & 0xff).unwrap_or(0);
     let v4 = Ipv4Addr::new(100, b, c, d);
     let v6 = Ipv6Addr::new(
         0xfd7a,
@@ -491,6 +497,17 @@ fn validate_dns_label(label: &str) -> Result<(), MeshValidationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_slots_have_distinct_ipv4_addresses_across_the_pool() {
+        let base = u32::from(Ipv4Addr::new(100, 64, 0, 0));
+        for slot in 0..MESH_OVERLAY_HOST_COUNT {
+            let (ipv4, _) = allocate_overlay_ips(slot);
+            assert_eq!(u32::from(ipv4), base + slot + 1, "slot {slot}");
+        }
+        assert_eq!(allocate_overlay_ips(255).0, Ipv4Addr::new(100, 64, 1, 0));
+        assert_eq!(allocate_overlay_ips(256).0, Ipv4Addr::new(100, 64, 1, 1));
+    }
 
     #[test]
     fn validates_cgnat_ula_and_rejects_public_ips() {

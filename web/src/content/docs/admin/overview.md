@@ -423,6 +423,9 @@ Base64. For each endpoint, specify an address or DNS name and a port.
 Use CIDR notation for advertised subnets and subnet resources. The
 server assigns overlay addresses and keeps them when the device registers again. Each mesh DNS label must be
 unique. Administrators can list registered nodes with `GET /api/v1/mesh/nodes`.
+New address assignments can include an IPv4 address that ends in `.0`. These
+are host addresses in the `100.64.0.0/10` overlay. Existing registered nodes
+keep their assigned addresses.
 Subnet route approval currently works only with in-memory storage; a server
 using PostgreSQL returns 404 for the approval endpoint. A subnet resource
 alone does not select a router in a device's network map, so subnet routing
@@ -1038,8 +1041,13 @@ carries the device identity, the device public key, the assigned tunnel
 address, the server public key and endpoint, and the private management URL.
 Verify it with the keys in the enrollment code.
 
-The tunnel address comes from the device identifier. A repeated enrolment of
-the same device therefore returns the same address.
+The current public bootstrap derives a tunnel address from the device identifier.
+Different devices can receive the same address, and mesh registration can select
+a different address. Do not rely on public bootstrap for multiple devices until
+the server has a shared, collision-safe allocation and recovery mechanism.
+Applying a mesh map can also replace the management peer and interrupt sync.
+Keep the optional mesh runtime disabled on publicly bootstrapped devices until
+the management peer is preserved across mesh updates.
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the
