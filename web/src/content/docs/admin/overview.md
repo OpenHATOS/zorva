@@ -1035,8 +1035,18 @@ A wildcard advisory without an ecosystem is ignored.
 Use `systemctl status zorva-advisory-refresh.timer` and
 `journalctl -u zorva-advisory-refresh.service` to check its status.
 
+When a device sync reports a newly failed critical or high check, the server
+sends a `critical_high_check_failed` alert unless the check is off or excepted.
+When enforcement for an active check changes to suspended, it sends an
+`enforcement_circuit_breaker_tripped` alert. These alerts are sent individually,
+subject to the channel's filters, deduplication and quiet hours. An unknown
+check severity does not generate a critical or high failure alert. The server
+also reports tamper events and non-compliant device syncs. It does not yet
+generate alerts for stale devices, expiring exceptions, certificates or tokens.
+
 Alert channels with `daily_digest` enabled batch device noncompliance and stale
-state, expiring exceptions, and expiring certificates or tokens. Other events,
+state, expiring exceptions, and expiring certificates or tokens if those event
+kinds are generated. Other events,
 including tamper and critical or high check failures, are sent individually.
 Individual alerts that occur during quiet hours are suppressed.
 The server sends digest batches after 00:00 UTC and outside the channel's quiet

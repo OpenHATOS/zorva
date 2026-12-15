@@ -103,19 +103,39 @@ pub(crate) async fn device_catalog(
     }
 }
 
+/// Prior state needed to detect check and enforcement transitions.
+#[derive(Debug)]
+pub(crate) struct CheckTransition {
+    pub result: CheckResult,
+    pub previous_status: Option<CheckStatus>,
+    pub previous_enforcement: Option<zorva_core::EnforcementOutcome>,
+}
+
 /// Persists `results` for `device_id`, appending to `check_result_changes` only on status change.
+#[expect(
+    clippy::too_many_lines,
+    reason = "persists check results and transitions in both storage backends"
+)]
 pub(crate) async fn persist_check_results(
     store: &DeviceStore,
     device_id: DeviceId,
     results: &[CheckResult],
     now: DateTime<Utc>,
-) -> Result<(), ApiError> {
+) -> Result<Vec<CheckTransition>, ApiError> {
+    let mut transitions = Vec::with_capacity(results.len());
     match store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
             for result in results {
                 let key = (device_id, result.check_id.clone());
-                let prev_status = guard.checks.latest.get(&key).map(|prev| prev.status);
+                let previous = guard.checks.latest.get(&key);
+                let prev_status = previous.map(|prev| prev.status);
+                let previous_enforcement = previous.map(|prev| prev.enforcement.clone());
+                transitions.push(CheckTransition {
+                    result: result.clone(),
+                    previous_status: prev_status,
+                    previous_enforcement,
+                });
                 if prev_status != Some(result.status) {
                     guard
                         .checks
@@ -137,12 +157,12 @@ pub(crate) async fn persist_check_results(
             for entries in guard.checks.history.values_mut() {
                 entries.retain(|e| e.changed_at >= cutoff);
             }
-            Ok(())
+            Ok(transitions)
         }
         DeviceStore::Postgres(pool) => {
             for result in results {
                 let prev_row = sqlx::query(
-                    "SELECT status FROM check_results WHERE device_id = $1 AND check_id = $2",
+                    "SELECT status, enforcement_json FROM check_results WHERE device_id = $1 AND check_id = $2",
                 )
                 .bind(device_id.as_uuid())
                 .bind(result.check_id.as_str())
@@ -150,8 +170,21 @@ pub(crate) async fn persist_check_results(
                 .await
                 .map_err(|_| ApiError::Internal)?;
 
-                let prev_status_str: Option<String> =
-                    prev_row.and_then(|r| r.try_get::<String, _>("status").ok());
+                let prev_status_str: Option<String> = prev_row
+                    .as_ref()
+                    .and_then(|r| r.try_get::<String, _>("status").ok());
+                let previous_status = prev_status_str.as_ref().and_then(|status| {
+                    serde_json::from_value(serde_json::Value::String(status.clone())).ok()
+                });
+                let previous_enforcement = prev_row
+                    .as_ref()
+                    .and_then(|row| row.try_get::<serde_json::Value, _>("enforcement_json").ok())
+                    .and_then(|value| serde_json::from_value(value).ok());
+                transitions.push(CheckTransition {
+                    result: result.clone(),
+                    previous_status,
+                    previous_enforcement,
+                });
                 let new_status_str = serde_json::to_value(result.status)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
@@ -207,7 +240,7 @@ pub(crate) async fn persist_check_results(
                 .await
                 .map_err(|_| ApiError::Internal)?;
             }
-            Ok(())
+            Ok(transitions)
         }
     }
 }
@@ -765,6 +798,78 @@ mod catalog_tests {
                     .unwrap();
             }
         }
+    }
+
+    async fn exercise_transition_persistence(state: &AppState, restarted: &AppState) {
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "transition-fixture").await;
+        let mut result = CheckResult {
+            check_id: CheckId::parse("fixture.transition").unwrap(),
+            status: CheckStatus::Fail,
+            mode: CheckMode::Enforce,
+            enforcement: zorva_core::EnforcementOutcome::Suspended,
+            summary: "test".into(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: Utc::now(),
+            duration_ms: 0,
+        };
+        let first = persist_check_results(&state.store, device, &[result.clone()], Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(first[0].previous_status, None);
+        assert_eq!(first[0].previous_enforcement, None);
+        let repeated =
+            persist_check_results(&restarted.store, device, &[result.clone()], Utc::now())
+                .await
+                .unwrap();
+        assert_eq!(repeated[0].previous_status, Some(CheckStatus::Fail));
+        assert_eq!(
+            repeated[0].previous_enforcement,
+            Some(zorva_core::EnforcementOutcome::Suspended)
+        );
+        result.status = CheckStatus::Pass;
+        result.enforcement = zorva_core::EnforcementOutcome::NotAttempted;
+        persist_check_results(&restarted.store, device, &[result.clone()], Utc::now())
+            .await
+            .unwrap();
+        result.status = CheckStatus::Fail;
+        result.enforcement = zorva_core::EnforcementOutcome::Suspended;
+        let reopened = persist_check_results(&restarted.store, device, &[result], Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(reopened[0].previous_status, Some(CheckStatus::Pass));
+        assert_eq!(
+            reopened[0].previous_enforcement,
+            Some(zorva_core::EnforcementOutcome::NotAttempted)
+        );
+        if let DeviceStore::Postgres(pool) = &state.store {
+            sqlx::query("DELETE FROM devices WHERE id = $1")
+                .bind(device.as_uuid())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_tracks_previous_check_transitions() {
+        let state = AppState::default();
+        exercise_transition_persistence(&state, &state).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_tracks_previous_check_transitions_after_reconnect() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let restarted = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        exercise_transition_persistence(&state, &restarted).await;
     }
 
     #[tokio::test]

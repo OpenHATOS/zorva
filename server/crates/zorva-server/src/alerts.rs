@@ -337,6 +337,86 @@ pub(crate) fn dispatch_alert_background(
     });
 }
 
+/// Builds alerts for newly failed high-severity checks and newly suspended enforcement.
+fn check_transition_alerts(
+    device_id: zorva_core::DeviceId,
+    transitions: &[crate::checks_store::CheckTransition],
+    catalog: &std::collections::BTreeMap<zorva_core::CheckId, zorva_core::CheckDefinition>,
+    excepted: &std::collections::BTreeSet<zorva_core::CheckId>,
+    now: DateTime<Utc>,
+) -> Vec<AlertPayload> {
+    use zorva_core::{CheckMode, CheckStatus, EnforcementOutcome, Severity};
+    let mut alerts = Vec::new();
+    for transition in transitions {
+        let result = &transition.result;
+        if result.mode == CheckMode::Off {
+            continue;
+        }
+        let severity = catalog
+            .get(&result.check_id)
+            .map(|definition| definition.severity);
+        if result.status == CheckStatus::Fail
+            && transition.previous_status != Some(CheckStatus::Fail)
+            && !excepted.contains(&result.check_id)
+            && matches!(severity, Some(Severity::Critical | Severity::High))
+        {
+            alerts.push(AlertPayload {
+                event_id: Uuid::new_v4().to_string(),
+                event_kind: AlertEventKind::CriticalHighCheckFailed,
+                title: "Critical or high security check failed".to_owned(),
+                message: format!(
+                    "Device {device_id}: {} failed: {}",
+                    result.check_id, result.summary
+                ),
+                device_id: Some(device_id),
+                dedup_key: format!("check_failed:{device_id}:{}", result.check_id),
+                occurred_at: now,
+            });
+        }
+        if result.enforcement == EnforcementOutcome::Suspended
+            && transition.previous_enforcement != Some(EnforcementOutcome::Suspended)
+        {
+            alerts.push(AlertPayload {
+                event_id: Uuid::new_v4().to_string(),
+                event_kind: AlertEventKind::EnforcementCircuitBreakerTripped,
+                title: "Check enforcement suspended".to_owned(),
+                message: format!(
+                    "Device {device_id}: enforcement of {} was suspended",
+                    result.check_id
+                ),
+                device_id: Some(device_id),
+                dedup_key: format!("check_suspended:{device_id}:{}", result.check_id),
+                occurred_at: now,
+            });
+        }
+    }
+    alerts
+}
+
+pub(crate) fn dispatch_check_transitions(
+    store: &DeviceStore,
+    master_key: &[u8; 32],
+    device_id: zorva_core::DeviceId,
+    transitions: &[crate::checks_store::CheckTransition],
+    catalog: &std::collections::BTreeMap<zorva_core::CheckId, zorva_core::CheckDefinition>,
+    excepted: &std::collections::BTreeSet<zorva_core::CheckId>,
+    now: DateTime<Utc>,
+) {
+    let payloads = check_transition_alerts(device_id, transitions, catalog, excepted, now);
+    if payloads.is_empty() {
+        return;
+    }
+    let store = store.clone();
+    let master_key = *master_key;
+    tokio::spawn(async move {
+        for payload in payloads {
+            if let Err(error) = dispatch_alert_now(&store, &master_key, &payload).await {
+                tracing::warn!(%error, event_id = %payload.event_id, "check alert dispatch encountered errors");
+            }
+        }
+    });
+}
+
 /// Dispatches `payload` across matching channels with dedup, quiet-hours, and retry backoff.
 ///
 /// # Errors
@@ -684,6 +764,226 @@ mod tests {
     use tokio::net::TcpListener;
     use tower::ServiceExt;
     use zorva_core::AdminRole;
+
+    #[test]
+    fn check_alerts_only_report_new_relevant_transitions() {
+        use crate::checks_store::CheckTransition;
+        use zorva_core::{
+            CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, DeviceId,
+            EnforcementOutcome, RemediationKind, Severity,
+        };
+        let id = CheckId::parse("disk.test").unwrap();
+        let definition = CheckDefinition {
+            id: id.clone(),
+            title: "Test".into(),
+            description: String::new(),
+            area: "disk".into(),
+            severity: Severity::High,
+            default_mode: CheckMode::Report,
+            remediation_kind: RemediationKind::Manual,
+            remediation_hint: String::new(),
+            requires_confirmation: false,
+            reboot_required: false,
+            params: vec![],
+            references: vec![],
+        };
+        let result = CheckResult {
+            check_id: id.clone(),
+            status: CheckStatus::Fail,
+            mode: CheckMode::Report,
+            enforcement: EnforcementOutcome::Suspended,
+            summary: "failed".into(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: Utc::now(),
+            duration_ms: 0,
+        };
+        let device = DeviceId::new();
+        let mut catalog = std::collections::BTreeMap::from([(id.clone(), definition)]);
+        let excepted = std::collections::BTreeSet::new();
+        let mut transition = CheckTransition {
+            result,
+            previous_status: Some(CheckStatus::Pass),
+            previous_enforcement: Some(EnforcementOutcome::Failed),
+        };
+        let events = check_transition_alerts(
+            device,
+            std::slice::from_ref(&transition),
+            &catalog,
+            &excepted,
+            Utc::now(),
+        );
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.event_kind)
+                .collect::<Vec<_>>(),
+            vec![
+                AlertEventKind::CriticalHighCheckFailed,
+                AlertEventKind::EnforcementCircuitBreakerTripped
+            ]
+        );
+        assert_ne!(events[0].dedup_key, events[1].dedup_key);
+        transition.previous_status = Some(CheckStatus::Fail);
+        transition.previous_enforcement = Some(EnforcementOutcome::Suspended);
+        assert_eq!(
+            check_transition_alerts(
+                device,
+                std::slice::from_ref(&transition),
+                &catalog,
+                &excepted,
+                Utc::now()
+            ),
+            Vec::<AlertPayload>::new()
+        );
+        transition.previous_status = Some(CheckStatus::Pass);
+        catalog.get_mut(&id).unwrap().severity = Severity::Medium;
+        assert_eq!(
+            check_transition_alerts(
+                device,
+                std::slice::from_ref(&transition),
+                &catalog,
+                &excepted,
+                Utc::now()
+            ),
+            Vec::<AlertPayload>::new()
+        );
+        catalog.get_mut(&id).unwrap().severity = Severity::Critical;
+        assert_eq!(
+            check_transition_alerts(
+                device,
+                std::slice::from_ref(&transition),
+                &catalog,
+                &std::collections::BTreeSet::from([id]),
+                Utc::now()
+            ),
+            Vec::<AlertPayload>::new()
+        );
+        transition.result.mode = CheckMode::Off;
+        transition.previous_enforcement = None;
+        assert_eq!(
+            check_transition_alerts(device, &[transition], &catalog, &excepted, Utc::now()),
+            Vec::<AlertPayload>::new()
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises sync transitions and immediate webhook delivery"
+    )]
+    async fn sync_sends_check_alerts_once_per_transition() {
+        use zorva_core::{
+            CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, DeviceId,
+            EnforcementOutcome, RemediationKind, Severity,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AlertPayload>(8);
+        let mock = Router::new().route(
+            "/",
+            post(move |Json(payload): Json<AlertPayload>| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(payload).await.unwrap();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let channel_id = Uuid::new_v4().to_string();
+        mem.write().await.alerts.channels.insert(
+            channel_id.clone(),
+            StoredAlertChannel {
+                view: AlertChannelView {
+                    channel_id,
+                    name: "test".into(),
+                    kind: AlertChannelKind::Webhook,
+                    target: format!("http://{address}/"),
+                    recipient: None,
+                    has_secret: false,
+                    event_filters: vec![
+                        AlertEventKind::CriticalHighCheckFailed,
+                        AlertEventKind::EnforcementCircuitBreakerTripped,
+                    ],
+                    daily_digest: true,
+                    quiet_start_hour: None,
+                    quiet_end_hour: None,
+                    dedup_window_secs: 0,
+                    enabled: true,
+                    created_at: Utc::now(),
+                },
+                sealed_secret: None,
+            },
+        );
+        let app = build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        let peer = crate::tests::register_test_device(&app, device, "alert-fixture").await;
+        let id = CheckId::parse("disk.alert_fixture").unwrap();
+        let mut request = crate::tests::build_test_sync_req(device, "alert-fixture");
+        request.check_catalog = vec![CheckDefinition {
+            id: id.clone(),
+            title: "Fixture".into(),
+            description: String::new(),
+            area: "disk".into(),
+            severity: Severity::High,
+            default_mode: CheckMode::Enforce,
+            remediation_kind: RemediationKind::Manual,
+            remediation_hint: String::new(),
+            requires_confirmation: false,
+            reboot_required: false,
+            params: vec![],
+            references: vec![],
+        }];
+        request.status.check_results = vec![CheckResult {
+            check_id: id,
+            status: CheckStatus::Fail,
+            mode: CheckMode::Enforce,
+            enforcement: EnforcementOutcome::Suspended,
+            summary: "fixture failed".into(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: Utc::now(),
+            duration_ms: 0,
+        }];
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let first = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [first.event_kind, second.event_kind],
+            [
+                AlertEventKind::CriticalHighCheckFailed,
+                AlertEventKind::EnforcementCircuitBreakerTripped
+            ]
+        );
+        assert_eq!(
+            crate::tests::test_sync(&app, peer, &request).await.status(),
+            StatusCode::OK
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), receiver.recv())
+                .await
+                .is_err()
+        );
+        task.abort();
+    }
 
     #[tokio::test]
     async fn memory_delivery_history_is_newest_first_and_bounded() {

@@ -1762,8 +1762,22 @@ async fn sync_device(
     checks_store::store_device_catalog(&state.store, req.device_id, req.check_catalog).await?;
 
     if !check_results.is_empty() {
-        checks_store::persist_check_results(&state.store, req.device_id, &check_results, synced_at)
-            .await?;
+        let transitions = checks_store::persist_check_results(
+            &state.store,
+            req.device_id,
+            &check_results,
+            synced_at,
+        )
+        .await?;
+        alerts::dispatch_check_transitions(
+            &state.store,
+            &state.escrow_master_key,
+            req.device_id,
+            &transitions,
+            &catalog_snapshot,
+            &excepted_ids,
+            synced_at,
+        );
     }
 
     if !incoming_tamper_events.is_empty() {
