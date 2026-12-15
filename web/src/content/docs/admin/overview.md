@@ -687,7 +687,7 @@ devices. The saved policy takes precedence over the service environment on
 later starts. This command changes reporting decisions only; it does not
 enforce access to USB devices.
 For the standalone protection service, use the equivalent `eep-cli usb`
-command with the same options.
+command with the same options, or use the USB reporting form in `eep-gui`.
 
 ## Apply a signed threat feed
 

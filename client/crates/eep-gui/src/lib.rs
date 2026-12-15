@@ -80,6 +80,31 @@ pub enum Message {
     DeleteRule(Uuid),
     /// Result of an asynchronous dashboard refresh.
     SnapshotLoaded(Result<Box<DashboardSnapshot>, String>),
+    /// Edit the USB reporting mode.
+    UsbModeChanged(String),
+    /// Edit the USB allowlist.
+    UsbAllowlistChanged(String),
+    /// Save the USB reporting policy.
+    SaveUsbPolicy,
+    /// USB policy update completed.
+    UsbPolicySaved(Result<Box<zorva_core::protection::UsbPolicyStatus>, String>),
+}
+
+#[derive(Debug, Clone)]
+struct UsbPolicyForm {
+    mode: String,
+    allowlist: String,
+    dirty: bool,
+}
+
+impl Default for UsbPolicyForm {
+    fn default() -> Self {
+        Self {
+            mode: "audit".to_owned(),
+            allowlist: String::new(),
+            dirty: false,
+        }
+    }
 }
 
 /// Application state for the desktop GUI.
@@ -95,6 +120,7 @@ pub struct AppModel {
     new_rule_value: String,
     last_error: Option<String>,
     loading: bool,
+    usb_form: UsbPolicyForm,
 }
 
 impl AppModel {
@@ -112,6 +138,7 @@ impl AppModel {
             new_rule_value: String::new(),
             last_error: None,
             loading: false,
+            usb_form: UsbPolicyForm::default(),
         }
     }
 
@@ -201,6 +228,12 @@ impl AppModel {
                 self.loading = false;
                 match result {
                     Ok(snapshot) => {
+                        if !self.usb_form.dirty
+                            && let Some(policy) = &snapshot.status.usb_policy
+                        {
+                            self.usb_form.mode.clone_from(&policy.mode);
+                            self.usb_form.allowlist = policy.allowlist.join(", ");
+                        }
                         self.status = Some(snapshot.status);
                         self.events = snapshot.events;
                         self.quarantine = snapshot.quarantine;
@@ -213,7 +246,72 @@ impl AppModel {
                 }
                 Task::none()
             }
+            Message::UsbModeChanged(value) => self.set_usb_input(value, true),
+            Message::UsbAllowlistChanged(value) => self.set_usb_input(value, false),
+            Message::SaveUsbPolicy => self.save_usb_policy(),
+            Message::UsbPolicySaved(result) => self.finish_usb_policy(result),
         }
+    }
+
+    fn set_usb_input(&mut self, value: String, mode: bool) -> Task<Message> {
+        if mode {
+            self.usb_form.mode = value;
+        } else {
+            self.usb_form.allowlist = value;
+        }
+        self.usb_form.dirty = true;
+        Task::none()
+    }
+
+    fn save_usb_policy(&mut self) -> Task<Message> {
+        if self.loading {
+            return Task::none();
+        }
+        let policy = zorva_core::protection::UsbPolicyUpdate {
+            mode: self.usb_form.mode.trim().to_owned(),
+            allowlist: self
+                .usb_form
+                .allowlist
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        };
+        self.loading = true;
+        self.last_error = None;
+        let target = self.socket_path.clone();
+        Task::perform(
+            async move {
+                let client = LocalServiceClient::new(&target).map_err(|error| error.to_string())?;
+                client
+                    .set_usb_policy(&policy)
+                    .await
+                    .map(Box::new)
+                    .map_err(|error| error.to_string())
+            },
+            Message::UsbPolicySaved,
+        )
+    }
+
+    fn finish_usb_policy(
+        &mut self,
+        result: Result<Box<zorva_core::protection::UsbPolicyStatus>, String>,
+    ) -> Task<Message> {
+        self.loading = false;
+        match result {
+            Ok(policy) => {
+                self.usb_form.mode.clone_from(&policy.mode);
+                self.usb_form.allowlist = policy.allowlist.join(", ");
+                self.usb_form.dirty = false;
+                if let Some(status) = &mut self.status {
+                    status.usb_policy = Some(*policy);
+                }
+                self.last_error = None;
+            }
+            Err(error) => self.last_error = Some(error),
+        }
+        Task::none()
     }
 
     fn start_refresh<F, Fut>(&mut self, action: F) -> Task<Message>
@@ -221,6 +319,9 @@ impl AppModel {
         F: FnOnce(LocalServiceClient) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
+        if self.loading {
+            return Task::none();
+        }
         self.loading = true;
         self.last_error = None;
         let target = self.socket_path.clone();
@@ -235,6 +336,9 @@ impl AppModel {
     }
 
     fn submit_rule(&mut self, action: RuleAction) -> Task<Message> {
+        if self.loading {
+            return Task::none();
+        }
         let value = self.new_rule_value.trim().to_owned();
         if value.is_empty() {
             self.last_error = Some("Enter an IP, FQDN, or URL before adding a rule.".to_owned());
@@ -314,60 +418,76 @@ impl AppModel {
             "Enable DNS Bypass Protection"
         };
 
-        column![
-            text(format!("Hostname: {}", status.hostname)),
-            text(format!("Protection Status: {:?}", status.protection_status)),
-            text(status.usb_policy.as_ref().map_or_else(
-                || "USB policy: not reported".to_owned(),
-                zorva_core::protection::UsbPolicyStatus::summary
-            )),
-            text(format!(
-                "nftables IP Blocker: {}",
-                if status.engine_health.nftables_active {
-                    "Active"
-                } else {
-                    "Inactive"
-                }
-            )),
-            text(format!(
-                "Local DNS FQDN Filter: {}",
-                if status.engine_health.dns_filter_active {
-                    "Active"
-                } else {
-                    "Inactive"
-                }
-            )),
-            text(format!(
-                "DNS Bypass Protection: {}",
-                if status.engine_health.dns_bypass_protection_active {
-                    "Active"
-                } else {
-                    "Inactive"
-                }
-            )),
-            text(format!(
-                "Download Scanner: {}",
-                if status.engine_health.download_watcher_active {
-                    "Active"
-                } else {
-                    "Inactive"
-                }
-            )),
-            text(format!(
-                "Threat Feeds: {} IPs | {} FQDNs | {} SHA-256 hashes",
-                status.feed_stats.blocked_ips,
-                status.feed_stats.blocked_fqdns,
-                status.feed_stats.blocked_hashes,
-            )),
-            text(format!("Quarantined Files: {}", status.quarantined_count)),
-            row![
-                button("Update Feeds").on_press(Message::UpdateFeeds),
-                button(isolate_label).on_press(Message::ToggleIsolation),
-                button(dns_bypass_label).on_press(Message::ToggleDnsBypass),
+        scrollable(
+            column![
+                text(format!("Hostname: {}", status.hostname)),
+                text(format!("Protection Status: {:?}", status.protection_status)),
+                text(status.usb_policy.as_ref().map_or_else(
+                    || "USB policy: not reported".to_owned(),
+                    zorva_core::protection::UsbPolicyStatus::summary
+                )),
+                text("USB reporting policy (decisions are not enforced)"),
+                text_input(
+                    "Mode: off, audit, allowlist, or read_only",
+                    &self.usb_form.mode
+                )
+                .on_input_maybe((!self.loading).then_some(Message::UsbModeChanged)),
+                text_input(
+                    "Allowed VID:PID pairs, separated by commas",
+                    &self.usb_form.allowlist
+                )
+                .on_input_maybe((!self.loading).then_some(Message::UsbAllowlistChanged)),
+                button("Save USB reporting policy")
+                    .on_press_maybe((!self.loading).then_some(Message::SaveUsbPolicy)),
+                text(format!(
+                    "nftables IP Blocker: {}",
+                    if status.engine_health.nftables_active {
+                        "Active"
+                    } else {
+                        "Inactive"
+                    }
+                )),
+                text(format!(
+                    "Local DNS FQDN Filter: {}",
+                    if status.engine_health.dns_filter_active {
+                        "Active"
+                    } else {
+                        "Inactive"
+                    }
+                )),
+                text(format!(
+                    "DNS Bypass Protection: {}",
+                    if status.engine_health.dns_bypass_protection_active {
+                        "Active"
+                    } else {
+                        "Inactive"
+                    }
+                )),
+                text(format!(
+                    "Download Scanner: {}",
+                    if status.engine_health.download_watcher_active {
+                        "Active"
+                    } else {
+                        "Inactive"
+                    }
+                )),
+                text(format!(
+                    "Threat Feeds: {} IPs | {} FQDNs | {} SHA-256 hashes",
+                    status.feed_stats.blocked_ips,
+                    status.feed_stats.blocked_fqdns,
+                    status.feed_stats.blocked_hashes,
+                )),
+                text(format!("Quarantined Files: {}", status.quarantined_count)),
+                row![
+                    button("Update Feeds").on_press(Message::UpdateFeeds),
+                    button(isolate_label).on_press(Message::ToggleIsolation),
+                    button(dns_bypass_label).on_press(Message::ToggleDnsBypass),
+                ]
+                .spacing(12),
             ]
-            .spacing(12),
-        ]
-        .spacing(8)
+            .spacing(8),
+        )
+        .height(Length::Fill)
         .into()
     }
 
@@ -627,5 +747,25 @@ mod tests {
         }))));
         assert!(model.last_error().is_none());
         assert_eq!(model.status(), Some(&status));
+
+        let _ = model.update(Message::UsbModeChanged("allowlist".to_owned()));
+        let _ = model.update(Message::UsbAllowlistChanged("1234:5678".to_owned()));
+        let _ = model.update(Message::UsbPolicySaved(Err("denied".to_owned())));
+        assert_eq!(model.last_error(), Some("denied"));
+        assert_eq!(model.usb_form.allowlist, "1234:5678");
+        assert!(model.usb_form.dirty);
+        let policy = zorva_core::protection::UsbPolicyStatus {
+            mode: "allowlist".into(),
+            valid_mode: true,
+            allowlist: vec!["1234:5678".into()],
+            enforcement_active: false,
+        };
+        let _ = model.update(Message::UsbPolicySaved(Ok(Box::new(policy.clone()))));
+        assert!(!model.usb_form.dirty);
+        assert_eq!(model.status().unwrap().usb_policy.as_ref(), Some(&policy));
+        model.loading = true;
+        model.new_rule_value = "example.test".into();
+        let _ = model.update(Message::AddBlockRule);
+        assert_eq!(model.new_rule_value, "example.test");
     }
 }
