@@ -120,7 +120,7 @@ pub struct EscrowRecoveryKeyResponse {
 /// Administrative request to reveal an escrowed recovery key with mandatory audit context.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevealRecoveryKeyRequest {
-    /// Administrator or service identity requesting the reveal.
+    /// Legacy caller-provided identity. The server records the authenticated session identity.
     pub actor: String,
     /// Ticket or incident justification recorded in the audit log.
     pub reason: String,

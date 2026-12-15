@@ -1673,13 +1673,14 @@ async fn escrow_recovery_key(
 
 async fn reveal_recovery_key(
     State(state): State<AppState>,
+    Extension(session): Extension<zorva_core::AdminSessionInfo>,
     Path((id, escrow_id)): Path<(String, String)>,
     Json(req): Json<RevealRecoveryKeyRequest>,
 ) -> Result<Json<RevealRecoveryKeyResponse>, ApiError> {
     let device_id = parse_device_id(&id)?;
-    if req.actor.trim().is_empty() || req.reason.trim().is_empty() {
+    if req.reason.trim().is_empty() {
         return Err(ApiError::BadRequest(
-            "actor and reason are required to reveal a recovery key".to_owned(),
+            "reason is required to reveal a recovery key".to_owned(),
         ));
     }
 
@@ -1714,7 +1715,7 @@ async fn reveal_recovery_key(
             .bind(&event_id)
             .bind(&escrow_id)
             .bind(device_id.as_uuid())
-            .bind(&req.actor)
+            .bind(&session.user.email)
             .bind(&req.reason)
             .bind(revealed_at)
             .execute(pool)
@@ -1744,7 +1745,7 @@ async fn reveal_recovery_key(
                     event_id,
                     escrow_id: escrow_id.clone(),
                     device_id,
-                    actor: req.actor,
+                    actor: session.user.email,
                     reason: req.reason,
                     revealed_at,
                 });
@@ -5638,9 +5639,41 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_key_escrow_encrypts_and_audits_reveals() {
-        let state = AppState::default();
+        assert_recovery_key_escrow_audits_session(AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_recovery_key_escrow_audits_session() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        assert_recovery_key_escrow_audits_session(state).await;
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises the complete escrow and audit flow"
+    )]
+    async fn assert_recovery_key_escrow_audits_session(state: AppState) {
         let app = build_router(state.clone(), &[]);
         let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let me_body = axum::body::to_bytes(me.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let session: zorva_core::AdminSessionInfo = serde_json::from_slice(&me_body).unwrap();
         let device_id = DeviceId::new();
         register_test_device(&app, device_id, "luks-host").await;
 
@@ -5731,7 +5764,8 @@ mod tests {
         let events: Vec<RecoveryKeyAuditEvent> =
             serde_json::from_slice(&audit_bytes).expect("parse audit");
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].actor, "secops@example.com");
+        assert_eq!(events[0].actor, session.user.email);
+        assert_ne!(events[0].actor, reveal_req.actor);
         assert_eq!(events[0].reason, "INC-4521 laptop unlock");
     }
 

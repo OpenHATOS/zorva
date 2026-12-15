@@ -256,6 +256,10 @@ including `DATABASE_URL` and `MDM_ESCROW_MASTER_KEY`. Set the master key to
 Keep the same key across restarts and store a copy separately from the
 encrypted backup.
 
+When an administrator reveals an escrowed recovery key, the audit event records
+the authenticated administrator's email and the supplied reason. The legacy
+`actor` field in the reveal request is ignored for attribution.
+
 ```sh
 zorva-server backup --output /secure/path/zorva.enc
 ```
