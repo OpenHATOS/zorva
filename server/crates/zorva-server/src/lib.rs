@@ -936,15 +936,14 @@ pub(crate) fn deprovision_peer(
 /// Builds the enrollment-only router served on the public listener.
 ///
 /// The router exposes only the routes an unenrolled device needs: health,
-/// CA certificate, policy keys, and the two enrollment endpoints. Sync,
+/// CA certificate, policy keys, and the CA-pinned CSR enrollment endpoint. Sync,
 /// device, and administrator routes are not present.
 pub fn build_public_enroll_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/v1/ca.pem", get(get_ca_pem))
         .route("/api/v1/policy-keys", get(get_policy_keys))
-        .route("/api/v1/enroll/csr", post(enroll_csr))
-        .route("/api/v1/enroll/code", post(enrollment::enroll_with_code))
+        .route("/api/v1/enroll/csr", post(enrollment::public_enroll_csr))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
@@ -2804,8 +2803,8 @@ async fn record_failed_unenroll_pg(
 #[utoipa::path(
     post, path = "/api/v1/enroll/csr",
     params(
-        ("x-enrollment-token" = Option<String>, Header, description = "Bootstrap token when configured, or enrollment-code token when a CA pin is supplied"),
-        ("x-enrollment-ca-pin" = Option<String>, Header, description = "CA SHA-256 fingerprint for enrollment-code redemption")
+        ("x-enrollment-token" = Option<String>, Header, description = "Bootstrap token when configured, or enrollment-code token when a CA pin is supplied; required on the public listener"),
+        ("x-enrollment-ca-pin" = Option<String>, Header, description = "CA SHA-256 fingerprint for enrollment-code redemption; required on the public listener")
     ),
     request_body = api_schema::CsrEnrollRequestSchema,
     responses(

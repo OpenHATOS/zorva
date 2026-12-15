@@ -151,6 +151,7 @@ pub(crate) struct CsrEnrollRequestSchema {
     /// Form factor, such as `desktop`.
     form_factor: String,
     csr: DeviceCsrSchema,
+    /// Required on the public enrollment listener; base64 of a nonzero 32-byte key.
     wireguard_pubkey_b64: Option<String>,
 }
 

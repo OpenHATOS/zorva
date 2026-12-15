@@ -916,6 +916,7 @@
             "type": "string"
           },
           "wireguard_pubkey_b64": {
+            "description": "Required on the public enrollment listener; base64 of a nonzero 32-byte key.",
             "type": [
               "string",
               "null"
@@ -7118,7 +7119,7 @@
         "operationId": "enroll_csr",
         "parameters": [
           {
-            "description": "Bootstrap token when configured, or enrollment-code token when a CA pin is supplied",
+            "description": "Bootstrap token when configured, or enrollment-code token when a CA pin is supplied; required on the public listener",
             "in": "header",
             "name": "x-enrollment-token",
             "required": false,
@@ -7130,7 +7131,7 @@
             }
           },
           {
-            "description": "CA SHA-256 fingerprint for enrollment-code redemption",
+            "description": "CA SHA-256 fingerprint for enrollment-code redemption; required on the public listener",
             "in": "header",
             "name": "x-enrollment-ca-pin",
             "required": false,

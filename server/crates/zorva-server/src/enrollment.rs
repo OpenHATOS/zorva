@@ -2,8 +2,9 @@ use crate::{ApiError, AppState, DeviceStore, StoredDevice, fleet};
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{Duration as ChronoDuration, Utc};
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
@@ -334,6 +335,37 @@ pub(crate) async fn enroll_code_csr(
             wireguard_bootstrap: bootstrap,
         }),
     ))
+}
+
+/// Redeems only CA-pinned codes with a usable device `WireGuard` key on the public listener.
+pub(crate) async fn public_enroll_csr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<zorva_core::CsrEnrollRequest>,
+) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
+    if state.public_enroll().is_none() {
+        return Err(ApiError::Internal);
+    }
+    let token = headers
+        .get("x-enrollment-token")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::Unauthorized("enrollment code is required".to_owned()))?;
+    let pin = headers
+        .get("x-enrollment-ca-pin")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::Unauthorized("enrollment CA fingerprint is required".to_owned())
+        })?;
+    let key = req.wireguard_pubkey_b64.as_deref().unwrap_or("");
+    if !STANDARD
+        .decode(key)
+        .is_ok_and(|bytes| bytes.len() == 32 && bytes.iter().any(|byte| *byte != 0))
+    {
+        return Err(ApiError::BadRequest(
+            "a valid 32-byte WireGuard public key is required".to_owned(),
+        ));
+    }
+    enroll_code_csr(&state, token, pin, req).await
 }
 
 pub(crate) async fn enroll_bootstrap_csr(
@@ -1091,6 +1123,132 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(keys.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercises public authentication, key validation, code consumption and route isolation together"
+    )]
+    async fn public_enrollment_requires_pinned_code_and_wireguard_key() {
+        let state = public_enroll_state();
+        let app = crate::build_public_enroll_router(state.clone());
+        let token = "single-use-token";
+        let pin = sha256_fingerprint_hex(state.device_ca.ca_cert_der());
+        let id = DeviceId::new();
+        if let DeviceStore::Memory(mem) = &state.store {
+            mem.write().await.enrollment.codes.insert(
+                "test".to_owned(),
+                StoredEnrollmentCode {
+                    code_hash: hash_token_hex(token),
+                    view: EnrollmentCodeView {
+                        code_id: "test".to_owned(),
+                        max_uses: 1,
+                        used_count: 0,
+                        default_pack_id: None,
+                        created_by: "test".to_owned(),
+                        created_at: Utc::now(),
+                        expires_at: Utc::now() + ChronoDuration::hours(1),
+                        revoked_at: None,
+                        compact_code: None,
+                    },
+                },
+            );
+        }
+        let identity = zorva_core::DeviceIdentityKey::generate(false).unwrap();
+        let mut req = zorva_core::CsrEnrollRequest {
+            hostname: "test-device".to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            csr: identity.sign_csr(id),
+            wireguard_pubkey_b64: None,
+        };
+        let send = |req: &zorva_core::CsrEnrollRequest, pin_header: Option<&str>| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/api/v1/enroll/csr")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-enrollment-token", token);
+            if let Some(pin) = pin_header {
+                builder = builder.header("x-enrollment-ca-pin", pin);
+            }
+            builder
+                .body(Body::from(serde_json::to_vec(req).unwrap()))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(send(&req, None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        for key in [
+            None,
+            Some("not-base64".to_owned()),
+            Some(STANDARD.encode([0_u8; 32])),
+        ] {
+            req.wireguard_pubkey_b64 = key;
+            let response = app.clone().oneshot(send(&req, Some(&pin))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        if let DeviceStore::Memory(mem) = &state.store {
+            let guard = mem.read().await;
+            assert_eq!(guard.enrollment.codes["test"].view.used_count, 0);
+            assert!(!guard.devices.contains_key(&id));
+        }
+        req.wireguard_pubkey_b64 = Some(STANDARD.encode([1_u8; 32]));
+        let missing_token = Request::builder()
+            .method("POST")
+            .uri("/api/v1/enroll/csr")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-enrollment-ca-pin", &pin)
+            .body(Body::from(serde_json::to_vec(&req).unwrap()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(missing_token).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let invalid_token = Request::builder()
+            .method("POST")
+            .uri("/api/v1/enroll/csr")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-enrollment-token", "invalid")
+            .header("x-enrollment-ca-pin", &pin)
+            .body(Body::from(serde_json::to_vec(&req).unwrap()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(invalid_token).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = app.clone().oneshot(send(&req, Some(&pin))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let enrolled: zorva_core::CsrEnrollResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            enrolled
+                .wireguard_bootstrap
+                .unwrap()
+                .payload
+                .device_public_key_b64,
+            req.wireguard_pubkey_b64.as_deref().unwrap()
+        );
+        req.csr = identity.sign_csr(DeviceId::new());
+        let reused = app.clone().oneshot(send(&req, Some(&pin))).await.unwrap();
+        assert_eq!(reused.status(), StatusCode::FORBIDDEN);
+        if let DeviceStore::Memory(mem) = &state.store {
+            let guard = mem.read().await;
+            assert_eq!(guard.enrollment.codes["test"].view.used_count, 1);
+            assert_eq!(guard.devices.len(), 1);
+        }
+        let legacy = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/enroll/code")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

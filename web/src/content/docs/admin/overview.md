@@ -1009,7 +1009,10 @@ server certificate. Keep the main certificate valid for the address named in
 the private origin is a tunnel address. Give agents the matching root with
 `ZORVA_TLS_CA_PATH`; certificate hostname or IP checks still apply. It
 serves only `/healthz`, `/api/v1/ca.pem`, `/api/v1/policy-keys`,
-`/api/v1/enroll/csr`, and `/api/v1/enroll/code`. Device sync, device data and
+and `/api/v1/enroll/csr`. The public CSR route requires an enrollment code,
+the CA fingerprint, and a valid WireGuard public key. The legacy
+`/api/v1/enroll/code` route is available only on the private listener.
+Device sync, device data and
 administrator routes return `404` on the public listener.
 
 Open the public TCP port for HTTPS and the WireGuard UDP port on the host

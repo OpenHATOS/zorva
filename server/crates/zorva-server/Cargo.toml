@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+base64 = "0.22"
 ring = "0.17"
 chrono.workspace = true
 zorva-core.workspace = true
