@@ -287,6 +287,121 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises the full outbox and HTTP delivery path"
+    )]
+    async fn ingested_hashed_detection_reaches_signed_ocsf_webhook_once() {
+        use axum::{Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{RwLock, oneshot};
+        type ReceiverSender = Arc<Mutex<Option<oneshot::Sender<(HeaderMap, Bytes)>>>>;
+
+        let (sender, receiver) = oneshot::channel();
+        let sender = Arc::new(Mutex::new(Some(sender)));
+        let app = Router::new()
+            .route(
+                "/hook",
+                post(
+                    |State(sender): State<ReceiverSender>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        if let Some(sender) = sender.lock().unwrap().take() {
+                            let _ = sender.send((headers, body));
+                        }
+                    },
+                ),
+            )
+            .with_state(sender);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let device = zorva_core::DeviceId::new();
+        let event: zorva_core::ProtectionEvent = serde_json::from_value(serde_json::json!({
+            "id": "6c1e5b1a-0000-4000-8000-0000000000aa", "kind": "file_malicious",
+            "severity": "high", "summary": "detected", "target": "/tmp/sample",
+            "rule_name": "sample-rule", "file_sha256": "ab".repeat(32),
+            "occurred_at": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap();
+        let page = zorva_core::ProtectionEventPage {
+            events: vec![event],
+            next_cursor: 1,
+        };
+        let store =
+            crate::DeviceStore::Memory(Arc::new(RwLock::new(crate::MemoryStore::default())));
+        assert_eq!(
+            crate::protection_events::record_page(&store, device, Some(&page), true)
+                .await
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        assert_eq!(
+            crate::protection_events::record_page(&store, device, Some(&page), true)
+                .await
+                .unwrap()
+                .1,
+            Vec::<zorva_core::ProtectionEvent>::new()
+        );
+        if let crate::DeviceStore::Memory(memory) = &store {
+            assert_eq!(memory.read().await.webhook_outbox.len(), 1);
+        }
+        let mut config = WebhookConfig::new(format!("http://{address}/hook"), "secret".into(), 2);
+        config.format = WebhookFormat::Ocsf;
+        crate::webhook_outbox::start(store.clone(), config);
+        let (headers, body) = tokio::time::timeout(Duration::from_secs(5), receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        let signature = headers["x-zorva-signature"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("sha256=")
+            .unwrap();
+        assert_eq!(signature.len(), 64);
+        let tag: Vec<u8> = signature
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        ring::hmac::verify(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"secret"),
+            &body,
+            &tag,
+        )
+        .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["device_id"], device.as_uuid().to_string());
+        assert_eq!(payload["class_uid"], 2004);
+        assert_eq!(payload["unmapped"]["file_sha256"], "ab".repeat(32));
+        assert!(
+            payload["observables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type_id"] == 8 && item["value"] == "ab".repeat(32))
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let crate::DeviceStore::Memory(memory) = &store
+                    && memory.read().await.webhook_outbox.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn posts_the_body_and_the_signature_header() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
