@@ -274,6 +274,57 @@
         ],
         "type": "object"
       },
+      "InsuranceAnswerSchema": {
+        "enum": [
+          "yes",
+          "partly",
+          "no"
+        ],
+        "type": "string"
+      },
+      "InsuranceQuestionResultSchema": {
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/InsuranceAnswerSchema"
+          },
+          "failing_hostnames": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mapped_checks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "passing_devices": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "question": {
+            "type": "string"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "total_devices": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "question_id",
+          "question",
+          "mapped_checks",
+          "answer",
+          "passing_devices",
+          "total_devices",
+          "failing_hostnames"
+        ],
+        "type": "object"
+      },
       "PolicyKeysSchema": {
         "properties": {
           "keys": {
@@ -1022,6 +1073,100 @@
         "summary": "Requeues a dead delivery for a fresh set of attempts.",
         "tags": [
           "webhook_outbox"
+        ]
+      }
+    },
+    "/api/v1/reports/compliance": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if `format` is invalid or report assembly fails.",
+        "operationId": "export_compliance_report",
+        "parameters": [
+          {
+            "description": "Report format: csv (default) or pdf",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Fleet compliance report"
+          },
+          "400": {
+            "description": "Unsupported format"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Report assembly failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/reports/compliance?format=csv|pdf` — admin-only fleet compliance export.",
+        "tags": [
+          "reports"
+        ]
+      }
+    },
+    "/api/v1/reports/questionnaire": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if report assembly fails.",
+        "operationId": "get_insurance_questionnaire",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/InsuranceQuestionResultSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Insurance questions evaluated against fleet checks"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Report assembly failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/reports/questionnaire` — evaluates cyber-insurance questions against fleet checks.",
+        "tags": [
+          "reports"
         ]
       }
     },

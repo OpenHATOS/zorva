@@ -27,6 +27,19 @@ fn default_format() -> String {
 /// # Errors
 ///
 /// Returns [`ApiError`] if `format` is invalid or report assembly fails.
+#[utoipa::path(
+    get, path = "/api/v1/reports/compliance", security(("admin_session" = [])),
+    params(("format" = Option<String>, Query, description = "Report format: csv (default) or pdf")),
+    responses(
+        (status = 200, description = "Fleet compliance report", content(
+            (String = "text/csv"), (String = "application/pdf")
+        )),
+        (status = 400, description = "Unsupported format"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Report assembly failure")
+    )
+)]
 pub(crate) async fn export_compliance_report(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -75,6 +88,15 @@ pub(crate) async fn export_compliance_report(
 /// # Errors
 ///
 /// Returns [`ApiError`] if report assembly fails.
+#[utoipa::path(
+    get, path = "/api/v1/reports/questionnaire", security(("admin_session" = [])),
+    responses(
+        (status = 200, description = "Insurance questions evaluated against fleet checks", body = [crate::api_schema::InsuranceQuestionResultSchema]),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Report assembly failure")
+    )
+)]
 pub(crate) async fn get_insurance_questionnaire(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -105,6 +127,11 @@ mod tests {
             .await
             .expect("migrated test database");
         verify_report_exports(state).await;
+    }
+
+    fn assert_media_type(response: &Response, expected: &str) {
+        let actual = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        assert_eq!(actual.split(';').next().unwrap(), expected);
     }
 
     async fn verify_report_exports(state: AppState) {
@@ -148,6 +175,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(csv_resp.status(), StatusCode::OK);
+        assert_media_type(&csv_resp, "text/csv");
         let csv_bytes = axum::body::to_bytes(csv_resp.into_body(), 64 * 1024)
             .await
             .expect("body");
@@ -170,6 +198,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(pdf_resp.status(), StatusCode::OK);
+        assert_media_type(&pdf_resp, "application/pdf");
         let pdf_bytes = axum::body::to_bytes(pdf_resp.into_body(), 64 * 1024)
             .await
             .expect("body");

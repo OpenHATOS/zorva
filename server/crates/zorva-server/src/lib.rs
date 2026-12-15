@@ -1084,7 +1084,9 @@ async fn healthz() -> &'static str {
     enrollment::create_enrollment_code,
     enrollment::revoke_enrollment_code,
     webhook_outbox::list_dead,
-    webhook_outbox::retry_dead
+    webhook_outbox::retry_dead,
+    reports::export_compliance_report,
+    reports::get_insurance_questionnaire
 ), modifiers(&AdminSessionSecurity))]
 struct ApiDoc;
 
@@ -2926,6 +2928,31 @@ mod tests {
             spec["paths"]["/api/v1/protection/events/ocsf"]["get"]["responses"]["200"]["content"]
                 .get("application/x-ndjson")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn report_openapi_describes_formats_and_questionnaire_fields() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let export = &spec["paths"]["/api/v1/reports/compliance"]["get"];
+        assert!(export["security"][0].get("admin_session").is_some());
+        let content = &export["responses"]["200"]["content"];
+        assert!(content.get("text/csv").is_some());
+        assert!(content.get("application/pdf").is_some());
+        let questionnaire = &spec["paths"]["/api/v1/reports/questionnaire"]["get"];
+        assert!(questionnaire["security"][0].get("admin_session").is_some());
+        let schema = &spec["components"]["schemas"]["InsuranceQuestionResultSchema"];
+        let sample = zorva_core::evaluate_insurance_questionnaire(&[]);
+        let sample = serde_json::to_value(&sample[0]).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        let fields = sample.as_object().unwrap();
+        assert_eq!(
+            properties.keys().collect::<Vec<_>>(),
+            fields.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["InsuranceAnswerSchema"]["enum"],
+            serde_json::json!(["yes", "partly", "no"])
         );
     }
 

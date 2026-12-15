@@ -133,3 +133,24 @@ pub(crate) struct ProtectionEventSchema {
     process: Option<ProcessContextSchema>,
     mitre_techniques: Option<Vec<String>>,
 }
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes the insurance questionnaire response")]
+pub(crate) struct InsuranceQuestionResultSchema {
+    question_id: String,
+    question: String,
+    mapped_checks: Vec<String>,
+    answer: InsuranceAnswerSchema,
+    passing_devices: usize,
+    total_devices: usize,
+    failing_hostnames: Vec<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes the insurance questionnaire response")]
+pub(crate) enum InsuranceAnswerSchema {
+    Yes,
+    Partly,
+    No,
+}
