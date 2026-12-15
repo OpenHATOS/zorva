@@ -160,17 +160,21 @@ fn allowed_storage(text: &str) -> Option<bool> {
             return None;
         }
         let after = tokens.get(indices[0] + 1..)?;
-        let interfaces = match after {
+        let (interfaces, trailing) = match after {
             [Token::Open, rest @ ..] => {
                 let end = rest.iter().position(|token| *token == Token::Close)?;
-                if end + 1 != rest.len() {
-                    return None;
-                }
-                &rest[..end]
+                (&rest[..end], &rest[end + 1..])
             }
-            [first] => std::slice::from_ref(first),
-            _ => return None,
+            [first, trailing @ ..] => (std::slice::from_ref(first), trailing),
+            [] => return None,
         };
+        // Newer USBGuard versions append this optional field. Do not ignore
+        // arbitrary trailing tokens: they could conceal malformed interfaces.
+        if !trailing.is_empty()
+            && !matches!(trailing, [Token::Bare(name), Token::Quoted] if name == "with-connect-type")
+        {
+            return None;
+        }
         if interfaces.is_empty() {
             return None;
         }
@@ -227,6 +231,27 @@ mod tests {
         );
         assert_eq!(allowed_storage("1: allow with-interface { }"), None);
         assert_eq!(allowed_storage("1: allow with-interface 03:*:*"), None);
+        // USBGuard's documented output can append a quoted connection type.
+        let keyboard_with_connection = r#"1: allow id 1234:5678 name "keyboard" with-interface { 03:01:01 03:00:00 } with-connect-type "unknown""#;
+        assert_eq!(allowed_storage(keyboard_with_connection), Some(false));
+        let storage_with_connection = r#"2: allow id 1234:5678 name "drive" with-interface 08:06:50 with-connect-type "hotplug""#;
+        assert_eq!(allowed_storage(storage_with_connection), Some(true));
+        assert_eq!(
+            allowed_storage("1: allow with-interface 03:01:01 with-connect-type hotplug"),
+            None
+        );
+        assert_eq!(
+            allowed_storage(
+                r#"1: allow with-interface 03:01:01 with-connect-type "hotplug" 08:06:50"#
+            ),
+            None
+        );
+        assert_eq!(
+            allowed_storage(
+                r#"1: allow with-interface 03:01:01 with-connect-type "hotplug" with-interface 08:06:50"#
+            ),
+            None
+        );
         assert_eq!(
             allowed_storage("1: allow with-interface 03:01:01 08:06:50"),
             None

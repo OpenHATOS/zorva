@@ -211,10 +211,10 @@ mod tests {
                 ("timeout", ["5s", "usbguard", "list-devices", "--allowed"])
                     if self.allowed_storage =>
                 {
-                    "1: allow with-interface 08:06:50\n"
+                    "1: allow with-interface 08:06:50 with-connect-type \"hotplug\"\n"
                 }
                 ("timeout", ["5s", "usbguard", "list-devices", "--allowed"]) => {
-                    "1: allow with-interface 03:01:01\n"
+                    "1: allow with-interface 03:01:01 with-connect-type \"unknown\"\n"
                 }
                 ("timeout", ["5s", "usbguard", "get-parameter", "InsertedDevicePolicy"]) => {
                     "apply-policy\n"

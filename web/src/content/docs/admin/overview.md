@@ -678,7 +678,8 @@ The separate `usb.mass_storage_blocked` check reports an inactive USBGuard
 service as a failure. For the `block-mass-storage` preset, it checks the active
 USBGuard insertion policy and currently allowed devices. It recognizes a
 limited set of unconditional blocking rules; other policies or unrecognized
-device output produce an error rather than a pass. The result is a point-in-time
+device output produce an error rather than a pass. Device output may include
+USBGuard's optional connection-type field. The result is a point-in-time
 observation. The check does not change USBGuard configuration automatically.
 An administrator must review the active policy and connected devices. Existing
 USBGuard configuration and service state remain in place. [USBGuard evaluates rules in
