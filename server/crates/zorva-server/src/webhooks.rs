@@ -271,10 +271,11 @@ mod tests {
         assert_eq!(ocsf["device_id"], device_id.to_string());
         assert!(ocsf.get("class_uid").is_some());
         assert_eq!(ocsf["observables"][0]["type_id"], 99);
-        assert_eq!(ocsf["observables"][0]["name"], "unmapped.target");
+        assert_eq!(ocsf["observables"][0]["name"], "file.path");
         assert_eq!(ocsf["unmapped"]["target"], "/tmp/fixture");
         assert_eq!(ocsf["unmapped"]["file_sha256"], "ab".repeat(32));
         assert_eq!(ocsf["observables"][1]["type_id"], 8);
+        assert_eq!(ocsf["observables"][1]["name"], "file.hashes[0].value");
         let native: serde_json::Value = serde_json::from_slice(
             &webhook_payload(WebhookFormat::Native, device_id, &event).unwrap(),
         )
@@ -287,10 +288,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exercises the full outbox and HTTP delivery path"
-    )]
     async fn ingested_hashed_detection_reaches_signed_ocsf_webhook_once() {
         use axum::{Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
         use std::sync::{Arc, Mutex};
@@ -379,13 +376,7 @@ mod tests {
         assert_eq!(payload["device_id"], device.as_uuid().to_string());
         assert_eq!(payload["class_uid"], 2004);
         assert_eq!(payload["unmapped"]["file_sha256"], "ab".repeat(32));
-        assert!(
-            payload["observables"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["type_id"] == 8 && item["value"] == "ab".repeat(32))
-        );
+        assert!(payload.get("observables").is_none());
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if let crate::DeviceStore::Memory(memory) = &store

@@ -226,6 +226,35 @@ struct OcsfObservable {
     value: String,
 }
 
+fn observables(file: Option<&OcsfFile>, query: Option<&OcsfDnsQuery>) -> Vec<OcsfObservable> {
+    let mut values = Vec::new();
+    if let Some(query) = query {
+        values.push(OcsfObservable {
+            name: "query.hostname",
+            type_id: 99,
+            type_name: "DNS hostname",
+            value: query.hostname.clone(),
+        });
+    }
+    if let Some(file) = file {
+        values.push(OcsfObservable {
+            name: "file.path",
+            type_id: 99,
+            type_name: "File path",
+            value: file.path.clone(),
+        });
+        if let Some(hash) = file.hashes.first() {
+            values.push(OcsfObservable {
+                name: "file.hashes[0].value",
+                type_id: 8,
+                type_name: "Hash",
+                value: hash.value.clone(),
+            });
+        }
+    }
+    values
+}
+
 #[derive(Serialize)]
 struct OcsfUnmapped {
     target: String,
@@ -274,6 +303,7 @@ pub struct OcsfEvent {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     finding_info: Option<OcsfFindingInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     observables: Vec<OcsfObservable>,
     unmapped: OcsfUnmapped,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -321,28 +351,11 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             technique: OcsfTechnique { uid },
         })
         .collect();
-    let mut observables = vec![OcsfObservable {
-        name: "unmapped.target",
-        type_id: 99,
-        type_name: "Zorva target",
-        value: event.target.clone(),
-    }];
-    if let Some(rule) = &event.rule_name {
-        observables.push(OcsfObservable {
-            name: "unmapped.rule",
-            type_id: 99,
-            type_name: "Zorva rule",
-            value: rule.clone(),
-        });
-    }
-    if let Some(hash) = &event.file_sha256 {
-        observables.push(OcsfObservable {
-            name: "unmapped.file_sha256",
-            type_id: 8,
-            type_name: "File Hash",
-            value: hash.clone(),
-        });
-    }
+    let target_file = (class == OcsfClass::FileSystem)
+        .then(|| file(&event.target, event.file_sha256.as_deref()))
+        .flatten();
+    let query = dns_query(event);
+    let observables = observables(target_file.as_ref(), query.as_ref());
     let actor = event.process.as_ref().map(|process| OcsfActor {
         process: OcsfProcess {
             pid: process.process.pid,
@@ -400,10 +413,8 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             file_sha256: event.file_sha256.clone(),
         },
         actor,
-        file: (class == OcsfClass::FileSystem)
-            .then(|| file(&event.target, event.file_sha256.as_deref()))
-            .flatten(),
-        query: dns_query(event),
+        file: target_file,
+        query,
         attacks,
     }
 }
@@ -464,14 +475,12 @@ mod tests {
 
     #[test]
     fn observables_have_types_and_reference_present_values() {
-        let mut sample = event(EventKind::FileMalicious, AlertSeverity::High);
-        for include_rule in [true, false] {
-            if !include_rule {
-                sample.rule_name = None;
-            }
+        for kind in [EventKind::NetworkFqdnBlocked, EventKind::FileQuarantined] {
+            let mut sample = event(kind, AlertSeverity::High);
+            sample.target = "/tmp/sample".to_owned();
             let value = json(&sample);
             let observables = value["observables"].as_array().unwrap();
-            assert_eq!(observables.len(), if include_rule { 2 } else { 1 });
+            assert_eq!(observables.len(), 1);
             for observable in observables {
                 assert_eq!(observable["type_id"], 99);
                 assert!(observable["type"].as_str().is_some_and(|s| !s.is_empty()));
@@ -484,18 +493,23 @@ mod tests {
 
     #[test]
     fn file_hash_is_an_ocsf_observable_when_present() {
-        let mut sample = event(EventKind::FileMalicious, AlertSeverity::High);
+        let mut sample = event(EventKind::FileQuarantined, AlertSeverity::High);
+        sample.target = "/tmp/sample".to_owned();
         sample.file_sha256 = Some("ab".repeat(32));
         let value = json(&sample);
         let hash = value["observables"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|entry| entry["name"] == "unmapped.file_sha256")
+            .find(|entry| entry["name"] == "file.hashes[0].value")
             .unwrap();
         assert_eq!(hash["type_id"], 8);
         assert_eq!(hash["value"], value["unmapped"]["file_sha256"]);
         assert_eq!(hash["value"], "ab".repeat(32));
+        sample.kind = EventKind::FileMalicious;
+        let finding = json(&sample);
+        assert!(finding.get("observables").is_none());
+        assert_eq!(finding["unmapped"]["file_sha256"], "ab".repeat(32));
     }
 
     #[test]

@@ -1269,9 +1269,10 @@ from `GET /api/v1/devices/{id}/protection/events`. For a SIEM, read the recent
 events of the whole fleet as newline-delimited OCSF JSON from
 `GET /api/v1/protection/events/ocsf?limit=1000`, which includes a `device_id`
 field in each line. The OCSF `unmapped` object contains the Zorva target and,
-when available, the matching rule. Observables refer to `unmapped.target` and
-`unmapped.rule` with type ID 99 (Other). Update consumers that previously
-selected observables by the names `target` or `rule`.
+when available, the matching rule. The target and rule no longer appear as
+observables: consumers should read `unmapped.target` and `unmapped.rule`.
+DNS and file activity can include observables for `query.hostname`, `file.path`,
+and `file.hashes[0].value` when those fields are present.
 Every event has its identifier in `metadata.uid`. Only detection findings
 include `finding_info`. Consumers of activity events that used
 `finding_info.uid` must use `metadata.uid` instead.
@@ -1282,8 +1283,8 @@ Events with ATT&CK technique data declare the `security_control` profile;
 detection findings also include those techniques in `finding_info.attacks`.
 Some activity events lack required OCSF actor, device, API, or network endpoint
 details, so strict OCSF validators can reject them.
-When a file hash is available, `unmapped.file_sha256` carries it, with an
-observable of type ID 8 (File Hash). Older events may not contain a hash.
+When a file hash is available, `unmapped.file_sha256` carries it. File activity
+also includes the hash in `file.hashes`. Older events may not contain a hash.
 
 The server publishes an OpenAPI document at `GET /api/v1/openapi.json`
 on its main listener. It describes the health and readiness checks, the device
