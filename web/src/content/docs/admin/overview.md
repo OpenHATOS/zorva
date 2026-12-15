@@ -1065,8 +1065,10 @@ interface with the device certificate before it stores the private management
 URL as its sync origin. The management address must be reachable through the
 bootstrap peer's `100.64.0.0/10` or `fd7a::/32` routes. An
 interface with a different owner alias is not changed. A failed WireGuard
-configuration removes the interface. If the readiness check fails after the
-configuration succeeds, the interface remains for the retry. The agent records
+configuration removes an interface only if that attempt created it. An existing
+interface stays present, but a failed update can leave its configuration changed.
+If the readiness check fails after the configuration succeeds, the interface
+remains for the retry. The agent records
 the outcome in the `wireguard_bootstrap` fact.
 
 If the bootstrap fails, the agent keeps the device certificate and the signed
