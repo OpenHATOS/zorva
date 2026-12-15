@@ -136,6 +136,9 @@ pub fn event_fields(event: &SecurityEvent) -> BTreeMap<String, String> {
         event.rule_name.clone().unwrap_or_default(),
     );
     fields.insert("kind".to_owned(), kind_name(event.kind).to_owned());
+    if let Some(outcome) = event.execution_outcome {
+        fields.insert("execution_outcome".to_owned(), outcome.as_str().to_owned());
+    }
     if let Some(process) = &event.process {
         fields.insert("process.comm".to_owned(), process.process.comm.clone());
         fields.insert(
@@ -569,6 +572,7 @@ tags:
 detection:
   selection:
     kind: execution_blocked
+    execution_outcome: blocked
     target|contains: /tmp/
   condition: selection
 ",
@@ -653,8 +657,31 @@ mod tests {
         assert_eq!(rules.len(), 3);
         assert!(rules[0].techniques().contains(&"T1059".to_owned()));
 
-        let temporary = event(EventKind::ExecutionBlocked, "/tmp/dropped", None);
-        assert!(rules.iter().any(|rule| rule.matches_event(&temporary)));
+        let mut temporary = event(EventKind::ExecutionBlocked, "/tmp/dropped", None);
+        for outcome in [
+            None,
+            Some(crate::protection::ExecutionOutcome::Audited),
+            Some(crate::protection::ExecutionOutcome::Unconfirmed),
+        ] {
+            temporary.execution_outcome = outcome;
+            assert!(!rules[0].matches_event(&temporary));
+            if let Some(outcome) = outcome {
+                assert_eq!(
+                    event_fields(&temporary)["execution_outcome"],
+                    serde_json::to_value(outcome).unwrap().as_str().unwrap()
+                );
+            } else {
+                assert!(!event_fields(&temporary).contains_key("execution_outcome"));
+            }
+        }
+        temporary.execution_outcome = Some(crate::protection::ExecutionOutcome::Blocked);
+        assert!(rules[0].matches_event(&temporary));
+        assert_eq!(
+            event_fields(&temporary)
+                .get("execution_outcome")
+                .map(String::as_str),
+            Some("blocked")
+        );
 
         let shell = event(EventKind::SuspiciousProcessChain, "bash", Some("bash -i"));
         assert!(rules.iter().any(|rule| rule.matches_event(&shell)));

@@ -368,6 +368,18 @@ pub enum ExecutionOutcome {
     Unconfirmed,
 }
 
+impl ExecutionOutcome {
+    /// Stable wire value for rule matching.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::Audited => "audited",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
 /// Persisted security event displayed in `eep-cli` and `eep-gui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityEvent {
