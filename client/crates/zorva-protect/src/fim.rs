@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -39,7 +40,7 @@ pub struct FimMetadata {
     pub gid: u32,
 }
 
-/// Baseline keyed by absolute path.
+/// Baseline keyed by an absolute UTF-8 path or `nonutf8-hex:` and the raw path bytes.
 pub type FimBaseline = BTreeMap<String, FimMetadata>;
 
 /// What changed for one path.
@@ -57,7 +58,7 @@ pub enum FimChangeKind {
 /// One drift report entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FimChange {
-    /// Absolute path.
+    /// Absolute UTF-8 path, or `nonutf8-hex:` followed by the raw path bytes in hex.
     pub path: String,
     /// Change category.
     pub kind: FimChangeKind,
@@ -134,6 +135,14 @@ fn digest(path: &Path, metadata: &fs::Metadata) -> io::Result<String> {
     Ok(digest)
 }
 
+// Absolute UTF-8 paths start with `/`, so they cannot collide with this prefix.
+fn path_key(path: &Path) -> String {
+    path.to_str().map_or_else(
+        || format!("nonutf8-hex:{}", hex::encode(path.as_os_str().as_bytes())),
+        str::to_owned,
+    )
+}
+
 fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
@@ -143,19 +152,17 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
         if depth >= MAX_DEPTH {
             return Ok(());
         }
-        if let Some(path) = path.to_str() {
-            out.insert(
-                path.to_owned(),
-                FimMetadata {
-                    sha256: String::new(),
-                    is_directory: true,
-                    unhashed_fingerprint: None,
-                    mode: metadata.mode() & 0o7777,
-                    uid: metadata.uid(),
-                    gid: metadata.gid(),
-                },
-            );
-        }
+        out.insert(
+            path_key(path),
+            FimMetadata {
+                sha256: String::new(),
+                is_directory: true,
+                unhashed_fingerprint: None,
+                mode: metadata.mode() & 0o7777,
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+            },
+        );
         for entry in fs::read_dir(path)? {
             record(&entry?.path(), out, depth + 1)?;
         }
@@ -164,13 +171,10 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
     if !metadata.is_file() {
         return Ok(());
     }
-    let Some(path) = path.to_str() else {
-        return Ok(());
-    };
     out.insert(
-        path.to_owned(),
+        path_key(path),
         FimMetadata {
-            sha256: digest(path.as_ref(), &metadata)?,
+            sha256: digest(path, &metadata)?,
             is_directory: false,
             unhashed_fingerprint: (metadata.len() > MAX_HASH_BYTES).then(|| {
                 format!(
@@ -198,7 +202,7 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
 /// not exist. Missing roots are captured as empty so their removal or later
 /// creation can be reported. Symbolic links and
 /// non-regular files are skipped, and files beyond [`MAX_HASH_BYTES`] are
-/// recorded without a digest.
+/// recorded without a digest. Non-UTF-8 paths use a reversible hex key.
 pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
     let mut baseline = FimBaseline::new();
     for root in roots {
@@ -289,6 +293,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create scratch dir");
         dir
+    }
+
+    #[test]
+    fn captures_non_utf8_files_and_directories_without_path_collisions() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        let dir = scratch("non-utf8");
+        let invalid_dir = dir.join(std::ffi::OsString::from_vec(b"nested-\xff".to_vec()));
+        fs::create_dir(&invalid_dir).unwrap();
+        let invalid_file = invalid_dir.join(std::ffi::OsString::from_vec(b"config-\xfe".to_vec()));
+        let unicode_file = dir.join("config-\u{fffd}");
+        fs::write(&invalid_file, b"before").unwrap();
+        fs::write(&unicode_file, b"unrelated").unwrap();
+        let before = capture(std::slice::from_ref(&dir)).unwrap();
+        let dir_key = format!(
+            "nonutf8-hex:{}",
+            hex::encode(invalid_dir.as_os_str().as_bytes())
+        );
+        let file_key = format!(
+            "nonutf8-hex:{}",
+            hex::encode(invalid_file.as_os_str().as_bytes())
+        );
+        assert!(before[&dir_key].is_directory);
+        assert_ne!(before[&file_key].sha256, "");
+        assert!(before.contains_key(unicode_file.to_str().unwrap()));
+        fs::write(&invalid_file, b"after").unwrap();
+        let after = capture(std::slice::from_ref(&dir)).unwrap();
+        let changes = diff(&before, &after);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, file_key);
+        assert_eq!(changes[0].kind, FimChangeKind::Modified);
+        fs::remove_file(&invalid_file).unwrap();
+        let removed = capture(std::slice::from_ref(&dir)).unwrap();
+        assert!(
+            diff(&after, &removed)
+                .iter()
+                .any(|change| change.path == file_key && change.kind == FimChangeKind::Removed)
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

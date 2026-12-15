@@ -413,6 +413,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_utf8_path_generates_an_integrity_event() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        let dir = std::env::temp_dir().join(format!("zorva-fim-bytes-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(run_fim_monitor(
+            store.clone(),
+            vec![dir.clone()],
+            Duration::from_millis(20),
+            receiver,
+        ));
+        wait_for(|| store.fim_baseline_initialized().unwrap()).await;
+        let file = dir.join(std::ffi::OsString::from_vec(b"name-\xff".to_vec()));
+        std::fs::write(&file, b"test").unwrap();
+        let expected = format!("nonutf8-hex:{}", hex::encode(file.as_os_str().as_bytes()));
+        wait_for(|| {
+            store
+                .list_events(10)
+                .unwrap()
+                .iter()
+                .any(|event| event.target == expected && event.summary.contains("Added"))
+        })
+        .await;
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn monitored_directory_permission_change_creates_alert() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-dir-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();

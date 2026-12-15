@@ -682,7 +682,10 @@ seconds (default 60, minimum 1). Each scan reports `integrity_changed` events
 with rule name `fim`; the summary names the change as `Added`, `Modified` or
 `Removed`, and a mode, owner or group change without a hash change is marked as
 a permission change. Files larger than 8 MiB are recorded without a digest, and
-symbolic links are skipped. The standalone service uses `EEP_FIM_PATHS` and
+symbolic links are skipped. Paths containing non-UTF-8 bytes appear in event
+targets as `nonutf8-hex:` followed by the hex-encoded absolute path bytes.
+Existing such files appear as added on the first scan after this upgrade.
+The standalone service uses `EEP_FIM_PATHS` and
 `EEP_FIM_INTERVAL_SECS`.
 
 For files above the hash limit, the agent also records size and modification
