@@ -308,11 +308,9 @@ mod tests {
                 }
             }
             let text = String::from_utf8_lossy(&buffer).to_string();
-            assert!(
-                text.to_ascii_lowercase()
-                    .contains("x-zorva-signature: sha256="),
-                "signature header missing: {text}"
-            );
+            assert!(text.lines().any(|line| line.eq_ignore_ascii_case(
+                "x-zorva-signature: sha256=07f40978bdde4818e0e0c39142a83fd143b5f7de3687008fcebe76a9502a7d7f"
+            )), "signature header did not authenticate the body: {text}");
             assert!(text.contains("{\"event\":1}"), "body missing: {text}");
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
