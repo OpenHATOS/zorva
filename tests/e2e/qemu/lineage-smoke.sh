@@ -211,7 +211,12 @@ sys.exit(1)
       if [[ -f /tmp/lineage-missing-parent ]]; then
         parent=$(cat /tmp/lineage-missing-parent)
         ps -o pid=,ppid=,label=,comm= -p "$parent" || true
-        ls -Zd "/proc/$parent" "/proc/$parent/comm" "/proc/$parent/stat" || true
+        ls -lZd "/proc/$parent" "/proc/$parent/comm" "/proc/$parent/stat" || true
+        if [[ "$3" == 1 ]]; then
+          echo 'Diagnostic read from the agent mount namespace:'
+          nsenter -t "$service_pid" -m -- ls -l "/proc/$parent/comm" "/proc/$parent/stat" || true
+          sed -n '/^Cap\(Inh\|Prm\|Eff\|Bnd\|Amb\):/p' "/proc/$service_pid/status" || true
+        fi
       fi
       break
     fi
