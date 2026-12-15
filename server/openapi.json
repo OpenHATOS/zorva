@@ -1,6 +1,69 @@
 {
   "components": {
     "schemas": {
+      "CertRenewRequestSchema": {
+        "properties": {
+          "csr": {
+            "$ref": "#/components/schemas/DeviceCsrSchema"
+          },
+          "current_fingerprint_sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "current_fingerprint_sha256",
+          "csr"
+        ],
+        "type": "object"
+      },
+      "CertRenewResponseSchema": {
+        "properties": {
+          "certificate": {
+            "$ref": "#/components/schemas/ClientCertBundleSchema"
+          },
+          "enrollment": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "enrollment",
+          "certificate"
+        ],
+        "type": "object"
+      },
+      "ClientCertBundleSchema": {
+        "properties": {
+          "ca_cert_pem": {
+            "type": "string"
+          },
+          "cert_pem": {
+            "type": "string"
+          },
+          "fingerprint_sha256": {
+            "type": "string"
+          },
+          "not_after": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "not_before": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "serial_hex": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "serial_hex",
+          "fingerprint_sha256",
+          "cert_pem",
+          "ca_cert_pem",
+          "not_before",
+          "not_after"
+        ],
+        "type": "object"
+      },
       "CreateEnrollmentCodeSchema": {
         "properties": {
           "api_url": {
@@ -37,6 +100,62 @@
         },
         "type": "object"
       },
+      "CsrEnrollRequestSchema": {
+        "properties": {
+          "csr": {
+            "$ref": "#/components/schemas/DeviceCsrSchema"
+          },
+          "form_factor": {
+            "description": "Form factor, such as `desktop`.",
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "platform": {
+            "description": "Platform, such as `fedora`.",
+            "type": "string"
+          },
+          "wireguard_pubkey_b64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hostname",
+          "platform",
+          "form_factor",
+          "csr"
+        ],
+        "type": "object"
+      },
+      "CsrEnrollResponseSchema": {
+        "properties": {
+          "certificate": {
+            "$ref": "#/components/schemas/ClientCertBundleSchema"
+          },
+          "enrollment": {
+            "type": "string"
+          },
+          "wireguard_bootstrap": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SignedWireGuardBootstrapSchema"
+              }
+            ]
+          }
+        },
+        "required": [
+          "enrollment",
+          "certificate"
+        ],
+        "type": "object"
+      },
       "DeadDelivery": {
         "properties": {
           "attempts": {
@@ -71,6 +190,30 @@
           "event_id",
           "attempts",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "DeviceCsrSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "public_key_b64": {
+            "type": "string"
+          },
+          "signature_b64": {
+            "type": "string"
+          },
+          "tpm_backed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "device_id",
+          "public_key_b64",
+          "tpm_backed",
+          "signature_b64"
         ],
         "type": "object"
       },
@@ -130,6 +273,62 @@
           "expires_at"
         ],
         "type": "object"
+      },
+      "SignedWireGuardBootstrapSchema": {
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/WireGuardBootstrapSchema"
+          },
+          "signature_b64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "payload",
+          "key_id",
+          "signature_b64"
+        ],
+        "type": "object"
+      },
+      "WireGuardBootstrapSchema": {
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "device_public_key_b64": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "issued_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "private_management_url": {
+            "type": "string"
+          },
+          "server_public_key_b64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "device_public_key_b64",
+          "address",
+          "server_public_key_b64",
+          "endpoint",
+          "private_management_url",
+          "issued_at"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -137,6 +336,10 @@
         "in": "cookie",
         "name": "mdm_session",
         "type": "apiKey"
+      },
+      "device_certificate": {
+        "description": "The device's current, active client certificate",
+        "type": "mutualTLS"
       }
     }
   },
@@ -170,6 +373,119 @@
           }
         },
         "summary": "Returns the device certificate authority certificate in PEM format.",
+        "tags": []
+      }
+    },
+    "/api/v1/enroll/csr": {
+      "post": {
+        "operationId": "enroll_csr",
+        "parameters": [
+          {
+            "description": "Bootstrap token when configured, or enrollment-code token when a CA pin is supplied",
+            "in": "header",
+            "name": "x-enrollment-token",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "CA SHA-256 fingerprint for enrollment-code redemption",
+            "in": "header",
+            "name": "x-enrollment-ca-pin",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CsrEnrollRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CsrEnrollResponseSchema"
+                }
+              }
+            },
+            "description": "Device enrolled and client certificate issued"
+          },
+          "400": {
+            "description": "Invalid request, CSR or CA pin"
+          },
+          "401": {
+            "description": "Missing or invalid enrollment token"
+          },
+          "403": {
+            "description": "Enrollment not allowed or CA pin mismatch"
+          },
+          "500": {
+            "description": "Enrollment or storage failure"
+          }
+        },
+        "summary": "Enrolls a device using a signed proof-of-possession request.",
+        "tags": []
+      }
+    },
+    "/api/v1/enroll/renew": {
+      "post": {
+        "operationId": "renew_cert",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CertRenewRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertRenewResponseSchema"
+                }
+              }
+            },
+            "description": "New client certificate issued"
+          },
+          "400": {
+            "description": "Invalid CSR"
+          },
+          "401": {
+            "description": "Client certificate is missing or does not match"
+          },
+          "403": {
+            "description": "Device or certificate is revoked"
+          },
+          "500": {
+            "description": "Certificate or storage failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Rotates a device certificate using its current active client certificate.",
         "tags": []
       }
     },

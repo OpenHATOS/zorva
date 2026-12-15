@@ -6,6 +6,7 @@
 
 pub mod admin_auth;
 mod alerts;
+mod api_schema;
 pub mod backup;
 mod checks_store;
 mod commands;
@@ -1074,6 +1075,8 @@ async fn healthz() -> &'static str {
     healthz,
     readyz,
     get_ca_pem,
+    enroll_csr,
+    renew_cert,
     protection_events::export_ocsf,
     enrollment::list_enrollment_codes,
     enrollment::create_enrollment_code,
@@ -1096,6 +1099,17 @@ impl utoipa::Modify for AdminSessionSecurity {
                 SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(
                     admin_auth::SESSION_COOKIE_NAME,
                 ))),
+            );
+        document
+            .components
+            .as_mut()
+            .expect("components were initialized")
+            .add_security_scheme(
+                "device_certificate",
+                SecurityScheme::MutualTls {
+                    description: Some("The device's current, active client certificate".to_owned()),
+                    extensions: None,
+                },
             );
     }
 }
@@ -2285,6 +2299,22 @@ async fn record_failed_unenroll_pg(
     }
 }
 
+/// Enrolls a device using a signed proof-of-possession request.
+#[utoipa::path(
+    post, path = "/api/v1/enroll/csr",
+    params(
+        ("x-enrollment-token" = Option<String>, Header, description = "Bootstrap token when configured, or enrollment-code token when a CA pin is supplied"),
+        ("x-enrollment-ca-pin" = Option<String>, Header, description = "CA SHA-256 fingerprint for enrollment-code redemption")
+    ),
+    request_body = api_schema::CsrEnrollRequestSchema,
+    responses(
+        (status = 201, description = "Device enrolled and client certificate issued", body = api_schema::CsrEnrollResponseSchema),
+        (status = 400, description = "Invalid request, CSR or CA pin"),
+        (status = 401, description = "Missing or invalid enrollment token"),
+        (status = 403, description = "Enrollment not allowed or CA pin mismatch"),
+        (status = 500, description = "Enrollment or storage failure")
+    )
+)]
 async fn enroll_csr(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2312,6 +2342,18 @@ async fn enroll_csr(
     enrollment::enroll_bootstrap_csr(&state, req).await
 }
 
+/// Rotates a device certificate using its current active client certificate.
+#[utoipa::path(
+    post, path = "/api/v1/enroll/renew", security(("device_certificate" = [])),
+    request_body = api_schema::CertRenewRequestSchema,
+    responses(
+        (status = 200, description = "New client certificate issued", body = api_schema::CertRenewResponseSchema),
+        (status = 400, description = "Invalid CSR"),
+        (status = 401, description = "Client certificate is missing or does not match"),
+        (status = 403, description = "Device or certificate is revoked"),
+        (status = 500, description = "Certificate or storage failure")
+    )
+)]
 async fn renew_cert(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
@@ -2733,6 +2775,76 @@ mod tests {
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
             );
         }
+    }
+
+    #[test]
+    fn device_certificate_openapi_matches_wire_fields_and_authentication() {
+        use serde_json::json;
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let device_id = "00000000-0000-0000-0000-000000000001";
+        let csr = json!({"device_id": device_id, "public_key_b64": "key", "tpm_backed": false, "signature_b64": "signature"});
+        let certificate = json!({"serial_hex": "01", "fingerprint_sha256": "fingerprint", "cert_pem": "cert", "ca_cert_pem": "ca", "not_before": "2026-01-01T00:00:00Z", "not_after": "2026-01-02T00:00:00Z"});
+        let bootstrap = json!({"payload": {"device_id": device_id, "device_public_key_b64": "key", "address": "100.64.0.2/32", "server_public_key_b64": "server", "endpoint": "example.test:51820", "private_management_url": "https://example.test", "issued_at": "2026-01-01T00:00:00Z"}, "key_id": "key", "signature_b64": "signature"});
+        let request = json!({"hostname": "host", "platform": "fedora", "form_factor": "desktop", "csr": csr, "wireguard_pubkey_b64": "key"});
+        let response = json!({"enrollment": "enrolled", "certificate": certificate, "wireguard_bootstrap": bootstrap});
+        let request = serde_json::to_value(
+            serde_json::from_value::<zorva_core::CsrEnrollRequest>(request).unwrap(),
+        )
+        .unwrap();
+        let response = serde_json::to_value(
+            serde_json::from_value::<zorva_core::CsrEnrollResponse>(response).unwrap(),
+        )
+        .unwrap();
+        let renew_request =
+            json!({"current_fingerprint_sha256": "fingerprint", "csr": request["csr"]});
+        let renew_response =
+            json!({"enrollment": "enrolled", "certificate": response["certificate"]});
+        let renew_request = serde_json::to_value(
+            serde_json::from_value::<zorva_core::CertRenewRequest>(renew_request).unwrap(),
+        )
+        .unwrap();
+        let renew_response = serde_json::to_value(
+            serde_json::from_value::<zorva_core::CertRenewResponse>(renew_response).unwrap(),
+        )
+        .unwrap();
+        for (schema, wire) in [
+            ("CsrEnrollRequestSchema", &request),
+            ("DeviceCsrSchema", &request["csr"]),
+            ("CsrEnrollResponseSchema", &response),
+            ("ClientCertBundleSchema", &response["certificate"]),
+            (
+                "SignedWireGuardBootstrapSchema",
+                &response["wireguard_bootstrap"],
+            ),
+            (
+                "WireGuardBootstrapSchema",
+                &response["wireguard_bootstrap"]["payload"],
+            ),
+            ("CertRenewRequestSchema", &renew_request),
+            ("CertRenewResponseSchema", &renew_response),
+        ] {
+            let properties = spec["components"]["schemas"][schema]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+                "{schema}"
+            );
+        }
+        assert_eq!(
+            spec["components"]["securitySchemes"]["device_certificate"]["type"],
+            "mutualTLS"
+        );
+        assert_eq!(
+            spec["paths"]["/api/v1/enroll/renew"]["post"]["security"][0]["device_certificate"],
+            json!([])
+        );
+        assert!(
+            spec["paths"]["/api/v1/enroll/csr"]["post"]
+                .get("security")
+                .is_none()
+        );
     }
 
     #[tokio::test]
