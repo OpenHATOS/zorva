@@ -32,10 +32,13 @@ pub const DEFAULT_SERVICE_URL: &str = "unix:///run/zorva/zorva.sock";
 pub struct LocalChecksResponse {
     /// Computed device compliance state.
     pub state: DeviceState,
-    /// Weighted compliance score (0–100).
+    /// Weighted compliance score (0–100). A stale state without results has no current score.
     pub score: u8,
     /// Cached check results (most recent local evaluation).
     pub results: Vec<CheckResult>,
+    /// Check IDs covered by active exceptions, or absent when an older agent did not report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excepted_checks: Option<Vec<zorva_core::CheckId>>,
     /// Registered check definitions (for title, description, severity, and fix steps).
     pub catalog: Vec<CheckDefinition>,
 }

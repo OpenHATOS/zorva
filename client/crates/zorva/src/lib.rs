@@ -693,13 +693,28 @@ impl App {
         .spacing(8);
 
         let health_summary = if let Some(h) = &self.health {
-            let mut items = column![text(format!(
-                "Device Health: {:?} (Score: {}%, {} check(s))",
-                h.state,
-                h.score,
-                h.results.len()
-            ))]
-            .spacing(4);
+            let summary = if h.state == zorva_core::DeviceState::Stale && h.results.is_empty() {
+                "Device Health: Stale (score unavailable)".to_owned()
+            } else if h.state == zorva_core::DeviceState::Stale {
+                format!(
+                    "Device Health: Stale (last score: {}%, {} check(s))",
+                    h.score,
+                    h.results.len()
+                )
+            } else {
+                format!(
+                    "Device Health: {:?} (Score: {}%, {} check(s))",
+                    h.state,
+                    h.score,
+                    h.results.len()
+                )
+            };
+            let mut items = column![text(summary)].spacing(4);
+            if h.excepted_checks.is_none() {
+                items = items.push(text(
+                    "Exception information is unavailable from this agent.",
+                ));
+            }
             let mut sorted = h.results.clone();
             sorted.sort_by_key(|r| u8::from(r.status == zorva_core::CheckStatus::Pass));
             for res in sorted.into_iter().take(6) {
@@ -708,8 +723,18 @@ impl App {
                     .as_deref()
                     .map_or(String::new(), |hint| format!(" — Fix: {hint}"));
                 items = items.push(text(format!(
-                    "[{:?}] {}: {}{fix}",
-                    res.status, res.check_id, res.summary
+                    "[{:?}{}] {}: {}{fix}",
+                    res.status,
+                    if h.excepted_checks
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&res.check_id))
+                    {
+                        ", excepted; enforcement still applies"
+                    } else {
+                        ""
+                    },
+                    res.check_id,
+                    res.summary
                 )));
             }
             items

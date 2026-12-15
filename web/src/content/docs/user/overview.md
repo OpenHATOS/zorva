@@ -91,7 +91,13 @@ The app reports when the advisory cache or package inventory
 is unavailable, when Flatpak runtime collection fails, or when a runtime has no
 reported version. Use **Refresh** to
 read the latest local cache and inventory.
-The app and the status commands work without a server.
+The app and the status commands work without a server. The local check list
+marks active exceptions and excludes those checks from the local score. The
+observed result remains visible. An exception does not disable the check's
+configured enforcement. Older agents may not report exception information; the
+interface shows when it is unavailable. Before the current policy has been evaluated, the local
+check state is shown as stale and the score is unavailable. In JSON output, a
+stale state with no results has a placeholder score; it is not a passing score.
 
 When an administrator configures download directories,
 the agent scans files as their downloads complete and quarantines files

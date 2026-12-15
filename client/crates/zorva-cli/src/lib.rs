@@ -1075,10 +1075,19 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
 /// Formats local check results with failing checks sorted first.
 #[must_use]
 pub fn format_checks_list(checks: &zorva_ipc::LocalChecksResponse) -> String {
-    let mut out = format!(
-        "Device Health: {:?} (score {}%)\n",
-        checks.state, checks.score
-    );
+    let mut out = if checks.state == zorva_core::DeviceState::Stale && checks.results.is_empty() {
+        "Device Health: Stale (score unavailable)\n".to_owned()
+    } else if checks.state == zorva_core::DeviceState::Stale {
+        format!("Device Health: Stale (last score {}%)\n", checks.score)
+    } else {
+        format!(
+            "Device Health: {:?} (score {}%)\n",
+            checks.state, checks.score
+        )
+    };
+    if checks.excepted_checks.is_none() {
+        out.push_str("Exception information is unavailable from this agent.\n");
+    }
     let mut sorted = checks.results.clone();
     sorted.sort_by_key(|r| match r.status {
         zorva_core::CheckStatus::Fail => 0_u8,
@@ -1099,8 +1108,20 @@ pub fn format_checks_list(checks: &zorva_ipc::LocalChecksResponse) -> String {
             });
         let _ = writeln!(
             out,
-            "  [{:?}] {} (severity={sev}, mode={:?}) — {}",
-            r.status, r.check_id, r.mode, r.summary
+            "  [{:?}{}] {} (severity={sev}, mode={:?}) — {}",
+            r.status,
+            if checks
+                .excepted_checks
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&r.check_id))
+            {
+                ", excepted"
+            } else {
+                ""
+            },
+            r.check_id,
+            r.mode,
+            r.summary
         );
     }
     out
@@ -1132,6 +1153,19 @@ pub fn format_check_detail(
     }
     if let Some(r) = res {
         let _ = writeln!(out, "Status: {:?} (mode={:?})", r.status, r.mode);
+        if checks
+            .excepted_checks
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&r.check_id))
+        {
+            let _ = writeln!(
+                out,
+                "Active exception: excluded from compliance scoring; local enforcement still applies."
+            );
+        }
+        if checks.excepted_checks.is_none() {
+            let _ = writeln!(out, "Exception information is unavailable from this agent.");
+        }
         let _ = writeln!(out, "Observed: {}", r.summary);
         if let Some(ref hint) = r.remediation_hint {
             let _ = writeln!(out, "How to fix: {hint}");
@@ -2240,6 +2274,7 @@ mod tests {
         let resp = zorva_ipc::LocalChecksResponse {
             state: zorva_core::DeviceState::NonCompliant,
             score: 50,
+            excepted_checks: Some(vec![fail_id.clone()]),
             results: vec![
                 zorva_core::CheckResult {
                     check_id: pass_id.clone(),
@@ -2284,9 +2319,22 @@ mod tests {
         let fail_pos = list.find("boot.secure_boot").expect("fail present");
         let pass_pos = list.find("firewall.enabled").expect("pass present");
         assert!(fail_pos < pass_pos, "failing check must appear first");
+        assert!(list.contains("excepted"));
 
         let detail = format_check_detail(&resp, "boot.secure_boot").expect("detail");
+        assert!(detail.contains("Active exception"));
+        assert!(detail.contains("local enforcement still applies"));
         assert!(detail.contains("Verifies firmware boot integrity"));
         assert!(detail.contains("Enable Secure Boot in UEFI setup"));
+        let mut pending = resp;
+        pending.excepted_checks = None;
+        assert!(
+            format_check_detail(&pending, "boot.secure_boot")
+                .unwrap()
+                .contains("Exception information is unavailable")
+        );
+        pending.state = zorva_core::DeviceState::Stale;
+        pending.results.clear();
+        assert!(format_checks_list(&pending).contains("score unavailable"));
     }
 }

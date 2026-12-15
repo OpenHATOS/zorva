@@ -646,7 +646,13 @@ impl ServiceState {
             .check_engine
             .evaluate_all(&spec.checks, &check_ctx)
             .await;
-        let check_state = compute_device_state(&check_results);
+        let excepted = active_local_exceptions(&spec.checks, Utc::now());
+        let scored_results: Vec<_> = check_results
+            .iter()
+            .filter(|result| !excepted.contains(&result.check_id))
+            .cloned()
+            .collect();
+        let check_state = compute_device_state(&scored_results);
 
         let mut guard = self.inner.write().await;
         if guard.device.spec != spec {
@@ -1846,12 +1852,24 @@ async fn get_checks_catalog(State(state): State<ServiceState>) -> Json<Vec<Check
     Json(state.check_engine.catalog().to_vec())
 }
 
+fn active_local_exceptions(
+    checks: &[zorva_core::ResolvedCheck],
+    now: DateTime<Utc>,
+) -> std::collections::BTreeSet<zorva_core::CheckId> {
+    checks
+        .iter()
+        .filter(|check| check.excepted_until.is_some_and(|expiry| expiry > now))
+        .map(|check| check.check_id.clone())
+        .collect()
+}
+
 async fn build_local_checks_response(state: &ServiceState) -> zorva_ipc::LocalChecksResponse {
     let catalog = state.check_engine.catalog().to_vec();
     let severities: BTreeMap<zorva_core::CheckId, zorva_core::Severity> =
         catalog.iter().map(|d| (d.id.clone(), d.severity)).collect();
     let guard = state.inner.read().await;
-    let results = if guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks) {
+    let results_ready = guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks);
+    let results = if results_ready {
         guard.device.status.check_results.clone()
     } else {
         Vec::new()
@@ -1861,18 +1879,24 @@ async fn build_local_checks_response(state: &ServiceState) -> zorva_ipc::LocalCh
         .map(|result| result.evaluated_at)
         .min()
         .unwrap_or(guard.device.status.last_seen);
+    let excepted = active_local_exceptions(&guard.device.spec.checks, Utc::now());
     let (computed_state, score) = zorva_core::compute_device_compliance(
         &results,
         &severities,
-        &std::collections::BTreeSet::new(),
+        &excepted,
         evaluated_at,
         Utc::now(),
         7,
     );
     zorva_ipc::LocalChecksResponse {
-        state: computed_state,
+        state: if results_ready {
+            computed_state
+        } else {
+            DeviceState::Stale
+        },
         score,
         results,
+        excepted_checks: Some(excepted.into_iter().collect()),
         catalog,
     }
 }
@@ -4657,7 +4681,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn older_check_responses_leave_exception_information_unknown() {
+        let response: zorva_ipc::LocalChecksResponse =
+            serde_json::from_str(r#"{"state":"stale","score":100,"results":[],"catalog":[]}"#)
+                .unwrap();
+        assert_eq!(response.excepted_checks, None);
+    }
+
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers evaluation, exceptions, expiry and catalog"
+    )]
     async fn reconcile_now_runs_check_providers_and_serves_catalog() {
         struct StubProvider;
         impl checks::CheckProvider for StubProvider {
@@ -4717,6 +4753,10 @@ mod tests {
             });
         }
 
+        assert_eq!(
+            build_local_checks_response(&state).await.state,
+            DeviceState::Stale
+        );
         let _ = state.reconcile_now().await;
         {
             let guard = state.inner.read().await;
@@ -4724,6 +4764,34 @@ mod tests {
             assert_eq!(guard.device.status.state, DeviceState::AtRisk);
             assert!(!guard.device.status.compliant);
         }
+        {
+            let mut guard = state.inner.write().await;
+            guard.device.spec.checks[0].excepted_until =
+                Some(Utc::now() + chrono::Duration::hours(1));
+        }
+        let _ = state.reconcile_now().await;
+        let report = build_local_checks_response(&state).await;
+        assert_eq!(report.state, DeviceState::Compliant);
+        assert_eq!(report.score, 100);
+        assert_eq!(
+            report.excepted_checks,
+            Some(vec![zorva_core::CheckId::parse("stub.check").unwrap()])
+        );
+        assert_eq!(report.results[0].status, zorva_core::CheckStatus::Fail);
+        assert!(state.inner.read().await.device.status.compliant);
+        {
+            let mut guard = state.inner.write().await;
+            guard.device.spec.checks[0].excepted_until =
+                Some(Utc::now() - chrono::Duration::seconds(1));
+        }
+        let _ = state.reconcile_now().await;
+        let report = build_local_checks_response(&state).await;
+        assert_eq!(report.state, DeviceState::AtRisk);
+        assert_eq!(
+            report.excepted_checks,
+            Some(Vec::<zorva_core::CheckId>::new())
+        );
+        assert!(!state.inner.read().await.device.status.compliant);
 
         let app = build_router(state);
         let resp = app

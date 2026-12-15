@@ -566,7 +566,7 @@ mod tests {
         ));
         assert!(!fixed.load(Ordering::SeqCst));
 
-        // Confirmed enforce run applies remediation and re-checks -> Fixed.
+        // An active exception does not disable confirmed local enforcement.
         let enforce_res = engine
             .evaluate_all(
                 &[ResolvedCheck {
@@ -577,7 +577,7 @@ mod tests {
                     confirmed: true,
                     opt_in_fix: false,
                     settings_key: Some("v1".to_owned()),
-                    excepted_until: None,
+                    excepted_until: Some(ctx.now() + chrono::Duration::hours(1)),
                 }],
                 &ctx,
             )

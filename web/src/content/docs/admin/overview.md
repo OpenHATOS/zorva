@@ -891,7 +891,8 @@ compliance state, and the five checks that fail on the most devices. Active
 check exceptions are excluded from scoring and failure counts until they expire.
 The signed policy includes each applicable exception's expiry, including for
 devices without a group. Exceptions do not turn off local checks or their
-configured enforcement mode.
+configured enforcement mode. Local check reports mark active exceptions and
+exclude them from the local score until they expire.
 
 With an administrator session, use `GET /api/v1/reports/compliance?format=csv`
 to download device checks, assigned pack versions, and active exception reasons.
