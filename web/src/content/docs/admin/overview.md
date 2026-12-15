@@ -1272,6 +1272,9 @@ field in each line. The OCSF `unmapped` object contains the Zorva target and,
 when available, the matching rule. Observables refer to `unmapped.target` and
 `unmapped.rule` with type ID 99 (Other). Update consumers that previously
 selected observables by the names `target` or `rule`.
+Every event has its identifier in `metadata.uid`. Only detection findings
+include `finding_info`. Consumers of activity events that used
+`finding_info.uid` must use `metadata.uid` instead.
 When a file hash is available, `unmapped.file_sha256` carries it, with an
 observable of type ID 8 (File Hash). Older events may not contain a hash.
 

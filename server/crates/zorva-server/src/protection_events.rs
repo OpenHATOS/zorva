@@ -165,7 +165,11 @@ mod tests {
             serde_json::json!(device.as_uuid().to_string())
         );
         assert!(value.get("class_uid").is_some());
-        assert!(value.get("finding_info").is_some());
+        assert_eq!(
+            value["metadata"]["uid"],
+            "6c1e5b1a-0000-4000-8000-000000000001"
+        );
+        assert!(value.get("finding_info").is_none());
     }
 }
 

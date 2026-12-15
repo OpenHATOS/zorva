@@ -139,6 +139,7 @@ const fn status(kind: EventKind) -> Option<(u32, &'static str)> {
 #[derive(Serialize)]
 struct OcsfMetadata {
     version: &'static str,
+    uid: String,
     product: OcsfProduct,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     profiles: Vec<&'static str>,
@@ -237,7 +238,8 @@ pub struct OcsfEvent {
     disposition: Option<&'static str>,
     metadata: OcsfMetadata,
     message: String,
-    finding_info: OcsfFindingInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finding_info: Option<OcsfFindingInfo>,
     observables: Vec<OcsfObservable>,
     unmapped: OcsfUnmapped,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,6 +334,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         disposition,
         metadata: OcsfMetadata {
             version: OCSF_VERSION,
+            uid: event.id.to_string(),
             product: OcsfProduct {
                 name: "Zorva",
                 vendor_name: "OpenHATOS",
@@ -343,14 +346,14 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             },
         },
         message: event.summary.clone(),
-        finding_info: OcsfFindingInfo {
+        finding_info: (class == OcsfClass::DetectionFinding).then(|| OcsfFindingInfo {
             uid: event.id.to_string(),
             title: event.summary.clone(),
             desc: event
                 .process
                 .as_ref()
                 .map(|process| process.lineage.clone()),
-        },
+        }),
         observables,
         unmapped: OcsfUnmapped {
             target: event.target.clone(),
@@ -510,6 +513,12 @@ mod tests {
         ] {
             let value = json(&event(kind, AlertSeverity::Critical));
             let class_uid = value["class_uid"].as_u64().expect("class uid");
+            assert_eq!(value["metadata"]["uid"], Uuid::from_u128(7).to_string());
+            if class_uid == 2004 {
+                assert_eq!(value["finding_info"]["uid"], value["metadata"]["uid"]);
+            } else {
+                assert!(value.get("finding_info").is_none(), "{kind:?}");
+            }
             assert!(
                 matches!(class_uid, 1001 | 1007 | 2004 | 4001 | 4003 | 6003),
                 "{kind:?} -> {class_uid}"
