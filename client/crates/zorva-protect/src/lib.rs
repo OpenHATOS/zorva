@@ -1192,6 +1192,7 @@ async fn post_rollback_restore(
         .map_err(ServiceError::BadRequest)?;
 
     let event = SecurityEvent {
+        network_src_ip: None,
         file_sha256: None,
         execution_outcome: None,
         id: Uuid::new_v4(),
@@ -1405,6 +1406,7 @@ async fn post_feeds_update(
     state.sync_nftables().await;
 
     let event = SecurityEvent {
+        network_src_ip: None,
         file_sha256: None,
         execution_outcome: None,
         id: Uuid::new_v4(),
@@ -1458,6 +1460,7 @@ async fn post_feed_bundle(
     state.policy_generation.fetch_add(1, Ordering::Relaxed);
 
     let event = SecurityEvent {
+        network_src_ip: None,
         file_sha256: None,
         execution_outcome: None,
         id: Uuid::new_v4(),

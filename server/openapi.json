@@ -2396,6 +2396,12 @@
               "null"
             ]
           },
+          "network_src_ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "occurred_at": {
             "format": "date-time",
             "type": "string"

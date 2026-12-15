@@ -63,6 +63,7 @@ pub fn quarantine_file(
     store.insert_quarantine(&entry)?;
 
     let event = SecurityEvent {
+        network_src_ip: None,
         file_sha256: Some(report.sha256.clone()),
         execution_outcome: None,
         id: Uuid::new_v4(),
@@ -100,6 +101,7 @@ pub fn restore_entry(id: Uuid, store: &Store) -> Result<QuarantineEntry, Quarant
     let _ = store.delete_quarantine(id)?;
 
     let event = SecurityEvent {
+        network_src_ip: None,
         file_sha256: Some(entry.sha256.clone()),
         execution_outcome: None,
         id: Uuid::new_v4(),

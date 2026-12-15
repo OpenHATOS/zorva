@@ -187,7 +187,8 @@ impl Store {
                 process_json TEXT,
                 mitre_techniques TEXT NOT NULL DEFAULT '[]',
                 execution_outcome TEXT,
-                file_sha256 TEXT
+                file_sha256 TEXT,
+                network_src_ip TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC);
 
@@ -283,6 +284,14 @@ impl Store {
         if !has_file_sha256 {
             conn.execute("ALTER TABLE events ADD COLUMN file_sha256 TEXT", [])?;
         }
+        let has_network_src_ip = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "network_src_ip");
+        if !has_network_src_ip {
+            conn.execute("ALTER TABLE events ADD COLUMN network_src_ip TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -332,6 +341,7 @@ impl Store {
         techniques_json: Option<&str>,
         outcome_json: Option<&str>,
         file_sha256: Option<String>,
+        network_src_ip: Option<String>,
     ) -> Result<SecurityEvent, StoreError> {
         let id = Uuid::parse_str(id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         let kind: EventKind =
@@ -355,6 +365,10 @@ impl Store {
             .transpose()
             .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         Ok(SecurityEvent {
+            network_src_ip: network_src_ip
+                .map(|ip| ip.parse())
+                .transpose()
+                .map_err(|e: std::net::AddrParseError| StoreError::CorruptRecord(e.to_string()))?,
             execution_outcome,
             file_sha256,
             id,
@@ -378,7 +392,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256
+            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256, network_src_ip
              FROM events
              ORDER BY occurred_at DESC
              LIMIT ?1",
@@ -395,6 +409,7 @@ impl Store {
             let techniques_json: Option<String> = row.get(8)?;
             let outcome_json: Option<String> = row.get(9)?;
             let file_sha256: Option<String> = row.get(10)?;
+            let network_src_ip: Option<String> = row.get(11)?;
             Ok((
                 id_str,
                 kind_str,
@@ -407,6 +422,7 @@ impl Store {
                 techniques_json,
                 outcome_json,
                 file_sha256,
+                network_src_ip,
             ))
         })?;
 
@@ -424,6 +440,7 @@ impl Store {
                 techniques_json,
                 outcome_json,
                 file_sha256,
+                network_src_ip,
             ) = row?;
             out.push(Self::decode_event_row(
                 &id_str,
@@ -437,6 +454,7 @@ impl Store {
                 techniques_json.as_deref(),
                 outcome_json.as_deref(),
                 file_sha256,
+                network_src_ip,
             )?);
         }
         Ok(out)
@@ -495,7 +513,7 @@ impl Store {
         let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256
+            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256, network_src_ip
              FROM events
              WHERE rowid > ?1
              ORDER BY rowid ASC
@@ -514,6 +532,7 @@ impl Store {
             let techniques_json: Option<String> = row.get(9)?;
             let outcome_json: Option<String> = row.get(10)?;
             let file_sha256: Option<String> = row.get(11)?;
+            let network_src_ip: Option<String> = row.get(12)?;
             Ok((
                 seq,
                 id_str,
@@ -527,6 +546,7 @@ impl Store {
                 techniques_json,
                 outcome_json,
                 file_sha256,
+                network_src_ip,
             ))
         })?;
 
@@ -546,6 +566,7 @@ impl Store {
                 techniques_json,
                 outcome_json,
                 file_sha256,
+                network_src_ip,
             ) = row?;
             let seq_u64 = u64::try_from(seq).unwrap_or(next_cursor);
             next_cursor = next_cursor.max(seq_u64);
@@ -561,6 +582,7 @@ impl Store {
                 techniques_json.as_deref(),
                 outcome_json.as_deref(),
                 file_sha256,
+                network_src_ip,
             )?);
         }
         Ok(EventPage {
@@ -957,8 +979,8 @@ fn insert_event_conn(conn: &Connection, event: &SecurityEvent) -> Result<(), Sto
         .transpose()
         .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
     conn.execute(
-        "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256, network_src_ip)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             event.id.to_string(),
             kind,
@@ -971,6 +993,7 @@ fn insert_event_conn(conn: &Connection, event: &SecurityEvent) -> Result<(), Sto
             techniques_json,
             outcome_json,
             event.file_sha256,
+            event.network_src_ip.map(|ip| ip.to_string()),
         ],
     )?;
     Ok(())
@@ -1089,6 +1112,7 @@ mod tests {
             },
         );
         let event = SecurityEvent {
+            network_src_ip: None,
             file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
@@ -1187,16 +1211,18 @@ mod tests {
         assert_eq!(events[0].mitre_techniques.len(), 0);
         assert_eq!(events[0].execution_outcome, None);
         assert_eq!(events[0].file_sha256, None);
+        assert_eq!(events[0].network_src_ip, None);
         drop(store);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn event_file_hash_survives_database_reopen_and_paging() {
+    fn event_details_survive_database_reopen_and_paging() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
         let store = Store::open(&path).unwrap();
         let event = SecurityEvent {
+            network_src_ip: None,
             file_sha256: Some("ab".repeat(32)),
             execution_outcome: None,
             id: Uuid::new_v4(),
@@ -1210,10 +1236,20 @@ mod tests {
             mitre_techniques: vec![],
         };
         store.insert_event(&event).unwrap();
+        let mut dns = event.clone();
+        dns.id = Uuid::new_v4();
+        dns.kind = EventKind::NetworkFqdnBlocked;
+        dns.target = "example.invalid".into();
+        dns.file_sha256 = None;
+        dns.network_src_ip = Some("2001:db8::20".parse().unwrap());
+        store.insert_event(&dns).unwrap();
         drop(store);
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(reopened.list_events(10).unwrap()[0], event);
-        assert_eq!(reopened.list_events_after(0, 10).unwrap().events[0], event);
+        let recent = reopened.list_events(10).unwrap();
+        assert!(recent.contains(&event));
+        assert!(recent.contains(&dns));
+        let page = reopened.list_events_after(0, 10).unwrap();
+        assert_eq!(page.events, vec![event, dns]);
     }
 
     #[test]
@@ -1225,6 +1261,7 @@ mod tests {
             zorva_core::protection::ExecutionOutcome::Unconfirmed,
         ] {
             let event = SecurityEvent {
+                network_src_ip: None,
                 file_sha256: None,
                 execution_outcome: Some(outcome),
                 id: Uuid::new_v4(),
@@ -1264,6 +1301,7 @@ mod tests {
         let store = Store::open_in_memory().expect("in-memory sqlite");
 
         let event = SecurityEvent {
+            network_src_ip: None,
             file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
@@ -1311,6 +1349,7 @@ mod tests {
         let timestamps = [ts_same, ts_same, ts_same, ts_earlier];
         for (idx, occurred_at) in timestamps.into_iter().enumerate() {
             let event = SecurityEvent {
+                network_src_ip: None,
                 file_sha256: None,
                 execution_outcome: None,
                 id: Uuid::new_v4(),
@@ -1381,6 +1420,7 @@ mod tests {
             lineage: "firefox (1000) -> bash (4242)".to_owned(),
         };
         let event = SecurityEvent {
+            network_src_ip: None,
             file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
@@ -1441,6 +1481,7 @@ mod tests {
         assert_eq!(reloaded, updated);
 
         let audit_event = SecurityEvent {
+            network_src_ip: None,
             file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),

@@ -298,6 +298,34 @@ mod replay_tests {
     }
 
     #[tokio::test]
+    async fn synced_dns_source_survives_storage_and_ocsf_export() {
+        let store = DeviceStore::Memory(Arc::new(RwLock::new(crate::MemoryStore::default())));
+        let device = DeviceId::new();
+        let mut wire = serde_json::to_value(event()).unwrap();
+        wire["kind"] = serde_json::json!("network_fqdn_blocked");
+        wire["target"] = serde_json::json!("example.invalid");
+        wire["network_src_ip"] = serde_json::json!("2001:db8::20");
+        let page = ProtectionEventPage {
+            events: vec![serde_json::from_value(wire).unwrap()],
+            next_cursor: 1,
+        };
+        let (_, inserted) = record_page(&store, device, Some(&page), true)
+            .await
+            .unwrap();
+        let exported = super::ocsf_event(device.as_uuid(), &inserted[0]).unwrap();
+        assert_eq!(exported["src_endpoint"]["ip"], "2001:db8::20");
+        assert_eq!(exported["query"]["hostname"], "example.invalid");
+        if let DeviceStore::Memory(memory) = &store {
+            let guard = memory.read().await;
+            assert_eq!(
+                guard.protection_events[&device][0].network_src_ip,
+                page.events[0].network_src_ip
+            );
+            assert_eq!(guard.webhook_outbox.len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn synced_execution_outcomes_drive_ocsf_control_fields() {
         let store = DeviceStore::Memory(Arc::new(RwLock::new(crate::MemoryStore::default())));
         let device = DeviceId::new();

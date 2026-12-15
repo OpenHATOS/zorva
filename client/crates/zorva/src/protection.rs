@@ -96,6 +96,10 @@ pub(crate) async fn fetch(
                         line.push_str("\nFile SHA-256: ");
                         line.push_str(&hash);
                     }
+                    if let Some(ip) = event.network_src_ip {
+                        line.push_str("\nDNS source IP: ");
+                        line.push_str(&ip.to_string());
+                    }
                     line
                 })
                 .collect()

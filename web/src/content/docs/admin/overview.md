@@ -1257,6 +1257,8 @@ Set `ZORVA_SYNC_PROTECTION_EVENTS=true` on a managed device to send local
 protection events over authenticated HTTPS sync. Reports include event
 descriptions, rule names, and targets such as file paths. Process command
 lines and lineage stay on the device.
+Blocked DNS query events include the source IP address observed by the DNS
+listener. It can identify a local DNS proxy instead of the original client.
 Malicious file scan events include the scanned file's SHA-256 hash. Malicious
 results from on-demand file scans create detection events, even when the file is
 not quarantined. Download scans also record detections before
@@ -1280,6 +1282,9 @@ Every event has its identifier in `metadata.uid`. Only detection findings
 include `finding_info`. Consumers of activity events that used
 `finding_info.uid` must use `metadata.uid` instead.
 DNS activity includes the queried domain in `query.hostname` when available.
+New blocked DNS query events also include the observed source in
+`src_endpoint.ip`. Older events do not include this address and can fail strict
+OCSF validation because the network endpoint is missing.
 File system activity includes the target path in `file` when available, with
 the recorded SHA-256 hash when present. The file type is reported as unknown.
 Events with ATT&CK technique data declare the `security_control` profile;

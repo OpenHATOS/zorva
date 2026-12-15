@@ -336,6 +336,9 @@ fn format_events(events: &[SecurityEvent], as_json: bool) -> Result<String, serd
         if let Some(hash) = &ev.file_sha256 {
             let _ = writeln!(out, "  file SHA-256: {hash}");
         }
+        if let Some(ip) = ev.network_src_ip {
+            let _ = writeln!(out, "  DNS source IP: {ip}");
+        }
         if let Some(proc_ctx) = &ev.process {
             let _ = writeln!(out, "  lineage: {}", proc_ctx.lineage);
             if let Some(sha) = &proc_ctx.process.sha256 {

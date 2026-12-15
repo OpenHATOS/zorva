@@ -84,6 +84,7 @@
             </div>
             <code v-if="event.target">{{ event.target }}</code>
             <div v-if="event.file_sha256">File SHA-256: <code>{{ event.file_sha256 }}</code></div>
+            <div v-if="event.network_src_ip">DNS source IP: <code>{{ event.network_src_ip }}</code></div>
           </li>
         </ul>
       </div>

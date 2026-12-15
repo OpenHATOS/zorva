@@ -535,5 +535,6 @@ export interface ProtectionEvent {
   target: string
   rule_name?: string | null
   file_sha256?: string | null
+  network_src_ip?: string | null
   occurred_at: string
 }

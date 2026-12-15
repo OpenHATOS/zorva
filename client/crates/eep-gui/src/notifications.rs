@@ -400,6 +400,7 @@ mod tests {
 
     fn sample_event(kind: EventKind, severity: AlertSeverity, target: &str) -> SecurityEvent {
         SecurityEvent {
+            network_src_ip: None,
             file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),

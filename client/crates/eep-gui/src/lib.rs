@@ -641,6 +641,10 @@ impl AppModel {
                 label.push_str("\nFile SHA-256: ");
                 label.push_str(hash);
             }
+            if let Some(ip) = ev.network_src_ip {
+                label.push_str("\nDNS source IP: ");
+                label.push_str(&ip.to_string());
+            }
             list = list.push(text(label));
         }
         scrollable(list).height(Length::Fill).into()

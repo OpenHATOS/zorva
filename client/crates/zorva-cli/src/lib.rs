@@ -1164,6 +1164,9 @@ fn format_protection_events(events: &[zorva_core::protection::SecurityEvent]) ->
         if let Some(hash) = &event.file_sha256 {
             let _ = writeln!(output, "  File SHA-256: {hash}");
         }
+        if let Some(ip) = event.network_src_ip {
+            let _ = writeln!(output, "  DNS source IP: {ip}");
+        }
         if let Some(process) = &event.process {
             let _ = writeln!(output, "  Lineage: {}", process.lineage);
             if let Some(hash) = &process.process.sha256 {
@@ -2005,9 +2008,11 @@ mod tests {
         let mut stored = events[0].clone();
         stored.mitre_techniques = vec!["T9999".to_owned()];
         stored.file_sha256 = Some("ab".repeat(32));
+        stored.network_src_ip = Some("2001:db8::20".parse().unwrap());
         let output = format_protection_events(std::slice::from_ref(&stored));
         assert!(output.contains("ATT&CK: T9999"), "{output}");
         assert!(!output.contains("T1059"), "{output}");
+        assert!(output.contains("DNS source IP: 2001:db8::20"), "{output}");
         assert!(
             output.contains(&format!("File SHA-256: {}", "ab".repeat(32))),
             "{output}"

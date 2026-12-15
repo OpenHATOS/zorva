@@ -449,6 +449,9 @@ impl ExecutionOutcome {
 /// Persisted security event displayed in `eep-cli` and `eep-gui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityEvent {
+    /// Source address of a blocked DNS query, when observed by the DNS listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_src_ip: Option<std::net::IpAddr>,
     /// Execution policy outcome, when recorded by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_outcome: Option<ExecutionOutcome>,

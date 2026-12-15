@@ -199,6 +199,11 @@ struct OcsfDnsQuery {
     hostname: String,
 }
 
+#[derive(Serialize)]
+struct OcsfNetworkEndpoint {
+    ip: std::net::IpAddr,
+}
+
 fn dns_query(event: &SecurityEvent) -> Option<OcsfDnsQuery> {
     (event.kind == EventKind::NetworkFqdnBlocked && !event.target.is_empty()).then(|| {
         OcsfDnsQuery {
@@ -312,6 +317,8 @@ pub struct OcsfEvent {
     file: Option<OcsfFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     query: Option<OcsfDnsQuery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    src_endpoint: Option<OcsfNetworkEndpoint>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attacks: Vec<OcsfAttack>,
 }
@@ -415,6 +422,10 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         actor,
         file: target_file,
         query,
+        src_endpoint: (class == OcsfClass::Dns)
+            .then_some(event.network_src_ip)
+            .flatten()
+            .map(|ip| OcsfNetworkEndpoint { ip }),
         attacks,
     }
 }
@@ -442,6 +453,7 @@ mod tests {
 
     fn event(kind: EventKind, severity: AlertSeverity) -> SecurityEvent {
         SecurityEvent {
+            network_src_ip: None,
             file_sha256: None,
             execution_outcome: None,
             id: Uuid::from_u128(7),
@@ -620,6 +632,12 @@ mod tests {
         let mut sample = event(EventKind::NetworkFqdnBlocked, AlertSeverity::High);
         sample.target = "blocked.example".to_owned();
         assert_eq!(json(&sample)["query"]["hostname"], "blocked.example");
+        for ip in ["192.0.2.20", "2001:db8::20"] {
+            sample.network_src_ip = Some(ip.parse().unwrap());
+            assert_eq!(json(&sample)["src_endpoint"]["ip"], ip);
+        }
+        sample.network_src_ip = None;
+        assert!(json(&sample).get("src_endpoint").is_none());
         sample.target.clear();
         assert!(json(&sample).get("query").is_none());
         sample.kind = EventKind::NetworkIpBlocked;

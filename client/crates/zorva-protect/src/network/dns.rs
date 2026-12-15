@@ -363,6 +363,7 @@ async fn handle_dns_packet(
             let _ = socket.send_to(&reply, peer).await;
         }
         let event = SecurityEvent {
+            network_src_ip: Some(peer.ip()),
             file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
@@ -482,6 +483,12 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::NetworkFqdnBlocked);
         assert_eq!(events[0].target, "malware.eep.example");
+        assert_eq!(
+            events[0].network_src_ip,
+            Some(client.local_addr().unwrap().ip())
+        );
+        let page = store.list_events_after(0, 10).expect("page events");
+        assert_eq!(page.events[0].network_src_ip, events[0].network_src_ip);
 
         let _ = tx.send(true);
         let _ = server.await;

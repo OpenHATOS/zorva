@@ -818,6 +818,7 @@ mod linux_impl {
                 .clone()
                 .unwrap_or_else(|| "Fanotify.Policy".to_owned());
             let security_event = SecurityEvent {
+                network_src_ip: None,
                 file_sha256: None,
                 execution_outcome: Some(if !response_written {
                     zorva_core::protection::ExecutionOutcome::Unconfirmed

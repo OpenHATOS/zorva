@@ -625,6 +625,7 @@ mod tests {
 
     fn event(kind: EventKind, target: &str, cmdline: Option<&str>) -> SecurityEvent {
         SecurityEvent {
+            network_src_ip: None,
             file_sha256: None,
             execution_outcome: None,
             id: uuid::Uuid::nil(),
