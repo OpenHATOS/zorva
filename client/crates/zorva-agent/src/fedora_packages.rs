@@ -43,6 +43,10 @@ pub enum CollectorError {
     #[error("failed to parse dnf5 JSON output: {0}")]
     InvalidJson(#[from] serde_json::Error),
 
+    /// DNF advisory output is not valid UTF-8.
+    #[error("dnf5 advisory output is not valid UTF-8")]
+    InvalidAdvisoryEncoding,
+
     /// The JSON does not contain recognisable advisory records.
     #[error("unexpected dnf5 advisory JSON format")]
     InvalidAdvisoryFormat,
@@ -202,8 +206,7 @@ fn query_dnf5_security_advisories() -> Result<Vec<SecurityAdvisory>, CollectorEr
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_dnf5_advisories_json(&stdout)
+    parse_dnf5_advisories_bytes(&output.stdout)
 }
 
 /// Parses tab-separated output from `rpm -qa --qf '%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n'`.
@@ -353,20 +356,20 @@ pub fn parse_dnf_check_upgrade<S: std::hash::BuildHasher>(
     updates
 }
 
+fn parse_dnf5_advisories_bytes(output: &[u8]) -> Result<Vec<SecurityAdvisory>, CollectorError> {
+    let output =
+        std::str::from_utf8(output).map_err(|_| CollectorError::InvalidAdvisoryEncoding)?;
+    parse_dnf5_advisories_json(output)
+}
+
 /// Parses JSON output from `dnf5 advisory info --security --available --json`
 /// (and also tolerates flat `dnf5 advisory list --json` rows).
 ///
 /// # Errors
 ///
-/// Returns an error if non-empty output is invalid JSON or has an unrecognised
-/// advisory format.
+/// Returns an error if output is invalid JSON or has an unrecognised advisory format.
 pub fn parse_dnf5_advisories_json(output: &str) -> Result<Vec<SecurityAdvisory>, CollectorError> {
-    let trimmed = output.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let root: Value = serde_json::from_str(trimmed)?;
+    let root: Value = serde_json::from_str(output)?;
     let items = if let Some(arr) = root.as_array() {
         arr.as_slice()
     } else if let Some(arr) = root.get("advisories").and_then(Value::as_array) {
@@ -742,9 +745,20 @@ mod tests {
             inventory.summary.security_advisories_status,
             PackageDataStatus::Unavailable
         );
+        assert!(parse_dnf5_advisories_bytes(b" \n").is_err());
+        assert!(matches!(
+            parse_dnf5_advisories_bytes(b"[{\"name\":\"FEDORA-\xff\"}]"),
+            Err(CollectorError::InvalidAdvisoryEncoding)
+        ));
+        let inventory =
+            inventory_from_queries(Vec::new(), parse_dnf5_advisories_bytes(b""), Ok(Vec::new()));
         assert_eq!(
-            parse_dnf5_advisories_json("").expect("empty string ok"),
-            Vec::<SecurityAdvisory>::new()
+            inventory.summary.security_advisories_status,
+            PackageDataStatus::Unavailable
+        );
+        assert_eq!(
+            inventory.summary.updates_status,
+            PackageDataStatus::Available
         );
     }
 
