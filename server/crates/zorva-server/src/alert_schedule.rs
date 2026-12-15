@@ -14,13 +14,93 @@ const DELIVERY_LIMIT: usize = 20;
 pub(crate) struct ScheduledAlert {
     event_key: String,
     source_id: String,
-    // Stale warnings use this field for the last-seen revision, not an expiry.
+    // Stale warnings use the last-seen revision; non-compliance uses event time.
     source_expires_at: DateTime<Utc>,
     payload: AlertPayload,
     next_attempt_at: DateTime<Utc>,
     lease_id: Option<Uuid>,
     lease_until: Option<DateTime<Utc>>,
     completed_at: Option<DateTime<Utc>>,
+}
+
+fn noncompliant_alert(
+    device: zorva_core::DeviceId,
+    sequence: u64,
+    now: DateTime<Utc>,
+) -> ScheduledAlert {
+    let source_id = device.to_string();
+    let dedup_key = format!("non_compliant:{device}");
+    ScheduledAlert {
+        event_key: format!("{dedup_key}:{sequence}"),
+        source_id,
+        source_expires_at: now,
+        payload: AlertPayload {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: AlertEventKind::DeviceNonCompliantOrStale,
+            title: "Device non-compliant".into(),
+            message: format!("Device {device} transitioned to non_compliant"),
+            device_id: Some(device),
+            dedup_key,
+            occurred_at: now,
+        },
+        next_attempt_at: now,
+        lease_id: None,
+        lease_until: None,
+        completed_at: None,
+    }
+}
+
+pub(crate) fn enqueue_noncompliant_memory(
+    alerts: &mut alerts::MemoryAlertsState,
+    device: zorva_core::DeviceId,
+    sequence: u64,
+    now: DateTime<Utc>,
+) {
+    let item = noncompliant_alert(device, sequence, now);
+    alerts.scheduled.insert(item.event_key.clone(), item);
+}
+
+pub(crate) async fn enqueue_noncompliant_postgres(
+    connection: &mut sqlx::PgConnection,
+    device: zorva_core::DeviceId,
+    sequence: u64,
+    now: DateTime<Utc>,
+) -> Result<(), crate::ApiError> {
+    let item = noncompliant_alert(device, sequence, now);
+    sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
+        .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
+        .execute(connection).await.map_err(|_| crate::ApiError::Internal)?;
+    Ok(())
+}
+
+pub(crate) fn cancel_noncompliant_memory(
+    alerts: &mut alerts::MemoryAlertsState,
+    device: zorva_core::DeviceId,
+    now: DateTime<Utc>,
+) {
+    let prefix = format!("non_compliant:{device}:");
+    for item in alerts
+        .scheduled
+        .values_mut()
+        .filter(|item| item.event_key.starts_with(&prefix) && item.completed_at.is_none())
+    {
+        item.completed_at = Some(now);
+        item.lease_id = None;
+        item.lease_until = None;
+    }
+    crate::alert_digest::cancel_noncompliant_memory(alerts, device);
+}
+
+pub(crate) async fn cancel_noncompliant_postgres(
+    connection: &mut sqlx::PgConnection,
+    device: zorva_core::DeviceId,
+    now: DateTime<Utc>,
+) -> Result<(), crate::ApiError> {
+    sqlx::query("UPDATE scheduled_alerts SET completed_at = $2, lease_id = NULL, lease_until = NULL WHERE source_id = $1 AND event_key LIKE 'non_compliant:%' AND completed_at IS NULL")
+        .bind(device.to_string()).bind(now).execute(&mut *connection).await.map_err(|_| crate::ApiError::Internal)?;
+    sqlx::query("DELETE FROM alert_digest_queue WHERE payload->>'event_kind' = 'device_non_compliant_or_stale' AND payload->>'dedup_key' = $1")
+        .bind(format!("non_compliant:{device}")).execute(connection).await.map_err(|_| crate::ApiError::Internal)?;
+    Ok(())
 }
 
 fn exception_alert(
@@ -471,6 +551,21 @@ pub(crate) async fn scheduled_source_current(
                 .fetch_one(pool).await.map_err(|e| format!("failed to check device certificate: {e}"))?,
         };
         Ok(Some(active))
+    } else if let Some(raw) = key.strip_prefix("non_compliant:") {
+        let id = raw
+            .split(':')
+            .next()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(|| "invalid non-compliant device ID".to_owned())?;
+        let active = match store {
+            DeviceStore::Memory(mem) => mem.read().await.devices.get(&zorva_core::DeviceId::from_uuid(id)).is_some_and(|device| {
+                device.record.enrollment == zorva_core::EnrollmentState::Enrolled && device.record.status.state == zorva_core::DeviceState::NonCompliant
+            }),
+            DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1 AND enrollment = $2 AND status->>'state' = 'non_compliant')")
+                .bind(id).bind(serde_json::to_string(&zorva_core::EnrollmentState::Enrolled).map_err(|e| e.to_string())?)
+                .fetch_one(pool).await.map_err(|e| format!("failed to check device compliance: {e}"))?,
+        };
+        Ok(Some(active))
     } else if let Some(raw) = key.strip_prefix("stale:") {
         let (id, micros) = raw
             .rsplit_once(':')
@@ -566,8 +661,9 @@ pub(crate) async fn run_once(
                 .ok_or_else(|| "invalid digest date".to_owned())?
                 .and_utc();
             // Do not defer a warning past its expiry to the next daily digest.
-            let force_individual =
-                !item.event_key.starts_with("stale:") && item.source_expires_at <= next_digest;
+            let force_individual = !item.event_key.starts_with("stale:")
+                && !item.event_key.starts_with("non_compliant:")
+                && item.source_expires_at <= next_digest;
             match tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 alerts::dispatch_alert_detailed(store, master_key, &item.payload, force_individual),

@@ -1005,6 +1005,376 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers non-compliance transitions, retries and recovery"
+    )]
+    async fn sync_schedules_noncompliance_once_per_transition() {
+        use zorva_core::{
+            CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, DeviceId,
+            EnforcementOutcome, RemediationKind, Severity,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<serde_json::Value>(4);
+        let mock = Router::new().route(
+            "/",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(payload).await.unwrap();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let channel_id = Uuid::new_v4().to_string();
+        mem.write().await.alerts.channels.insert(
+            channel_id.clone(),
+            StoredAlertChannel {
+                view: AlertChannelView {
+                    channel_id: channel_id.clone(),
+                    name: "fixture".into(),
+                    kind: AlertChannelKind::Webhook,
+                    target: format!("http://{address}/"),
+                    recipient: None,
+                    has_secret: false,
+                    event_filters: vec![AlertEventKind::DeviceNonCompliantOrStale],
+                    daily_digest: false,
+                    quiet_start_hour: None,
+                    quiet_end_hour: None,
+                    dedup_window_secs: 0,
+                    enabled: true,
+                    created_at: Utc::now(),
+                },
+                sealed_secret: None,
+            },
+        );
+        let app = build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        let peer = crate::tests::register_test_device(&app, device, "noncompliant-fixture").await;
+        let id = CheckId::parse("disk.noncompliant_fixture").unwrap();
+        let mut request = crate::tests::build_test_sync_req(device, "noncompliant-fixture");
+        request.check_catalog = vec![CheckDefinition {
+            id: id.clone(),
+            title: "Fixture".into(),
+            description: String::new(),
+            area: "disk".into(),
+            severity: Severity::High,
+            default_mode: CheckMode::Report,
+            remediation_kind: RemediationKind::Manual,
+            remediation_hint: String::new(),
+            requires_confirmation: false,
+            reboot_required: false,
+            params: vec![],
+            references: vec![],
+        }];
+        request.status.check_results = vec![CheckResult {
+            check_id: id,
+            status: CheckStatus::Fail,
+            mode: CheckMode::Report,
+            enforcement: EnforcementOutcome::NotAttempted,
+            summary: "fixture".into(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: Utc::now(),
+            duration_ms: 0,
+        }];
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        crate::alert_schedule::run_once(&state.store, &state.escrow_master_key, Utc::now())
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first["dedup_key"], format!("non_compliant:{device}"));
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        crate::alert_schedule::run_once(&state.store, &state.escrow_master_key, Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), receiver.recv())
+                .await
+                .is_err()
+        );
+        request.status.check_results[0].status = CheckStatus::Pass;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        request.status.check_results[0].status = CheckStatus::Fail;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        // Recovery before the scheduler runs cancels the queued warning.
+        request.status.check_results[0].status = CheckStatus::Pass;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        crate::alert_schedule::run_once(&state.store, &state.escrow_master_key, Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), receiver.recv())
+                .await
+                .is_err()
+        );
+        request.status.check_results[0].status = CheckStatus::Fail;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        crate::alert_schedule::run_once(&state.store, &state.escrow_master_key, Utc::now())
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(first["event_id"], second["event_id"]);
+        // Daily digest queues the transition and cancels it on recovery.
+        mem.write()
+            .await
+            .alerts
+            .channels
+            .get_mut(&channel_id)
+            .unwrap()
+            .view
+            .daily_digest = true;
+        request.status.check_results[0].status = CheckStatus::Pass;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        request.status.check_results[0].status = CheckStatus::Fail;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        crate::alert_schedule::run_once(&state.store, &state.escrow_master_key, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(mem.read().await.alerts.digests.len(), 1);
+        request.status.check_results[0].status = CheckStatus::Pass;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(mem.read().await.alerts.digests.len(), 0);
+        // A new failure must not revive the digest from the prior period.
+        request.status.check_results[0].status = CheckStatus::Fail;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer, &request).await.status(),
+            StatusCode::OK
+        );
+        crate::alert_schedule::run_once(&state.store, &state.escrow_master_key, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(mem.read().await.alerts.digests.len(), 1);
+        crate::alert_digest::flush(
+            &state.store,
+            &state.escrow_master_key,
+            Utc::now() + chrono::Duration::days(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mem.read().await.alerts.digests.len(), 0);
+        let digest = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(digest["kind"], "daily_digest");
+        assert_eq!(digest["events"].as_array().unwrap().len(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), receiver.recv())
+                .await
+                .is_err()
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers concurrent syncs, recovery and re-entry with PostgreSQL"
+    )]
+    async fn postgres_concurrent_syncs_queue_one_noncompliance_transition() {
+        use sqlx::Connection as _;
+        use zorva_core::{DeviceId, DeviceState};
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let mut test_lock = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(784632901)")
+            .execute(&mut test_lock)
+            .await
+            .unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            unreachable!()
+        };
+        let app = build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "noncompliant-pg").await;
+        let mut request = crate::tests::build_test_sync_req(device, "noncompliant-pg");
+        request.status.state = DeviceState::NonCompliant;
+        request.status.compliant = false;
+        let now = Utc::now();
+        let sync_one = crate::upsert_synced_device(
+            &state.store,
+            device,
+            request.hostname.clone(),
+            request.platform,
+            request.form_factor,
+            request.status.clone(),
+            None,
+            None,
+            None,
+            now,
+        );
+        let sync_two = crate::upsert_synced_device(
+            &state.store,
+            device,
+            request.hostname.clone(),
+            request.platform,
+            request.form_factor,
+            request.status.clone(),
+            None,
+            None,
+            None,
+            now,
+        );
+        let (one, two) = tokio::join!(sync_one, sync_two);
+        one.unwrap();
+        two.unwrap();
+        let pattern = format!("non_compliant:{device}:%");
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM scheduled_alerts WHERE event_key LIKE $1")
+                .bind(&pattern)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        let channel_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO alert_channels (channel_id, name, kind, target, event_filters, daily_digest, dedup_window_secs, enabled, created_at) VALUES ($1, 'fixture', 'webhook', 'http://127.0.0.1:1', '[\"device_non_compliant_or_stale\"]'::jsonb, true, 0, true, now())")
+            .bind(&channel_id).execute(pool).await.unwrap();
+        let payload = AlertPayload {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: AlertEventKind::DeviceNonCompliantOrStale,
+            title: "fixture".into(),
+            message: "fixture".into(),
+            device_id: Some(device),
+            dedup_key: format!("non_compliant:{device}"),
+            occurred_at: now,
+        };
+        crate::alert_digest::enqueue(&state.store, &channel_id, &payload, now, 0)
+            .await
+            .unwrap();
+        request.status.state = DeviceState::Compliant;
+        crate::upsert_synced_device(
+            &state.store,
+            device,
+            request.hostname.clone(),
+            request.platform,
+            request.form_factor,
+            request.status.clone(),
+            None,
+            None,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let queued: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM alert_digest_queue WHERE channel_id = $1")
+                .bind(&channel_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 0);
+        let current = crate::alert_schedule::scheduled_source_current(
+            &state.store,
+            &format!("non_compliant:{device}"),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(current, Some(false));
+        request.status.state = DeviceState::NonCompliant;
+        crate::upsert_synced_device(
+            &state.store,
+            device,
+            request.hostname,
+            request.platform,
+            request.form_factor,
+            request.status,
+            None,
+            None,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM scheduled_alerts WHERE event_key LIKE $1")
+                .bind(&pattern)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 2);
+        sqlx::query("DELETE FROM scheduled_alerts WHERE event_key LIKE $1")
+            .bind(pattern)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM alert_channels WHERE channel_id = $1")
+            .bind(channel_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(device.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn memory_delivery_history_is_newest_first_and_bounded() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);

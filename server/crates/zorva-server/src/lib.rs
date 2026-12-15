@@ -1813,22 +1813,6 @@ async fn sync_device(
         );
     }
 
-    if computed_state == zorva_core::DeviceState::NonCompliant {
-        alerts::dispatch_alert_background(
-            state.store.clone(),
-            state.escrow_master_key,
-            zorva_core::AlertPayload {
-                event_id: uuid::Uuid::new_v4().to_string(),
-                event_kind: zorva_core::AlertEventKind::DeviceNonCompliantOrStale,
-                title: "Device non-compliant".to_owned(),
-                message: format!("Device {} transitioned to non_compliant", req.device_id),
-                device_id: Some(req.device_id),
-                dedup_key: format!("non_compliant:{}", req.device_id),
-                occurred_at: synced_at,
-            },
-        );
-    }
-
     let spec = fleet::apply_group_inheritance(&state.store, req.device_id, &spec).await?;
     let bundle = sign_device_bundle(&state, req.device_id, sequence, synced_at, &spec).await?;
     let pending_commands = commands::load_pending_commands(&state.store, req.device_id).await?;
@@ -1845,7 +1829,8 @@ async fn sync_device(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper bundling validated sync fields for Postgres/memory upsert"
+    clippy::too_many_lines,
+    reason = "atomically upserts sync fields and transition alerts in both stores"
 )]
 async fn upsert_synced_device(
     store: &DeviceStore,
@@ -1865,6 +1850,20 @@ async fn upsert_synced_device(
             let form_factor_json = serialize_enum(&form_factor)?;
             let enrollment_json = serialize_enum(&EnrollmentState::Enrolled)?;
             let default_spec = DeviceSpec::default();
+            let mut transaction = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            // The row lock makes the state transition and scheduled alert atomic.
+            let previous_state: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT status->>'state' FROM devices WHERE id = $1 FOR UPDATE",
+            )
+            .bind(device_id.as_uuid())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .flatten();
+            let entered_noncompliant = status.state == zorva_core::DeviceState::NonCompliant
+                && previous_state.as_deref() != Some("non_compliant");
+            let recovered = status.state != zorva_core::DeviceState::NonCompliant
+                && previous_state.as_deref() == Some("non_compliant");
 
             let row = sqlx::query(
                 r"
@@ -1895,7 +1894,7 @@ async fn upsert_synced_device(
             .bind(flatpak.as_ref().map(sqlx::types::Json))
             .bind(firmware.as_ref().map(sqlx::types::Json))
             .bind(synced_at)
-            .fetch_one(pool)
+            .fetch_one(&mut *transaction)
             .await
             .map_err(|err| {
                 tracing::error!(%err, "failed to upsert device in PostgreSQL");
@@ -1910,10 +1909,35 @@ async fn upsert_synced_device(
                 .try_get("policy_sequence")
                 .map_err(|_| ApiError::Internal)?;
             let sequence = u64::try_from(seq_raw).map_err(|_| ApiError::Internal)?;
+            if recovered {
+                alert_schedule::cancel_noncompliant_postgres(
+                    &mut transaction,
+                    device_id,
+                    synced_at,
+                )
+                .await?;
+            }
+            if entered_noncompliant {
+                alert_schedule::enqueue_noncompliant_postgres(
+                    &mut transaction,
+                    device_id,
+                    sequence,
+                    synced_at,
+                )
+                .await?;
+            }
+            transaction.commit().await.map_err(|_| ApiError::Internal)?;
             Ok((enrollment, spec.0, sequence))
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            let previous_noncompliant = guard.devices.get(&device_id).is_some_and(|device| {
+                device.record.status.state == zorva_core::DeviceState::NonCompliant
+            });
+            let entered_noncompliant =
+                status.state == zorva_core::DeviceState::NonCompliant && !previous_noncompliant;
+            let recovered =
+                status.state != zorva_core::DeviceState::NonCompliant && previous_noncompliant;
             let entry = guard
                 .devices
                 .entry(device_id)
@@ -1949,11 +1973,23 @@ async fn upsert_synced_device(
                     firmware,
                     policy_sequence: 1,
                 });
-            Ok((
+            let result = (
                 entry.record.enrollment,
                 entry.record.spec.clone(),
                 entry.policy_sequence,
-            ))
+            );
+            if recovered {
+                alert_schedule::cancel_noncompliant_memory(&mut guard.alerts, device_id, synced_at);
+            }
+            if entered_noncompliant {
+                alert_schedule::enqueue_noncompliant_memory(
+                    &mut guard.alerts,
+                    device_id,
+                    result.2,
+                    synced_at,
+                );
+            }
+            Ok(result)
         }
     }
 }

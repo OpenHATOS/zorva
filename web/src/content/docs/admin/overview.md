@@ -1041,7 +1041,10 @@ When enforcement for an active check changes to suspended, it sends an
 `enforcement_circuit_breaker_tripped` alert. These alerts are sent individually,
 subject to the channel's filters, deduplication and quiet hours. An unknown
 check severity does not generate a critical or high failure alert. The server
-also reports tamper events and non-compliant device syncs.
+also reports tamper events. When a sync changes a device to non-compliant, it
+queues one warning for that transition. The scheduler checks the queue every
+minute; a recovery cancels a queued warning that has not been sent. An in-flight
+warning may still arrive, and a retry can produce duplicate deliveries.
 
 The server schedules one warning per check exception during the seven days
 before it expires. It checks for new warnings every minute and processes up to

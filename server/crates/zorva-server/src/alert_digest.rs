@@ -65,6 +65,17 @@ pub(crate) async fn enqueue(
     Ok(())
 }
 
+pub(crate) fn cancel_noncompliant_memory(
+    alerts: &mut crate::alerts::MemoryAlertsState,
+    device: zorva_core::DeviceId,
+) {
+    let key = format!("non_compliant:{device}");
+    alerts.digests.retain(|item| {
+        item.payload.event_kind != zorva_core::AlertEventKind::DeviceNonCompliantOrStale
+            || item.payload.dedup_key != key
+    });
+}
+
 async fn claim(
     store: &DeviceStore,
     channel_id: &str,
