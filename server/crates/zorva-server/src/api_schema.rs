@@ -576,7 +576,7 @@ pub(crate) enum SyncEnrollmentSchema {
     Revoked,
 }
 
-/// Device sync request. Nested inventory and status objects use the shared protocol wire types.
+/// Device sync request, with inventory and status from the shared protocol.
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes device synchronization")]
 pub(crate) struct SyncRequestSchema {
@@ -612,7 +612,7 @@ pub(crate) struct SignedPolicyBundleSchema {
     signature_b64: String,
 }
 
-/// Device sync response. Nested policy and command objects use shared protocol wire types.
+/// Device sync response, with policy and command data from the shared protocol.
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes device synchronization")]
 pub(crate) struct SyncResponseSchema {
@@ -622,9 +622,9 @@ pub(crate) struct SyncResponseSchema {
     #[schema(format = DateTime)]
     synced_at: String,
     signed_bundle: Option<SignedPolicyBundleSchema>,
-    /// Signed command envelopes; detailed schema is not yet included.
+    /// Signed command envelopes.
     #[serde(default)]
-    pending_commands: Vec<serde_json::Value>,
+    pending_commands: Vec<SyncSignedCommandSchema>,
     protection_events_ack: Option<u64>,
 }
 
@@ -730,7 +730,7 @@ pub(crate) struct SyncProtectionSummarySchema {
     signed_feed_version: Option<u64>,
 }
 
-/// Device status. Some nested audit and hardware summaries are not yet described.
+/// Device status reported by the client.
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes device synchronization")]
 pub(crate) struct SyncDeviceStatusSchema {
@@ -749,14 +749,14 @@ pub(crate) struct SyncDeviceStatusSchema {
     tamper_events: Vec<SyncTamperEventSchema>,
     #[serde(default)]
     reboot_required: bool,
-    /// Repository audit report; detailed schema is not yet included.
-    repo_audit: Option<serde_json::Value>,
+    /// Repository audit report.
+    repo_audit: Option<SyncRepoAuditSchema>,
     /// Flatpak summary.
     flatpak_summary: Option<SyncFlatpakSummarySchema>,
     /// Firmware summary.
     firmware_summary: Option<SyncFirmwareSummarySchema>,
-    /// Disk encryption posture; detailed schema is not yet included.
-    disk_encryption: Option<serde_json::Value>,
+    /// Disk encryption posture.
+    disk_encryption: Option<SyncDiskEncryptionSchema>,
     #[serde(default)]
     check_results: Vec<CheckResultSchema>,
     protection_state: Option<SyncProtectionStatusSchema>,
@@ -992,4 +992,150 @@ pub(crate) struct SyncFirmwareInventorySchema {
     summary: SyncFirmwareSummarySchema,
     #[serde(default)]
     devices: Vec<SyncFirmwareDeviceSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes signed remote command payloads")]
+pub(crate) enum SyncCommandKindSchema {
+    Lock,
+    Reboot,
+    VtLockdown,
+    CryptographicWipe,
+    IsolateHost,
+    ReleaseIsolation,
+    RerunChecks,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes signed remote command lifecycle")]
+pub(crate) enum SyncCommandLifecycleSchema {
+    Queued,
+    Delivered,
+    Running,
+    Succeeded,
+    Failed,
+    Expired,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes signed remote command payloads")]
+pub(crate) struct SyncCommandPayloadSchema {
+    command_id: String,
+    #[schema(format = "uuid")]
+    device_id: String,
+    kind: SyncCommandKindSchema,
+    sequence: u64,
+    #[schema(format = DateTime)]
+    issued_at: String,
+    #[schema(format = DateTime)]
+    expires_at: String,
+    wipe_target_device: Option<String>,
+    issued_by_admin_id: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes signed remote command envelopes")]
+pub(crate) struct SyncSignedCommandSchema {
+    payload: SyncCommandPayloadSchema,
+    key_id: String,
+    signature_b64: String,
+    #[serde(default)]
+    lifecycle: SyncCommandLifecycleSchema,
+    result_message: Option<String>,
+    #[schema(format = DateTime)]
+    updated_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+#[expect(dead_code, reason = "describes RPM repository audit data")]
+pub(crate) enum SyncRepoSourceSchema {
+    Usr,
+    Etc,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes RPM repository audit data")]
+pub(crate) struct SyncRepoDefinitionSchema {
+    id: String,
+    name: Option<String>,
+    baseurl: Option<String>,
+    metalink: Option<String>,
+    enabled: bool,
+    gpgcheck: bool,
+    repo_gpgcheck: bool,
+    gpgkey: Option<String>,
+    source: SyncRepoSourceSchema,
+    file_path: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes RPM repository audit data")]
+pub(crate) struct SyncTrustedPgpKeySchema {
+    rpm_name: String,
+    key_id: String,
+    summary: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes RPM repository audit data")]
+pub(crate) struct SyncRepoAuditSchema {
+    #[serde(default)]
+    repos: Vec<SyncRepoDefinitionSchema>,
+    #[serde(default)]
+    trusted_keys: Vec<SyncTrustedPgpKeySchema>,
+    #[serde(default)]
+    unsigned_packages: Vec<String>,
+    #[serde(default)]
+    violations: Vec<String>,
+    compliant: bool,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes disk encryption posture")]
+pub(crate) enum SyncEncryptionBackendSchema {
+    Luks2,
+    Stratis,
+    Unencrypted,
+    Unknown,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes disk encryption posture")]
+pub(crate) struct SyncVolumeEncryptionSchema {
+    mount_point: String,
+    device_path: String,
+    backend: SyncEncryptionBackendSchema,
+    encrypted: bool,
+    cipher: Option<String>,
+    keyslot_count: Option<u32>,
+    #[serde(default)]
+    tpm2_bound: bool,
+    #[serde(default)]
+    clevis_bound: bool,
+    stratis_pool: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes disk encryption posture")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "matches independent shared protocol flags"
+)]
+pub(crate) struct SyncDiskEncryptionSchema {
+    #[serde(default)]
+    root_encrypted: bool,
+    #[serde(default)]
+    home_encrypted: bool,
+    #[serde(default)]
+    tpm2_auto_unlock: bool,
+    #[serde(default)]
+    compliant: bool,
+    #[serde(default)]
+    volumes: Vec<SyncVolumeEncryptionSchema>,
+    #[serde(default)]
+    notes: Vec<String>,
 }

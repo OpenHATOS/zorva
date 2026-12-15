@@ -3683,6 +3683,120 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compares sync command and audit schemas with shared wire types"
+    )]
+    fn sync_command_and_audit_schemas_match_wire_types() {
+        fn wire<T: serde::de::DeserializeOwned + serde::Serialize>(
+            value: serde_json::Value,
+        ) -> serde_json::Value {
+            serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
+        }
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let payload = serde_json::json!({"command_id":"cmd","device_id":"00000000-0000-0000-0000-000000000001","kind":"lock","sequence":1,"issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-02T00:00:00Z","wipe_target_device":null,"issued_by_admin_id":null});
+        let cases = [
+            (
+                "SyncCommandPayloadSchema",
+                wire::<zorva_core::RemoteCommandPayload>(payload.clone()),
+            ),
+            (
+                "SyncSignedCommandSchema",
+                wire::<zorva_core::SignedRemoteCommand>(
+                    serde_json::json!({"payload":payload,"key_id":"key","signature_b64":"sig","lifecycle":"queued","result_message":null,"updated_at":"2026-01-01T00:00:00Z"}),
+                ),
+            ),
+            (
+                "SyncRepoDefinitionSchema",
+                wire::<zorva_core::RepoDefinition>(
+                    serde_json::json!({"id":"id","name":"name","baseurl":"https://example.test","metalink":null,"enabled":true,"gpgcheck":true,"repo_gpgcheck":false,"gpgkey":null,"source":"usr","file_path":"/usr/repo"}),
+                ),
+            ),
+            (
+                "SyncTrustedPgpKeySchema",
+                wire::<zorva_core::TrustedOpenPgpKey>(
+                    serde_json::json!({"rpm_name":"pkg","key_id":"id","summary":"summary"}),
+                ),
+            ),
+            (
+                "SyncRepoAuditSchema",
+                wire::<zorva_core::RepoAuditReport>(
+                    serde_json::json!({"repos":[],"trusted_keys":[],"unsigned_packages":[],"violations":[],"compliant":true}),
+                ),
+            ),
+            (
+                "SyncVolumeEncryptionSchema",
+                wire::<zorva_core::VolumeEncryptionStatus>(
+                    serde_json::json!({"mount_point":"/","device_path":"/dev/test","backend":"luks2","encrypted":true,"cipher":null,"keyslot_count":null,"tpm2_bound":false,"clevis_bound":false,"stratis_pool":null}),
+                ),
+            ),
+            (
+                "SyncDiskEncryptionSchema",
+                wire::<zorva_core::DiskEncryptionPosture>(
+                    serde_json::json!({"root_encrypted":true,"home_encrypted":true,"tpm2_auto_unlock":true,"compliant":true,"volumes":[],"notes":[]}),
+                ),
+            ),
+        ];
+        for (name, wire) in cases {
+            let properties = spec["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        for (name, values) in [
+            (
+                "SyncCommandKindSchema",
+                serde_json::to_value([
+                    zorva_core::RemoteCommandKind::Lock,
+                    zorva_core::RemoteCommandKind::Reboot,
+                    zorva_core::RemoteCommandKind::VtLockdown,
+                    zorva_core::RemoteCommandKind::CryptographicWipe,
+                    zorva_core::RemoteCommandKind::IsolateHost,
+                    zorva_core::RemoteCommandKind::ReleaseIsolation,
+                    zorva_core::RemoteCommandKind::RerunChecks,
+                ])
+                .unwrap(),
+            ),
+            (
+                "SyncCommandLifecycleSchema",
+                serde_json::to_value([
+                    zorva_core::CommandLifecycle::Queued,
+                    zorva_core::CommandLifecycle::Delivered,
+                    zorva_core::CommandLifecycle::Running,
+                    zorva_core::CommandLifecycle::Succeeded,
+                    zorva_core::CommandLifecycle::Failed,
+                    zorva_core::CommandLifecycle::Expired,
+                ])
+                .unwrap(),
+            ),
+            (
+                "SyncRepoSourceSchema",
+                serde_json::to_value([zorva_core::RepoSource::Usr, zorva_core::RepoSource::Etc])
+                    .unwrap(),
+            ),
+            (
+                "SyncEncryptionBackendSchema",
+                serde_json::to_value([
+                    zorva_core::EncryptionBackend::Luks2,
+                    zorva_core::EncryptionBackend::Stratis,
+                    zorva_core::EncryptionBackend::Unencrypted,
+                    zorva_core::EncryptionBackend::Unknown,
+                ])
+                .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][name]["enum"], values,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn openapi_document_matches_committed_snapshot() {
         let actual = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let expected: serde_json::Value =

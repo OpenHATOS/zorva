@@ -1562,6 +1562,77 @@
         ],
         "type": "object"
       },
+      "SyncCommandKindSchema": {
+        "enum": [
+          "lock",
+          "reboot",
+          "vt_lockdown",
+          "cryptographic_wipe",
+          "isolate_host",
+          "release_isolation",
+          "rerun_checks"
+        ],
+        "type": "string"
+      },
+      "SyncCommandLifecycleSchema": {
+        "enum": [
+          "queued",
+          "delivered",
+          "running",
+          "succeeded",
+          "failed",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "SyncCommandPayloadSchema": {
+        "properties": {
+          "command_id": {
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "issued_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "issued_by_admin_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SyncCommandKindSchema"
+          },
+          "sequence": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wipe_target_device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command_id",
+          "device_id",
+          "kind",
+          "sequence",
+          "issued_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "SyncDeviceSpecSchema": {
         "description": "Desired device policy returned by sync.",
         "properties": {
@@ -1635,7 +1706,7 @@
         "type": "object"
       },
       "SyncDeviceStatusSchema": {
-        "description": "Device status. Some nested audit and hardware summaries are not yet described.",
+        "description": "Device status reported by the client.",
         "properties": {
           "applied_policy_sequence": {
             "format": "int64",
@@ -1655,7 +1726,15 @@
             "type": "boolean"
           },
           "disk_encryption": {
-            "description": "Disk encryption posture; detailed schema is not yet included."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncDiskEncryptionSchema",
+                "description": "Disk encryption posture."
+              }
+            ]
           },
           "facts": {
             "additionalProperties": {
@@ -1738,7 +1817,15 @@
             "type": "boolean"
           },
           "repo_audit": {
-            "description": "Repository audit report; detailed schema is not yet included."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncRepoAuditSchema",
+                "description": "Repository audit report."
+              }
+            ]
           },
           "state": {
             "$ref": "#/components/schemas/DeviceStateSchema"
@@ -1756,6 +1843,44 @@
           "last_seen"
         ],
         "type": "object"
+      },
+      "SyncDiskEncryptionSchema": {
+        "properties": {
+          "compliant": {
+            "type": "boolean"
+          },
+          "home_encrypted": {
+            "type": "boolean"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "root_encrypted": {
+            "type": "boolean"
+          },
+          "tpm2_auto_unlock": {
+            "type": "boolean"
+          },
+          "volumes": {
+            "items": {
+              "$ref": "#/components/schemas/SyncVolumeEncryptionSchema"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "SyncEncryptionBackendSchema": {
+        "enum": [
+          "luks2",
+          "stratis",
+          "unencrypted",
+          "unknown"
+        ],
+        "type": "string"
       },
       "SyncEnrollmentSchema": {
         "enum": [
@@ -2400,8 +2525,105 @@
         ],
         "type": "string"
       },
+      "SyncRepoAuditSchema": {
+        "properties": {
+          "compliant": {
+            "type": "boolean"
+          },
+          "repos": {
+            "items": {
+              "$ref": "#/components/schemas/SyncRepoDefinitionSchema"
+            },
+            "type": "array"
+          },
+          "trusted_keys": {
+            "items": {
+              "$ref": "#/components/schemas/SyncTrustedPgpKeySchema"
+            },
+            "type": "array"
+          },
+          "unsigned_packages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "violations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "compliant"
+        ],
+        "type": "object"
+      },
+      "SyncRepoDefinitionSchema": {
+        "properties": {
+          "baseurl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "gpgcheck": {
+            "type": "boolean"
+          },
+          "gpgkey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "metalink": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repo_gpgcheck": {
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SyncRepoSourceSchema"
+          }
+        },
+        "required": [
+          "id",
+          "enabled",
+          "gpgcheck",
+          "repo_gpgcheck",
+          "source",
+          "file_path"
+        ],
+        "type": "object"
+      },
+      "SyncRepoSourceSchema": {
+        "enum": [
+          "usr",
+          "etc"
+        ],
+        "type": "string"
+      },
       "SyncRequestSchema": {
-        "description": "Device sync request. Nested inventory and status objects use the shared protocol wire types.",
+        "description": "Device sync request, with inventory and status from the shared protocol.",
         "properties": {
           "check_catalog": {
             "items": {
@@ -2489,14 +2711,16 @@
         "type": "object"
       },
       "SyncResponseSchema": {
-        "description": "Device sync response. Nested policy and command objects use shared protocol wire types.",
+        "description": "Device sync response, with policy and command data from the shared protocol.",
         "properties": {
           "enrollment": {
             "$ref": "#/components/schemas/SyncEnrollmentSchema"
           },
           "pending_commands": {
-            "description": "Signed command envelopes; detailed schema is not yet included.",
-            "items": {},
+            "description": "Signed command envelopes.",
+            "items": {
+              "$ref": "#/components/schemas/SyncSignedCommandSchema"
+            },
             "type": "array"
           },
           "protection_events_ack": {
@@ -2571,6 +2795,39 @@
         ],
         "type": "object"
       },
+      "SyncSignedCommandSchema": {
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "lifecycle": {
+            "$ref": "#/components/schemas/SyncCommandLifecycleSchema"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/SyncCommandPayloadSchema"
+          },
+          "result_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signature_b64": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "payload",
+          "key_id",
+          "signature_b64",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "SyncTamperEventKindSchema": {
         "enum": [
           "invalid-unenroll-token",
@@ -2602,6 +2859,74 @@
           "kind",
           "detail",
           "occurred_at"
+        ],
+        "type": "object"
+      },
+      "SyncTrustedPgpKeySchema": {
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "rpm_name": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rpm_name",
+          "key_id",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "SyncVolumeEncryptionSchema": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/SyncEncryptionBackendSchema"
+          },
+          "cipher": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clevis_bound": {
+            "type": "boolean"
+          },
+          "device_path": {
+            "type": "string"
+          },
+          "encrypted": {
+            "type": "boolean"
+          },
+          "keyslot_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mount_point": {
+            "type": "string"
+          },
+          "stratis_pool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tpm2_bound": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "mount_point",
+          "device_path",
+          "backend",
+          "encrypted"
         ],
         "type": "object"
       },
