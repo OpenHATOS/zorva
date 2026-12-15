@@ -156,8 +156,8 @@ pub async fn run_fim_monitor(
                     }
                     continue;
                 }
-                for change in fim::diff(&baseline, &current) {
-                    let event = SecurityEvent {
+                let events: Vec<_> = fim::diff(&baseline, &current).into_iter().map(|change| {
+                    SecurityEvent {
                         id: Uuid::new_v4(),
                         kind: EventKind::IntegrityChanged,
                         mitre_techniques: zorva_core::protection::event_techniques(EventKind::IntegrityChanged),
@@ -170,13 +170,10 @@ pub async fn run_fim_monitor(
                         rule_name: Some("fim".to_owned()),
                         occurred_at: Timestamp::now(),
                         process: None,
-                    };
-                    if let Err(error) = store.insert_event(&event) {
-                        tracing::warn!(%error, path = %change.path, "could not store a file integrity event");
                     }
-                }
-                if let Err(error) = store.replace_fim_baseline(&current) {
-                    tracing::warn!(%error, "could not update the file integrity baseline");
+                }).collect();
+                if let Err(error) = store.commit_fim_audit(&events, &current) {
+                    tracing::warn!(%error, "could not commit file integrity events and baseline; will retry");
                 }
             }
         }

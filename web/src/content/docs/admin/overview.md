@@ -651,6 +651,8 @@ agent coalesces notifications to limit scan frequency. If a watch cannot be
 established, scheduled scans continue and the agent logs a warning.
 The monitor compares snapshots, so a change that is reversed before a scan may
 not produce an event.
+The agent stores each scan's alerts and its new baseline together. If storage
+fails, the agent retains the previous baseline and retries on a later scan.
 
 ### USB device monitoring
 

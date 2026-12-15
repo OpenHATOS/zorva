@@ -743,8 +743,24 @@ impl Store {
         &self,
         baseline: &crate::fim::FimBaseline,
     ) -> Result<(), StoreError> {
+        self.commit_fim_audit(&[], baseline)
+    }
+
+    /// Atomically records file integrity events and the baseline they describe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if any event or baseline update fails.
+    pub fn commit_fim_audit(
+        &self,
+        events: &[SecurityEvent],
+        baseline: &crate::fim::FimBaseline,
+    ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction()?;
+        for event in events {
+            insert_event_conn(&tx, event)?;
+        }
         tx.execute("DELETE FROM fim_baseline", [])?;
         tx.execute("INSERT OR IGNORE INTO fim_state (singleton) VALUES (1)", [])?;
         {
@@ -900,6 +916,44 @@ mod tests {
         let empty = crate::fim::FimBaseline::new();
         store.replace_fim_baseline(&empty).expect("clear baseline");
         assert_eq!(store.load_fim_baseline().expect("load").len(), 0);
+    }
+
+    #[test]
+    fn fim_audit_rolls_back_events_and_baseline_on_insert_failure() {
+        let store = Store::open_in_memory().unwrap();
+        let initial = crate::fim::FimBaseline::new();
+        store.replace_fim_baseline(&initial).unwrap();
+        let mut updated = initial.clone();
+        updated.insert(
+            "/etc/example".into(),
+            crate::fim::FimMetadata {
+                sha256: "abc".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            },
+        );
+        let event = SecurityEvent {
+            id: Uuid::new_v4(),
+            kind: EventKind::IntegrityChanged,
+            mitre_techniques: vec![],
+            severity: AlertSeverity::High,
+            summary: "Added /etc/example".into(),
+            target: "/etc/example".into(),
+            rule_name: Some("fim".into()),
+            occurred_at: Timestamp::now(),
+            process: None,
+        };
+        assert!(
+            store
+                .commit_fim_audit(&[event.clone(), event.clone()], &updated)
+                .is_err()
+        );
+        assert_eq!(store.load_fim_baseline().unwrap(), initial);
+        assert_eq!(store.list_events(10).unwrap().len(), 0);
+        store.commit_fim_audit(&[event], &updated).unwrap();
+        assert_eq!(store.load_fim_baseline().unwrap(), updated);
+        assert_eq!(store.list_events(10).unwrap().len(), 1);
     }
 
     #[test]
