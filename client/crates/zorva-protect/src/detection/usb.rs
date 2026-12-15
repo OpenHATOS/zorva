@@ -10,7 +10,27 @@ use uuid::Uuid;
 use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
 
 use crate::store::Store;
-use crate::usb::{UsbDecision, UsbPolicy, scan_sysfs};
+use crate::usb::{UsbDecision, UsbDevice, UsbPolicy, scan_sysfs};
+
+type DeviceInstance = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+);
+
+fn device_instance(device: &UsbDevice) -> DeviceInstance {
+    (
+        device.location.clone(),
+        device.vid.clone(),
+        device.pid.clone(),
+        device.serial.clone(),
+        device.class.clone(),
+        device.interface_classes.clone(),
+    )
+}
 
 /// Scans sysfs and records an event for each newly attached device.
 pub async fn run_usb_monitor(
@@ -22,7 +42,7 @@ pub async fn run_usb_monitor(
 ) {
     let mut known = BTreeSet::new();
     if let Ok(devices) = scan_sysfs(&sysfs_root) {
-        known.extend(devices.into_iter().map(|device| device.identity()));
+        known.extend(devices.iter().map(device_instance));
     }
     let mut ticker = tokio::time::interval(interval);
     loop {
@@ -42,38 +62,136 @@ pub async fn run_usb_monitor(
                         continue;
                     }
                 };
-                for device in devices {
-                    let identity = device.identity();
-                    if !known.insert(identity.clone()) {
-                        continue;
-                    }
-                    let decision = policy.evaluate(&device);
-                    tracing::info!(identity = %identity, decision = decision.as_str(), "USB device observed");
-                    let serial = device.serial.as_deref().unwrap_or("-");
-                    let class = device.class.as_deref().unwrap_or("-");
-                    let event = SecurityEvent {
-                        id: Uuid::new_v4(),
-                        kind: EventKind::UsbDeviceAttached,
-                        mitre_techniques: zorva_core::protection::event_techniques(EventKind::UsbDeviceAttached),
-                        severity: if decision == UsbDecision::Block {
-                            AlertSeverity::High
-                        } else {
-                            AlertSeverity::Medium
-                        },
-                        summary: format!(
-                            "USB device attached: {identity} serial {serial} class {class} decision {}",
-                            decision.as_str()
-                        ),
-                        target: identity,
-                        rule_name: Some(format!("usb.{}", policy.mode.as_str())),
-                        occurred_at: Timestamp::now(),
-                        process: None,
-                    };
-                    if let Err(error) = store.insert_event(&event) {
-                        tracing::warn!(%error, "could not store a USB device event");
-                    }
-                }
+                record_observations(&store, &policy, &mut known, devices);
             }
         }
+    }
+}
+
+fn record_observations(
+    store: &Store,
+    policy: &UsbPolicy,
+    known: &mut BTreeSet<DeviceInstance>,
+    devices: Vec<UsbDevice>,
+) {
+    let observed: BTreeSet<_> = devices.iter().map(device_instance).collect();
+    for device in devices {
+        let identity = device.identity();
+        let instance = device_instance(&device);
+        if known.contains(&instance) {
+            continue;
+        }
+        let details_updated = known.iter().any(|old| {
+            old.0 == instance.0 && old.1 == instance.1 && old.2 == instance.2 && old.3 == instance.3
+        });
+        let decision = policy.evaluate(&device);
+        tracing::info!(identity = %identity, decision = decision.as_str(), "USB device observed");
+        let serial = device.serial.as_deref().unwrap_or("-");
+        let class = device.class.as_deref().unwrap_or("-");
+        let event = SecurityEvent {
+            id: Uuid::new_v4(),
+            kind: EventKind::UsbDeviceAttached,
+            mitre_techniques: zorva_core::protection::event_techniques(
+                EventKind::UsbDeviceAttached,
+            ),
+            severity: if decision == UsbDecision::Block {
+                AlertSeverity::High
+            } else {
+                AlertSeverity::Medium
+            },
+            summary: format!(
+                "USB device {}: {identity} port {} serial {serial} class {class} interfaces {:?} decision {}",
+                if details_updated {
+                    "details updated"
+                } else {
+                    "attached"
+                },
+                device.location,
+                device.interface_classes,
+                decision.as_str()
+            ),
+            target: identity,
+            rule_name: Some(format!("usb.{}", policy.mode.as_str())),
+            occurred_at: Timestamp::now(),
+            process: None,
+        };
+        match store.insert_event(&event) {
+            Ok(()) => {
+                known.insert(instance);
+            }
+            Err(error) => tracing::warn!(%error, "could not store a USB device event; will retry"),
+        }
+    }
+    known.retain(|instance| observed.contains(instance));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usb::UsbMode;
+
+    fn make_device(root: &std::path::Path, port: &str) {
+        let dir = root.join(port);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("idVendor"), "058f").unwrap();
+        std::fs::write(dir.join("idProduct"), "6387").unwrap();
+        std::fs::write(dir.join("serial"), "same-serial").unwrap();
+    }
+
+    #[test]
+    fn reports_same_model_on_multiple_ports_reconnections_and_failed_writes() {
+        let dir = std::env::temp_dir().join(format!("zorva-usb-monitor-{}", Uuid::new_v4()));
+        let root = dir.join("sysfs");
+        std::fs::create_dir_all(&root).unwrap();
+        let database = dir.join("events.db");
+        let store = Store::open(&database).unwrap();
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_usb BEFORE INSERT ON events BEGIN SELECT RAISE(FAIL, 'test failure'); END;").unwrap();
+        let policy = UsbPolicy {
+            mode: UsbMode::ReadOnly,
+            allowlist: vec![],
+        };
+        let mut known = BTreeSet::new();
+        make_device(&root, "1-1");
+        make_device(&root, "1-2");
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        assert_eq!(known.len(), 0);
+        conn.execute_batch("DROP TRIGGER fail_usb;").unwrap();
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        assert_eq!(store.list_events(10).unwrap().len(), 2);
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        assert_eq!(store.list_events(10).unwrap().len(), 2);
+        let interface = root.join("1-2:1.0");
+        std::fs::create_dir(&interface).unwrap();
+        std::fs::write(interface.join("bInterfaceClass"), "08").unwrap();
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        let events = store.list_events(10).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.summary.contains("details updated")
+                    && event.summary.contains("08")
+                    && event.summary.contains("decision read_only"))
+        );
+        std::fs::remove_dir_all(root.join("1-1")).unwrap();
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        make_device(&root, "1-1");
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        let events = store.list_events(10).unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.summary.contains("port 1-1"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.summary.contains("port 1-2"))
+        );
+        drop(conn);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

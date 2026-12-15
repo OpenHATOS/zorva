@@ -46,6 +46,9 @@ impl UsbMode {
 /// One USB device discovered in sysfs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbDevice {
+    /// Device location in the sysfs USB tree, such as `1-2.1`.
+    #[serde(default)]
+    pub location: String,
     /// Vendor ID, for example `8087`.
     pub vid: String,
     /// Product ID, for example `0a2a`.
@@ -54,6 +57,9 @@ pub struct UsbDevice {
     pub serial: Option<String>,
     /// Device class code, for example `08` for mass storage.
     pub class: Option<String>,
+    /// USB interface class codes, when exposed by sysfs.
+    #[serde(default)]
+    pub interface_classes: Vec<String>,
 }
 
 impl UsbDevice {
@@ -118,7 +124,9 @@ impl UsbPolicy {
                 }
             }
             UsbMode::ReadOnly => {
-                if device.class.as_deref() == Some("08") {
+                if device.class.as_deref() == Some("08")
+                    || device.interface_classes.iter().any(|class| class == "08")
+                {
                     UsbDecision::ReadOnly
                 } else {
                     UsbDecision::Allow
@@ -142,22 +150,43 @@ fn read_attr(dir: &Path, name: &str) -> Option<String> {
 /// Returns an error when the root cannot be read.
 pub fn scan_sysfs(root: &Path) -> io::Result<Vec<UsbDevice>> {
     let mut devices = Vec::new();
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
+    let entries = std::fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
+    for entry in &entries {
         let dir = entry.path();
         let (Some(vid), Some(pid)) = (read_attr(&dir, "idVendor"), read_attr(&dir, "idProduct"))
         else {
             continue;
         };
+        let location = entry.file_name().to_string_lossy().into_owned();
+        let prefix = format!("{location}:");
+        let mut interface_classes: Vec<_> = entries
+            .iter()
+            .filter_map(|interface| {
+                interface
+                    .file_name()
+                    .to_str()
+                    .filter(|name| name.starts_with(&prefix))?;
+                read_attr(&interface.path(), "bInterfaceClass")
+                    .map(|class| class.to_ascii_lowercase())
+            })
+            .collect();
+        interface_classes.sort();
+        interface_classes.dedup();
         devices.push(UsbDevice {
+            location,
             vid: vid.to_ascii_lowercase(),
             pid: pid.to_ascii_lowercase(),
             serial: read_attr(&dir, "serial"),
             class: read_attr(&dir, "bDeviceClass"),
+            interface_classes,
         });
     }
     devices.sort_by(|left, right| {
-        (left.vid.as_str(), left.pid.as_str()).cmp(&(right.vid.as_str(), right.pid.as_str()))
+        (left.vid.as_str(), left.pid.as_str(), left.location.as_str()).cmp(&(
+            right.vid.as_str(),
+            right.pid.as_str(),
+            right.location.as_str(),
+        ))
     });
     Ok(devices)
 }
@@ -170,10 +199,12 @@ mod tests {
 
     fn device(vid: &str, pid: &str, class: Option<&str>) -> UsbDevice {
         UsbDevice {
+            location: "test".into(),
             vid: vid.to_owned(),
             pid: pid.to_owned(),
             serial: Some("SERIAL".to_owned()),
             class: class.map(str::to_owned),
+            interface_classes: Vec::new(),
         }
     }
 
@@ -201,6 +232,9 @@ mod tests {
         };
         assert_eq!(read_only.evaluate(&storage), UsbDecision::ReadOnly);
         assert_eq!(read_only.evaluate(&keyboard), UsbDecision::Allow);
+        let mut composite = device("058f", "6387", Some("00"));
+        composite.interface_classes = vec!["03".into(), "08".into()];
+        assert_eq!(read_only.evaluate(&composite), UsbDecision::ReadOnly);
     }
 
     #[test]
@@ -222,12 +256,17 @@ mod tests {
         fs::write(device_dir.join("idProduct"), "6387\n").expect("write product");
         fs::write(device_dir.join("bDeviceClass"), "08\n").expect("write class");
         fs::write(device_dir.join("serial"), "ABC123\n").expect("write serial");
+        let interface = root.join("1-1:1.0");
+        fs::create_dir_all(&interface).unwrap();
+        fs::write(interface.join("bInterfaceClass"), "08\n").unwrap();
 
         let devices = scan_sysfs(&root).expect("scan sysfs");
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].vid, "058f");
         assert_eq!(devices[0].pid, "6387");
         assert_eq!(devices[0].class.as_deref(), Some("08"));
+        assert_eq!(devices[0].location, "1-1");
+        assert_eq!(devices[0].interface_classes, ["08"]);
         assert_eq!(devices[0].serial.as_deref(), Some("ABC123"));
 
         fs::remove_dir_all(&root).expect("cleanup");
