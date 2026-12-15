@@ -406,6 +406,7 @@ fn windows_service_command() -> Option<Result<(), Box<dyn std::error::Error>>> {
         zorva_agent::windows_host::SERVICE_ARGUMENT => Some(run_windows_service()),
         "--install-service" => Some(install_windows_service()),
         "--uninstall-service" => Some(uninstall_windows_service()),
+        "--sign-in" => Some(show_sign_in()),
         _ => None,
     }
 }
@@ -427,7 +428,10 @@ fn run_windows_service() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|error| error.to_string())
         }
         .and_then(|runtime| {
-            let config = build_config().map_err(|error| error.to_string())?;
+            let mut config = build_config().map_err(|error| error.to_string())?;
+            // Service mode publishes read-only status on the named pipe and no HTTP API.
+            config.status_pipe =
+                Some(zorva_ipc::windows_status::WINDOWS_STATUS_PIPE_NAME.to_owned());
             if config.state_path.as_deref().and_then(Path::parent) != Some(folder.as_path()) {
                 return Err("Service state must stay in the protected Zorva directory".to_owned());
             }
@@ -456,9 +460,14 @@ fn run_windows_service() -> Result<(), Box<dyn std::error::Error>> {
 fn install_windows_service() -> Result<(), Box<dyn std::error::Error>> {
     let folder = zorva_agent::windows_host::program_data_dir();
     zorva_agent::windows_acl::prepare_directory(&folder)?;
-    zorva_agent::windows_host::install(&std::env::current_exe()?)?;
+    let executable = std::env::current_exe()?;
+    zorva_agent::windows_host::install(&executable)?;
+    if let Err(error) = zorva_agent::windows_sign_in::register(&executable) {
+        zorva_agent::windows_host::uninstall()?;
+        return Err(error.into());
+    }
     println!(
-        "Registered the Zorva agent service. Data folder: {}",
+        "Registered the Zorva agent service and its sign-in status view. Data folder: {}",
         folder.display()
     );
     Ok(())
@@ -468,6 +477,18 @@ fn install_windows_service() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(windows)]
 fn uninstall_windows_service() -> Result<(), Box<dyn std::error::Error>> {
     zorva_agent::windows_host::uninstall()?;
-    println!("Removed the Zorva agent service registration.");
+    zorva_agent::windows_sign_in::unregister()?;
+    println!("Removed the Zorva agent service and its sign-in status view.");
+    Ok(())
+}
+
+/// Shows the device status in a message box. Runs at each interactive sign-in.
+#[cfg(windows)]
+fn show_sign_in() -> Result<(), Box<dyn std::error::Error>> {
+    let text = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(zorva_agent::windows_sign_in::status_text());
+    zorva_agent::windows_sign_in::show_dialog(&text)?;
     Ok(())
 }

@@ -40,6 +40,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Display local device, enrollment, and security patch status.
+    /// On Windows, shows the read-only status published by the agent service.
     Status,
     /// Collect a local incident triage archive.
     #[cfg(target_os = "linux")]
@@ -419,6 +420,11 @@ pub enum CliError {
     #[error("file operation failed: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The Windows agent status could not be read.
+    #[cfg(windows)]
+    #[error(transparent)]
+    WindowsStatus(#[from] zorva_ipc::windows_status::WindowsStatusError),
+
     /// The triage collection task could not complete.
     #[error("triage collection task failed: {0}")]
     Join(#[from] tokio::task::JoinError),
@@ -437,6 +443,9 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
     let client = LocalServiceClient::new(cli.service_url)?;
 
     match cli.command {
+        #[cfg(windows)]
+        Command::Status => run_windows_status(cli.json).await,
+        #[cfg(not(windows))]
         Command::Status => run_status(&client, cli.json).await,
         #[cfg(target_os = "linux")]
         Command::Triage { output } => triage::collect(&client, output, cli.json).await,
@@ -1242,6 +1251,21 @@ fn format_protection_events(events: &[zorva_core::protection::SecurityEvent]) ->
     output
 }
 
+/// Shows the sanitized snapshot that the agent publishes on its local status pipe.
+/// The Windows agent serves no HTTP API, so `status` reads the pipe here.
+#[cfg(windows)]
+async fn run_windows_status(json: bool) -> Result<String, CliError> {
+    let snapshot = zorva_ipc::windows_status::read_windows_status(
+        zorva_ipc::windows_status::WINDOWS_STATUS_PIPE_NAME,
+    )
+    .await?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&snapshot)?);
+    }
+    Ok(zorva_ipc::windows_status::render_text(&snapshot))
+}
+
+#[cfg(not(windows))]
 async fn run_status(client: &LocalServiceClient, json: bool) -> Result<String, CliError> {
     let (status, protection) = tokio::join!(client.status(), client.protection_status());
     let status = status?;
@@ -1684,6 +1708,7 @@ fn package_data_count(status: zorva_core::PackageDataStatus, count: usize) -> St
     }
 }
 
+#[cfg(not(windows))]
 fn format_status_output(status: &zorva_ipc::LocalServiceStatus) -> String {
     let api = status.api_url.as_deref().unwrap_or("(standalone)");
     let pkg = &status.device.status.package_summary;
