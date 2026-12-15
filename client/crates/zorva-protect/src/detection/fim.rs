@@ -87,7 +87,9 @@ fn start_watcher(
 fn change_summary(change: &fim::FimChange) -> String {
     let mut details = Vec::new();
     if let (Some(old), Some(new)) = (&change.previous, &change.current) {
-        if old.sha256 != new.sha256 {
+        if old.is_directory != new.is_directory {
+            details.push("entry type changed".to_owned());
+        } else if old.sha256 != new.sha256 {
             // An empty digest means the file was too large to hash, so this
             // comparison cannot establish whether its content changed.
             details.push(if old.sha256.is_empty() || new.sha256.is_empty() {
@@ -229,6 +231,7 @@ mod tests {
     fn summary_reports_content_and_permission_changes_without_guessing_large_file_content() {
         let old = fim::FimMetadata {
             sha256: "old".into(),
+            is_directory: false,
             unhashed_fingerprint: None,
             mode: 0o600,
             uid: 1,
@@ -236,6 +239,7 @@ mod tests {
         };
         let mut new = fim::FimMetadata {
             sha256: "new".into(),
+            is_directory: false,
             unhashed_fingerprint: None,
             mode: 0o644,
             uid: 3,
@@ -358,11 +362,41 @@ mod tests {
                 .list_events(10)
                 .unwrap()
                 .iter()
-                .filter(|event| event.summary.contains("Added"))
+                .filter(|event| {
+                    event.target == root.join("example").to_string_lossy()
+                        && event.summary.contains("Added")
+                })
                 .count()
                 == 2
         })
         .await;
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn monitored_directory_permission_change_creates_alert() {
+        let dir = std::env::temp_dir().join(format!("zorva-fim-dir-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(run_fim_monitor(
+            store.clone(),
+            vec![dir.clone()],
+            Duration::from_millis(20),
+            receiver,
+        ));
+        wait_for(|| store.fim_baseline_initialized().unwrap()).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        wait_for(|| {
+            store.list_events(10).unwrap().iter().any(|event| {
+                event.target == dir.to_string_lossy() && event.summary.contains("mode 0750 to 0777")
+            })
+        })
+        .await;
+        assert!(store.load_fim_baseline().unwrap()[dir.to_str().unwrap()].is_directory);
         shutdown.send(true).unwrap();
         task.await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
@@ -456,7 +490,10 @@ mod tests {
                 .list_events(10)
                 .unwrap()
                 .iter()
-                .filter(|event| event.summary.contains("Added"))
+                .filter(|event| {
+                    event.target == root.join("example").to_string_lossy()
+                        && event.summary.contains("Added")
+                })
                 .count()
                 == 2
         })

@@ -668,8 +668,8 @@ include the time the auditor recorded each entry.
 ### File integrity monitoring
 
 Set `ZORVA_PROTECTION_FIM_PATHS` to a comma-separated list of absolute
-directories or files. The agent records a baseline of SHA-256, mode, owner and
-group in its SQLite store and rescans every `ZORVA_PROTECTION_FIM_INTERVAL_SECS`
+directories or files. The agent records file SHA-256 and the mode, owner and
+group of files and directories in its SQLite store. It rescans every `ZORVA_PROTECTION_FIM_INTERVAL_SECS`
 seconds (default 60, minimum 1). Each scan reports `integrity_changed` events
 with rule name `fim`; the summary names the change as `Added`, `Modified` or
 `Removed`, and a mode, owner or group change without a hash change is marked as
@@ -690,9 +690,12 @@ availability changed without claiming that its content changed.
 If the agent detects a file change during capture, it discards that scan and
 retries later. File reads are bounded to the 8 MiB hash limit plus one byte.
 
-An empty or missing monitored root is recorded as an empty baseline. If a root
-is removed, the next scan reports its monitored files as removed. A later scan
-reports files created under that root as added.
+An empty monitored directory is recorded with its permissions. A missing root
+is recorded as an empty baseline. If a root is removed, the next scan reports
+its monitored entries as removed. A later scan reports entries created under
+that root as added. After upgrading from a file-only baseline, the first scan
+reports the directories as added. The scan includes files up to four levels
+below each root and directories up to three levels below it.
 
 On Linux, file notifications trigger scans between scheduled intervals. The
 agent coalesces notifications to limit scan frequency. If a watch cannot be

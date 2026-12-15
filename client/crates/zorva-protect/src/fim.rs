@@ -1,8 +1,8 @@
 //! File integrity baseline and drift detection for critical system paths.
 //!
 //! The baseline records the SHA-256 and the mode, UID and GID of every regular
-//! file below the configured roots. Drift detection reports added, removed and
-//! modified files, and marks metadata-only changes separately.
+//! file below the configured roots, and the metadata of monitored directories.
+//! Drift detection reports additions, removals and modifications.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,8 +23,11 @@ pub const MAX_HASH_BYTES: u64 = 8 * 1024 * 1024;
 /// Metadata recorded for one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FimMetadata {
-    /// Hex-encoded SHA-256, empty when the file exceeds [`MAX_HASH_BYTES`].
+    /// Hex-encoded SHA-256, empty for directories or files over [`MAX_HASH_BYTES`].
     pub sha256: String,
+    /// Whether this entry is a directory rather than a regular file.
+    #[serde(default)]
+    pub is_directory: bool,
     /// Size and modification timestamps for files that exceed the hash limit.
     #[serde(default)]
     pub unhashed_fingerprint: Option<String>,
@@ -140,6 +143,19 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
         if depth >= MAX_DEPTH {
             return Ok(());
         }
+        if let Some(path) = path.to_str() {
+            out.insert(
+                path.to_owned(),
+                FimMetadata {
+                    sha256: String::new(),
+                    is_directory: true,
+                    unhashed_fingerprint: None,
+                    mode: metadata.mode() & 0o7777,
+                    uid: metadata.uid(),
+                    gid: metadata.gid(),
+                },
+            );
+        }
         for entry in fs::read_dir(path)? {
             record(&entry?.path(), out, depth + 1)?;
         }
@@ -155,6 +171,7 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
         path.to_owned(),
         FimMetadata {
             sha256: digest(path.as_ref(), &metadata)?,
+            is_directory: false,
             unhashed_fingerprint: (metadata.len() > MAX_HASH_BYTES).then(|| {
                 format!(
                     "{}:{}:{}:{}:{}",
@@ -217,7 +234,8 @@ pub fn diff(previous: &FimBaseline, current: &FimBaseline) -> Vec<FimChange> {
                 permission_changed: false,
             }),
             Some(new)
-                if new.sha256 != old.sha256
+                if new.is_directory != old.is_directory
+                    || new.sha256 != old.sha256
                     || new.mode != old.mode
                     || new.uid != old.uid
                     || new.gid != old.gid
@@ -282,7 +300,7 @@ mod tests {
         fs::write(&file, b"alice ALL=(ALL) NOPASSWD: ALL\n").expect("write file");
 
         let baseline = capture(std::slice::from_ref(&watched)).expect("capture baseline");
-        assert_eq!(baseline.len(), 1);
+        assert_eq!(baseline.len(), 2);
         let path = file.to_str().expect("utf8 path").to_owned();
         assert_ne!(baseline[&path].sha256, "");
 
@@ -316,6 +334,22 @@ mod tests {
         assert!(kinds.contains(&FimChangeKind::Removed));
 
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn detects_directory_permission_drift() {
+        let dir = scratch("directory-mode");
+        let child = dir.join("nested");
+        fs::create_dir(&child).unwrap();
+        let before = capture(std::slice::from_ref(&dir)).unwrap();
+        assert!(before[child.to_str().unwrap()].is_directory);
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o777)).unwrap();
+        let after = capture(std::slice::from_ref(&dir)).unwrap();
+        let changes = diff(&before, &after);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, child.to_str().unwrap());
+        assert!(changes[0].permission_changed);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
