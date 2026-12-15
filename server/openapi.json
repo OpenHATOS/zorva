@@ -488,6 +488,38 @@
         ],
         "type": "object"
       },
+      "ConfirmEnforcementRequestSchema": {
+        "properties": {
+          "opt_in_fix": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "ConfirmEnforcementResponseSchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "opt_in_fix": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "device_id",
+          "check_id",
+          "confirmed",
+          "opt_in_fix"
+        ],
+        "type": "object"
+      },
       "CreateAlertChannelSchema": {
         "properties": {
           "daily_digest": {
@@ -4229,6 +4261,86 @@
         ]
       }
     },
+    "/api/v1/devices/{id}/checks/{check}/confirm-enforcement": {
+      "post": {
+        "operationId": "confirm_enforcement",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Assigned check ID",
+            "in": "path",
+            "name": "check",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmEnforcementRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmEnforcementResponseSchema"
+                }
+              }
+            },
+            "description": "Confirmation saved for the next sync"
+          },
+          "400": {
+            "description": "Invalid device or check ID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device or assigned check not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`",
+        "tags": [
+          "packs"
+        ]
+      }
+    },
     "/api/v1/devices/{id}/checks/{check}/history": {
       "get": {
         "operationId": "get_device_check_history",
@@ -4511,6 +4623,77 @@
         "summary": "Returns up to 100 recent protection events for a device, newest first.",
         "tags": [
           "protection_events"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}/spec": {
+      "put": {
+        "operationId": "update_device_spec",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyncDeviceSpecSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncDeviceSpecSchema"
+                }
+              }
+            },
+            "description": "Saved desired policy. An empty checks list preserves existing assigned checks; application occurs on device sync"
+          },
+          "400": {
+            "description": "Invalid device ID or request"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`PUT /api/v1/devices/{id}/spec`",
+        "tags": [
+          "packs"
         ]
       }
     },

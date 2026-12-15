@@ -1313,3 +1313,20 @@ pub(crate) struct ReportedFirmwareInventorySchema {
     /// True only when the device sent this inventory.
     inventory_reported: bool,
 }
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes enforcement confirmation")]
+pub(crate) struct ConfirmEnforcementRequestSchema {
+    #[serde(default)]
+    opt_in_fix: bool,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes enforcement confirmation")]
+pub(crate) struct ConfirmEnforcementResponseSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    check_id: String,
+    confirmed: bool,
+    opt_in_fix: bool,
+}

@@ -827,6 +827,25 @@ async fn save_device_spec(
     Ok(())
 }
 
+fn preserve_assigned_checks(new_spec: &mut DeviceSpec, existing: &DeviceSpec) {
+    if new_spec.checks.is_empty() && !existing.checks.is_empty() {
+        new_spec.checks.clone_from(&existing.checks);
+    }
+}
+
+#[utoipa::path(
+    put, path = "/api/v1/devices/{id}/spec", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::SyncDeviceSpecSchema,
+    responses(
+        (status = 200, description = "Saved desired policy. An empty checks list preserves existing assigned checks; application occurs on device sync", body = crate::api_schema::SyncDeviceSpecSchema),
+        (status = 400, description = "Invalid device ID or request"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Device not found"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 /// `PUT /api/v1/devices/{id}/spec`
 pub(crate) async fn update_device_spec(
     State(state): State<AppState>,
@@ -850,24 +869,16 @@ pub(crate) async fn update_device_spec(
                 .devices
                 .get_mut(&device_id)
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
-            // Preserve resolved checks managed via /assignment if caller omitted them.
-            if new_spec.checks.is_empty() && !stored.record.spec.checks.is_empty() {
-                new_spec.checks.clone_from(&stored.record.spec.checks);
-            }
+            preserve_assigned_checks(&mut new_spec, &stored.record.spec);
             stored.record.spec = new_spec.clone();
             new_spec
         }
         DeviceStore::Postgres(pool) => {
-            let spec_json = serde_json::to_value(&new_spec).map_err(|_| ApiError::Internal)?;
-            let res = sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
-                .bind(uuid)
-                .bind(spec_json)
-                .execute(pool)
-                .await
-                .map_err(|_| ApiError::Internal)?;
-            if res.rows_affected() == 0 {
-                return Err(ApiError::NotFound(format!("device {device_id} not found")));
-            }
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            let existing = lock_device_spec(&mut tx, device_id).await?;
+            preserve_assigned_checks(&mut new_spec, &existing);
+            save_device_spec(&mut tx, device_id, new_spec.clone()).await?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
             new_spec
         }
     };
@@ -883,6 +894,19 @@ pub(crate) async fn update_device_spec(
     Ok(Json(saved))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/devices/{id}/checks/{check}/confirm-enforcement", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"), ("check" = String, Path, description = "Assigned check ID"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::ConfirmEnforcementRequestSchema,
+    responses(
+        (status = 200, description = "Confirmation saved for the next sync", body = crate::api_schema::ConfirmEnforcementResponseSchema),
+        (status = 400, description = "Invalid device or check ID"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Device or assigned check not found"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 /// `POST /api/v1/devices/{id}/checks/{check}/confirm-enforcement`
 pub(crate) async fn confirm_enforcement(
     State(state): State<AppState>,
@@ -976,6 +1000,84 @@ mod tests {
             csrf_token: String::new(),
             expires_at: now + chrono::Duration::minutes(5),
         }
+    }
+
+    async fn verify_spec_update_preserves_assigned_checks(state: AppState) {
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "spec-update-fixture").await;
+        let session = owner_session(Utc::now());
+        let Json(assignment) = assign_device_pack(
+            State(state.clone()),
+            Extension(session.clone()),
+            Path(device.to_string()),
+            Json(DeviceAssignmentRequest {
+                pack_id: "recommended".into(),
+                overrides: vec![],
+                maintenance_window_utc: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            assignment
+                .resolved_checks
+                .iter()
+                .any(|check| check.check_id.as_str() == "firewall.enabled")
+        );
+        let replacement = DeviceSpec {
+            target_os_version: Some("Fedora 45".into()),
+            ..DeviceSpec::default()
+        };
+        let Json(saved) = update_device_spec(
+            State(state.clone()),
+            Extension(session.clone()),
+            Path(device.to_string()),
+            Json(replacement),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.checks, assignment.resolved_checks);
+        assert_eq!(saved.target_os_version.as_deref(), Some("Fedora 45"));
+        let persisted = match &state.store {
+            DeviceStore::Memory(mem) => mem.read().await.devices[&device].record.spec.clone(),
+            DeviceStore::Postgres(pool) => {
+                let mut tx = pool.begin().await.unwrap();
+                let spec = lock_device_spec(&mut tx, device).await.unwrap();
+                tx.commit().await.unwrap();
+                spec
+            }
+        };
+        assert_eq!(persisted, saved);
+        let replacement_checks = vec![saved.checks[0].clone()];
+        let replacement = DeviceSpec {
+            checks: replacement_checks.clone(),
+            ..DeviceSpec::default()
+        };
+        let Json(saved) = update_device_spec(
+            State(state),
+            Extension(session),
+            Path(device.to_string()),
+            Json(replacement),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.checks, replacement_checks);
+    }
+
+    #[tokio::test]
+    async fn memory_spec_update_preserves_assigned_checks() {
+        verify_spec_update_preserves_assigned_checks(AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_spec_update_preserves_assigned_checks() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        verify_spec_update_preserves_assigned_checks(state).await;
     }
 
     #[tokio::test]

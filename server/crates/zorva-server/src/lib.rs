@@ -1128,6 +1128,8 @@ async fn healthz() -> &'static str {
     packs::delete_pack,
     packs::get_device_assignment,
     packs::assign_device_pack,
+    packs::update_device_spec,
+    packs::confirm_enforcement,
     alerts::list_deliveries,
     alerts::list_channels,
     alerts::create_channel,
@@ -4134,6 +4136,47 @@ mod tests {
                 .unwrap()
                 .contains("best-effort")
         );
+    }
+
+    #[test]
+    fn device_policy_openapi_requires_session_and_csrf() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for (path, method) in [
+            ("/api/v1/devices/{id}/spec", "put"),
+            (
+                "/api/v1/devices/{id}/checks/{check}/confirm-enforcement",
+                "post",
+            ),
+        ] {
+            let op = &spec["paths"][path][method];
+            assert!(op["security"][0].get("admin_session").is_some());
+            assert!(
+                op["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["name"] == "x-csrf-token" && p["required"] == true)
+            );
+            assert!(op["requestBody"]["content"]["application/json"]["schema"].is_object());
+            assert!(op["responses"]["200"]["content"]["application/json"]["schema"].is_object());
+        }
+        let request = &spec["components"]["schemas"]["ConfirmEnforcementRequestSchema"];
+        assert!(request["properties"]["opt_in_fix"].is_object());
+        assert!(
+            !request["required"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item == "opt_in_fix"))
+        );
+        let response = &spec["components"]["schemas"]["ConfirmEnforcementResponseSchema"];
+        for field in ["device_id", "check_id", "confirmed", "opt_in_fix"] {
+            assert!(
+                response["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item == field)
+            );
+        }
     }
 
     #[test]

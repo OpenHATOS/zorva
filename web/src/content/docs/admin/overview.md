@@ -1189,13 +1189,17 @@ session and CSRF requirements, device certificate enrollment and renewal, and
 the device sync endpoint. The sync entry describes its top-level fields and
 certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
-audit and sink configuration, device listing, and package, Flatpak,
+audit and sink configuration, device listing, policy updates and check
+enforcement confirmation, and package, Flatpak,
 and firmware inventory endpoints. If a device has not reported an inventory,
 the three inventory endpoints return an empty fallback with the current time
 and `inventory_reported: false`. That time does not mean a scan succeeded.
 `inventory_reported: true` means the device sent an inventory; check the
 individual collection-status fields for query failures. The console displays
-missing or unverified inventory as unknown. Other API routes are not yet listed.
+missing or unverified inventory as unknown. A policy update with an empty check
+list keeps the device’s existing assigned checks. Policy changes and check
+confirmations take effect when the device next syncs; a successful API response
+does not confirm that the device applied them. Other API routes are not yet listed.
 Fleet audit webhook and syslog sinks use best-effort delivery. For a syslog
 sink, register a `tls://hostname:6514` target and configure the server with
 `ZORVA_AUDIT_SYSLOG_CA_PATH`, `ZORVA_AUDIT_SYSLOG_CERT_PATH`, and
