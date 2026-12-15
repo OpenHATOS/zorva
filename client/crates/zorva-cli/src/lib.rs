@@ -2084,6 +2084,11 @@ mod tests {
         super::write_osv_cache(&path, valid).unwrap();
         assert!(super::write_osv_cache(&path, "not JSON").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
+        let partial = format!(
+            r#"{{"vulns":[{valid},{{"id":"broken","affected":[{{"package":{{"name":"pkg"}},"ranges":{{}}}}]}}]}}"#
+        );
+        assert!(super::write_osv_cache(&path, &partial).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
         super::write_osv_cache(&path, r#"{"vulns":[]}"#).unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), r#"{"vulns":[]}"#);
     }

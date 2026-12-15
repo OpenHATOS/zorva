@@ -1045,6 +1045,9 @@ using the HTTPS URL of an OSV JSON export for the device's packages. Then run
 `sudo systemctl enable --now zorva-advisory-refresh.timer`. The timer is
 disabled until an administrator enables it. It writes the validated cache to
 `/var/lib/zorva/osv.json` and retains the previous cache if a refresh fails.
+The refresh rejects the whole export if an active advisory record or affected
+package is malformed or cannot be represented. It does not silently omit that
+record; correct the source feed and retry the refresh.
 To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The desktop and the local

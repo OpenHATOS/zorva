@@ -674,6 +674,28 @@ fn osv_withdrawn(record: &serde_json::Value) -> Result<bool, String> {
     Ok(date <= chrono::Utc::now())
 }
 
+fn validate_osv_affected_entry(entry: &serde_json::Value) -> Result<&str, String> {
+    let package = entry
+        .pointer("/package/name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| "OSV affected package has no name".to_owned())?;
+    if entry.get("ranges").is_some_and(|ranges| !ranges.is_array()) {
+        return Err("OSV affected ranges are not an array".to_owned());
+    }
+    if let Some(versions) = entry.get("versions") {
+        let valid = versions.as_array().is_some_and(|versions| {
+            versions
+                .iter()
+                .all(|version| version.as_str().is_some_and(|version| !version.is_empty()))
+        });
+        if !valid {
+            return Err("OSV affected versions are invalid".to_owned());
+        }
+    }
+    Ok(package)
+}
+
 /// Builds advisories from one OSV record.
 ///
 /// Each supported affected range or explicit version becomes one advisory.
@@ -697,12 +719,8 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
         .ok_or_else(|| "OSV record has no affected packages".to_owned())?;
     let mut advisories = Vec::new();
     for entry in affected {
-        let Some(package) = entry
-            .pointer("/package/name")
-            .and_then(serde_json::Value::as_str)
-        else {
-            continue;
-        };
+        let previous_len = advisories.len();
+        let package = validate_osv_affected_entry(entry)?;
         let ecosystem = entry
             .pointer("/package/ecosystem")
             .and_then(serde_json::Value::as_str)
@@ -778,6 +796,9 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                 advisories.push(advisory);
             }
         }
+        if advisories.len() == previous_len {
+            return Err("OSV affected package has no ranges or versions".to_owned());
+        }
     }
     if advisories.is_empty() {
         return Err("OSV record has no supported affected ranges or versions".to_owned());
@@ -802,16 +823,9 @@ pub fn advisories_from_osv_json(text: &str) -> Result<Vec<VulnAdvisory>, String>
     } else {
         return Err("OSV JSON is not an object or array".to_owned());
     };
-    let mut usable = records.is_empty();
     let mut advisories = Vec::new();
     for record in records {
-        if let Ok(mut parsed) = advisories_from_osv(record) {
-            usable = true;
-            advisories.append(&mut parsed);
-        }
-    }
-    if !usable {
-        return Err("OSV JSON contains no supported affected ranges or versions".to_owned());
+        advisories.extend(advisories_from_osv(record)?);
     }
     Ok(advisories)
 }
@@ -1363,6 +1377,24 @@ mod tests {
             Vec::new()
         );
         assert!(advisories_from_osv_json(r#"{"vulns":[{}]}"#).is_err());
+    }
+
+    #[test]
+    fn malformed_osv_records_cannot_be_silently_dropped_from_a_feed() {
+        let valid = serde_json::json!({"id":"CVE-2026-10001", "affected":[{
+            "package":{"name":"example", "ecosystem":"Fedora"}, "versions":["1.0"]
+        }]});
+        let malformed = [
+            serde_json::json!({}),
+            serde_json::json!({"id":"bad", "affected":[{"package":{}, "versions":["1"]}]}),
+            serde_json::json!({"id":"bad", "affected":[{"package":{"name":"x"}, "versions":["1"], "ranges":{}}]}),
+            serde_json::json!({"id":"bad", "affected":[{"package":{"name":"x"}, "versions":["1", 2]}]}),
+            serde_json::json!({"id":"bad", "affected":[{"package":{"name":"x"}, "versions":[]}]}),
+        ];
+        for bad in malformed {
+            let feed = serde_json::json!({"vulns":[valid.clone(), bad]});
+            assert!(advisories_from_osv_json(&feed.to_string()).is_err());
+        }
     }
 
     #[test]
