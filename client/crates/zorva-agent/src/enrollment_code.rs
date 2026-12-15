@@ -93,7 +93,7 @@ pub(crate) async fn enroll(
     finish_enrollment(&state, bundle, enrolled, bootstrap, api_url).await
 }
 
-async fn finish_enrollment(
+pub(super) async fn finish_enrollment(
     state: &ServiceState,
     bundle: EnrollmentCodeBundle,
     enrolled: CsrEnrollResponse,
@@ -111,6 +111,11 @@ async fn finish_enrollment(
     }
     let (url, fact) = bootstrap_state(&bootstrap, api_url);
     guard.api_url = url;
+    guard.management_bootstrap = if matches!(&bootstrap, Ok(Some(_))) {
+        enrolled.wireguard_bootstrap.clone()
+    } else {
+        None
+    };
     guard.pending_bootstrap = match &bootstrap {
         Err(_) => enrolled.wireguard_bootstrap.clone(),
         Ok(_) => None,
@@ -177,6 +182,7 @@ pub(super) async fn stage_pending_bootstrap(
         guard
             .pending_bootstrap
             .clone_from(&enrolled.wireguard_bootstrap);
+        guard.management_bootstrap = None;
         guard
             .code_policy_keys
             .clone_from(&bundle.trusted_policy_keys);
@@ -272,6 +278,7 @@ async fn retry_pending_bootstrap(
                     .to_owned(),
             );
             guard.pending_bootstrap = None;
+            guard.management_bootstrap = Some(pending.clone());
             guard.device.status.facts.insert(
                 "wireguard_bootstrap".to_owned(),
                 format!("ready: {}", pending.payload.private_management_url),

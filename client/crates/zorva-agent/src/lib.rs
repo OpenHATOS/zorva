@@ -221,6 +221,8 @@ struct PersistedState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_bootstrap: Option<zorva_core::enrollment::SignedWireGuardBootstrap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    management_bootstrap: Option<zorva_core::enrollment::SignedWireGuardBootstrap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     check_snapshot: Option<CheckSnapshot>,
 }
 
@@ -240,6 +242,7 @@ impl PersistedState {
             last_management_peer: None,
             code_policy_keys: Vec::new(),
             pending_bootstrap: None,
+            management_bootstrap: None,
             check_snapshot: None,
         }
     }
@@ -272,6 +275,7 @@ struct InnerState {
     last_management_peer: Option<SocketAddr>,
     code_policy_keys: Vec<TrustedPolicyKey>,
     pending_bootstrap: Option<zorva_core::enrollment::SignedWireGuardBootstrap>,
+    management_bootstrap: Option<zorva_core::enrollment::SignedWireGuardBootstrap>,
 }
 
 impl InnerState {
@@ -399,6 +403,17 @@ impl ServiceState {
         let code_keyring = PolicyKeyRing::from_keys(&code_policy_keys)
             .ok()
             .filter(|_| policy_keyring.is_empty() && !code_policy_keys.is_empty());
+        let saved_management_bootstrap = persisted
+            .filter(|saved| saved.api_url == api_url && api_url.is_some())
+            .and_then(|saved| saved.management_bootstrap.clone());
+        let management_bootstrap = saved_management_bootstrap.clone().filter(|signed| {
+            signed.payload.device_id == device_id
+                && api_url.as_deref()
+                    == Some(signed.payload.private_management_url.trim_end_matches('/'))
+                && PolicyKeyRing::from_keys(&code_policy_keys).is_ok_and(|keys| {
+                    zorva_core::enrollment::verify_wireguard_bootstrap(&keys, signed).is_ok()
+                })
+        });
         let (mut initial_spec, active_bundle, last_policy_sequence) = restore_cached_bundle(
             code_keyring.as_ref().unwrap_or(&policy_keyring),
             device_id,
@@ -427,6 +442,16 @@ impl ServiceState {
             facts.insert(
                 "wireguard_bootstrap".to_owned(),
                 "pending: private management handoff".to_owned(),
+            );
+        } else if management_bootstrap.is_some() {
+            facts.insert(
+                "wireguard_bootstrap".to_owned(),
+                "saved: management peer not yet revalidated".to_owned(),
+            );
+        } else if saved_management_bootstrap.is_some() {
+            facts.insert(
+                "wireguard_bootstrap".to_owned(),
+                "failed: saved management bootstrap is invalid".to_owned(),
             );
         }
 
@@ -520,6 +545,7 @@ impl ServiceState {
                 last_management_peer,
                 code_policy_keys,
                 pending_bootstrap,
+                management_bootstrap,
             })),
             http,
             management_ca: config.management_ca.clone(),
@@ -876,6 +902,7 @@ impl ServiceState {
                     last_management_peer: guard.last_management_peer,
                     code_policy_keys: guard.code_policy_keys.clone(),
                     pending_bootstrap: guard.pending_bootstrap.clone(),
+                    management_bootstrap: guard.management_bootstrap.clone(),
                     check_snapshot: guard
                         .evaluated_checks
                         .as_ref()
@@ -2129,6 +2156,7 @@ async fn enroll(
         if endpoint_changed {
             guard.code_policy_keys.clear();
             guard.pending_bootstrap = None;
+            guard.management_bootstrap = None;
             guard.last_management_peer = None;
         }
         guard.api_url = Some(trimmed.to_owned());
@@ -2275,6 +2303,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.enrollment_token = None;
         guard.code_policy_keys.clear();
         guard.pending_bootstrap = None;
+        guard.management_bootstrap = None;
         guard.active_bundle = None;
         guard.client_cert = None;
         guard.replace_spec(state.local_policy.clone().unwrap_or_default());
@@ -5206,10 +5235,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn successful_management_bootstrap_survives_restart_and_rejects_tampering() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let dir = std::env::temp_dir().join(format!("zorva-management-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("state.json");
+        let config = ServiceConfig {
+            state_path: Some(path.clone()),
+            ..ServiceConfig::default()
+        };
+        let state = ServiceState::new(&config);
+        let device_id = state.inner.read().await.device.id;
+        let signing_key = zorva_core::PolicySigningKey::generate("management").unwrap();
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let public = STANDARD
+            .decode(state.identity_key.public_key_b64())
+            .unwrap();
+        let certificate = ca.issue_client_cert(device_id, &public, 3600).unwrap();
+        let signed = zorva_core::enrollment::sign_wireguard_bootstrap(
+            &signing_key,
+            test_signed_bootstrap(device_id).payload,
+        )
+        .unwrap();
+        let bundle = zorva_core::EnrollmentCodeBundle {
+            api_url: "https://enroll.example".into(),
+            ca_fingerprint_sha256: "unused".into(),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            token: "unused".into(),
+        };
+        let enrolled = CsrEnrollResponse {
+            enrollment: EnrollmentState::Enrolled,
+            certificate,
+            wireguard_bootstrap: Some(signed.clone()),
+        };
+        enrollment_code::stage_pending_bootstrap(&state, &bundle, &enrolled)
+            .await
+            .unwrap();
+        let response = enrollment_code::finish_enrollment(
+            &state,
+            bundle,
+            enrolled,
+            Ok(Some(signed.payload.private_management_url.clone())),
+            "https://enroll.example",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(state);
+        let reloaded = ServiceState::new(&config);
+        let guard = reloaded.inner.read().await;
+        assert_eq!(guard.management_bootstrap.as_ref(), Some(&signed));
+        assert!(guard.pending_bootstrap.is_none());
+        assert_eq!(
+            guard.device.status.facts["wireguard_bootstrap"],
+            "saved: management peer not yet revalidated"
+        );
+        drop(guard);
+        drop(reloaded);
+
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["management_bootstrap"]["payload"]["endpoint"] =
+            serde_json::json!("tampered.example:51820");
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let rejected = ServiceState::new(&config);
+        let guard = rejected.inner.read().await;
+        assert!(guard.management_bootstrap.is_none());
+        assert_eq!(
+            guard.device.status.facts["wireguard_bootstrap"],
+            "failed: saved management bootstrap is invalid"
+        );
+        drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_new_endpoint_clears_a_pending_bootstrap() {
         let state = test_state(&ServiceConfig::default());
         let device_id = state.inner.read().await.device.id;
-        state.inner.write().await.pending_bootstrap = Some(test_signed_bootstrap(device_id));
+        {
+            let mut guard = state.inner.write().await;
+            guard.pending_bootstrap = Some(test_signed_bootstrap(device_id));
+            guard.management_bootstrap = Some(test_signed_bootstrap(device_id));
+        }
 
         let _response = build_router(state.clone())
             .oneshot(
@@ -5231,6 +5337,7 @@ mod tests {
 
         let guard = state.inner.read().await;
         assert!(guard.pending_bootstrap.is_none());
+        assert!(guard.management_bootstrap.is_none());
         assert_eq!(
             guard.api_url.as_deref(),
             Some("https://new.example.invalid")
@@ -5241,11 +5348,17 @@ mod tests {
     async fn unenroll_clears_a_pending_bootstrap() {
         let state = ServiceState::new(&ServiceConfig::default());
         let device_id = state.inner.read().await.device.id;
-        state.inner.write().await.pending_bootstrap = Some(test_signed_bootstrap(device_id));
+        {
+            let mut guard = state.inner.write().await;
+            guard.pending_bootstrap = Some(test_signed_bootstrap(device_id));
+            guard.management_bootstrap = Some(test_signed_bootstrap(device_id));
+        }
 
         let _ = complete_local_unenroll(&state).await;
 
-        assert!(state.inner.read().await.pending_bootstrap.is_none());
+        let guard = state.inner.read().await;
+        assert!(guard.pending_bootstrap.is_none());
+        assert!(guard.management_bootstrap.is_none());
     }
 }
 

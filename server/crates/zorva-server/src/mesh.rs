@@ -12,8 +12,8 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use zorva_core::{
     AccessGrant, AdminSessionInfo, CheckId, CompiledPacketRule, DeviceId, DnsRecord,
-    MeshCertRequest, MeshCertResponse, MeshNodeConfig, MeshProvider, MeshRegisterRequest,
-    NetworkMapPayload, PrivateResource, PrivateResourceKind, SignedNetworkMap,
+    MESH_OVERLAY_HOST_COUNT, MeshCertRequest, MeshCertResponse, MeshNodeConfig, MeshProvider,
+    MeshRegisterRequest, NetworkMapPayload, PrivateResource, PrivateResourceKind, SignedNetworkMap,
     allocate_overlay_ips, resolve_excepted_checks_for_device, sign_network_map,
 };
 
@@ -278,7 +278,7 @@ fn build_mesh_node<'a>(
     let (ipv4_cgnat, ipv6_ula) = if let Some(node) = previous {
         (node.ipv4_cgnat, node.ipv6_ula)
     } else {
-        let (v4, v6) = (0..(1 << 22))
+        let (v4, v6) = (0..MESH_OVERLAY_HOST_COUNT)
             .map(allocate_overlay_ips)
             .find(|(v4, v6)| !used_v4.contains(v4) && !used_v6.contains(v6))
             .ok_or_else(|| ApiError::BadRequest("mesh address pool is full".to_owned()))?;
@@ -1234,6 +1234,30 @@ mod tests {
             "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
         }
         .to_owned()
+    }
+
+    #[test]
+    fn registration_preserves_a_legacy_boundary_address() {
+        let id = DeviceId::new();
+        let old = MeshNodeConfig {
+            device_id: id,
+            ipv4_cgnat: "100.64.1.1".parse().unwrap(),
+            ipv6_ula: Some("fd7a::100".parse().unwrap()),
+            wireguard_pubkey: fixture_mesh_key(true),
+            endpoints: Vec::new(),
+            advertised_subnets: Vec::new(),
+            magic_dns_label: "device".to_owned(),
+        };
+        let request = MeshRegisterRequest {
+            device_id: id,
+            wireguard_pubkey: fixture_mesh_key(true),
+            endpoints: Vec::new(),
+            advertised_subnets: Vec::new(),
+            magic_dns_label: Some("device".to_owned()),
+        };
+        let updated = build_mesh_node(request, "device", std::iter::once(&old)).unwrap();
+        assert_eq!(updated.ipv4_cgnat, old.ipv4_cgnat);
+        assert_eq!(updated.ipv6_ula, old.ipv6_ula);
     }
 
     fn tls_peer(id: DeviceId) -> ConnectInfo<TlsPeer> {
