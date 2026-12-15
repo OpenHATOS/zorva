@@ -13,6 +13,8 @@ pub const OCSF_VERSION: &str = "1.4.0";
 /// OCSF class identifiers used by Zorva.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcsfClass {
+    /// Generic `Base Event` (`0`) for events without sufficient class-specific context.
+    Base,
     /// `File System Activity` (`1001`).
     FileSystem,
     /// `Process Activity` (`1007`).
@@ -30,6 +32,7 @@ pub enum OcsfClass {
 impl OcsfClass {
     const fn uid(self) -> u32 {
         match self {
+            Self::Base => 0,
             Self::FileSystem => 1001,
             Self::Process => 1007,
             Self::DetectionFinding => 2004,
@@ -41,6 +44,7 @@ impl OcsfClass {
 
     const fn name(self) -> &'static str {
         match self {
+            Self::Base => "Base Event",
             Self::FileSystem => "File System Activity",
             Self::Process => "Process Activity",
             Self::DetectionFinding => "Detection Finding",
@@ -52,6 +56,7 @@ impl OcsfClass {
 
     const fn category_uid(self) -> u32 {
         match self {
+            Self::Base => 0,
             Self::FileSystem | Self::Process => 1,
             Self::DetectionFinding => 2,
             Self::Network | Self::Dns => 4,
@@ -61,6 +66,7 @@ impl OcsfClass {
 
     const fn category_name(self) -> &'static str {
         match self {
+            Self::Base => "Uncategorized",
             Self::FileSystem | Self::Process => "System Activity",
             Self::DetectionFinding => "Findings",
             Self::Network | Self::Dns => "Network Activity",
@@ -70,8 +76,13 @@ impl OcsfClass {
 }
 
 /// `activity_id` names used by the projected classes.
-const fn activity_name(class: OcsfClass, activity_id: u32) -> &'static str {
+const fn activity_name(class: OcsfClass, activity_id: u32, kind: EventKind) -> &'static str {
     match (class, activity_id) {
+        (OcsfClass::Base, 99) => match kind {
+            EventKind::FeedUpdated => "Feed Updated",
+            EventKind::FeedRollback => "Feed Rollback",
+            _ => "Other",
+        },
         (OcsfClass::FileSystem | OcsfClass::Api, 3) => "Update",
         (OcsfClass::FileSystem, 5) => "Rename",
         (OcsfClass::Process, 1) => "Launch",
@@ -86,7 +97,7 @@ const fn class_and_activity(kind: EventKind) -> (OcsfClass, u32) {
         EventKind::NetworkIpBlocked => (OcsfClass::Network, 6),
         EventKind::NetworkFqdnBlocked => (OcsfClass::Dns, 1),
         EventKind::FileQuarantined | EventKind::FileRestored => (OcsfClass::FileSystem, 5),
-        EventKind::FeedUpdated | EventKind::FeedRollback => (OcsfClass::Api, 3),
+        EventKind::FeedUpdated | EventKind::FeedRollback => (OcsfClass::Base, 99),
         EventKind::RansomwareCanaryTripped
         | EventKind::RansomwareEntropyBurst
         | EventKind::ExecutionBlocked
@@ -262,6 +273,7 @@ fn observables(file: Option<&OcsfFile>, query: Option<&OcsfDnsQuery>) -> Vec<Ocs
 
 #[derive(Serialize)]
 struct OcsfUnmapped {
+    kind: EventKind,
     target: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<String>,
@@ -386,7 +398,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         category_uid: class.category_uid(),
         category_name: class.category_name(),
         activity_id,
-        activity_name: activity_name(class, activity_id),
+        activity_name: activity_name(class, activity_id, event.kind),
         type_uid: class.uid() * 100 + activity_id,
         severity_id: severity_id(event.severity),
         severity: severity_name(event.severity),
@@ -422,6 +434,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         }),
         observables,
         unmapped: OcsfUnmapped {
+            kind: event.kind,
             target: event.target.clone(),
             rule: event.rule_name.clone(),
             file_sha256: event.file_sha256.clone(),
@@ -611,7 +624,7 @@ mod tests {
                 assert!(value.get("finding_info").is_none(), "{kind:?}");
             }
             assert!(
-                matches!(class_uid, 1001 | 1007 | 2004 | 4001 | 4003 | 6003),
+                matches!(class_uid, 0 | 1001 | 1007 | 2004 | 4001 | 4003 | 6003),
                 "{kind:?} -> {class_uid}"
             );
             assert_eq!(value["severity_id"], 5);
@@ -636,6 +649,24 @@ mod tests {
             AlertSeverity::High,
         ));
         assert!(canary.get("status_id").is_none());
+    }
+
+    #[test]
+    fn feed_events_use_base_class_and_keep_their_source_kind() {
+        for (kind, expected_kind, expected_status, expected_activity) in [
+            (EventKind::FeedUpdated, "feed_updated", 1, "Feed Updated"),
+            (EventKind::FeedRollback, "feed_rollback", 2, "Feed Rollback"),
+        ] {
+            let value = json(&event(kind, AlertSeverity::Low));
+            assert_eq!(value["class_uid"], 0);
+            assert_eq!(value["category_uid"], 0);
+            assert_eq!(value["activity_id"], 99);
+            assert_eq!(value["activity_name"], expected_activity);
+            assert_eq!(value["type_uid"], 99);
+            assert_eq!(value["unmapped"]["kind"], expected_kind);
+            assert_eq!(value["status_id"], expected_status);
+            assert!(value.get("actor").is_none());
+        }
     }
 
     #[test]

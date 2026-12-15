@@ -1276,6 +1276,7 @@ top-level `device_id` must read `unmapped.device_id` instead. The OCSF
 `unmapped` object contains the Zorva target and,
 when available, the matching rule. The target and rule no longer appear as
 observables: consumers should read `unmapped.target` and `unmapped.rule`.
+The original event kind is in `unmapped.kind`.
 DNS and file activity can include observables for `query.hostname`, `file.path`,
 and `file.hashes[0].value` when those fields are present.
 Every event has its identifier in `metadata.uid`. Only detection findings
@@ -1293,7 +1294,10 @@ Suspicious process-chain and persistence-change alerts use the Detection
 Finding class (`class_uid` 2004). Consumers that previously selected these
 alerts as system activity must update their class filters. The target remains
 in `unmapped.target`; available process details are in `unmapped.process`.
-Some activity events lack required OCSF actor, process, API, or network endpoint
+Feed update and rollback events use the generic Base Event class (`class_uid`
+0), because they do not carry API request details. Consumers that selected
+these events as API activity should use `unmapped.kind` instead.
+Some activity events lack required OCSF actor, process, or network endpoint
 details, so strict OCSF validators can reject them.
 When a file hash is available, `unmapped.file_sha256` carries it. File activity
 also includes the hash in `file.hashes`. Older events may not contain a hash.
