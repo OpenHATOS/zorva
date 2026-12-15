@@ -84,6 +84,16 @@ lockfiles, Cargo SBOMs and the rendered Helm chart.
 
 ### Rust workspaces
 
+To validate synthetic fleet events against the public OCSF 1.4 validator, run:
+
+```sh
+cd server
+cargo test -p zorva-server --lib synthetic_fleet_events_pass_official_ocsf_validation -- --ignored
+```
+
+The test sends only synthetic events to `schema.ocsf.io`. It requires network
+access and is excluded from the normal offline test suite.
+
 Use Linux and install Rust through rustup. The root
 `rust-toolchain.toml` pins the development toolchain. Install
 `cargo-nextest`, `cargo-deny`, `cargo-audit` and `cargo-vet`.

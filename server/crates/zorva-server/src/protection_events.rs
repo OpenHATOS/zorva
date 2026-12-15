@@ -195,6 +195,94 @@ mod tests {
             assert!(value.get("device_id").is_none());
         }
     }
+
+    /// This test sends synthetic events to the public OCSF schema service.
+    #[tokio::test]
+    #[ignore = "requires network access to the public OCSF validator"]
+    async fn synthetic_fleet_events_pass_official_ocsf_validation() {
+        let cases = [
+            ("network_ip_blocked", "203.0.113.10", None),
+            ("network_ip_blocked", "203.0.113.0/24", None),
+            (
+                "network_fqdn_blocked",
+                "example.invalid",
+                Some("192.0.2.20"),
+            ),
+            (
+                "network_fqdn_blocked",
+                "example.invalid",
+                Some("2001:db8::20"),
+            ),
+            ("network_fqdn_blocked", "example.invalid", None),
+            ("file_malicious", "/tmp/synthetic", None),
+            ("file_quarantined", "/tmp/synthetic", None),
+            ("file_restored", "/tmp/synthetic", None),
+            ("file_restored", "", None),
+            ("feed_updated", "threat_feeds", None),
+            ("feed_rollback", "threat_feeds", None),
+            ("suspicious_process_chain", "/tmp/synthetic", None),
+            ("ransomware_canary_tripped", "/tmp/synthetic", None),
+            ("ransomware_entropy_burst", "/tmp/synthetic", None),
+            ("persistence_changed", "/tmp/synthetic", None),
+            ("integrity_changed", "/tmp/synthetic", None),
+            ("usb_device_attached", "synthetic-usb", None),
+            ("execution_blocked", "/tmp/synthetic", None),
+            ("execution_blocked", "/tmp/audited", None),
+            ("execution_blocked", "/tmp/unconfirmed", None),
+        ];
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let device = uuid::Uuid::from_u128(123);
+        for (kind, target, source) in cases {
+            let mut wire = serde_json::json!({
+                "id": "00000000-0000-0000-0000-000000000007",
+                "kind": kind,
+                "severity": "high",
+                "summary": "synthetic event",
+                "target": target,
+                "rule_name": "synthetic",
+                "occurred_at": "2026-01-01T00:00:00Z",
+                "network_src_ip": source
+            });
+            if matches!(
+                kind,
+                "file_malicious" | "file_quarantined" | "file_restored"
+            ) {
+                wire["file_sha256"] = serde_json::json!("ab".repeat(32));
+            }
+            if kind == "suspicious_process_chain" {
+                wire["process"] = serde_json::json!({
+                    "process": {"pid": 42, "ppid": 1, "comm": "synthetic",
+                        "exe": "/usr/bin/synthetic", "started_at": "2026-01-01T00:00:00Z"},
+                    "ancestors": [], "lineage": "synthetic"
+                });
+            }
+            if kind == "execution_blocked" {
+                wire["execution_outcome"] = serde_json::json!(match target {
+                    "/tmp/audited" => "audited",
+                    "/tmp/unconfirmed" => "unconfirmed",
+                    _ => "blocked",
+                });
+            }
+            let event: ProtectionEvent = serde_json::from_value(wire).unwrap();
+            let value = super::ocsf_event(device, &event).unwrap();
+            let result: serde_json::Value = client
+                .post("https://schema.ocsf.io/api/1.4.0/v2/validate")
+                .json(&value)
+                .send()
+                .await
+                .expect("contact OCSF validator")
+                .error_for_status()
+                .expect("OCSF validator HTTP response")
+                .json()
+                .await
+                .expect("OCSF validator JSON response");
+            assert_eq!(result["error_count"], 0, "{kind} ({target}): {result}");
+            assert_eq!(result["warning_count"], 0, "{kind} ({target}): {result}");
+        }
+    }
 }
 
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
