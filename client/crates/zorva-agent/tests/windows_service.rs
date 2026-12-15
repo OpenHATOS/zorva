@@ -121,6 +121,16 @@ async fn service_applies_local_policy_offline_and_after_restart() {
         windows_host::start_type().expect("start type"),
         windows_service::service::ServiceStartType::AutoStart
     );
+    // Request removal immediately, without waiting for Running.
+    let start = Command::new(
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("sc.exe"),
+    )
+    .args(["start", windows_host::SERVICE_NAME])
+    .status()
+    .expect("request asynchronous service start");
+    assert!(start.success());
     run_zorvad("--uninstall-service");
     assert!(
         windows_host::current_state().is_err(),

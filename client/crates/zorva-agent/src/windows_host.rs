@@ -242,7 +242,20 @@ pub fn stop() -> Result<(), ServiceError> {
 }
 
 fn stop_if_necessary(service: &windows_service::service::Service) -> Result<(), ServiceError> {
-    match service.query_status()?.current_state {
+    // The SCM does not accept STOP until initialization finishes.
+    let deadline = Instant::now() + STATE_TIMEOUT;
+    let mut state = service.query_status()?.current_state;
+    while state == ServiceState::StartPending {
+        if Instant::now() >= deadline {
+            return Err(ServiceError::Winapi(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the service is still starting",
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        state = service.query_status()?.current_state;
+    }
+    match state {
         ServiceState::Stopped => return Ok(()),
         ServiceState::StopPending => (),
         _ => {
