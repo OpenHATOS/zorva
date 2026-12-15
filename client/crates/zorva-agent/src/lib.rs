@@ -55,9 +55,15 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use identity::DeviceIdentityStore;
+#[cfg(windows)]
+pub mod windows_acl;
+#[cfg(windows)]
+pub mod windows_host;
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
 use reqwest::{Certificate, Client, ClientBuilder, Identity};
-use secrets::{DaemonSecretStore, SystemdCredsSecretStore};
+use secrets::DaemonSecretStore;
+#[cfg(not(windows))]
+use secrets::SystemdCredsSecretStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -356,14 +362,7 @@ impl ServiceState {
             .build()
             .expect("initialize rustls HTTP client");
 
-        // Windows key storage is a later step. Until then no Linux credential helper runs there.
-        let secret_store: Option<Arc<dyn DaemonSecretStore>> = config
-            .state_path
-            .as_deref()
-            .filter(|_| host::runs_linux_providers(config.platform))
-            .map(|p| {
-                Arc::new(SystemdCredsSecretStore::from_state_path(p)) as Arc<dyn DaemonSecretStore>
-            });
+        let secret_store = daemon_secret_store(config.state_path.as_deref(), config.platform);
         let (identity_store, identity_key, client_cert) =
             init_device_identity(config.state_path.as_deref());
 
@@ -1054,6 +1053,32 @@ fn load_or_initialize_database_state(
     serde_json::from_str(&saved).map_err(std::io::Error::other)
 }
 
+/// Chooses where the daemon enrollment token is stored.
+///
+/// Windows seals it with DPAPI. Linux uses `systemd-creds` on Linux platforms only.
+#[cfg(windows)]
+fn daemon_secret_store(
+    state_path: Option<&Path>,
+    _platform: Platform,
+) -> Option<Arc<dyn DaemonSecretStore>> {
+    let path = state_path?;
+    Some(Arc::new(secrets::DpapiSecretStore::from_state_path(path)))
+}
+
+/// Chooses where the daemon enrollment token is stored.
+///
+/// Linux uses `systemd-creds` on Linux platforms only. Other hosts store no token.
+#[cfg(not(windows))]
+fn daemon_secret_store(
+    state_path: Option<&Path>,
+    platform: Platform,
+) -> Option<Arc<dyn DaemonSecretStore>> {
+    let path = state_path?;
+    host::runs_linux_providers(platform).then(|| {
+        Arc::new(SystemdCredsSecretStore::from_state_path(path)) as Arc<dyn DaemonSecretStore>
+    })
+}
+
 fn load_persisted_state(path: &Path) -> Option<PersistedState> {
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
@@ -1072,6 +1097,33 @@ fn save_persisted_state(path: &Path, state: &PersistedState) -> std::io::Result<
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// Checks that an existing `state.json` can be read and parsed.
+///
+/// A missing file is valid, and the agent starts fresh. An unreadable or corrupt
+/// file is an error. The file is never moved, deleted or overwritten here, so an
+/// administrator can inspect or restore it. Temporary files in the folder are
+/// not touched. Saves replace the state atomically, so they leave no partial state.
+fn verify_persisted_state(path: &Path) -> std::io::Result<()> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(std::io::Error::other(format!(
+                "startup aborted: state file {} cannot be read ({error}); it was not changed",
+                path.display()
+            )));
+        }
+    };
+    serde_json::from_str::<PersistedState>(&raw)
+        .map(|_| ())
+        .map_err(|error| {
+            std::io::Error::other(format!(
+                "startup aborted: state file {} is corrupt ({error}); it was not changed",
+                path.display()
+            ))
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1149,6 +1201,10 @@ fn validate_platform_config(config: &ServiceConfig) -> std::io::Result<()> {
     if host::runs_linux_providers(config.platform) {
         return mesh_runtime::validate_config(config);
     }
+    if let Some(state_path) = config.state_path.as_deref().filter(|_| cfg!(windows)) {
+        verify_persisted_state(state_path)?;
+        verify_device_identity(state_path)?;
+    }
     if config.mesh_endpoint.is_some() || config.protection_data_dir.is_some() {
         tracing::warn!(
             platform = %config.platform,
@@ -1164,6 +1220,20 @@ fn validate_platform_config(config: &ServiceConfig) -> std::io::Result<()> {
 ///
 /// Returns an [`std::io::Error`] if binding or serving fails.
 pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
+    serve_until(config, shutdown_signal()).await
+}
+
+/// Runs the agent until `shutdown` completes. The Windows service host uses this
+/// to stop the agent when the Service Control Manager asks for a stop.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if the configuration is invalid, the device
+/// identity cannot be loaded, or the listener fails.
+pub async fn serve_until<F>(config: ServiceConfig, shutdown: F) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     validate_platform_config(&config)?;
     let sync_interval = config.sync_interval_secs;
     let reconcile_interval = config.reconcile_interval_secs;
@@ -1263,9 +1333,20 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
 
     let mesh_owns_teardown =
         shutdown_state.mesh.is_some() && (protection.is_none() || !config.protection_ip_filter);
-    let result = serve_ipc(config, app).await;
+    let result = serve_ipc(config, app, shutdown).await;
     shutdown_runtime(&shutdown_state, protection, mesh_owns_teardown).await;
     result
+}
+
+/// Confirms that the device identity can be loaded before the service accepts requests.
+///
+/// On Windows, a present key that cannot be read or unsealed stops startup. The key
+/// file is left unchanged so an administrator can restore it.
+fn verify_device_identity(state_path: &Path) -> std::io::Result<()> {
+    DeviceIdentityStore::from_state_path(state_path)
+        .load_or_create_key()
+        .map(|_| ())
+        .map_err(|error| std::io::Error::other(format!("startup aborted: {error}")))
 }
 
 fn open_protection_store(
@@ -1514,7 +1595,10 @@ async fn attach_protection_peer(
     next.run(request).await
 }
 
-async fn serve_ipc(config: ServiceConfig, app: Router) -> std::io::Result<()> {
+async fn serve_ipc<F>(config: ServiceConfig, app: Router, shutdown: F) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let bind_addr = config.bind_addr;
     #[cfg(unix)]
     if let Some(socket_path) = config.socket_path {
@@ -1535,7 +1619,7 @@ async fn serve_ipc(config: ServiceConfig, app: Router) -> std::io::Result<()> {
             listener,
             app.into_make_service_with_connect_info::<PeerConnectInfo>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await;
     }
 
@@ -1545,7 +1629,7 @@ async fn serve_ipc(config: ServiceConfig, app: Router) -> std::io::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<PeerConnectInfo>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown)
     .await
 }
 
@@ -4739,14 +4823,14 @@ mod tests {
         assert!(!state_json.contains(secret));
         assert!(!state_json.contains("enrollment_token"));
 
-        // The enrollment token is restored only through the Linux `systemd-creds`
-        // store. Windows has no such store yet, so it must not come back.
+        // The enrollment token is restored from its sealed store: `systemd-creds` on
+        // Linux and DPAPI on Windows. Only the sealed file, never state.json, holds it.
         let reloaded = ServiceState::new(&ServiceConfig {
             state_path: Some(state_path),
             ..ServiceConfig::default()
         });
         let restored = reloaded.inner.read().await.enrollment_token.clone();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", windows)) {
             assert_eq!(restored.as_deref(), Some(secret));
         } else {
             assert_eq!(restored, None);
@@ -5458,7 +5542,8 @@ mod platform_gate_tests {
         assert!(state.mesh.is_none());
         assert!(!state.collect_packages);
         assert!(!state.apply_package_remediation);
-        assert!(state.secret_store.is_none());
+        // Windows seals the enrollment token with DPAPI. Other hosts store none here.
+        assert_eq!(state.secret_store.is_some(), cfg!(windows));
 
         state.refresh_packages().await;
         assert!(state.inner.read().await.packages.is_none());
@@ -5493,5 +5578,94 @@ mod platform_gate_tests {
             !state.check_engine.catalog().is_empty(),
             cfg!(target_os = "linux")
         );
+    }
+}
+
+#[cfg(test)]
+mod persisted_state_guard_tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("zorva-{name}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn unrelated_temp_files_in_the_state_folder_are_left_untouched() {
+        let dir = scratch_dir("guard-temp");
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let state_path = dir.join("state.json");
+        save_persisted_state(&state_path, &PersistedState::initial(DeviceId::new(), None))
+            .expect("save state");
+        std::fs::write(dir.join(".tmpUnrelated"), "another writer's data").expect("temp file");
+
+        verify_persisted_state(&state_path).expect("valid state passes");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".tmpUnrelated")).expect("temp file kept"),
+            "another writer's data"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unreadable_state_fails_startup_and_is_kept_in_place() {
+        let dir = scratch_dir("guard-corrupt");
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let state_path = dir.join("state.json");
+        std::fs::write(&state_path, "{ truncated").expect("corrupt state");
+
+        let error = verify_persisted_state(&state_path).expect_err("corrupt state must fail");
+
+        assert!(error.to_string().contains("it was not changed"));
+        assert_eq!(
+            std::fs::read_to_string(&state_path).expect("state kept in place"),
+            "{ truncated"
+        );
+        assert!(!dir.join("state.json.corrupt").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn missing_state_starts_fresh_without_creating_files() {
+        let dir = scratch_dir("guard-missing");
+        std::fs::create_dir_all(&dir).expect("create state dir");
+
+        verify_persisted_state(&dir.join("state.json")).expect("missing state is valid");
+
+        assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod startup_identity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_aborts_on_unreadable_identity_and_keeps_the_key_file() {
+        let dir = std::env::temp_dir().join(format!("zorva-startup-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let state_path = dir.join("state.json");
+        let key_path = DeviceIdentityStore::from_state_path(&state_path)
+            .key_path()
+            .to_path_buf();
+        std::fs::write(&key_path, "not-a-sealed-key").expect("corrupt key file");
+
+        let config = ServiceConfig {
+            state_path: Some(state_path),
+            socket_path: None,
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..ServiceConfig::default()
+        };
+        let error = serve(config)
+            .await
+            .expect_err("startup must abort before serving");
+
+        assert!(error.to_string().contains("startup aborted"));
+        assert_eq!(
+            std::fs::read_to_string(&key_path).expect("key file kept"),
+            "not-a-sealed-key"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }

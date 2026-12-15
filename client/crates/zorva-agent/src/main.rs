@@ -10,8 +10,18 @@ use zorva_core::{DeviceSpec, TrustedPolicyKey};
 #[cfg(unix)]
 use zorva_ipc::DEFAULT_SERVICE_SOCKET;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if let Some(outcome) = windows_service_command() {
+        return outcome;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_agent())
+}
+
+async fn run_agent() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--report-user-flatpaks"))
     {
@@ -29,10 +39,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client.report_user_flatpaks(&report).await?;
         return Ok(());
     }
+    init_tracing();
+    let config = build_config()?;
+    serve(config).await?;
+    Ok(())
+}
+
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+}
 
+/// Builds the agent configuration from the environment and the local policy file.
+fn build_config() -> Result<ServiceConfig, Box<dyn std::error::Error>> {
     let mut config = ServiceConfig {
         socket_path: default_socket_path(),
         collect_packages: true,
@@ -107,8 +127,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(url) = std::env::var("ZORVA_MESH_RELAY_URL") {
         config.mesh_relay_url = Some(url.parse()?);
     }
-    serve(config).await?;
-    Ok(())
+    #[cfg(windows)]
+    config
+        .state_path
+        .get_or_insert_with(|| zorva_agent::windows_host::program_data_dir().join("state.json"));
+    Ok(config)
 }
 
 fn load_local_policy(policy_override: Option<&Path>) -> std::io::Result<Option<DeviceSpec>> {
@@ -374,4 +397,79 @@ mod tests {
         );
         assert_eq!(parsed[1], PathBuf::from("/etc/pam.d"));
     }
+}
+
+/// Runs a Windows service command. Returns `None` for a normal run.
+#[cfg(windows)]
+fn windows_service_command() -> Option<Result<(), Box<dyn std::error::Error>>> {
+    match std::env::args().nth(1)?.as_str() {
+        zorva_agent::windows_host::SERVICE_ARGUMENT => Some(run_windows_service()),
+        "--install-service" => Some(install_windows_service()),
+        "--uninstall-service" => Some(uninstall_windows_service()),
+        _ => None,
+    }
+}
+
+/// Runs the agent under the Service Control Manager until the service is stopped.
+#[cfg(windows)]
+fn run_windows_service() -> Result<(), Box<dyn std::error::Error>> {
+    zorva_agent::windows_host::run_as_service(|stop_requests| {
+        init_tracing();
+        let folder = zorva_agent::windows_host::program_data_dir();
+        // Do not write diagnostics to a directory that failed verification.
+        if zorva_agent::windows_acl::verify_private_folder(&folder).is_err() {
+            return 1;
+        }
+        let outcome = {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        }
+        .and_then(|runtime| {
+            let config = build_config().map_err(|error| error.to_string())?;
+            let stop = async move {
+                let _ = stop_requests.await;
+            };
+            runtime
+                .block_on(zorva_agent::serve_until(config, stop))
+                .map_err(|error| error.to_string())
+        });
+        match outcome {
+            Ok(()) => 0,
+            Err(message) => {
+                zorva_agent::windows_host::record_startup_failure(&message);
+                1
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Creates the protected data folder and registers the service. Run as Administrator.
+#[cfg(windows)]
+fn install_windows_service() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = zorva_agent::windows_host::program_data_dir();
+    match std::fs::create_dir(&folder) {
+        Ok(()) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            zorva_agent::windows_acl::verify_private_folder(&folder)?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    zorva_agent::windows_acl::restrict_directory(&folder)?;
+    zorva_agent::windows_host::install(&std::env::current_exe()?)?;
+    println!(
+        "Registered the Zorva agent service. Data folder: {}",
+        folder.display()
+    );
+    Ok(())
+}
+
+/// Removes the service registration. The data folder and device identity are kept.
+#[cfg(windows)]
+fn uninstall_windows_service() -> Result<(), Box<dyn std::error::Error>> {
+    zorva_agent::windows_host::uninstall()?;
+    println!("Removed the Zorva agent service registration.");
+    Ok(())
 }

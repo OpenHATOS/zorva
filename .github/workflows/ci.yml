@@ -233,6 +233,16 @@ jobs:
       - name: Verify that Windows reports unsupported Unix file metadata
         run: cargo test --locked -p zorva-protect --lib capture_reports_unsupported_without_placeholder_metadata
 
+      - name: Run the Windows agent service end to end
+        # Installs zorvad as a service on this dedicated elevated runner, then starts
+        # and stops it with bounded waits. It checks the local policy from the status
+        # interface, offline and after a restart. The test aborts if the data folder or
+        # the service already exists, so it never changes an unrelated installation.
+        timeout-minutes: 10
+        env:
+          ZORVA_WINDOWS_SERVICE_TEST: dedicated-elevated-runner
+        run: cargo test --locked -p zorva-agent --test windows_service -- --ignored --test-threads=1
+
   workflow-security:
     name: Workflow syntax and security
     runs-on: ubuntu-latest

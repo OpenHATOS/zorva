@@ -76,6 +76,11 @@ criteria = "safe-to-deploy"
 version = "3.0.12"
 criteria = "safe-to-deploy"
 
+[[exemptions.anyhow]]
+version = "1.0.105"
+criteria = "safe-to-deploy"
+notes = "Windows service dependency for #52. MIT OR Apache-2.0. Pending independent audit."
+
 [[exemptions.approx]]
 version = "0.5.1"
 criteria = "safe-to-deploy"
@@ -2016,6 +2021,11 @@ criteria = "safe-to-deploy"
 version = "0.62.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.windows-dpapi]]
+version = "0.2.0"
+criteria = "safe-to-deploy"
+notes = "Windows service dependency for #52. MIT OR Apache-2.0. Pending independent audit."
+
 [[exemptions.windows-implement]]
 version = "0.60.2"
 criteria = "safe-to-deploy"
@@ -2035,6 +2045,11 @@ criteria = "safe-to-deploy"
 [[exemptions.windows-result]]
 version = "0.4.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.windows-service]]
+version = "0.8.1"
+criteria = "safe-to-deploy"
+notes = "Windows service dependency for #52. MIT OR Apache-2.0. Pending independent audit."
 
 [[exemptions.windows-strings]]
 version = "0.5.1"
