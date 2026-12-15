@@ -969,7 +969,7 @@ pub fn wireguard_peer_args(interface: &str, public_key: &str, address: &str) -> 
 /// # Errors
 ///
 /// Returns an error when the interface is configured but `wg` fails.
-pub(crate) fn provision_peer(
+pub(crate) async fn provision_peer(
     config: &PublicEnrollConfig,
     public_key: &str,
     address: &str,
@@ -978,14 +978,61 @@ pub(crate) fn provision_peer(
         return Ok(());
     };
     let args = wireguard_peer_args(interface, public_key, address);
-    let output = std::process::Command::new("wg")
-        .args(&args)
-        .output()
-        .map_err(|err| err.to_string())?;
-    if output.status.success() {
-        Ok(())
+    run_peer_command(
+        tokio::process::Command::new("wg").args(&args),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+// The result of a timed-out host operation is unknown even after the child exits.
+async fn run_peer_command(
+    command: &mut tokio::process::Command,
+    limit: Duration,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+    const MAX_STDERR: u64 = 4096;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("could not start peer command: {error}"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "peer command stderr unavailable".to_owned())?;
+    let mut output = Vec::new();
+    let completed = tokio::time::timeout(limit, async {
+        let (status, read) = tokio::join!(child.wait(), async {
+            let mut limited = stderr.take(MAX_STDERR + 1);
+            limited.read_to_end(&mut output).await
+        });
+        let status = status.map_err(|error| format!("could not wait for peer command: {error}"))?;
+        read.map_err(|error| format!("could not read peer command error: {error}"))?;
+        if output.len() > 4096 {
+            return Err(
+                "peer command error output exceeded its limit; peer state is unknown".to_owned(),
+            );
+        }
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "peer command failed ({status}): {}",
+                String::from_utf8_lossy(&output).trim()
+            ))
+        }
+    })
+    .await;
+    if let Ok(result) = completed {
+        result
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        Err("peer command timed out; peer state is unknown".to_owned())
     }
 }
 
@@ -1006,7 +1053,7 @@ pub fn wireguard_peer_remove_args(interface: &str, public_key: &str) -> Vec<Stri
 /// # Errors
 ///
 /// Returns an error when the interface is configured but `wg` fails.
-pub(crate) fn deprovision_peer(
+pub(crate) async fn deprovision_peer(
     config: &PublicEnrollConfig,
     public_key: &str,
 ) -> Result<(), String> {
@@ -1014,15 +1061,11 @@ pub(crate) fn deprovision_peer(
         return Ok(());
     };
     let args = wireguard_peer_remove_args(interface, public_key);
-    let output = std::process::Command::new("wg")
-        .args(&args)
-        .output()
-        .map_err(|err| err.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-    }
+    run_peer_command(
+        tokio::process::Command::new("wg").args(&args),
+        Duration::from_secs(10),
+    )
+    .await
 }
 
 /// Builds the enrollment-only router served on the public listener.
@@ -3293,6 +3336,84 @@ mod tests {
     use zorva_core::{
         AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
     };
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn peer_command_bounds_runtime_and_error_output() {
+        let start = std::time::Instant::now();
+        let error = run_peer_command(
+            tokio::process::Command::new("sleep").arg("30"),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("timed out"));
+        assert!(error.contains("unknown"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let error = run_peer_command(
+            tokio::process::Command::new("sh").args(["-c", "head -c 8192 /dev/zero >&2; exit 1"]),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("output exceeded"));
+        let error = run_peer_command(
+            tokio::process::Command::new("sh").args(["-c", "printf 'peer failed' >&2; exit 7"]),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("peer failed"));
+        run_peer_command(
+            &mut tokio::process::Command::new("true"),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a disposable user and network namespace with ip, wg, and WireGuard"]
+    async fn peer_command_adds_and_removes_a_real_wireguard_peer() {
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        assert!(
+            std::process::Command::new("ip")
+                .args(["link", "add", "zv-wg-srv", "type", "wireguard"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config = PublicEnrollConfig {
+            bind_addr: "127.0.0.1:8443".parse().unwrap(),
+            origin: "https://enroll.example".to_owned(),
+            server_public_key_b64: String::new(),
+            endpoint: "127.0.0.1:51820".to_owned(),
+            private_management_url: "https://100.64.0.1".to_owned(),
+            wireguard_interface: Some("zv-wg-srv".to_owned()),
+            tls_files: None,
+        };
+        let key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        provision_peer(&config, key, "100.64.0.2/32").await.unwrap();
+        let peers = std::process::Command::new("wg")
+            .args(["show", "zv-wg-srv", "peers"])
+            .output()
+            .unwrap();
+        assert!(peers.status.success());
+        assert_eq!(String::from_utf8_lossy(&peers.stdout).trim(), key);
+        deprovision_peer(&config, key).await.unwrap();
+        let peers = std::process::Command::new("wg")
+            .args(["show", "zv-wg-srv", "peers"])
+            .output()
+            .unwrap();
+        assert!(peers.status.success());
+        assert_eq!(peers.stdout, Vec::<u8>::new());
+    }
 
     #[test]
     fn public_enrollment_config_rejects_invalid_bootstrap_settings() {

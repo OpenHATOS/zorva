@@ -1066,8 +1066,11 @@ existing interface. Recovery pauses while host isolation is active. Check the
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the
-code stays usable for a retry. Without the setting, add the returned public key
-and address to the server WireGuard configuration by hand.
+code stays usable for a retry. The server requests termination of a peer command
+that runs longer than ten seconds. A timeout can leave the peer changed even though enrollment
+failed. Check the server interface and resolve any conflict before a retry.
+Without the setting, add the returned public key and address to the server
+WireGuard configuration by hand.
 
 When the signed payload verifies and the device key matches, the agent creates
 or reuses its own `wg-mdm0` interface, installs the local private key, adds the

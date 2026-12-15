@@ -329,7 +329,7 @@ pub(crate) async fn enroll_code_csr(
     {
         Ok(record) => record,
         Err(error) => {
-            rollback_bootstrap(state, bootstrap.as_ref(), device_id);
+            rollback_bootstrap(state, bootstrap.as_ref(), device_id).await;
             return Err(error);
         }
     };
@@ -469,16 +469,19 @@ async fn issue_bootstrap(
         private_management_url: config.private_management_url.clone(),
         issued_at: Utc::now(),
     };
-    crate::provision_peer(config, &payload.device_public_key_b64, &payload.address).map_err(
-        |err| {
-            tracing::error!(%err, "wireguard peer provisioning failed");
-            ApiError::Internal
-        },
-    )?;
     let key = state.active_signing_key().await;
-    sign_wireguard_bootstrap(&key, payload)
-        .map(Some)
-        .map_err(|_| ApiError::Internal)
+    let signed = sign_wireguard_bootstrap(&key, payload).map_err(|_| ApiError::Internal)?;
+    crate::provision_peer(
+        config,
+        &signed.payload.device_public_key_b64,
+        &signed.payload.address,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(%err, "wireguard peer provisioning failed");
+        ApiError::Internal
+    })?;
+    Ok(Some(signed))
 }
 
 fn prepare_csr_enrollment(
@@ -616,7 +619,7 @@ async fn ensure_enrollment_allowed_for_token(
 }
 
 /// Removes a provisioned peer when the enrollment commit fails.
-fn rollback_bootstrap(
+async fn rollback_bootstrap(
     state: &AppState,
     bootstrap: Option<&zorva_core::enrollment::SignedWireGuardBootstrap>,
     device_id: zorva_core::DeviceId,
@@ -624,7 +627,8 @@ fn rollback_bootstrap(
     let (Some(signed), Some(config)) = (bootstrap, state.public_enroll()) else {
         return;
     };
-    if let Err(error) = crate::deprovision_peer(config, &signed.payload.device_public_key_b64) {
+    if let Err(error) = crate::deprovision_peer(config, &signed.payload.device_public_key_b64).await
+    {
         tracing::warn!(%error, device = %device_id, "peer rollback failed");
     }
 }
@@ -1064,8 +1068,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn provision_skips_without_an_interface_and_builds_wg_arguments() {
+    #[tokio::test]
+    async fn provision_skips_without_an_interface_and_builds_wg_arguments() {
         let without = crate::PublicEnrollConfig {
             bind_addr: "127.0.0.1:8443".parse().expect("addr"),
             origin: "https://zorva.example".to_owned(),
@@ -1075,7 +1079,9 @@ mod tests {
             wireguard_interface: None,
             tls_files: None,
         };
-        crate::provision_peer(&without, "ZGV2aWNl", "100.64.0.2/32").expect("skipped");
+        crate::provision_peer(&without, "ZGV2aWNl", "100.64.0.2/32")
+            .await
+            .expect("skipped");
         assert_eq!(
             crate::wireguard_peer_args("wg-srv", "ZGV2aWNl", "100.64.0.2/32"),
             vec![

@@ -21,6 +21,8 @@ exec unshare --user --map-root-user --mount --net sh -c '
     mount -t sysfs sysfs /sys
     cd "$1"
     export ZORVA_TEST_PARENT_NETNS="$2"
-    exec cargo test --locked --manifest-path client/Cargo.toml -p zorva-mesh --lib \
+    cargo test --locked --manifest-path client/Cargo.toml -p zorva-mesh --lib \
         bootstrap_recovery_ -- --ignored --test-threads=1
+    exec cargo test --locked --manifest-path server/Cargo.toml -p zorva-server --lib \
+        peer_command_adds_and_removes_a_real_wireguard_peer -- --ignored
 ' sh "$root" "$parent_netns"
