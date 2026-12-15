@@ -755,16 +755,25 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             }
             let mut feed = match (advisories, osv, osv_url) {
                 (Some(path), None, None) => {
-                    let text = std::fs::read_to_string(path)?;
+                    let text = std::fs::read_to_string(&path)?;
+                    if let Some(warning) = feed_file_age_warning(&path, "Advisory file") {
+                        eprintln!("Warning: {warning}");
+                    }
                     serde_json::from_str(&text)?
                 }
                 (None, Some(path), None) => {
-                    let text = std::fs::read_to_string(path)?;
+                    let text = std::fs::read_to_string(&path)?;
+                    if let Some(warning) = feed_file_age_warning(&path, "OSV file") {
+                        eprintln!("Warning: {warning}");
+                    }
                     zorva_core::protection::advisories::advisories_from_osv_json(&text)
                         .map_err(CliError::InvalidArgs)?
                 }
                 (None, None, Some(url)) => {
                     let text = fetch_feed(&url).await?;
+                    eprintln!(
+                        "Warning: The publication age of the downloaded OSV feed is not verified."
+                    );
                     zorva_core::protection::advisories::advisories_from_osv_json(&text)
                         .map_err(CliError::InvalidArgs)?
                 }
@@ -775,9 +784,28 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 }
             };
             let kev_text = match (kev, kev_url) {
-                (Some(path), None) => Some(std::fs::read_to_string(path)?),
-                (None, Some(url)) => Some(fetch_feed(&url).await?),
-                (None, None) => None,
+                (Some(path), None) => {
+                    let text = std::fs::read_to_string(&path)?;
+                    if let Some(warning) =
+                        feed_file_age_warning(&path, "Known-exploited catalog file")
+                    {
+                        eprintln!("Warning: {warning}");
+                    }
+                    Some(text)
+                }
+                (None, Some(url)) => {
+                    let text = fetch_feed(&url).await?;
+                    eprintln!(
+                        "Warning: The publication age of the downloaded known-exploited catalog is not verified."
+                    );
+                    Some(text)
+                }
+                (None, None) => {
+                    eprintln!(
+                        "Warning: No separate known-exploited catalog was supplied; exploitation status may be incomplete."
+                    );
+                    None
+                }
                 _ => {
                     return Err(CliError::InvalidArgs(
                         "pass at most one of --kev or --kev-url".to_owned(),
@@ -1478,6 +1506,15 @@ fn format_usb_policy(policy: Option<&zorva_core::protection::UsbPolicyStatus>) -
     policy.summary()
 }
 
+fn feed_file_age_warning(path: &std::path::Path, source: &str) -> Option<String> {
+    let modified = std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(Into::into);
+    zorva_ipc::AdvisoryFreshness::from_timestamp(modified, std::time::SystemTime::now().into())
+        .warning(source)
+}
+
 fn rpm_inventory_warning(report: &zorva_ipc::LocalPackageInventory) -> Option<String> {
     match (
         report.inventory_reported,
@@ -1504,6 +1541,17 @@ fn format_package_advisories(report: &zorva_ipc::LocalPackageAdvisories) -> Stri
         report.advisories.len(),
         report.collected_at
     );
+    if let Some(warning) = report
+        .inventory_freshness
+        .warning("Fedora advisory inventory")
+    {
+        let _ = writeln!(out, "{warning}");
+    }
+    if report.kev_updated_at.is_some()
+        && let Some(warning) = report.kev_freshness.warning("Known-exploited catalog file")
+    {
+        let _ = writeln!(out, "{warning}");
+    }
     if let Some(updated) = report.kev_updated_at {
         let _ = writeln!(out, "Known-exploited catalog updated {updated}");
     } else {
@@ -1920,11 +1968,35 @@ mod tests {
     }
 
     #[test]
+    fn explicit_feed_file_reports_old_or_unavailable_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("advisories.json");
+        assert!(
+            feed_file_age_warning(&path, "Advisory file")
+                .unwrap()
+                .contains("freshness is unknown")
+        );
+        std::fs::write(&path, "[]").unwrap();
+        assert!(feed_file_age_warning(&path, "Advisory file").is_none());
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
+            .unwrap();
+        assert!(
+            feed_file_age_warning(&path, "Advisory file")
+                .unwrap()
+                .contains("older than 48 hours")
+        );
+    }
+
+    #[test]
     fn local_package_advisory_report_distinguishes_unknown_and_known_exploitation() {
         let mut report = zorva_ipc::LocalPackageAdvisories {
             collected_at: std::time::SystemTime::now().into(),
+            inventory_freshness: zorva_ipc::AdvisoryFreshness::Recent,
             status: zorva_core::PackageDataStatus::Available,
             kev_updated_at: Some(std::time::SystemTime::now().into()),
+            kev_freshness: zorva_ipc::AdvisoryFreshness::Recent,
             advisories: vec![zorva_ipc::LocalPackageAdvisory {
                 advisory: zorva_core::SecurityAdvisory {
                     id: "FEDORA-TEST".into(),
@@ -1940,6 +2012,11 @@ mod tests {
         let output = format_package_advisories(&report);
         assert!(output.contains("known exploitation: CVE-2026-12345"));
         assert!(output.contains("sudo dnf upgrade"));
+        report.inventory_freshness = zorva_ipc::AdvisoryFreshness::Stale;
+        report.kev_freshness = zorva_ipc::AdvisoryFreshness::Future;
+        let warnings = format_package_advisories(&report);
+        assert!(warnings.contains("older than 48 hours"));
+        assert!(warnings.contains("future timestamp"));
         report.kev_updated_at = None;
         report.advisories[0].known_exploited_cves.clear();
         assert!(format_package_advisories(&report).contains("exploitation status is unknown"));

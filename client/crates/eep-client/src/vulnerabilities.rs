@@ -45,6 +45,15 @@ impl VulnerabilityReports {
                     report.findings.len(),
                     report.cache_updated_at
                 ));
+                if let Some(warning) = report.cache_freshness.warning("OSV cache file") {
+                    lines.push(warning);
+                }
+                if report.kev_updated_at.is_some()
+                    && let Some(warning) =
+                        report.kev_freshness.warning("Known-exploited catalog file")
+                {
+                    lines.push(warning);
+                }
                 match report.rpm_inventory_last_refresh_ok {
                     Some(true) => {},
                     Some(false) => lines.push("RPM inventory refresh failed; matches may be incomplete or based on an older inventory.".into()),
@@ -141,6 +150,17 @@ fn append_fedora_lines(lines: &mut Vec<String>, fedora: &Result<LocalPackageAdvi
                 report.advisories.len(),
                 report.collected_at
             ));
+            if let Some(warning) = report
+                .inventory_freshness
+                .warning("Fedora advisory inventory")
+            {
+                lines.push(warning);
+            }
+            if report.kev_updated_at.is_some()
+                && let Some(warning) = report.kev_freshness.warning("Known-exploited catalog file")
+            {
+                lines.push(warning);
+            }
             if report.kev_updated_at.is_none() {
                 lines.push(
                     "Known-exploited catalog unavailable; exploitation status is unknown.".into(),
@@ -230,6 +250,29 @@ mod tests {
                 .join("\n")
                 .contains("RPM inventory refresh failed")
         );
+    }
+
+    #[test]
+    fn warns_for_stale_future_and_legacy_freshness() {
+        use zorva_ipc::AdvisoryFreshness;
+        let mut report: zorva_ipc::LocalVulnerabilities =
+            serde_json::from_value(serde_json::json!({
+                "cache_updated_at":"2026-01-01T00:00:00Z", "flatpak_included":false, "findings":[]
+            }))
+            .unwrap();
+        let lines = |report| {
+            VulnerabilityReports {
+                osv: Ok(report),
+                fedora: Err("unavailable".into()),
+            }
+            .lines()
+            .join("\n")
+        };
+        assert!(lines(report.clone()).contains("OSV cache file freshness is unknown"));
+        report.cache_freshness = AdvisoryFreshness::Stale;
+        assert!(lines(report.clone()).contains("OSV cache file is older than 48 hours"));
+        report.cache_freshness = AdvisoryFreshness::Future;
+        assert!(lines(report).contains("OSV cache file has a future timestamp"));
     }
 
     #[tokio::test]

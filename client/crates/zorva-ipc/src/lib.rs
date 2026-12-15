@@ -81,14 +81,67 @@ pub struct UserFlatpakCoverage {
     pub runtimes_unversioned: Option<usize>,
 }
 
+/// Age of local advisory data at report generation time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisoryFreshness {
+    /// The local timestamp is no more than 48 hours old.
+    Recent,
+    /// The local timestamp is more than 48 hours old.
+    Stale,
+    /// The local timestamp is more than five minutes in the future.
+    Future,
+    /// The timestamp or freshness was not available.
+    #[default]
+    Unknown,
+}
+
+impl AdvisoryFreshness {
+    /// Classifies a local cache modification or inventory collection time.
+    #[must_use]
+    pub fn from_timestamp(timestamp: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Self {
+        let Some(timestamp) = timestamp else {
+            return Self::Unknown;
+        };
+        if timestamp > now + chrono::Duration::minutes(5) {
+            Self::Future
+        } else if now.signed_duration_since(timestamp) > chrono::Duration::hours(48) {
+            Self::Stale
+        } else {
+            Self::Recent
+        }
+    }
+
+    /// Explains an age or timestamp problem for a named data source.
+    #[must_use]
+    pub fn warning(self, source: &str) -> Option<String> {
+        match self {
+            Self::Recent => None,
+            Self::Stale => Some(format!(
+                "{source} is older than 48 hours; results may be out of date or incomplete."
+            )),
+            Self::Future => Some(format!(
+                "{source} has a future timestamp; its freshness is unknown."
+            )),
+            Self::Unknown => Some(format!("{source} freshness is unknown.")),
+        }
+    }
+}
+
 /// Vulnerability matches computed from the local package inventory and OSV cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalVulnerabilities {
     /// Last modification time of the advisory cache.
     pub cache_updated_at: DateTime<Utc>,
+    /// Age of the local advisory cache file at report generation.
+    #[serde(default)]
+    pub cache_freshness: AdvisoryFreshness,
     /// Last modification time of the known-exploited catalog, if available.
     #[serde(default)]
     pub kev_updated_at: Option<DateTime<Utc>>,
+    /// Age of the known-exploited catalog file at report generation.
+    #[serde(default)]
+    pub kev_freshness: AdvisoryFreshness,
     /// Whether the most recent RPM inventory collection succeeded; absent on older agents.
     #[serde(default)]
     pub rpm_inventory_last_refresh_ok: Option<bool>,
@@ -127,10 +180,16 @@ pub struct LocalVulnerabilities {
 pub struct LocalPackageAdvisories {
     /// Time the package inventory was collected.
     pub collected_at: DateTime<Utc>,
+    /// Age of the package advisory inventory at report generation.
+    #[serde(default)]
+    pub inventory_freshness: AdvisoryFreshness,
     /// Availability of the package-manager advisory query.
     pub status: zorva_core::PackageDataStatus,
     /// Last modification time of the known-exploited catalog, if usable.
     pub kev_updated_at: Option<DateTime<Utc>>,
+    /// Age of the known-exploited catalog file at report generation.
+    #[serde(default)]
+    pub kev_freshness: AdvisoryFreshness,
     /// Advisories and matching known-exploited CVEs.
     pub advisories: Vec<LocalPackageAdvisory>,
 }
@@ -800,6 +859,37 @@ async fn check_response(resp: reqwest::Response) -> Result<reqwest::Response, Ip
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advisory_freshness_handles_boundaries_missing_and_future_times() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        assert_eq!(
+            AdvisoryFreshness::from_timestamp(None, now),
+            AdvisoryFreshness::Unknown
+        );
+        assert_eq!(
+            AdvisoryFreshness::from_timestamp(Some(now - chrono::Duration::hours(48)), now),
+            AdvisoryFreshness::Recent
+        );
+        assert_eq!(
+            AdvisoryFreshness::from_timestamp(
+                Some(now - chrono::Duration::hours(48) - chrono::Duration::seconds(1)),
+                now
+            ),
+            AdvisoryFreshness::Stale
+        );
+        assert_eq!(
+            AdvisoryFreshness::from_timestamp(Some(now + chrono::Duration::minutes(5)), now),
+            AdvisoryFreshness::Recent
+        );
+        assert_eq!(
+            AdvisoryFreshness::from_timestamp(
+                Some(now + chrono::Duration::minutes(5) + chrono::Duration::seconds(1)),
+                now
+            ),
+            AdvisoryFreshness::Future
+        );
+    }
 
     #[test]
     fn client_trims_trailing_slash() {

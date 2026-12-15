@@ -1569,10 +1569,17 @@ fn package_advisory_report(
             }
         })
         .collect();
+    let now = Utc::now();
+    let kev_updated_at = kev.map(|(_, updated)| updated);
     zorva_ipc::LocalPackageAdvisories {
         collected_at: inventory.collected_at,
+        inventory_freshness: zorva_ipc::AdvisoryFreshness::from_timestamp(
+            Some(inventory.collected_at),
+            now,
+        ),
         status: inventory.summary.security_advisories_status,
-        kev_updated_at: kev.map(|(_, updated)| updated),
+        kev_updated_at,
+        kev_freshness: zorva_ipc::AdvisoryFreshness::from_timestamp(kev_updated_at, now),
         advisories,
     }
 }
@@ -1694,9 +1701,13 @@ fn local_vulnerabilities(
     }
     let mut coverage = ecosystem_coverage(&advisories, sources);
     include_uncheckable_versions(&mut coverage, &installed, &advisories);
+    let now = Utc::now();
+    let kev_updated_at = kev.map(|(_, updated)| updated);
     Ok(zorva_ipc::LocalVulnerabilities {
         cache_updated_at: updated,
-        kev_updated_at: kev.map(|(_, updated)| updated),
+        cache_freshness: zorva_ipc::AdvisoryFreshness::from_timestamp(Some(updated), now),
+        kev_updated_at,
+        kev_freshness: zorva_ipc::AdvisoryFreshness::from_timestamp(kev_updated_at, now),
         rpm_inventory_last_refresh_ok: inventory_coverage.rpm_inventory_last_refresh_ok,
         rpm_inventory_collected_at: inventory_coverage.rpm_inventory_collected_at,
         flatpak_included: inventory_coverage.flatpak_included,
@@ -3694,6 +3705,11 @@ mod tests {
             .unwrap();
         let report: zorva_ipc::LocalPackageAdvisories = serde_json::from_slice(&body).unwrap();
         assert!(report.kev_updated_at.is_none());
+        assert_eq!(report.kev_freshness, zorva_ipc::AdvisoryFreshness::Unknown);
+        assert_eq!(
+            report.inventory_freshness,
+            zorva_ipc::AdvisoryFreshness::Recent
+        );
         assert_eq!(
             report.advisories[0].known_exploited_cves,
             Vec::<String>::new()
@@ -3711,6 +3727,23 @@ mod tests {
         assert!(report.kev_updated_at.is_some());
         assert_eq!(
             report.advisories[0].known_exploited_cves,
+            ["cve-2026-12345"]
+        );
+        assert_eq!(report.kev_freshness, zorva_ipc::AdvisoryFreshness::Recent);
+        let file = std::fs::File::open(dir.join("kev.json")).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
+            .unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let old_report: zorva_ipc::LocalPackageAdvisories = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            old_report.kev_freshness,
+            zorva_ipc::AdvisoryFreshness::Stale
+        );
+        assert_eq!(
+            old_report.advisories[0].known_exploited_cves,
             ["cve-2026-12345"]
         );
         std::fs::write(
@@ -3733,6 +3766,11 @@ mod tests {
             "cache_updated_at": "2026-12-15T00:00:00Z", "flatpak_included": true, "findings": []
         }))
         .unwrap();
+        assert_eq!(
+            report.cache_freshness,
+            zorva_ipc::AdvisoryFreshness::Unknown
+        );
+        assert_eq!(report.kev_freshness, zorva_ipc::AdvisoryFreshness::Unknown);
         assert_eq!(report.flatpak_apps_unversioned, None);
         assert_eq!(report.rpm_inventory_last_refresh_ok, None);
         assert_eq!(report.rpm_inventory_collected_at, None);
@@ -3949,6 +3987,21 @@ mod tests {
         let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].package, "example");
+        assert_eq!(report.cache_freshness, zorva_ipc::AdvisoryFreshness::Recent);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
+            .unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let old_report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            old_report.cache_freshness,
+            zorva_ipc::AdvisoryFreshness::Stale
+        );
+        assert_eq!(old_report.findings.len(), 1);
         assert!(!report.flatpak_included);
         assert_eq!(report.flatpak_apps_unversioned, None);
         assert!(report.kev_updated_at.is_none());

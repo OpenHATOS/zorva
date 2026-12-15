@@ -516,6 +516,15 @@ impl App {
                     report.cache_updated_at
                 ))]
                 .spacing(4);
+                if let Some(warning) = report.cache_freshness.warning("OSV cache file") {
+                    items = items.push(text(warning));
+                }
+                if report.kev_updated_at.is_some()
+                    && let Some(warning) =
+                        report.kev_freshness.warning("Known-exploited catalog file")
+                {
+                    items = items.push(text(warning));
+                }
                 match report.rpm_inventory_last_refresh_ok {
                     Some(true) => {},
                     Some(false) => items = items.push(text("RPM inventory refresh failed; matches may be incomplete or based on an older inventory.")),
@@ -907,6 +916,19 @@ fn package_advisory_lines(inventory: &zorva_ipc::LocalPackageAdvisories) -> Vec<
         inventory.advisories.len(),
         inventory.collected_at
     )];
+    if let Some(warning) = inventory
+        .inventory_freshness
+        .warning("Fedora advisory inventory")
+    {
+        lines.push(warning);
+    }
+    if inventory.kev_updated_at.is_some()
+        && let Some(warning) = inventory
+            .kev_freshness
+            .warning("Known-exploited catalog file")
+    {
+        lines.push(warning);
+    }
     if let Some(updated) = inventory.kev_updated_at {
         lines.push(format!("Known-exploited catalog updated {updated}"));
     } else {
@@ -1041,8 +1063,10 @@ mod tests {
         };
         let mut inventory = zorva_ipc::LocalPackageAdvisories {
             collected_at: std::time::SystemTime::now().into(),
+            inventory_freshness: zorva_ipc::AdvisoryFreshness::Recent,
             status: zorva_core::PackageDataStatus::Available,
             kev_updated_at: Some(std::time::SystemTime::now().into()),
+            kev_freshness: zorva_ipc::AdvisoryFreshness::Recent,
             advisories: vec![zorva_ipc::LocalPackageAdvisory {
                 advisory,
                 known_exploited_cves: vec!["CVE-2026-12345".into()],
@@ -1053,6 +1077,11 @@ mod tests {
         assert!(lines.contains("CVE-2026-12345"));
         assert!(lines.contains("--security-only"));
         assert!(lines.contains("known exploitation"));
+        inventory.inventory_freshness = zorva_ipc::AdvisoryFreshness::Stale;
+        inventory.kev_freshness = zorva_ipc::AdvisoryFreshness::Future;
+        let warnings = package_advisory_lines(&inventory).join("\n");
+        assert!(warnings.contains("older than 48 hours"));
+        assert!(warnings.contains("future timestamp"));
         inventory.kev_updated_at = None;
         inventory.advisories[0].known_exploited_cves.clear();
         assert!(

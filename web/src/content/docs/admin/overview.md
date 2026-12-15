@@ -1111,6 +1111,15 @@ URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The refresh rejects invalid CVE
 identifiers and catalogs whose declared count does not match their entries.
 If the stored catalog is invalid, reports mark exploitation status as unknown.
+Local vulnerability reports warn when the OSV cache file, KEV cache file, or
+Fedora advisory inventory is more than 48 hours old. A timestamp more than five
+minutes in the future is also reported as uncertain. The age of a cache file
+uses its local modification time; it does not prove how current the source data
+is. Reports from older agents mark freshness as unknown. JSON reports include
+`cache_freshness`, `inventory_freshness`, and `kev_freshness` where applicable.
+When `zorva-cli inventory vulns` reads an explicit local feed or KEV file, age
+warnings go to standard error. For downloaded feeds, the command cannot verify
+the publication age from the download alone.
 The refresh writes the KEV cache
 before the OSV cache. If the OSV file cannot
 be replaced, the previous OSV cache stays in place but the KEV cache can have
