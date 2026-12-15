@@ -402,10 +402,14 @@ mod linux_impl {
                 warn!(dir = %dir.display(), "skipping watch directory whose path traverses symlinks");
                 continue;
             }
-            if let Ok(canon) = dir.canonicalize()
-                && canon.is_dir()
-            {
-                canonical_dirs.push(canon);
+            match dir.canonicalize() {
+                Ok(canon) if canon.is_dir() => canonical_dirs.push(canon),
+                Ok(_) => {
+                    warn!(dir = %dir.display(), "skipping fanotify watch path because it is not a directory");
+                }
+                Err(error) => {
+                    warn!(dir = %dir.display(), %error, "skipping inaccessible fanotify watch directory");
+                }
             }
         }
         canonical_dirs

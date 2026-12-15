@@ -640,10 +640,18 @@ rule is blocked and reported with the `Fanotify.Allowlist` rule name. The
 agent reads the watch list from `ZORVA_PROTECTION_WATCH_DIRS`. The packaged
 unit sets `PrivateTmp=yes`, so `/tmp` inside the agent is a private directory
 and does not contain the files that users drop in the system `/tmp`. To cover
-dropped binaries, watch a shared directory such as a user's `Downloads`
-directory, or add a unit drop-in with `PrivateTmp=no` and confirm that the
-agent sees the system `/tmp`. The standalone protection service uses
+dropped binaries, watch a shared directory. To watch a user's `Downloads`
+directory, adjust the unit's `ProtectHome=yes` setting and grant the access
+described in [Watch download directories](#watch-download-directories). To
+watch the system `/tmp`, add a unit drop-in with `PrivateTmp=no`. Confirm the
+agent can see each selected directory after a restart. The standalone protection service uses
 `EEP_FANOTIFY_ALLOWLIST_REQUIRED` and `EEP_WATCH_DIRS` instead.
+
+An active fanotify status means the guard started; it does not prove that
+every configured directory and subdirectory is covered. The guard skips
+inaccessible paths and paths that traverse symbolic links. Check the agent
+journal with `sudo journalctl -u zorvad` for skipped watch directories or
+subdirectories, and correct the sandbox or filesystem permissions.
 
 The guard watches each configured directory and its subdirectories.
 After a directory is created or moved into a watched tree, the guard
