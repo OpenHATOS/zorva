@@ -223,6 +223,9 @@ pub enum ProtectionCommand {
         /// Allowed VID:PID pair; repeat to add entries. Omit to clear the list.
         #[arg(long = "allow")]
         allowlist: Vec<String>,
+        /// Show proposed decisions without saving the policy.
+        #[arg(long)]
+        preview: bool,
     },
     /// Enable host network isolation. Use a local console.
     Isolate,
@@ -454,10 +457,21 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     ))
                 }
             }
-            ProtectionCommand::Usb { mode, allowlist } => {
-                let policy = client
-                    .set_usb_policy(&zorva_core::protection::UsbPolicyUpdate { mode, allowlist })
-                    .await?;
+            ProtectionCommand::Usb {
+                mode,
+                allowlist,
+                preview,
+            } => {
+                let update = zorva_core::protection::UsbPolicyUpdate { mode, allowlist };
+                if preview {
+                    let result = client.preview_usb_policy(&update).await?;
+                    return if cli.json {
+                        Ok(serde_json::to_string_pretty(&result)?)
+                    } else {
+                        Ok(result.summary())
+                    };
+                }
+                let policy = client.set_usb_policy(&update).await?;
                 if cli.json {
                     Ok(serde_json::to_string_pretty(&policy)?)
                 } else {
@@ -1570,12 +1584,18 @@ mod tests {
         ])
         .unwrap();
         let Command::Protect {
-            action: ProtectionCommand::Usb { mode, allowlist },
+            action:
+                ProtectionCommand::Usb {
+                    mode,
+                    allowlist,
+                    preview,
+                },
         } = cli.command
         else {
             panic!("expected USB policy command");
         };
         assert_eq!(mode, "allowlist");
+        assert!(!preview);
         assert_eq!(allowlist, ["1234:5678", "abcd:0001"]);
     }
 

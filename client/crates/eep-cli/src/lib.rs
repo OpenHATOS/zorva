@@ -69,6 +69,9 @@ pub enum Command {
         /// Allowed VID:PID pair; repeat to add entries. Omit to clear the list.
         #[arg(long = "allow")]
         allowlist: Vec<String>,
+        /// Show proposed decisions without saving the policy.
+        #[arg(long)]
+        preview: bool,
     },
     /// Show protection posture, active engines, and threat feed stats.
     Status,
@@ -451,6 +454,10 @@ pub enum CliError {
 /// # Errors
 ///
 /// Returns [`CliError`] if the local service or triage collection fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "CLI command dispatcher covers local service operations"
+)]
 pub async fn execute(cli: &Cli) -> Result<String, CliError> {
     let client = LocalServiceClient::new(&cli.socket)?;
     let formatted = match &cli.command {
@@ -458,8 +465,12 @@ pub async fn execute(cli: &Cli) -> Result<String, CliError> {
             return print_events(&client, *limit, *format, cli.json).await;
         }
         Command::Status => format_status(&client.status().await?, cli.json),
-        Command::Usb { mode, allowlist } => {
-            return execute_usb(&client, mode, allowlist, cli.json).await;
+        Command::Usb {
+            mode,
+            allowlist,
+            preview,
+        } => {
+            return execute_usb(&client, mode, allowlist, *preview, cli.json).await;
         }
         #[cfg(target_os = "linux")]
         Command::Triage { output } => Ok(collect_triage(&client, output, cli.json).await?),
@@ -556,14 +567,22 @@ async fn execute_usb(
     client: &LocalServiceClient,
     mode: &str,
     allowlist: &[String],
+    preview: bool,
     json: bool,
 ) -> Result<String, CliError> {
-    let policy = client
-        .set_usb_policy(&zorva_core::protection::UsbPolicyUpdate {
-            mode: mode.to_owned(),
-            allowlist: allowlist.to_vec(),
-        })
-        .await?;
+    let update = zorva_core::protection::UsbPolicyUpdate {
+        mode: mode.to_owned(),
+        allowlist: allowlist.to_vec(),
+    };
+    if preview {
+        let result = client.preview_usb_policy(&update).await?;
+        return if json {
+            Ok(serde_json::to_string_pretty(&result)?)
+        } else {
+            Ok(result.summary())
+        };
+    }
+    let policy = client.set_usb_policy(&update).await?;
     if json {
         Ok(serde_json::to_string_pretty(&policy)?)
     } else {

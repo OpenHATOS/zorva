@@ -976,6 +976,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/status", get(get_status))
         .route("/v1/usb-policy", post(update_usb_policy))
+        .route("/v1/usb-policy/preview", post(preview_usb_policy))
         .route("/v1/mesh/status", get(get_mesh_status))
         .route("/v1/mesh/certs", post(mesh_runtime::issue_certificate))
         .route("/v1/cert/status", get(get_device_certificate_status))
@@ -1769,6 +1770,41 @@ async fn update_usb_policy(
         .map_err(IntoResponse::into_response)
 }
 
+async fn preview_usb_policy(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+    Json(update): Json<zorva_core::protection::UsbPolicyUpdate>,
+) -> Result<Json<zorva_core::protection::UsbPolicyPreview>, axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    if peer
+        .as_ref()
+        .is_none_or(|Extension(ConnectInfo(info))| info.peer.is_none())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ProblemDetails::new(
+                "https://openhatos.org/problems/forbidden",
+                "Forbidden",
+                StatusCode::FORBIDDEN.as_u16(),
+                "USB policy previews require a Unix socket connection.",
+            )),
+        )
+            .into_response());
+    }
+    authorize_mutation(&state, peer, PolkitAction::ManageUsbPolicy)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let protection = state
+        .protection
+        .as_ref()
+        .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    protection
+        .preview_usb_policy(update)
+        .await
+        .map(Json)
+        .map_err(IntoResponse::into_response)
+}
+
 async fn authorize_mutation(
     state: &ServiceState,
     connect_info: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
@@ -2515,6 +2551,58 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn usb_preview_requires_authorization_and_does_not_save_policy() {
+        let dir = std::env::temp_dir().join(format!("zorva-usb-preview-{}", uuid::Uuid::new_v4()));
+        let config = embedded_protection_config(&ServiceConfig::default(), &dir);
+        let store = zorva_protect::store::Store::open_in_memory().unwrap();
+        let protection = zorva_protect::ServiceState::with_store(&config, store.clone()).unwrap();
+        let mut state = ServiceState::new(&ServiceConfig::default());
+        state.protection = Some(protection);
+        let allowed = build_router(
+            state
+                .clone()
+                .with_authorizer(Arc::new(auth::AllowAllAuthorizer)),
+        );
+        let denied = build_router(state.with_authorizer(Arc::new(auth::DenyAllAuthorizer)));
+        let peer = ConnectInfo(PeerConnectInfo {
+            peer: Some(PeerCredentials {
+                uid: 1000,
+                gid: 1000,
+                pid: Some(123),
+                start_time: Some(456),
+            }),
+        });
+        let request = |with_peer: bool| {
+            let mut request =
+                Request::post("/v1/usb-policy/preview").header("content-type", "application/json");
+            if with_peer {
+                request = request.extension(peer);
+            }
+            request
+                .body(Body::from(r#"{"mode":"audit","allowlist":[]}"#))
+                .unwrap()
+        };
+        assert_eq!(
+            allowed
+                .clone()
+                .oneshot(request(false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            denied.oneshot(request(true)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            allowed.oneshot(request(true)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(store.load_usb_policy().unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn usb_policy_changes_require_unix_peer_and_authorization() {

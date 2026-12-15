@@ -707,6 +707,18 @@ USBGuard configuration and service state remain in place. [USBGuard evaluates ru
 order](https://usbguard.github.io/documentation/rule-language), so a rule's
 presence in a file does not by itself prove that storage is blocked.
 
+To preview proposed reporting decisions for connected USB devices, run as root:
+
+```sh
+sudo zorva-cli protect usb --mode allowlist --allow 1234:5678 --preview
+```
+
+The preview does not save a policy or enforce device access. Its snapshot ID
+identifies the observed proposal and device data; it is not an authorization
+token or a guarantee that connected devices remain unchanged. Add `--json`
+for structured output. The standalone `eep-cli usb` command also accepts
+`--preview`.
+
 To change the local reporting policy without restarting, run as root:
 
 ```sh

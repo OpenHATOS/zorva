@@ -178,6 +178,72 @@ pub struct UsbPolicyUpdate {
     pub allowlist: Vec<String>,
 }
 
+/// A read-only view of proposed USB reporting decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPolicyPreview {
+    /// Normalized proposed reporting policy.
+    pub proposal: UsbPolicyUpdate,
+    /// Current policy, when configured.
+    pub current: Option<UsbPolicyStatus>,
+    /// Connected devices and the proposed decision for each one.
+    pub devices: Vec<UsbPolicyPreviewDevice>,
+    /// Digest of the proposal, current policy and device snapshot; not an authorization token.
+    pub snapshot_id: String,
+}
+
+/// One connected USB device and its proposed reporting decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPolicyPreviewDevice {
+    /// Sysfs USB port path.
+    pub location: String,
+    /// Vendor and product identifiers.
+    pub vid: String,
+    /// Product identifier.
+    pub pid: String,
+    /// Device serial, when available.
+    pub serial: Option<String>,
+    /// Device class, when available.
+    pub class: Option<String>,
+    /// Reported interface classes.
+    pub interface_classes: Vec<String>,
+    /// Whether all expected interface classes were readable.
+    pub interface_classes_complete: bool,
+    /// Proposed decision: `off`, `observe`, `allow`, `block`, `read_only`, or `unknown`.
+    pub decision: String,
+}
+
+impl UsbPolicyPreview {
+    /// Formats the preview without implying that a decision is enforced.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!(
+            "USB policy preview: {}\nAllowlist: {}\nSnapshot: {}\nDecisions are not enforced.\n",
+            self.proposal.mode,
+            self.proposal.allowlist.join(", "),
+            self.snapshot_id
+        );
+        if self.devices.is_empty() {
+            out.push_str("No USB devices found.\n");
+        }
+        for device in &self.devices {
+            let _ = writeln!(
+                out,
+                "{} {}:{} serial {} class {} interfaces {:?} complete {}: {}",
+                device.location,
+                device.vid,
+                device.pid,
+                device.serial.as_deref().unwrap_or("-"),
+                device.class.as_deref().unwrap_or("-"),
+                device.interface_classes,
+                device.interface_classes_complete,
+                device.decision
+            );
+        }
+        out
+    }
+}
+
 impl UsbPolicyStatus {
     /// Summarizes the configured policy without implying that it is enforced.
     #[must_use]

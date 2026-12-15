@@ -191,6 +191,64 @@ pub fn normalize_policy(
     })
 }
 
+/// Builds a stable, read-only proposal preview from a device snapshot.
+///
+/// # Errors
+///
+/// Returns an error for invalid policy input, too many devices, or serialization failure.
+pub fn preview_policy(
+    update: &zorva_core::protection::UsbPolicyUpdate,
+    current: Option<zorva_core::protection::UsbPolicyStatus>,
+    mut devices: Vec<UsbDevice>,
+) -> Result<zorva_core::protection::UsbPolicyPreview, String> {
+    use sha2::{Digest as _, Sha256};
+    use zorva_core::protection::{UsbPolicyPreview, UsbPolicyPreviewDevice};
+    const MAX_DEVICES: usize = 1024;
+    let proposal = normalize_policy(update)?;
+    if devices.len() > MAX_DEVICES {
+        return Err("too many USB devices for a complete preview".to_owned());
+    }
+    for device in &mut devices {
+        device.interface_classes.sort();
+        device.interface_classes.dedup();
+    }
+    devices.sort_by(|a, b| {
+        (&a.location, &a.vid, &a.pid, &a.serial).cmp(&(&b.location, &b.vid, &b.pid, &b.serial))
+    });
+    let policy = UsbMode::parse(&proposal.mode).map(|mode| UsbPolicy {
+        mode,
+        allowlist: proposal.allowlist.clone(),
+    });
+    let devices: Vec<_> = devices
+        .into_iter()
+        .map(|device| {
+            let decision = policy
+                .as_ref()
+                .map_or("off", |policy| policy.evaluate(&device).as_str())
+                .to_owned();
+            UsbPolicyPreviewDevice {
+                location: device.location,
+                vid: device.vid,
+                pid: device.pid,
+                serial: device.serial,
+                class: device.class,
+                interface_classes: device.interface_classes,
+                interface_classes_complete: device.interface_classes_complete,
+                decision,
+            }
+        })
+        .collect();
+    let bytes =
+        serde_json::to_vec(&(&proposal, &current, &devices)).map_err(|error| error.to_string())?;
+    let snapshot_id = hex::encode(Sha256::digest(bytes));
+    Ok(UsbPolicyPreview {
+        proposal,
+        current,
+        devices,
+        snapshot_id,
+    })
+}
+
 fn read_attr(dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(name))
         .ok()
@@ -311,6 +369,68 @@ mod tests {
         let mut composite = device("058f", "6387", Some("00"));
         composite.interface_classes = vec!["03".into(), "08".into()];
         assert_eq!(read_only.evaluate(&composite), UsbDecision::ReadOnly);
+    }
+
+    #[test]
+    fn preview_is_stable_and_tracks_inputs_without_mutating_them() {
+        use zorva_core::protection::UsbPolicyUpdate;
+        let proposal = UsbPolicyUpdate {
+            mode: "allowlist".into(),
+            allowlist: vec!["ABCD:0001".into(), "1234:5678".into()],
+        };
+        let mut first = device("1234", "5678", Some("00"));
+        first.location = "1-1".into();
+        let mut second = device("ffff", "0001", Some("08"));
+        second.location = "1-2".into();
+        let preview =
+            super::preview_policy(&proposal, None, vec![first.clone(), second.clone()]).unwrap();
+        let reordered = UsbPolicyUpdate {
+            mode: "allowlist".into(),
+            allowlist: vec!["1234:5678".into(), "abcd:0001".into()],
+        };
+        assert_eq!(
+            preview,
+            super::preview_policy(&reordered, None, vec![second.clone(), first]).unwrap()
+        );
+        assert_eq!(preview.devices[0].decision, "allow");
+        assert_eq!(preview.devices[1].decision, "block");
+        assert_eq!(proposal.allowlist[0], "ABCD:0001");
+        second.serial = Some("changed".into());
+        assert_ne!(
+            preview.snapshot_id,
+            super::preview_policy(
+                &proposal,
+                None,
+                vec![device("1234", "5678", Some("00")), second]
+            )
+            .unwrap()
+            .snapshot_id
+        );
+        assert!(preview.summary().contains("Decisions are not enforced"));
+    }
+
+    #[test]
+    fn preview_keeps_incomplete_classes_unknown_and_rejects_invalid_input() {
+        use zorva_core::protection::UsbPolicyUpdate;
+        let proposal = UsbPolicyUpdate {
+            mode: "read_only".into(),
+            allowlist: vec![],
+        };
+        let partial = device("1234", "5678", Some("00"));
+        let preview = super::preview_policy(&proposal, None, vec![partial.clone()]).unwrap();
+        assert_eq!(preview.devices[0].decision, "unknown");
+        assert!(super::preview_policy(&proposal, None, vec![partial; 1025]).is_err());
+        assert!(
+            super::preview_policy(
+                &UsbPolicyUpdate {
+                    mode: "invalid".into(),
+                    allowlist: vec![]
+                },
+                None,
+                vec![]
+            )
+            .is_err()
+        );
     }
 
     #[test]

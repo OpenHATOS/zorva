@@ -602,6 +602,27 @@ impl ServiceState {
         Ok(status)
     }
 
+    /// Previews local USB reporting decisions without changing policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the policy is invalid or the USB tree cannot be read.
+    pub async fn preview_usb_policy(
+        &self,
+        update: zorva_core::protection::UsbPolicyUpdate,
+    ) -> Result<zorva_core::protection::UsbPolicyPreview, ServiceError> {
+        let current = self.usb_policy.borrow().clone();
+        tokio::task::spawn_blocking(move || {
+            let devices = crate::usb::scan_sysfs(std::path::Path::new("/sys/bus/usb/devices"))
+                .map_err(|error| {
+                    ServiceError::Internal(format!("USB device scan failed: {error}"))
+                })?;
+            crate::usb::preview_policy(&update, current, devices).map_err(ServiceError::BadRequest)
+        })
+        .await
+        .map_err(|error| ServiceError::Internal(format!("USB preview task failed: {error}")))?
+    }
+
     /// Reads one page of unacknowledged events for a management server.
     ///
     /// # Errors
@@ -979,6 +1000,7 @@ fn protection_routes() -> Router<ServiceState> {
         .route("/scan", post(post_scan))
         .route("/rules", post(post_rule))
         .route("/usb-policy", post(post_usb_policy))
+        .route("/usb-policy/preview", post(post_usb_policy_preview))
         .route("/rules/{id}", delete(delete_rule))
         .route("/feeds/update", post(post_feeds_update))
         .route("/feeds/bundle", post(post_feed_bundle))
@@ -1036,6 +1058,20 @@ async fn post_usb_policy(
     }
     state.authorize(PolkitAction::ManagePolicy, creds).await?;
     state.update_usb_policy(update).await.map(Json)
+}
+
+async fn post_usb_policy_preview(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+    Json(update): Json<zorva_core::protection::UsbPolicyUpdate>,
+) -> Result<Json<zorva_core::protection::UsbPolicyPreview>, ServiceError> {
+    if creds.is_none() {
+        return Err(ServiceError::Forbidden(
+            "USB policy previews require a Unix socket connection".to_owned(),
+        ));
+    }
+    state.authorize(PolkitAction::ManagePolicy, creds).await?;
+    state.preview_usb_policy(update).await.map(Json)
 }
 
 #[cfg(feature = "standalone")]
