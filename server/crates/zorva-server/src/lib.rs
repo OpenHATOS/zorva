@@ -1085,6 +1085,11 @@ async fn healthz() -> &'static str {
     enroll_csr,
     renew_cert,
     sync_device,
+    list_devices,
+    get_device,
+    get_device_packages,
+    get_device_flatpaks,
+    get_device_firmware,
     protection_events::export_ocsf,
     protection_events::list_recent,
     enrollment::list_enrollment_codes,
@@ -1202,6 +1207,17 @@ async fn get_policy_keys(State(state): State<AppState>) -> Json<PolicyKeysRespon
     })
 }
 
+/// Lists devices, optionally limiting results to those with pending security patches.
+#[utoipa::path(
+    get, path = "/api/v1/devices", security(("admin_session" = [])),
+    params(("needs_security_patches" = Option<bool>, Query, description = "Only include devices reporting pending security updates")),
+    responses(
+        (status = 200, description = "Registered devices", body = api_schema::DeviceListResponseSchema),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 async fn list_devices(
     State(state): State<AppState>,
     Query(query): Query<DevicesQuery>,
@@ -1250,6 +1266,19 @@ async fn list_devices(
     Ok(Json(DeviceListResponse { devices }))
 }
 
+/// Returns a registered device and its desired and observed state.
+#[utoipa::path(
+    get, path = "/api/v1/devices/{id}", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID")),
+    responses(
+        (status = 200, description = "Registered device", body = api_schema::DeviceRecordSchema),
+        (status = 400, description = "Invalid device UUID"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 404, description = "Device not found"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 async fn get_device(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1285,6 +1314,23 @@ async fn get_device(
     Ok(Json(record))
 }
 
+/// Returns package inventory, with optional security and search filters.
+#[utoipa::path(
+    get, path = "/api/v1/devices/{id}/packages", security(("admin_session" = [])),
+    params(
+        ("id" = String, Path, description = "Device UUID"),
+        ("security_only" = Option<bool>, Query, description = "Omit installed packages and retain only updates with an advisory ID"),
+        ("search" = Option<String>, Query, description = "Case-insensitive package, advisory, or CVE substring")
+    ),
+    responses(
+        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and unknown query status", body = api_schema::SyncPackageInventorySchema),
+        (status = 400, description = "Invalid device UUID or query"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 404, description = "Device not found"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 async fn get_device_packages(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1359,6 +1405,19 @@ async fn get_device_packages(
     Ok(Json(inv))
 }
 
+/// Returns the last reported Flatpak inventory.
+#[utoipa::path(
+    get, path = "/api/v1/devices/{id}/flatpaks", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID")),
+    responses(
+        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and sets collection flags to false", body = api_schema::SyncFlatpakInventorySchema),
+        (status = 400, description = "Invalid device UUID"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 404, description = "Device not found"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 async fn get_device_flatpaks(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1404,6 +1463,19 @@ async fn get_device_flatpaks(
     })))
 }
 
+/// Returns the last reported firmware inventory.
+#[utoipa::path(
+    get, path = "/api/v1/devices/{id}/firmware", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID")),
+    responses(
+        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and does not establish that the scan succeeded", body = api_schema::SyncFirmwareInventorySchema),
+        (status = 400, description = "Invalid device UUID"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 404, description = "Device not found"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 async fn get_device_firmware(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3794,6 +3866,68 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn device_inventory_openapi_describes_wire_fields_and_admin_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let record: DeviceRecord = serde_json::from_value(serde_json::json!({
+            "id":"00000000-0000-0000-0000-000000000001", "hostname":"host", "platform":"fedora", "form_factor":"desktop", "enrollment":"enrolled",
+            "spec":{}, "status":{"os_version":"45", "compliant":true, "last_seen":"2026-01-01T00:00:00Z"}
+        })).unwrap();
+        let wire = serde_json::to_value(&record).unwrap();
+        let properties = spec["components"]["schemas"]["DeviceRecordSchema"]["properties"]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            properties.keys().collect::<Vec<_>>(),
+            wire.as_object().unwrap().keys().collect::<Vec<_>>()
+        );
+        let listing = serde_json::to_value(DeviceListResponse {
+            devices: vec![record],
+        })
+        .unwrap();
+        assert_eq!(
+            spec["components"]["schemas"]["DeviceListResponseSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            listing.as_object().unwrap().keys().collect::<Vec<_>>()
+        );
+        for (path, response) in [
+            ("/api/v1/devices", "DeviceListResponseSchema"),
+            ("/api/v1/devices/{id}", "DeviceRecordSchema"),
+            (
+                "/api/v1/devices/{id}/packages",
+                "SyncPackageInventorySchema",
+            ),
+            (
+                "/api/v1/devices/{id}/flatpaks",
+                "SyncFlatpakInventorySchema",
+            ),
+            (
+                "/api/v1/devices/{id}/firmware",
+                "SyncFirmwareInventorySchema",
+            ),
+        ] {
+            let operation = &spec["paths"][path]["get"];
+            assert!(
+                operation["security"][0].get("admin_session").is_some(),
+                "{path}"
+            );
+            assert_eq!(
+                operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+                format!("#/components/schemas/{response}")
+            );
+        }
+        let params = spec["paths"]["/api/v1/devices/{id}/packages"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        for name in ["id", "security_only", "search"] {
+            assert!(params.iter().any(|p| p["name"] == name), "{name}");
+        }
+        assert!(spec["paths"]["/api/v1/devices/{id}/firmware"]["get"]["responses"]["200"]["description"].as_str().unwrap().contains("does not establish"));
     }
 
     #[test]

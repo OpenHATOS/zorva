@@ -1170,7 +1170,11 @@ It also describes the administrator enrollment-code endpoints, including their
 session and CSRF requirements, device certificate enrollment and renewal, and
 the device sync endpoint. The sync entry describes its top-level fields and
 certificate authentication, device status, inventory, desired policy and
-signed command envelopes. Other API routes are not yet listed.
+signed command envelopes. It also includes device listing and package, Flatpak,
+and firmware inventory endpoints. If a device has not reported an inventory,
+the three inventory endpoints return an empty fallback with the current time;
+that time does
+not mean a scan succeeded. Other API routes are not yet listed.
 The OCSF export returns the `application/x-ndjson` content type.
 
 Set `ZORVA_WEBHOOK_URL` and a non-empty `ZORVA_WEBHOOK_SECRET` on the server to

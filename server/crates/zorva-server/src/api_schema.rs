@@ -1139,3 +1139,23 @@ pub(crate) struct SyncDiskEncryptionSchema {
     #[serde(default)]
     notes: Vec<String>,
 }
+
+/// A managed device and its desired and observed state.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device inventory endpoints")]
+pub(crate) struct DeviceRecordSchema {
+    #[schema(format = "uuid")]
+    id: String,
+    hostname: String,
+    platform: SyncPlatformSchema,
+    form_factor: SyncFormFactorSchema,
+    enrollment: SyncEnrollmentSchema,
+    spec: SyncDeviceSpecSchema,
+    status: SyncDeviceStatusSchema,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device inventory endpoints")]
+pub(crate) struct DeviceListResponseSchema {
+    devices: Vec<DeviceRecordSchema>,
+}

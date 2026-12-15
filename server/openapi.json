@@ -840,6 +840,57 @@
         ],
         "type": "object"
       },
+      "DeviceListResponseSchema": {
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/DeviceRecordSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "devices"
+        ],
+        "type": "object"
+      },
+      "DeviceRecordSchema": {
+        "description": "A managed device and its desired and observed state.",
+        "properties": {
+          "enrollment": {
+            "$ref": "#/components/schemas/SyncEnrollmentSchema"
+          },
+          "form_factor": {
+            "$ref": "#/components/schemas/SyncFormFactorSchema"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/SyncPlatformSchema"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SyncDeviceSpecSchema"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SyncDeviceStatusSchema"
+          }
+        },
+        "required": [
+          "id",
+          "hostname",
+          "platform",
+          "form_factor",
+          "enrollment",
+          "spec",
+          "status"
+        ],
+        "type": "object"
+      },
       "DeviceStateSchema": {
         "enum": [
           "compliant",
@@ -3352,6 +3403,100 @@
         ]
       }
     },
+    "/api/v1/devices": {
+      "get": {
+        "operationId": "list_devices",
+        "parameters": [
+          {
+            "description": "Only include devices reporting pending security updates",
+            "in": "query",
+            "name": "needs_security_patches",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceListResponseSchema"
+                }
+              }
+            },
+            "description": "Registered devices"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists devices, optionally limiting results to those with pending security patches.",
+        "tags": []
+      }
+    },
+    "/api/v1/devices/{id}": {
+      "get": {
+        "operationId": "get_device",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceRecordSchema"
+                }
+              }
+            },
+            "description": "Registered device"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns a registered device and its desired and observed state.",
+        "tags": []
+      }
+    },
     "/api/v1/devices/{id}/assignment": {
       "get": {
         "operationId": "get_device_assignment",
@@ -3596,6 +3741,174 @@
         "tags": [
           "checks_store"
         ]
+      }
+    },
+    "/api/v1/devices/{id}/firmware": {
+      "get": {
+        "operationId": "get_device_firmware",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncFirmwareInventorySchema"
+                }
+              }
+            },
+            "description": "Inventory; if none was reported, an empty fallback uses the current time and does not establish that the scan succeeded"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns the last reported firmware inventory.",
+        "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/flatpaks": {
+      "get": {
+        "operationId": "get_device_flatpaks",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncFlatpakInventorySchema"
+                }
+              }
+            },
+            "description": "Inventory; if none was reported, an empty fallback uses the current time and sets collection flags to false"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns the last reported Flatpak inventory.",
+        "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/packages": {
+      "get": {
+        "operationId": "get_device_packages",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Omit installed packages and retain only updates with an advisory ID",
+            "in": "query",
+            "name": "security_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Case-insensitive package, advisory, or CVE substring",
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncPackageInventorySchema"
+                }
+              }
+            },
+            "description": "Inventory; if none was reported, an empty fallback uses the current time and unknown query status"
+          },
+          "400": {
+            "description": "Invalid device UUID or query"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns package inventory, with optional security and search filters.",
+        "tags": []
       }
     },
     "/api/v1/devices/{id}/protection/events": {
