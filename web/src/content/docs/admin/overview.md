@@ -726,8 +726,8 @@ a permission change. Files larger than 8 MiB are recorded without a digest, and
 symbolic links are skipped. If a configured path has a symbolic link in a
 parent directory, the agent does not watch that path, and the scan fails and
 keeps the previous baseline. Use a path without symbolic links and check the
-agent log for the error. Paths containing
-non-UTF-8 bytes appear in event
+agent log for the error. On Linux, scans use open file descriptors and require
+`/proc/self/fd` to be available. Paths containing non-UTF-8 bytes appear in event
 targets as `nonutf8-hex:` followed by the hex-encoded absolute path bytes.
 Existing such files appear as added on the first scan after this upgrade.
 The standalone service uses `EEP_FIM_PATHS` and
