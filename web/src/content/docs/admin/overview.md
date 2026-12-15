@@ -1019,6 +1019,12 @@ Open the public TCP port for HTTPS and the WireGuard UDP port on the host
 firewall. Keep the administrator console, the management API and the database
 on private addresses.
 
+The server checks these settings at startup. Both origins must use HTTPS. A
+private management IP must be inside `100.64.0.0/10` or `fd7a::/32`, which are
+the routes installed by the bootstrap client. If the private origin uses a DNS
+name, make its address reachable through those routes; startup cannot verify
+the DNS result on each device. The WireGuard key and endpoint must also be valid.
+
 When the public listener is configured, codes created in the console contain
 its public origin. Otherwise they use the console's management origin. API
 callers can set `prefer_public_origin` to use the configured public origin

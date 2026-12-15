@@ -35,6 +35,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
@@ -247,7 +248,7 @@ impl PublicEnrollConfig {
         let bind_addr = bind
             .parse::<SocketAddr>()
             .map_err(|err| format!("ZORVA_PUBLIC_ENROLL_BIND: {err}"))?;
-        Ok(Some(Self {
+        let config = Self {
             bind_addr,
             origin: value("ZORVA_PUBLIC_ENROLL_ORIGIN")?,
             server_public_key_b64: value("ZORVA_WIREGUARD_PUBLIC_KEY")?,
@@ -272,8 +273,99 @@ impl PublicEnrollConfig {
                     );
                 }
             },
-        }))
+        };
+        config.validate()?;
+        Ok(Some(config))
     }
+
+    /// Validates settings before the public listener can issue bootstrap payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming a malformed or unsupported configuration value.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_enrollment_origin("ZORVA_PUBLIC_ENROLL_ORIGIN", &self.origin, false)?;
+        validate_enrollment_origin(
+            "ZORVA_PRIVATE_MANAGEMENT_URL",
+            &self.private_management_url,
+            true,
+        )?;
+        if !STANDARD
+            .decode(&self.server_public_key_b64)
+            .is_ok_and(|key| key.len() == 32 && key.iter().any(|byte| *byte != 0))
+        {
+            return Err(
+                "ZORVA_WIREGUARD_PUBLIC_KEY must be a nonzero base64-encoded 32-byte key"
+                    .to_owned(),
+            );
+        }
+        if !zorva_core::mesh::valid_wireguard_endpoint(&self.endpoint) {
+            return Err(
+                "ZORVA_WIREGUARD_ENDPOINT must be an IP address or DNS name with a nonzero port"
+                    .to_owned(),
+            );
+        }
+        if self.wireguard_interface.as_ref().is_some_and(|name| {
+            name.is_empty()
+                || name.len() > 15
+                || name == "."
+                || name == ".."
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        }) {
+            return Err("ZORVA_WIREGUARD_INTERFACE is not a valid interface name".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn validate_enrollment_origin(name: &str, value: &str, private: bool) -> Result<(), String> {
+    let invalid =
+        || format!("{name} must be an HTTPS origin without credentials, path, query, or fragment");
+    if value
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return Err(invalid());
+    }
+    let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || url.port() == Some(0)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    if private {
+        let host = url
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let in_overlay = match ip {
+                std::net::IpAddr::V4(ip) => {
+                    let octets = ip.octets();
+                    octets[0] == 100 && (64..=127).contains(&octets[1])
+                }
+                std::net::IpAddr::V6(ip) => {
+                    let segments = ip.segments();
+                    segments[0] == 0xfd7a && segments[1] == 0
+                }
+            };
+            if !in_overlay {
+                return Err(format!(
+                    "{name} IP must be inside the bootstrap overlay routes"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Default for AppState {
@@ -979,6 +1071,9 @@ fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
 ///
 /// Returns an error if database connection/migration or socket binding fails.
 pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(public) = &config.public_enroll {
+        public.validate().map_err(std::io::Error::other)?;
+    }
     let mut state = if let Some(ref db_url) = config.database_url {
         tracing::info!("connecting to PostgreSQL database");
         AppState::connect_postgres(
@@ -3198,6 +3293,97 @@ mod tests {
     use zorva_core::{
         AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
     };
+
+    #[test]
+    fn public_enrollment_config_rejects_invalid_bootstrap_settings() {
+        let valid = PublicEnrollConfig {
+            bind_addr: "127.0.0.1:8443".parse().unwrap(),
+            origin: "https://enroll.example".to_owned(),
+            server_public_key_b64: STANDARD.encode([1_u8; 32]),
+            endpoint: "vpn.example:51820".to_owned(),
+            private_management_url: "https://100.64.0.1".to_owned(),
+            wireguard_interface: Some("wg-srv".to_owned()),
+            tls_files: None,
+        };
+        assert!(valid.validate().is_ok());
+        for origin in ["https://[fd7a::1]", "https://private.example"] {
+            let mut config = valid.clone();
+            config.private_management_url = origin.to_owned();
+            assert!(config.validate().is_ok(), "{origin}");
+        }
+        for origin in [
+            "http://enroll.example",
+            "https://enroll.example/path",
+            "https://user@enroll.example",
+            "https://enroll.example/?query=x",
+        ] {
+            let mut config = valid.clone();
+            config.origin = origin.to_owned();
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .contains("ZORVA_PUBLIC_ENROLL_ORIGIN")
+            );
+        }
+        for origin in ["https://10.64.0.1", "https://[fd7a:1::1]"] {
+            let mut config = valid.clone();
+            config.private_management_url = origin.to_owned();
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .contains("ZORVA_PRIVATE_MANAGEMENT_URL")
+            );
+        }
+        for key in ["invalid".to_owned(), STANDARD.encode([0_u8; 32])] {
+            let mut config = valid.clone();
+            config.server_public_key_b64 = key;
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .contains("ZORVA_WIREGUARD_PUBLIC_KEY")
+            );
+        }
+        for endpoint in ["vpn.example:0", "vpn.example:51820/extra", "vpn.example"] {
+            let mut config = valid.clone();
+            config.endpoint = endpoint.to_owned();
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .contains("ZORVA_WIREGUARD_ENDPOINT")
+            );
+        }
+        let mut config = valid;
+        config.wireguard_interface = Some("invalid interface".to_owned());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("ZORVA_WIREGUARD_INTERFACE")
+        );
+    }
+
+    #[tokio::test]
+    async fn server_rejects_invalid_public_config_before_startup() {
+        let public = PublicEnrollConfig {
+            bind_addr: "127.0.0.1:8443".parse().unwrap(),
+            origin: "https://enroll.example".to_owned(),
+            server_public_key_b64: "invalid".to_owned(),
+            endpoint: "vpn.example:51820".to_owned(),
+            private_management_url: "https://100.64.0.1".to_owned(),
+            wireguard_interface: None,
+            tls_files: None,
+        };
+        let config = ApiConfig {
+            public_enroll: Some(public),
+            ..ApiConfig::default()
+        };
+        let error = serve(config).await.unwrap_err().to_string();
+        assert!(error.contains("ZORVA_WIREGUARD_PUBLIC_KEY"));
+    }
 
     #[tokio::test]
     async fn openapi_route_is_mounted_and_lists_the_health_path() {
