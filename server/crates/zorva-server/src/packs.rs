@@ -678,9 +678,10 @@ pub(crate) async fn assign_device_pack(
                 .device_catalogs
                 .get(&device_id)
                 .unwrap_or(&guard.checks.catalog);
-            let resolved = resolve_checks(&pack.pack, &req.overrides, catalog)?;
+            let mut resolved = resolve_checks(&pack.pack, &req.overrides, catalog)?;
 
             if let Some(stored) = guard.devices.get_mut(&device_id) {
+                retain_matching_confirmations(&stored.record.spec.checks, &mut resolved);
                 stored.record.spec.checks.clone_from(&resolved);
                 set_assignment_window(
                     &mut stored.record.spec,
@@ -716,6 +717,25 @@ pub(crate) async fn assign_device_pack(
     Ok(Json(assignment))
 }
 
+fn retain_matching_confirmations(previous: &[ResolvedCheck], current: &mut [ResolvedCheck]) {
+    let previous: BTreeMap<_, _> = previous
+        .iter()
+        .map(|check| (&check.check_id, check))
+        .collect();
+    for check in current {
+        if let Some(old) = previous.get(&check.check_id)
+            && old.settings_key.is_some()
+            && old.settings_key == check.settings_key
+            && old.mode == check.mode
+            && old.params == check.params
+            && old.auto_confirm == check.auto_confirm
+        {
+            check.confirmed = old.confirmed;
+            check.opt_in_fix = old.opt_in_fix;
+        }
+    }
+}
+
 fn set_assignment_window(spec: &mut DeviceSpec, window: Option<&str>) {
     const KEY: &str = "patches.maintenance_window_utc";
     if let Some(window) = window {
@@ -746,7 +766,8 @@ pub(crate) async fn assign_postgres_pack_on(
     let pack = load_postgres_pack(connection, &request.pack_id).await?.pack;
     let mut spec = lock_device_spec(connection, device_id).await?;
     let catalog = checks_store::postgres_device_catalog(connection, device_id).await?;
-    let resolved = resolve_checks(&pack, &request.overrides, &catalog)?;
+    let mut resolved = resolve_checks(&pack, &request.overrides, &catalog)?;
+    retain_matching_confirmations(&spec.checks, &mut resolved);
     spec.checks.clone_from(&resolved);
     set_assignment_window(&mut spec, request.maintenance_window_utc.as_deref());
     save_device_spec(connection, device_id, spec).await?;
@@ -1100,6 +1121,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reassignment_keeps_confirmation_only_for_unchanged_settings() {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "confirmation-fixture").await;
+        let session = owner_session(Utc::now());
+        let make_request = |overrides| DeviceAssignmentRequest {
+            pack_id: "recommended".into(),
+            overrides,
+            maintenance_window_utc: None,
+        };
+        let Json(_) = assign_device_pack(
+            State(state.clone()),
+            Extension(session.clone()),
+            Path(device.to_string()),
+            Json(make_request(vec![])),
+        )
+        .await
+        .unwrap();
+        let Json(_) = confirm_enforcement(
+            State(state.clone()),
+            Extension(session.clone()),
+            Path((device.to_string(), "firewall.enabled".into())),
+            Json(ConfirmEnforcementRequest { opt_in_fix: true }),
+        )
+        .await
+        .unwrap();
+        let Json(unchanged) = assign_device_pack(
+            State(state.clone()),
+            Extension(session.clone()),
+            Path(device.to_string()),
+            Json(make_request(vec![])),
+        )
+        .await
+        .unwrap();
+        let check = unchanged
+            .resolved_checks
+            .iter()
+            .find(|check| check.check_id.as_str() == "firewall.enabled")
+            .unwrap();
+        assert!(check.confirmed && check.opt_in_fix);
+        let changed = CheckOverride {
+            check_id: CheckId::parse("firewall.enabled").unwrap(),
+            mode: Some(CheckMode::Report),
+            severity: None,
+            params: BTreeMap::new(),
+        };
+        let Json(changed) = assign_device_pack(
+            State(state),
+            Extension(session),
+            Path(device.to_string()),
+            Json(make_request(vec![changed])),
+        )
+        .await
+        .unwrap();
+        let check = changed
+            .resolved_checks
+            .iter()
+            .find(|check| check.check_id.as_str() == "firewall.enabled")
+            .unwrap();
+        assert!(!check.confirmed && !check.opt_in_fix);
+    }
+
+    #[test]
+    fn confirmation_does_not_survive_changed_parameters_or_pack_version() {
+        let check = ResolvedCheck {
+            check_id: CheckId::parse("firewall.enabled").unwrap(),
+            mode: CheckMode::Enforce,
+            params: BTreeMap::new(),
+            auto_confirm: false,
+            confirmed: true,
+            opt_in_fix: true,
+            settings_key: Some("recommended:1".into()),
+            excepted_until: None,
+        };
+        for change in 0..3 {
+            let mut candidate = check.clone();
+            candidate.confirmed = false;
+            candidate.opt_in_fix = false;
+            match change {
+                0 => {
+                    candidate
+                        .params
+                        .insert("extra".into(), ParamValue::Bool(true));
+                }
+                1 => candidate.settings_key = Some("recommended:2".into()),
+                _ => candidate.auto_confirm = true,
+            }
+            retain_matching_confirmations(
+                std::slice::from_ref(&check),
+                std::slice::from_mut(&mut candidate),
+            );
+            assert!(!candidate.confirmed && !candidate.opt_in_fix);
+        }
+    }
+
+    #[tokio::test]
     async fn assignment_clears_the_previous_maintenance_window() {
         let state = AppState::default();
         let app = crate::build_router(state.clone(), &[]);
@@ -1136,6 +1254,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers assignment persistence, window changes, and confirmation on PostgreSQL"
+    )]
     async fn postgres_pack_assignment_and_confirmation() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
         let state = AppState::connect_postgres(&url, None, None, None)
@@ -1219,7 +1341,7 @@ mod tests {
         let check = "firewall.enabled";
         let Json(confirmed) = confirm_enforcement(
             State(state.clone()),
-            Extension(session),
+            Extension(session.clone()),
             Path((device.to_string(), check.to_owned())),
             Json(ConfirmEnforcementRequest::default()),
         )
@@ -1232,6 +1354,35 @@ mod tests {
             .expect("confirmed spec");
         assert!(
             spec.checks
+                .iter()
+                .any(|entry| entry.check_id.as_str() == check && entry.confirmed)
+        );
+        tx.commit().await.expect("release device lock");
+        let Json(reassigned) = assign_device_pack(
+            State(state.clone()),
+            Extension(session),
+            Path(device.to_string()),
+            Json(DeviceAssignmentRequest {
+                pack_id: "recommended".into(),
+                overrides: vec![],
+                maintenance_window_utc: None,
+            }),
+        )
+        .await
+        .expect("reassign unchanged pack");
+        assert!(
+            reassigned
+                .resolved_checks
+                .iter()
+                .any(|entry| entry.check_id.as_str() == check && entry.confirmed)
+        );
+        let Json(loaded) = get_device_assignment(State(state), Path(device.to_string()))
+            .await
+            .expect("load assignment");
+        assert!(
+            loaded
+                .unwrap()
+                .resolved_checks
                 .iter()
                 .any(|entry| entry.check_id.as_str() == check && entry.confirmed)
         );

@@ -807,7 +807,10 @@ assignment form loads the current pack and overrides before it enables saving.
 When editing the same pack, it preserves parameter and severity overrides that
 are not shown in the form. The `default` mode uses the value in the Pack Default
 column. Changing packs starts with the new pack's defaults.
-The current assignment is also available at `GET /api/v1/devices/{id}/assignment`;
+Saving an assignment retains a check's confirmation and opt-in when its pack
+version, mode and parameters are unchanged. For checks that require
+confirmation, changed settings need a new confirmation. The current assignment is also available at
+`GET /api/v1/devices/{id}/assignment`;
 the response is `null` if the device has no assignment.
 
 Create a custom pack with `POST /api/v1/packs`. Send the pack metadata and
