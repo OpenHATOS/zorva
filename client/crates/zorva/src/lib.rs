@@ -525,6 +525,7 @@ impl App {
                         items.push(text("Flatpak inventory was not available for this report."));
                 }
                 if report.flatpak_included {
+                    items = items.push(text("On enrolled devices, recent user Flatpak reports are sent to the management server."));
                     items = items.push(text(
                         "Other users’ private Flatpak installations may not be included.",
                     ));

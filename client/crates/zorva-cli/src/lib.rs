@@ -806,6 +806,9 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             let source = rpm_source(status.device.platform, &status.device.status.os_version);
             if let Some(inventory) = &flatpaks {
                 eprintln!(
+                    "On enrolled devices, recent user Flatpak reports are sent to the management server."
+                );
+                eprintln!(
                     "Warning: Other users’ private Flatpak installations may not be included."
                 );
                 if !inventory.apps_collected {
@@ -1659,6 +1662,11 @@ fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
             out,
             "  {} ({}) {} [{}]",
             app.app_id, app.version, app.origin, app.branch
+        );
+    }
+    if !inv.user_inventories.is_empty() {
+        out.push_str(
+            "On enrolled devices, recent user Flatpak reports are sent to the management server.\n",
         );
     }
     for user in &inv.user_inventories {

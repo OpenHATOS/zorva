@@ -63,6 +63,7 @@ impl VulnerabilityReports {
                     lines.push("Flatpak inventory unavailable for this report.".into());
                 }
                 if report.flatpak_included {
+                    lines.push("On enrolled devices, recent user Flatpak reports are sent to the management server.".into());
                     lines.push(
                         "Other users’ private Flatpak installations may not be included.".into(),
                     );
@@ -212,6 +213,9 @@ mod tests {
                 .join("\n")
                 .contains("Other users’ private Flatpak installations may not be included.")
         );
+        assert!(results(report.clone()).lines().join("\n").contains(
+            "On enrolled devices, recent user Flatpak reports are sent to the management server."
+        ));
         report.rpm_inventory_last_refresh_ok = Some(false);
         assert!(
             results(report)
