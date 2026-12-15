@@ -668,12 +668,14 @@ Set `ZORVA_PROTECTION_USB_MODE` to `off`, `audit`, `allowlist` or `read_only` an
 commas. When reporting is enabled, the agent polls `/sys/bus/usb/devices` every
 `ZORVA_PROTECTION_USB_INTERVAL_SECS` seconds (default 5) and writes a
 `usb_device_attached` event for each new device with its serial, device class
-and decision (`observe`, `allow`, `block` or `read_only`). Events identify the
+and decision (`observe`, `allow`, `block`, `read_only` or `unknown`). Events identify the
 USB port and report interface classes. Devices with the same `VID:PID` on
 different ports are reported separately. The agent reports a reconnection when
 it observes the device absent during an earlier scan; a disconnect and reconnect
 between scans can be missed. The read-only decision includes mass storage
-identified by an interface class. The agent records another event if device or
+identified by an interface class. In read-only mode, the decision is `unknown`
+when no interface class is available and the device class does not identify
+mass storage. The agent records another event if device or
 interface class information changes after the first scan. The standalone
 service uses `EEP_USB_MODE`, `EEP_USB_ALLOWLIST` and `EEP_USB_INTERVAL_SECS`.
 

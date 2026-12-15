@@ -82,6 +82,8 @@ pub enum UsbDecision {
     ReadOnly,
     /// Device is not permitted.
     Block,
+    /// The available class information cannot classify the device.
+    Unknown,
 }
 
 impl UsbDecision {
@@ -93,6 +95,7 @@ impl UsbDecision {
             Self::Observe => "observe",
             Self::ReadOnly => "read_only",
             Self::Block => "block",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -128,6 +131,8 @@ impl UsbPolicy {
                     || device.interface_classes.iter().any(|class| class == "08")
                 {
                     UsbDecision::ReadOnly
+                } else if device.interface_classes.is_empty() {
+                    UsbDecision::Unknown
                 } else {
                     UsbDecision::Allow
                 }
@@ -258,7 +263,8 @@ mod tests {
     #[test]
     fn evaluates_audit_allowlist_and_read_only_modes() {
         let storage = device("058f", "6387", Some("08"));
-        let keyboard = device("046d", "c31c", Some("00"));
+        let mut keyboard = device("046d", "c31c", Some("00"));
+        keyboard.interface_classes = vec!["03".into()];
 
         let audit = UsbPolicy {
             mode: UsbMode::Audit,
@@ -279,6 +285,10 @@ mod tests {
         };
         assert_eq!(read_only.evaluate(&storage), UsbDecision::ReadOnly);
         assert_eq!(read_only.evaluate(&keyboard), UsbDecision::Allow);
+        let unclassified = device("046d", "c31c", Some("00"));
+        assert_eq!(read_only.evaluate(&unclassified), UsbDecision::Unknown);
+        let missing_class = device("046d", "c31c", None);
+        assert_eq!(read_only.evaluate(&missing_class), UsbDecision::Unknown);
         let mut composite = device("058f", "6387", Some("00"));
         composite.interface_classes = vec!["03".into(), "08".into()];
         assert_eq!(read_only.evaluate(&composite), UsbDecision::ReadOnly);

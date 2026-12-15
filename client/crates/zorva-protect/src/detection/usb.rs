@@ -172,7 +172,13 @@ mod tests {
         assert_eq!(known.len(), 0);
         conn.execute_batch("DROP TRIGGER fail_usb;").unwrap();
         record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
-        assert_eq!(store.list_events(10).unwrap().len(), 2);
+        let initial = store.list_events(10).unwrap();
+        assert_eq!(initial.len(), 2);
+        assert!(
+            initial
+                .iter()
+                .all(|event| event.summary.contains("decision unknown"))
+        );
         record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
         assert_eq!(store.list_events(10).unwrap().len(), 2);
         let interface = root.join("1-2:1.0");
