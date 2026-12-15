@@ -559,9 +559,9 @@ pub(crate) async fn scheduled_source_current(
             .ok_or_else(|| "invalid non-compliant device ID".to_owned())?;
         let active = match store {
             DeviceStore::Memory(mem) => mem.read().await.devices.get(&zorva_core::DeviceId::from_uuid(id)).is_some_and(|device| {
-                device.record.enrollment == zorva_core::EnrollmentState::Enrolled && device.record.status.state == zorva_core::DeviceState::NonCompliant
+                device.record.enrollment == zorva_core::EnrollmentState::Enrolled && device.last_confirmed_check_state.unwrap_or(device.record.status.state) == zorva_core::DeviceState::NonCompliant
             }),
-            DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1 AND enrollment = $2 AND status->>'state' = 'non_compliant')")
+            DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1 AND enrollment = $2 AND COALESCE(status->>'_last_confirmed_check_state', status->>'state') = 'non_compliant')")
                 .bind(id).bind(serde_json::to_string(&zorva_core::EnrollmentState::Enrolled).map_err(|e| e.to_string())?)
                 .fetch_one(pool).await.map_err(|e| format!("failed to check device compliance: {e}"))?,
         };
@@ -725,6 +725,132 @@ mod tests {
             created_at: Utc::now(),
             expires_at: expires,
         }
+    }
+
+    async fn pending_noncompliance_count(store: &DeviceStore, device: zorva_core::DeviceId) -> i64 {
+        let prefix = format!("non_compliant:{device}:");
+        match store {
+            DeviceStore::Memory(mem) => i64::try_from(mem.read().await.alerts.scheduled.values()
+                .filter(|item| item.event_key.starts_with(&prefix) && item.completed_at.is_none()).count()).unwrap(),
+            DeviceStore::Postgres(pool) => sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_alerts WHERE source_id = $1 AND event_key LIKE 'non_compliant:%' AND completed_at IS NULL")
+                .bind(device.to_string()).fetch_one(pool).await.unwrap(),
+        }
+    }
+
+    async fn exercise_pending_checks_do_not_cancel_noncompliance(state: &AppState) {
+        use zorva_core::{
+            CheckDefinition, CheckMode, CheckResult, CheckStatus, EnforcementOutcome,
+            RemediationKind, Severity,
+        };
+        let app = crate::build_router(state.clone(), &[]);
+        let device = zorva_core::DeviceId::new();
+        let peer = crate::tests::register_test_device(&app, device, "pending-check-fixture").await;
+        let id = CheckId::parse("fixture.pending_check").unwrap();
+        let mut request = crate::tests::build_test_sync_req(device, "pending-check-fixture");
+        request.check_catalog = vec![CheckDefinition {
+            id: id.clone(),
+            title: "Fixture".into(),
+            description: String::new(),
+            area: "fixture".into(),
+            severity: Severity::High,
+            default_mode: CheckMode::Report,
+            remediation_kind: RemediationKind::Manual,
+            remediation_hint: String::new(),
+            requires_confirmation: false,
+            reboot_required: false,
+            params: vec![],
+            references: vec![],
+        }];
+        request.status.check_results = vec![CheckResult {
+            check_id: id,
+            status: CheckStatus::Fail,
+            mode: CheckMode::Report,
+            enforcement: EnforcementOutcome::NotAttempted,
+            summary: "failed".into(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: Utc::now(),
+            duration_ms: 0,
+        }];
+        request.status.check_results_complete = Some(true);
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(pending_noncompliance_count(&state.store, device).await, 1);
+        request.status.check_results_complete = Some(false);
+        request.status.check_results.clear();
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(pending_noncompliance_count(&state.store, device).await, 1);
+        let key = format!("non_compliant:{device}");
+        assert_eq!(
+            scheduled_source_current(&state.store, &key, None, Utc::now())
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        let mut resumed = crate::tests::build_test_sync_req(device, "pending-check-fixture");
+        resumed.check_catalog = request.check_catalog;
+        resumed.status.check_results_complete = Some(true);
+        resumed.status.check_results = vec![CheckResult {
+            check_id: CheckId::parse("fixture.pending_check").unwrap(),
+            status: CheckStatus::Fail,
+            mode: CheckMode::Report,
+            enforcement: EnforcementOutcome::NotAttempted,
+            summary: "failed".into(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: Utc::now(),
+            duration_ms: 0,
+        }];
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &resumed)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(pending_noncompliance_count(&state.store, device).await, 1);
+        resumed.status.check_results[0].status = CheckStatus::Pass;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer, &resumed).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(pending_noncompliance_count(&state.store, device).await, 0);
+        assert_eq!(
+            scheduled_source_current(&state.store, &key, None, Utc::now())
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        if let DeviceStore::Postgres(pool) = &state.store {
+            sqlx::query("DELETE FROM devices WHERE id = $1")
+                .bind(device.as_uuid())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_pending_checks_preserve_noncompliance_alert() {
+        exercise_pending_checks_do_not_cancel_noncompliance(&AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_pending_checks_preserve_noncompliance_alert() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        exercise_pending_checks_do_not_cancel_noncompliance(&state).await;
     }
 
     #[tokio::test]

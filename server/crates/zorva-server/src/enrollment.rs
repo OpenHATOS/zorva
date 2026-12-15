@@ -365,6 +365,7 @@ pub(crate) async fn enroll_bootstrap_csr(
                 StoredDevice {
                     record,
                     policy_sequence: 0,
+                    last_confirmed_check_state: None,
                     packages: None,
                     flatpak: None,
                     firmware: None,
@@ -627,6 +628,7 @@ async fn redeem_code(
                 StoredDevice {
                     record: record.clone(),
                     policy_sequence: 0,
+                    last_confirmed_check_state: None,
                     packages: None,
                     flatpak: None,
                     firmware: None,

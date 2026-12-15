@@ -128,6 +128,7 @@ struct StoredDevice {
     flatpak: Option<FlatpakInventory>,
     firmware: Option<FirmwareInventory>,
     policy_sequence: u64,
+    last_confirmed_check_state: Option<zorva_core::DeviceState>,
 }
 
 #[derive(Debug, Clone)]
@@ -2059,22 +2060,29 @@ async fn upsert_synced_device(
             let mut transaction = pool.begin().await.map_err(|_| ApiError::Internal)?;
             // The row lock makes the state transition and scheduled alert atomic.
             let previous_state: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT status->>'state' FROM devices WHERE id = $1 FOR UPDATE",
+                "SELECT COALESCE(status->>'_last_confirmed_check_state', status->>'state') FROM devices WHERE id = $1 FOR UPDATE",
             )
             .bind(device_id.as_uuid())
             .fetch_optional(&mut *transaction)
             .await
             .map_err(|_| ApiError::Internal)?
             .flatten();
-            let entered_noncompliant = status.state == zorva_core::DeviceState::NonCompliant
+            let confirmed = if status.check_results_complete == Some(false) {
+                previous_state.clone()
+            } else {
+                Some(status.state.as_str().to_owned())
+            };
+            let entered_noncompliant = confirmed.as_deref() == Some("non_compliant")
                 && previous_state.as_deref() != Some("non_compliant");
-            let recovered = status.state != zorva_core::DeviceState::NonCompliant
+            let recovered = confirmed.as_deref() != Some("non_compliant")
                 && previous_state.as_deref() == Some("non_compliant");
 
             let row = sqlx::query(
                 r"
                 INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, packages, flatpak, firmware, updated_at, policy_sequence)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1)
+                VALUES ($1, $2, $3, $4, $5, $6,
+                    CASE WHEN $12::text IS NULL THEN $7::jsonb ELSE jsonb_set($7::jsonb, '{_last_confirmed_check_state}', to_jsonb($12::text), true) END,
+                    $8, $9, $10, $11, 1)
                 ON CONFLICT (id) DO UPDATE SET
                     hostname = EXCLUDED.hostname,
                     platform = EXCLUDED.platform,
@@ -2100,6 +2108,7 @@ async fn upsert_synced_device(
             .bind(flatpak.as_ref().map(sqlx::types::Json))
             .bind(firmware.as_ref().map(sqlx::types::Json))
             .bind(synced_at)
+            .bind(&confirmed)
             .fetch_one(&mut *transaction)
             .await
             .map_err(|err| {
@@ -2137,13 +2146,22 @@ async fn upsert_synced_device(
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
-            let previous_noncompliant = guard.devices.get(&device_id).is_some_and(|device| {
-                device.record.status.state == zorva_core::DeviceState::NonCompliant
+            let previous_confirmed = guard.devices.get(&device_id).and_then(|device| {
+                device
+                    .last_confirmed_check_state
+                    .or(Some(device.record.status.state))
             });
+            let confirmed = if status.check_results_complete == Some(false) {
+                previous_confirmed
+            } else {
+                Some(status.state)
+            };
+            let previous_noncompliant =
+                previous_confirmed == Some(zorva_core::DeviceState::NonCompliant);
             let entered_noncompliant =
-                status.state == zorva_core::DeviceState::NonCompliant && !previous_noncompliant;
+                confirmed == Some(zorva_core::DeviceState::NonCompliant) && !previous_noncompliant;
             let recovered =
-                status.state != zorva_core::DeviceState::NonCompliant && previous_noncompliant;
+                confirmed != Some(zorva_core::DeviceState::NonCompliant) && previous_noncompliant;
             let entry = guard
                 .devices
                 .entry(device_id)
@@ -2153,6 +2171,7 @@ async fn upsert_synced_device(
                     existing.record.form_factor = form_factor;
                     existing.record.enrollment = EnrollmentState::Enrolled;
                     existing.record.status = status.clone();
+                    existing.last_confirmed_check_state = confirmed;
                     if packages.is_some() {
                         existing.packages.clone_from(&packages);
                     }
@@ -2178,6 +2197,7 @@ async fn upsert_synced_device(
                     flatpak,
                     firmware,
                     policy_sequence: 1,
+                    last_confirmed_check_state: confirmed,
                 });
             let result = (
                 entry.record.enrollment,
