@@ -60,6 +60,9 @@ pub struct UsbDevice {
     /// USB interface class codes, when exposed by sysfs.
     #[serde(default)]
     pub interface_classes: Vec<String>,
+    /// Whether all interfaces reported by the active configuration have a readable class.
+    #[serde(default)]
+    pub interface_classes_complete: bool,
 }
 
 impl UsbDevice {
@@ -131,7 +134,7 @@ impl UsbPolicy {
                     || device.interface_classes.iter().any(|class| class == "08")
                 {
                     UsbDecision::ReadOnly
-                } else if device.interface_classes.is_empty() {
+                } else if !device.interface_classes_complete {
                     UsbDecision::Unknown
                 } else {
                     UsbDecision::Allow
@@ -211,17 +214,30 @@ pub fn scan_sysfs(root: &Path) -> io::Result<Vec<UsbDevice>> {
         };
         let location = entry.file_name().to_string_lossy().into_owned();
         let prefix = format!("{location}:");
-        let mut interface_classes: Vec<_> = entries
+        let interfaces: Vec<_> = entries
             .iter()
-            .filter_map(|interface| {
+            .filter(|interface| {
                 interface
                     .file_name()
                     .to_str()
-                    .filter(|name| name.starts_with(&prefix))?;
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .collect();
+        let expected =
+            read_attr(&dir, "bNumInterfaces").and_then(|value| value.parse::<usize>().ok());
+        let mut interface_classes: Vec<_> = interfaces
+            .iter()
+            .filter_map(|interface| {
                 read_attr(&interface.path(), "bInterfaceClass")
+                    .filter(|class| {
+                        class.len() == 2 && class.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
                     .map(|class| class.to_ascii_lowercase())
             })
             .collect();
+        let interface_classes_complete = expected.is_some_and(|count| {
+            count > 0 && interfaces.len() == count && interface_classes.len() == count
+        });
         interface_classes.sort();
         interface_classes.dedup();
         devices.push(UsbDevice {
@@ -231,6 +247,7 @@ pub fn scan_sysfs(root: &Path) -> io::Result<Vec<UsbDevice>> {
             serial: read_attr(&dir, "serial"),
             class: read_attr(&dir, "bDeviceClass"),
             interface_classes,
+            interface_classes_complete,
         });
     }
     devices.sort_by(|left, right| {
@@ -257,6 +274,7 @@ mod tests {
             serial: Some("SERIAL".to_owned()),
             class: class.map(str::to_owned),
             interface_classes: Vec::new(),
+            interface_classes_complete: false,
         }
     }
 
@@ -265,6 +283,7 @@ mod tests {
         let storage = device("058f", "6387", Some("08"));
         let mut keyboard = device("046d", "c31c", Some("00"));
         keyboard.interface_classes = vec!["03".into()];
+        keyboard.interface_classes_complete = true;
 
         let audit = UsbPolicy {
             mode: UsbMode::Audit,
@@ -303,6 +322,46 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_composite_interface_data_never_reports_allow() {
+        let root = std::env::temp_dir().join(format!("zorva-usb-partial-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("1-1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("idVendor"), "1234").unwrap();
+        fs::write(dir.join("idProduct"), "5678").unwrap();
+        fs::write(dir.join("bDeviceClass"), "00").unwrap();
+        fs::write(dir.join("bNumInterfaces"), "2").unwrap();
+        let first = root.join("1-1:1.0");
+        fs::create_dir_all(&first).unwrap();
+        fs::write(first.join("bInterfaceClass"), "03").unwrap();
+        let policy = UsbPolicy {
+            mode: UsbMode::ReadOnly,
+            allowlist: vec![],
+        };
+        assert_eq!(
+            policy.evaluate(&scan_sysfs(&root).unwrap()[0]),
+            UsbDecision::Unknown
+        );
+        let second = root.join("1-1:1.1");
+        fs::create_dir_all(&second).unwrap();
+        fs::write(second.join("bInterfaceClass"), "invalid").unwrap();
+        assert_eq!(
+            policy.evaluate(&scan_sysfs(&root).unwrap()[0]),
+            UsbDecision::Unknown
+        );
+        fs::write(second.join("bInterfaceClass"), "03").unwrap();
+        assert_eq!(
+            policy.evaluate(&scan_sysfs(&root).unwrap()[0]),
+            UsbDecision::Allow
+        );
+        fs::write(second.join("bInterfaceClass"), "08").unwrap();
+        assert_eq!(
+            policy.evaluate(&scan_sysfs(&root).unwrap()[0]),
+            UsbDecision::ReadOnly
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn scans_a_fake_sysfs_tree() {
         let root: PathBuf =
             std::env::temp_dir().join(format!("zorva-usb-sysfs-{}", std::process::id()));
@@ -312,6 +371,7 @@ mod tests {
         fs::write(device_dir.join("idVendor"), "058F\n").expect("write vendor");
         fs::write(device_dir.join("idProduct"), "6387\n").expect("write product");
         fs::write(device_dir.join("bDeviceClass"), "08\n").expect("write class");
+        fs::write(device_dir.join("bNumInterfaces"), "1\n").unwrap();
         fs::write(device_dir.join("serial"), "ABC123\n").expect("write serial");
         let interface = root.join("1-1:1.0");
         fs::create_dir_all(&interface).unwrap();
@@ -324,6 +384,7 @@ mod tests {
         assert_eq!(devices[0].class.as_deref(), Some("08"));
         assert_eq!(devices[0].location, "1-1");
         assert_eq!(devices[0].interface_classes, ["08"]);
+        assert!(devices[0].interface_classes_complete);
         assert_eq!(devices[0].serial.as_deref(), Some("ABC123"));
 
         fs::remove_dir_all(&root).expect("cleanup");

@@ -19,6 +19,7 @@ type DeviceInstance = (
     Option<String>,
     Option<String>,
     Vec<String>,
+    bool,
 );
 
 fn device_instance(device: &UsbDevice) -> DeviceInstance {
@@ -29,6 +30,7 @@ fn device_instance(device: &UsbDevice) -> DeviceInstance {
         device.serial.clone(),
         device.class.clone(),
         device.interface_classes.clone(),
+        device.interface_classes_complete,
     )
 }
 
@@ -114,7 +116,7 @@ fn record_observations(
                 AlertSeverity::Medium
             },
             summary: format!(
-                "USB device {}: {identity} port {} serial {serial} class {class} interfaces {:?} decision {}",
+                "USB device {}: {identity} port {} serial {serial} class {class} interfaces {:?} complete {} decision {}",
                 if details_updated {
                     "details updated"
                 } else {
@@ -122,6 +124,7 @@ fn record_observations(
                 },
                 device.location,
                 device.interface_classes,
+                device.interface_classes_complete,
                 decision.as_str()
             ),
             target: identity,
@@ -213,6 +216,41 @@ mod tests {
         drop(conn);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reports_when_duplicate_class_interfaces_become_complete() {
+        let root = std::env::temp_dir().join(format!("zorva-usb-complete-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        make_device(&root, "1-1");
+        std::fs::write(root.join("1-1/bNumInterfaces"), "2").unwrap();
+        let first = root.join("1-1:1.0");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::write(first.join("bInterfaceClass"), "03").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let policy = UsbPolicy {
+            mode: UsbMode::ReadOnly,
+            allowlist: vec![],
+        };
+        let mut known = BTreeSet::new();
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        let second = root.join("1-1:1.1");
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(second.join("bInterfaceClass"), "03").unwrap();
+        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        let events = store.list_events(10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.summary.contains("complete false decision unknown"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.summary.contains("complete true decision allow"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -674,8 +674,9 @@ different ports are reported separately. The agent reports a reconnection when
 it observes the device absent during an earlier scan; a disconnect and reconnect
 between scans can be missed. The read-only decision includes mass storage
 identified by an interface class. In read-only mode, the decision is `unknown`
-when no interface class is available and the device class does not identify
-mass storage. The agent records another event if device or
+when the device class does not identify mass storage and not every interface
+reported by the active configuration has a readable class. The event records
+whether interface class information is complete. The agent records another event if device or
 interface class information changes after the first scan. The standalone
 service uses `EEP_USB_MODE`, `EEP_USB_ALLOWLIST` and `EEP_USB_INTERVAL_SECS`.
 
