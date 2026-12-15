@@ -6734,12 +6734,13 @@ mod tests {
         });
 
         let state = AppState::in_memory_with_oidc(OidcConfig {
-            client_id: "mdm".to_owned(),
+            client_id: "mdm + & client".to_owned(),
             client_secret: "secret".to_owned(),
-            auth_url: format!("http://{addr}/auth"),
+            auth_url: format!("http://{addr}/auth?tenant=one%20two"),
             token_url: format!("http://{addr}/token"),
             userinfo_url: format!("http://{addr}/userinfo"),
-            redirect_uri: "https://mdm.example.com/api/v1/auth/oidc/callback".to_owned(),
+            redirect_uri: "https://mdm.example.com/api/v1/auth/oidc/callback?foo=1&bar=2"
+                .to_owned(),
         });
         let app = build_router(state, &[]);
 
@@ -6761,6 +6762,19 @@ mod tests {
         )
         .expect("json");
         let state_nonce = start_val["state"].as_str().expect("state");
+        let authorize_url =
+            reqwest::Url::parse(start_val["authorize_url"].as_str().unwrap()).unwrap();
+        let params: std::collections::HashMap<_, _> =
+            authorize_url.query_pairs().into_owned().collect();
+        assert_eq!(params.get("tenant").unwrap(), "one two");
+        assert_eq!(params.get("response_type").unwrap(), "code");
+        assert_eq!(params.get("client_id").unwrap(), "mdm + & client");
+        assert_eq!(
+            params.get("redirect_uri").unwrap(),
+            "https://mdm.example.com/api/v1/auth/oidc/callback?foo=1&bar=2"
+        );
+        assert_eq!(params.get("scope").unwrap(), "openid email profile");
+        assert_eq!(params.get("state").unwrap(), state_nonce);
 
         let cb = app
             .oneshot(
@@ -6775,6 +6789,28 @@ mod tests {
             .expect("call");
         assert_eq!(cb.status(), StatusCode::OK);
         assert!(cb.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn oidc_login_rejects_invalid_authorization_url() {
+        let state = AppState::in_memory_with_oidc(OidcConfig {
+            client_id: "client".into(),
+            client_secret: "secret".into(),
+            auth_url: "not a URL".into(),
+            token_url: "https://example.test/token".into(),
+            userinfo_url: "https://example.test/userinfo".into(),
+            redirect_uri: "https://example.test/callback".into(),
+        });
+        let response = build_router(state, &[])
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/oidc/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

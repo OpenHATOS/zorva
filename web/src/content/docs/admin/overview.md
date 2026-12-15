@@ -243,6 +243,9 @@ With PostgreSQL, browser sign-in challenges and OIDC login state are stored
 in the database and expire. Each challenge or state can be used once. A
 nonzero sign-in counter must advance; a zero counter does not erase an earlier
 nonzero value. Database migration 29 adds the temporary authentication tables.
+The OIDC authorization endpoint can include its own query parameters. The
+server encodes the client ID and callback URL when it constructs the sign-in
+URL. An invalid authorization endpoint produces a configuration error.
 
 For a source deployment, build the console with Node.js 24 and set
 `ZORVA_CONSOLE_DIR` to the absolute path to the generated directory.

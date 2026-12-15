@@ -5325,7 +5325,7 @@
             "description": "Authorization URL and single-use state"
           },
           "400": {
-            "description": "OIDC provider not configured"
+            "description": "OIDC provider not configured or authorization URL invalid"
           },
           "500": {
             "description": "State or random generation failure"

@@ -674,7 +674,7 @@ pub(crate) struct OidcLoginStartResponse {
 
 #[utoipa::path(get, path = "/api/v1/auth/oidc/login",
     responses((status = 200, description = "Authorization URL and single-use state", body = OidcLoginStartSchema),
-              (status = 400, description = "OIDC provider not configured"),
+              (status = 400, description = "OIDC provider not configured or authorization URL invalid"),
               (status = 500, description = "State or random generation failure")))]
 pub(crate) async fn oidc_login_start(
     State(state): State<AppState>,
@@ -684,6 +684,13 @@ pub(crate) async fn oidc_login_start(
             "OIDC provider not configured".to_owned(),
         ));
     };
+    let mut url = reqwest::Url::parse(&oidc.auth_url)
+        .map_err(|_| ApiError::BadRequest("invalid OIDC authorization URL".to_owned()))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return Err(ApiError::BadRequest(
+            "invalid OIDC authorization URL".to_owned(),
+        ));
+    }
     let nonce = generate_random_token().map_err(|_| ApiError::Internal)?;
     let expires_at = Utc::now() + ChronoDuration::minutes(10);
     match &state.store {
@@ -711,12 +718,14 @@ pub(crate) async fn oidc_login_start(
                 .map_err(|_| ApiError::Internal)?;
         }
     }
-    let url = format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email%20profile&state={nonce}",
-        oidc.auth_url, oidc.client_id, oidc.redirect_uri
-    );
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &oidc.client_id)
+        .append_pair("redirect_uri", &oidc.redirect_uri)
+        .append_pair("scope", "openid email profile")
+        .append_pair("state", &nonce);
     Ok(Json(OidcLoginStartResponse {
-        authorize_url: url,
+        authorize_url: url.into(),
         state: nonce,
     }))
 }
