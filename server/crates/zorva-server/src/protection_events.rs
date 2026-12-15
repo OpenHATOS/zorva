@@ -266,13 +266,13 @@ mod replay_tests {
     }
 
     #[tokio::test]
-    async fn synced_execution_outcomes_drive_ocsf_status() {
+    async fn synced_execution_outcomes_drive_ocsf_control_fields() {
         let store = DeviceStore::Memory(Arc::new(RwLock::new(crate::MemoryStore::default())));
         let device = DeviceId::new();
-        for (outcome, expected_block) in [
-            ("audited", false),
-            ("unconfirmed", false),
-            ("blocked", true),
+        for (outcome, expected_action, expected_disposition) in [
+            ("audited", Some(3), None),
+            ("unconfirmed", None, None),
+            ("blocked", Some(2), Some(2)),
         ] {
             let mut wire = serde_json::to_value(event()).unwrap();
             wire["id"] = serde_json::json!(uuid::Uuid::new_v4());
@@ -286,7 +286,19 @@ mod replay_tests {
                 .await
                 .unwrap();
             let exported = super::ocsf_event(device.as_uuid(), &inserted[0]).unwrap();
-            assert_eq!(exported.get("status_id").is_some(), expected_block);
+            assert!(exported.get("status_id").is_none());
+            assert_eq!(
+                exported
+                    .get("action_id")
+                    .and_then(serde_json::Value::as_u64),
+                expected_action
+            );
+            assert_eq!(
+                exported
+                    .get("disposition_id")
+                    .and_then(serde_json::Value::as_u64),
+                expected_disposition
+            );
         }
     }
 

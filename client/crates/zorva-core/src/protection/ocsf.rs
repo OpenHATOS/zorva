@@ -140,6 +140,8 @@ const fn status(kind: EventKind) -> Option<(u32, &'static str)> {
 struct OcsfMetadata {
     version: &'static str,
     product: OcsfProduct,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    profiles: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -225,6 +227,14 @@ pub struct OcsfEvent {
     status_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disposition_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disposition: Option<&'static str>,
     metadata: OcsfMetadata,
     message: String,
     finding_info: OcsfFindingInfo,
@@ -236,21 +246,34 @@ pub struct OcsfEvent {
     attacks: Vec<OcsfAttack>,
 }
 
+type ControlOutcome = (
+    Option<u32>,
+    Option<&'static str>,
+    Option<u32>,
+    Option<&'static str>,
+);
+
+fn control_outcome(event: &SecurityEvent) -> ControlOutcome {
+    match (event.kind, event.execution_outcome) {
+        (EventKind::ExecutionBlocked, Some(ExecutionOutcome::Blocked)) => {
+            (Some(2), Some("Denied"), Some(2), Some("Blocked"))
+        }
+        (EventKind::ExecutionBlocked, Some(ExecutionOutcome::Audited)) => {
+            (Some(3), Some("Observed"), None, None)
+        }
+        _ => (None, None, None, None),
+    }
+}
+
 /// Projects one local security event into an OCSF event.
 #[must_use]
 pub fn project(event: &SecurityEvent) -> OcsfEvent {
     let (class, activity_id) = class_and_activity(event.kind);
-    let event_status = if event.kind == EventKind::ExecutionBlocked
-        && event.execution_outcome == Some(ExecutionOutcome::Blocked)
-    {
-        Some((2, "Failure"))
-    } else {
-        status(event.kind)
-    };
-    let (status_id, status) = match event_status {
+    let (status_id, status) = match status(event.kind) {
         Some((id, name)) => (Some(id), Some(name)),
         None => (None, None),
     };
+    let (action_id, action, disposition_id, disposition) = control_outcome(event);
     let mut observables = vec![OcsfObservable {
         name: "unmapped.target",
         type_id: 99,
@@ -303,11 +326,20 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         time: event.occurred_at.as_millisecond(),
         status_id,
         status,
+        action_id,
+        action,
+        disposition_id,
+        disposition,
         metadata: OcsfMetadata {
             version: OCSF_VERSION,
             product: OcsfProduct {
                 name: "Zorva",
                 vendor_name: "OpenHATOS",
+            },
+            profiles: if action_id.is_some() {
+                vec!["security_control"]
+            } else {
+                Vec::new()
             },
         },
         message: event.summary.clone(),
@@ -507,18 +539,31 @@ mod tests {
     }
 
     #[test]
-    fn execution_status_requires_a_confirmed_block() {
+    fn execution_control_outcomes_are_not_finding_workflow_statuses() {
         let mut sample = event(EventKind::ExecutionBlocked, AlertSeverity::High);
-        for outcome in [
-            None,
-            Some(ExecutionOutcome::Audited),
-            Some(ExecutionOutcome::Unconfirmed),
-        ] {
+        for outcome in [None, Some(ExecutionOutcome::Unconfirmed)] {
             sample.execution_outcome = outcome;
             assert!(json(&sample).get("status_id").is_none());
+            assert!(json(&sample).get("action_id").is_none());
+            assert!(json(&sample).get("disposition_id").is_none());
         }
+        sample.execution_outcome = Some(ExecutionOutcome::Audited);
+        let audited = json(&sample);
+        assert!(audited.get("status_id").is_none());
+        assert_eq!(audited["action_id"], 3);
+        assert_eq!(audited["action"], "Observed");
+        assert!(audited.get("disposition_id").is_none());
         sample.execution_outcome = Some(ExecutionOutcome::Blocked);
-        assert_eq!(json(&sample)["status_id"], 2);
+        let blocked = json(&sample);
+        assert!(blocked.get("status_id").is_none());
+        assert_eq!(blocked["action_id"], 2);
+        assert_eq!(blocked["action"], "Denied");
+        assert_eq!(blocked["disposition_id"], 2);
+        assert_eq!(blocked["disposition"], "Blocked");
+        assert_eq!(
+            blocked["metadata"]["profiles"],
+            serde_json::json!(["security_control"])
+        );
     }
 
     #[test]

@@ -618,8 +618,12 @@ The event summary distinguishes an audit observation from a confirmed block.
 If the guard cannot send a response to the kernel, the summary says the outcome
 is unconfirmed. A policy block does not by itself mean a file is malicious.
 New execution-policy events include an `execution_outcome` value: `blocked`,
-`audited` or `unconfirmed`. Older events may omit it. The OCSF export marks
-an execution event as a failure only when the outcome is `blocked`.
+`audited` or `unconfirmed`. Older events may omit it. In the OCSF export, a
+confirmed block uses the security-control action `Denied` and disposition
+`Blocked`. Audit observations use action `Observed`. An unconfirmed or absent
+outcome does not claim an action or disposition. Finding `status_id` is not
+used for the control outcome. Update consumers that used `status_id` to detect
+execution blocks.
 
 Set `ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true` with
 `ZORVA_PROTECTION_EXEC_TIMEOUT_MS` to allow execution in the watched
