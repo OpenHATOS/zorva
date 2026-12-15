@@ -1037,8 +1037,12 @@ To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The desktop and the local
 `zorva-cli inventory vulns` report flag package advisory CVEs found in this
-catalog. RPM advisory matching compares epoch, version and release, and treats
-a missing epoch as zero. Flatpak applications and runtimes with no usable
+catalog. If the RPM inventory query fails, the agent retains its previous RPM
+inventory and marks package update and advisory queries unavailable. Flatpak
+and firmware inventory still refresh independently. Local vulnerability reports can
+match available Flatpak data even when no RPM inventory exists. They show the
+last RPM refresh result and the collection time when available. RPM advisory matching
+compares epoch, version and release, and treats a missing epoch as zero. Flatpak applications and runtimes with no usable
 version are excluded from OSV version matching; the desktop and explicit-feed
 CLI reports note incomplete coverage, including when application collection
 fails or an older agent does not report its status. Both report when

@@ -59,6 +59,12 @@ pub struct LocalVulnerabilities {
     /// Last modification time of the known-exploited catalog, if available.
     #[serde(default)]
     pub kev_updated_at: Option<DateTime<Utc>>,
+    /// Whether the most recent RPM inventory collection succeeded; absent on older agents.
+    #[serde(default)]
+    pub rpm_inventory_last_refresh_ok: Option<bool>,
+    /// Collection time of the RPM inventory used for matching, when available.
+    #[serde(default)]
+    pub rpm_inventory_collected_at: Option<DateTime<Utc>>,
     /// Whether Flatpak inventory was available for matching.
     pub flatpak_included: bool,
     /// Applications without a usable version; absent when collection failed or was not reported.

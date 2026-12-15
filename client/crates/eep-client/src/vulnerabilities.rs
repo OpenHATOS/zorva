@@ -45,6 +45,14 @@ impl VulnerabilityReports {
                     report.findings.len(),
                     report.cache_updated_at
                 ));
+                match report.rpm_inventory_last_refresh_ok {
+                    Some(true) => {},
+                    Some(false) => lines.push("RPM inventory refresh failed; matches may be incomplete or based on an older inventory.".into()),
+                    None => lines.push("RPM inventory refresh status is unknown.".into()),
+                }
+                if let Some(updated) = report.rpm_inventory_collected_at {
+                    lines.push(format!("RPM inventory collected {updated}"));
+                }
                 if report.kev_updated_at.is_none() {
                     lines.push(
                         "Known-exploited catalog unavailable; exploitation status is unknown."
@@ -169,6 +177,32 @@ mod tests {
         assert!(lines.contains("Fedora security advisories: 0"));
         assert!(lines.contains("exploitation status is unknown"));
         task.abort();
+    }
+
+    #[test]
+    fn reports_failed_or_unknown_rpm_refresh_without_calling_results_clean() {
+        let mut report: zorva_ipc::LocalVulnerabilities =
+            serde_json::from_value(serde_json::json!({
+                "cache_updated_at":"2026-01-01T00:00:00Z", "flatpak_included":true, "findings":[]
+            }))
+            .unwrap();
+        let results = |report| VulnerabilityReports {
+            osv: Ok(report),
+            fedora: Err("unavailable".into()),
+        };
+        assert!(
+            results(report.clone())
+                .lines()
+                .join("\n")
+                .contains("RPM inventory refresh status is unknown")
+        );
+        report.rpm_inventory_last_refresh_ok = Some(false);
+        assert!(
+            results(report)
+                .lines()
+                .join("\n")
+                .contains("RPM inventory refresh failed")
+        );
     }
 
     #[tokio::test]

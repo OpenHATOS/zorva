@@ -512,6 +512,14 @@ impl App {
                     report.cache_updated_at
                 ))]
                 .spacing(4);
+                match report.rpm_inventory_last_refresh_ok {
+                    Some(true) => {},
+                    Some(false) => items = items.push(text("RPM inventory refresh failed; matches may be incomplete or based on an older inventory.")),
+                    None => items = items.push(text("RPM inventory refresh status is unknown.")),
+                }
+                if let Some(updated) = report.rpm_inventory_collected_at {
+                    items = items.push(text(format!("RPM inventory collected {updated}")));
+                }
                 if !report.flatpak_included {
                     items =
                         items.push(text("Flatpak inventory was not available for this report."));

@@ -256,6 +256,7 @@ struct InnerState {
     enrollment_token: Option<String>,
     last_sync: Option<DateTime<Utc>>,
     packages: Option<PackageInventory>,
+    rpm_inventory_last_refresh_ok: Option<bool>,
     flatpak: Option<FlatpakInventory>,
     firmware: Option<FirmwareInventory>,
     active_bundle: Option<SignedPolicyBundle>,
@@ -307,6 +308,16 @@ pub struct ServiceState {
     provider_cache: Arc<std::sync::RwLock<providers::ProviderInventoryCache>>,
     disk_posture_cache: Arc<std::sync::RwLock<Option<zorva_core::DiskEncryptionPosture>>>,
     authorizer: Arc<dyn LocalAuthorizer>,
+}
+
+struct CollectedInventory {
+    packages: Result<zorva_core::PackageInventory, fedora_packages::CollectorError>,
+    reboot_required: bool,
+    repo_audit: zorva_core::RepoAuditReport,
+    flatpak: zorva_core::FlatpakInventory,
+    firmware: zorva_core::FirmwareInventory,
+    disk_posture: zorva_core::DiskEncryptionPosture,
+    facts: BTreeMap<String, String>,
 }
 
 impl ServiceState {
@@ -471,6 +482,7 @@ impl ServiceState {
                 enrollment_token: enrollment_token.clone(),
                 last_sync: None,
                 packages: None,
+                rpm_inventory_last_refresh_ok: None,
                 flatpak: None,
                 firmware: None,
                 active_bundle,
@@ -705,54 +717,19 @@ impl ServiceState {
                 require_disk_encryption,
             );
             let runtime_facts = facts::collect_local_facts(fact_categories.as_ref());
-            (
-                inv,
-                reboot,
+            CollectedInventory {
+                packages: inv,
+                reboot_required: reboot,
                 repo_audit,
-                flatpak_inv,
-                firmware_inv,
+                flatpak: flatpak_inv,
+                firmware: firmware_inv,
                 disk_posture,
-                runtime_facts,
-            )
+                facts: runtime_facts,
+            }
         })
         .await;
         match collected {
-            Ok((
-                Ok(inventory),
-                reboot_required,
-                repo_audit_report,
-                flatpak_inv,
-                firmware_inv,
-                disk_posture,
-                runtime_facts,
-            )) => {
-                let mut guard = self.inner.write().await;
-                guard.device.status.package_summary = inventory.summary.clone();
-                guard.device.status.last_seen = inventory.collected_at;
-                guard.device.status.reboot_required = reboot_required;
-                guard.device.status.facts = runtime_facts;
-                guard.device.status.repo_audit = Some(repo_audit_report.clone());
-                guard.device.status.flatpak_summary = Some(flatpak_inv.summary.clone());
-                guard.device.status.firmware_summary = Some(firmware_inv.summary.clone());
-                guard.device.status.disk_encryption = Some(disk_posture.clone());
-                if let Ok(mut dc) = self.disk_posture_cache.write() {
-                    *dc = Some(disk_posture);
-                }
-                guard.packages = Some(inventory.clone());
-                guard.flatpak = Some(flatpak_inv.clone());
-                guard.firmware = Some(firmware_inv.clone());
-                if let Ok(mut cache) = self.provider_cache.write() {
-                    cache.packages = Some(inventory);
-                    cache.repo_audit = Some(repo_audit_report);
-                    cache.reboot_required = reboot_required;
-                    cache.flatpak = Some(flatpak_inv);
-                    cache.firmware = Some(firmware_inv);
-                }
-            }
-            Ok((Err(err), _, _, _, _, _, _)) => {
-                tracing::warn!(%err, "package inventory collection failed");
-                self.mark_package_queries_unavailable().await;
-            }
+            Ok(inventory) => self.apply_collected_inventory(inventory).await,
             Err(err) => {
                 tracing::error!(%err, "package inventory worker panicked");
                 self.mark_package_queries_unavailable().await;
@@ -760,9 +737,59 @@ impl ServiceState {
         }
     }
 
-    async fn mark_package_queries_unavailable(&self) {
-        use zorva_core::PackageDataStatus;
+    async fn apply_collected_inventory(&self, inventory: CollectedInventory) {
+        let CollectedInventory {
+            packages,
+            reboot_required,
+            repo_audit,
+            flatpak,
+            firmware,
+            disk_posture,
+            facts,
+        } = inventory;
         let mut guard = self.inner.write().await;
+        guard.device.status.facts = facts;
+        guard.device.status.flatpak_summary = Some(flatpak.summary.clone());
+        guard.device.status.firmware_summary = Some(firmware.summary.clone());
+        guard.device.status.disk_encryption = Some(disk_posture.clone());
+        if let Ok(mut cache) = self.disk_posture_cache.write() {
+            *cache = Some(disk_posture);
+        }
+        guard.flatpak = Some(flatpak.clone());
+        guard.firmware = Some(firmware.clone());
+        if let Ok(mut cache) = self.provider_cache.write() {
+            cache.flatpak = Some(flatpak);
+            cache.firmware = Some(firmware);
+        }
+        match packages {
+            Ok(inventory) => {
+                guard.device.status.reboot_required = reboot_required;
+                guard.device.status.repo_audit = Some(repo_audit.clone());
+                guard.device.status.package_summary = inventory.summary.clone();
+                guard.device.status.last_seen = inventory.collected_at;
+                guard.packages = Some(inventory.clone());
+                guard.rpm_inventory_last_refresh_ok = Some(true);
+                if let Ok(mut cache) = self.provider_cache.write() {
+                    cache.packages = Some(inventory);
+                    cache.repo_audit = Some(repo_audit);
+                    cache.reboot_required = reboot_required;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "package inventory collection failed");
+                self.mark_package_queries_unavailable_locked(&mut guard);
+            }
+        }
+    }
+
+    async fn mark_package_queries_unavailable(&self) {
+        let mut guard = self.inner.write().await;
+        self.mark_package_queries_unavailable_locked(&mut guard);
+    }
+
+    fn mark_package_queries_unavailable_locked(&self, guard: &mut InnerState) {
+        use zorva_core::PackageDataStatus;
+        guard.rpm_inventory_last_refresh_ok = Some(false);
         guard.device.status.package_summary.updates_status = PackageDataStatus::Unavailable;
         guard
             .device
@@ -1535,71 +1562,69 @@ fn package_advisory_report(
 async fn get_vulnerabilities(
     State(state): State<ServiceState>,
 ) -> Result<Json<zorva_ipc::LocalVulnerabilities>, StatusCode> {
-    let (
-        installed,
-        sources,
-        flatpak_included,
-        apps_unversioned,
-        runtimes_included,
-        runtimes_unversioned,
-    ) = {
+    let (installed, sources, coverage) = {
         use zorva_core::protection::advisories::{PackageSource, inventory_software, rpm_source};
         let guard = state.inner.read().await;
-        let packages = guard
-            .packages
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if guard.packages.is_none() && guard.flatpak.is_none() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let source = rpm_source(guard.device.platform, &guard.device.status.os_version);
+        let empty = PackageInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
+        let packages = guard.packages.as_ref().unwrap_or(&empty);
         let installed = inventory_software(packages, guard.flatpak.as_ref(), &source);
-        let mut sources = vec![source];
+        let mut sources = Vec::new();
+        if guard.packages.is_some() {
+            sources.push(source);
+        }
         if guard.flatpak.is_some() {
             sources.push(PackageSource::Flatpak);
         }
         (
             installed,
             sources,
-            guard.flatpak.is_some(),
-            guard
-                .flatpak
-                .as_ref()
-                .filter(|inventory| inventory.apps_collected)
-                .map(|inventory| {
+            VulnerabilityInventoryCoverage {
+                rpm_inventory_last_refresh_ok: guard.rpm_inventory_last_refresh_ok,
+                rpm_inventory_collected_at: guard
+                    .packages
+                    .as_ref()
+                    .map(|inventory| inventory.collected_at),
+                flatpak_included: guard.flatpak.is_some(),
+                flatpak_apps_unversioned: guard
+                    .flatpak
+                    .as_ref()
+                    .filter(|inventory| inventory.apps_collected)
+                    .map(|inventory| {
+                        inventory
+                            .apps
+                            .iter()
+                            .filter(|app| {
+                                !zorva_core::protection::advisories::flatpak_version_known(
+                                    &app.version,
+                                )
+                            })
+                            .count()
+                    }),
+                flatpak_runtimes_included: guard
+                    .flatpak
+                    .as_ref()
+                    .is_some_and(|inventory| inventory.runtimes_collected),
+                flatpak_runtimes_unversioned: guard.flatpak.as_ref().map_or(0, |inventory| {
                     inventory
-                        .apps
+                        .runtimes
                         .iter()
-                        .filter(|app| {
-                            !zorva_core::protection::advisories::flatpak_version_known(&app.version)
+                        .filter(|runtime| {
+                            runtime.version.as_deref().is_none_or(|version| {
+                                !zorva_core::protection::advisories::flatpak_version_known(version)
+                            })
                         })
                         .count()
                 }),
-            guard
-                .flatpak
-                .as_ref()
-                .is_some_and(|inventory| inventory.runtimes_collected),
-            guard.flatpak.as_ref().map_or(0, |inventory| {
-                inventory
-                    .runtimes
-                    .iter()
-                    .filter(|runtime| {
-                        runtime.version.as_deref().is_none_or(|version| {
-                            !zorva_core::protection::advisories::flatpak_version_known(version)
-                        })
-                    })
-                    .count()
-            }),
+            },
         )
     };
     let path = state.advisory_cache_path.clone();
     tokio::task::spawn_blocking(move || {
-        local_vulnerabilities(
-            &path,
-            installed,
-            &sources,
-            flatpak_included,
-            apps_unversioned,
-            runtimes_included,
-            runtimes_unversioned,
-        )
+        local_vulnerabilities(&path, installed, &sources, &coverage)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -1607,14 +1632,20 @@ async fn get_vulnerabilities(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
-fn local_vulnerabilities(
-    path: &std::path::Path,
-    installed: Vec<zorva_core::protection::advisories::InstalledSoftware>,
-    sources: &[zorva_core::protection::advisories::PackageSource],
+struct VulnerabilityInventoryCoverage {
+    rpm_inventory_last_refresh_ok: Option<bool>,
+    rpm_inventory_collected_at: Option<DateTime<Utc>>,
     flatpak_included: bool,
     flatpak_apps_unversioned: Option<usize>,
     flatpak_runtimes_included: bool,
     flatpak_runtimes_unversioned: usize,
+}
+
+fn local_vulnerabilities(
+    path: &std::path::Path,
+    installed: Vec<zorva_core::protection::advisories::InstalledSoftware>,
+    sources: &[zorva_core::protection::advisories::PackageSource],
+    inventory_coverage: &VulnerabilityInventoryCoverage,
 ) -> Result<zorva_ipc::LocalVulnerabilities, String> {
     use zorva_core::protection::advisories::{
         advisories_from_osv_json, annotate_known_exploited, ecosystem_coverage,
@@ -1636,10 +1667,12 @@ fn local_vulnerabilities(
     Ok(zorva_ipc::LocalVulnerabilities {
         cache_updated_at: updated,
         kev_updated_at: kev.map(|(_, updated)| updated),
-        flatpak_included,
-        flatpak_apps_unversioned,
-        flatpak_runtimes_included,
-        flatpak_runtimes_unversioned,
+        rpm_inventory_last_refresh_ok: inventory_coverage.rpm_inventory_last_refresh_ok,
+        rpm_inventory_collected_at: inventory_coverage.rpm_inventory_collected_at,
+        flatpak_included: inventory_coverage.flatpak_included,
+        flatpak_apps_unversioned: inventory_coverage.flatpak_apps_unversioned,
+        flatpak_runtimes_included: inventory_coverage.flatpak_runtimes_included,
+        flatpak_runtimes_unversioned: inventory_coverage.flatpak_runtimes_unversioned,
         unscoped_advisories: coverage.unscoped_advisories,
         ignored_ecosystems: coverage.ignored_ecosystems,
         findings: match_scoped_advisories(installed, &advisories),
@@ -2936,6 +2969,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rpm_failure_does_not_discard_independent_inventory() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let previous = PackageInventory::from_parts(Utc::now(), vec![], vec![], vec![]);
+        {
+            let mut guard = state.inner.write().await;
+            guard.device.status.package_summary = previous.summary.clone();
+            guard.packages = Some(previous.clone());
+        }
+        let flatpak = zorva_core::FlatpakInventory::from_parts(
+            Utc::now(),
+            vec![zorva_core::FlatpakApp {
+                app_id: "org.example.App".into(),
+                name: "App".into(),
+                version: "1".into(),
+                branch: "stable".into(),
+                origin: "remote".into(),
+                installation: zorva_core::FlatpakInstallation::System,
+                runtime: None,
+            }],
+            vec![],
+            vec![],
+        );
+        let firmware =
+            zorva_core::FirmwareInventory::from_parts(Utc::now(), Some("HSI:2".into()), vec![]);
+        let repo_audit = zorva_core::RepoAuditReport {
+            repos: vec![],
+            trusted_keys: vec![],
+            unsigned_packages: vec![],
+            violations: vec![],
+            compliant: true,
+        };
+        let disk_posture = zorva_core::DiskEncryptionPosture {
+            root_encrypted: true,
+            ..Default::default()
+        };
+        let facts = BTreeMap::from([("source".into(), "fresh".into())]);
+        state
+            .apply_collected_inventory(CollectedInventory {
+                packages: Err(fedora_packages::CollectorError::InvalidAdvisoryFormat),
+                reboot_required: true,
+                repo_audit,
+                flatpak: flatpak.clone(),
+                firmware: firmware.clone(),
+                disk_posture: disk_posture.clone(),
+                facts: facts.clone(),
+            })
+            .await;
+        {
+            let guard = state.inner.read().await;
+            assert_eq!(guard.flatpak.as_ref(), Some(&flatpak));
+            assert_eq!(guard.firmware.as_ref(), Some(&firmware));
+            assert_eq!(guard.device.status.facts, facts);
+            assert_eq!(
+                guard.device.status.disk_encryption.as_ref(),
+                Some(&disk_posture)
+            );
+            assert!(!guard.device.status.reboot_required);
+            assert!(guard.device.status.repo_audit.is_none());
+            assert_eq!(
+                guard.packages.as_ref().unwrap().collected_at,
+                previous.collected_at
+            );
+            assert_eq!(
+                guard.packages.as_ref().unwrap().summary.updates_status,
+                zorva_core::PackageDataStatus::Unavailable
+            );
+            let cache = state.provider_cache.read().unwrap();
+            assert_eq!(cache.flatpak.as_ref(), Some(&flatpak));
+            assert_eq!(cache.firmware.as_ref(), Some(&firmware));
+            assert_eq!(
+                cache
+                    .packages
+                    .as_ref()
+                    .unwrap()
+                    .summary
+                    .security_advisories_status,
+                zorva_core::PackageDataStatus::Unavailable
+            );
+            assert_eq!(guard.rpm_inventory_last_refresh_ok, Some(false));
+        }
+        let fresh = PackageInventory::from_parts(Utc::now(), vec![], vec![], vec![]);
+        state
+            .apply_collected_inventory(CollectedInventory {
+                packages: Ok(fresh.clone()),
+                reboot_required: false,
+                repo_audit: zorva_core::RepoAuditReport {
+                    repos: vec![],
+                    trusted_keys: vec![],
+                    unsigned_packages: vec![],
+                    violations: vec![],
+                    compliant: true,
+                },
+                flatpak,
+                firmware,
+                disk_posture,
+                facts: BTreeMap::new(),
+            })
+            .await;
+        let guard = state.inner.read().await;
+        assert_eq!(guard.rpm_inventory_last_refresh_ok, Some(true));
+        assert_eq!(guard.packages.as_ref(), Some(&fresh));
+    }
+
+    #[tokio::test]
     async fn failed_inventory_refresh_marks_cached_queries_unavailable() {
         let state = ServiceState::new(&ServiceConfig::default());
         let inventory = PackageInventory::from_parts(Utc::now(), vec![], vec![], vec![]);
@@ -3044,10 +3181,81 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(report.flatpak_apps_unversioned, None);
+        assert_eq!(report.rpm_inventory_last_refresh_ok, None);
+        assert_eq!(report.rpm_inventory_collected_at, None);
         let mut wire = serde_json::to_value(report).unwrap();
         wire["flatpak_apps_unversioned"] = serde_json::json!(2);
         let report: zorva_ipc::LocalVulnerabilities = serde_json::from_value(wire).unwrap();
         assert_eq!(report.flatpak_apps_unversioned, Some(2));
+    }
+
+    #[tokio::test]
+    async fn flatpak_vulnerabilities_remain_available_when_rpm_is_unavailable() {
+        let dir = std::env::temp_dir().join(format!("zorva-flatpak-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("osv.json");
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.App","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        let state = ServiceState::new(&ServiceConfig {
+            advisory_cache_path: path,
+            ..ServiceConfig::default()
+        });
+        let flatpak = FlatpakInventory::from_parts(
+            Utc::now(),
+            vec![zorva_core::FlatpakApp {
+                app_id: "org.example.App".into(),
+                name: "App".into(),
+                version: "1.0".into(),
+                branch: "stable".into(),
+                origin: "remote".into(),
+                installation: zorva_core::FlatpakInstallation::System,
+                runtime: None,
+            }],
+            vec![],
+            vec![],
+        );
+        {
+            let mut guard = state.inner.write().await;
+            guard.flatpak = Some(flatpak);
+            guard.rpm_inventory_last_refresh_ok = Some(false);
+        }
+        let app = build_router(state.clone());
+        let request = || {
+            Request::builder()
+                .uri("/v1/vulnerabilities")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report.rpm_inventory_last_refresh_ok, Some(false));
+        assert_eq!(report.rpm_inventory_collected_at, None);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.package == "org.example.App")
+        );
+        {
+            let mut guard = state.inner.write().await;
+            guard.packages = Some(PackageInventory::from_parts(
+                Utc::now(),
+                vec![],
+                vec![],
+                vec![],
+            ));
+        }
+        let response = app.oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report.rpm_inventory_last_refresh_ok, Some(false));
+        assert!(report.rpm_inventory_collected_at.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
