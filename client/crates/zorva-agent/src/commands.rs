@@ -98,6 +98,12 @@ impl RemoteCommandExecutor for SystemRemoteCommandExecutor {
 }
 
 fn run_cmd(bin: &str, args: &[&str]) -> Result<String, String> {
+    // Remote commands name Linux tools. Other hosts must not start any process.
+    if !crate::host::linux_commands_available() {
+        return Err(format!(
+            "{bin} is a Linux tool and cannot run on this platform"
+        ));
+    }
     let output = Command::new(bin)
         .args(args)
         .output()
@@ -186,6 +192,18 @@ impl CommandQueueProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn remote_commands_never_start_linux_tools_off_linux() {
+        let exec = SystemRemoteCommandExecutor;
+        assert!(exec.lock_sessions().is_err());
+        assert!(exec.schedule_reboot().is_err());
+        assert!(exec.lockdown_vt().is_err());
+        assert!(exec.cryptographic_wipe("/dev/sda").is_err());
+        assert!(exec.isolate_host().is_err());
+        assert!(exec.release_isolation().is_err());
+    }
     use chrono::Duration;
     use std::sync::Mutex;
     use zorva_core::{PolicySigningKey, RemoteCommandPayload, sign_remote_command};

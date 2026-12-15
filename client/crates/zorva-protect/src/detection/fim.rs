@@ -245,6 +245,7 @@ pub async fn run_fim_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
@@ -347,6 +348,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn empty_baseline_reports_additions_and_missing_root_reports_removals() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-monitor-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -413,6 +415,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn non_utf8_path_generates_an_integrity_event() {
         use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
         let dir = std::env::temp_dir().join(format!("zorva-fim-bytes-{}", Uuid::new_v4()));
@@ -443,6 +446,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn monitored_directory_permission_change_creates_alert() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-dir-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();

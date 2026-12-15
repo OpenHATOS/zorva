@@ -10,8 +10,10 @@ use thiserror::Error;
 use zorva_core::protection::{ScanReport, ScanVerdict};
 
 /// Bounded audit-event queue capacity for `fanotify` denial logging.
+#[cfg(target_os = "linux")]
 const MAX_PENDING_AUDIT_EVENTS: usize = 256;
 /// Maximum concurrent `fanotify` permission-event scans in flight.
+#[cfg(target_os = "linux")]
 const MAX_CONCURRENT_SCANS: usize = 8;
 
 /// Policy controlling timeout, fail-open/fail-closed behavior, and verdict caching for `fanotify`.
@@ -922,7 +924,7 @@ pub fn start_fanotify_monitor(
     Err(FanotifyError::UnsupportedPlatform)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

@@ -201,6 +201,34 @@ jobs:
         if: steps.detect.outputs.present == 'true' && matrix.workspace == 'client'
         run: just license-boundary
 
+  rust-windows:
+    name: Rust client on Windows
+    # Builds and tests the client crates that run on Windows. Linux-only
+    # providers must not start here; the platform gate tests in zorva-agent
+    # check that.
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: client
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Cargo test tools
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-nextest
+
+      - name: Build the Windows client crates
+        run: cargo build --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli
+
+      - name: Run the Windows client unit tests
+        run: cargo nextest run --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli
+
   workflow-security:
     name: Workflow syntax and security
     runs-on: ubuntu-latest

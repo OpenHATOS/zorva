@@ -464,6 +464,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn collector_queries_all_runtimes_and_reports_partial_results() {
         use std::os::unix::fs::PermissionsExt as _;
         let directory =
@@ -491,6 +492,7 @@ esac
     }
 
     #[test]
+    #[cfg(unix)]
     fn user_collector_queries_only_user_installations() {
         use std::os::unix::fs::PermissionsExt as _;
         let directory =
@@ -514,6 +516,7 @@ esac
     }
 
     #[test]
+    #[cfg(unix)]
     fn collection_rejects_failed_malformed_and_non_utf8_output() {
         use std::os::unix::process::ExitStatusExt as _;
         let output = |status, stdout: &[u8]| std::process::Output {
