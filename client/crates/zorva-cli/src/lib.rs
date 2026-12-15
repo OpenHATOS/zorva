@@ -1,7 +1,6 @@
 //! Zorva command-line interface (`zorva-cli`).
 //!
 //! Communicates with the local `zorvad` daemon over IPC.
-#[cfg(target_os = "linux")]
 mod ocsf_log;
 #[cfg(target_os = "linux")]
 mod proc_snapshot;
@@ -1985,7 +1984,9 @@ mod tests {
         );
         std::fs::write(&path, "[]").unwrap();
         assert!(feed_file_age_warning(&path, "Advisory file").is_none());
-        std::fs::File::open(&path)
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
             .unwrap();
@@ -2327,7 +2328,10 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("cannot be named kev.json"));
+            assert!(
+                error.contains("cannot be named kev.json"),
+                "unexpected error: {error}"
+            );
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 "existing KEV catalog"

@@ -245,6 +245,7 @@ pub async fn run_fim_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
@@ -336,6 +337,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     async fn wait_for(mut ready: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(3), async {
             while !ready() {
@@ -347,6 +349,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn empty_baseline_reports_additions_and_missing_root_reports_removals() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-monitor-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -413,6 +416,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn non_utf8_path_generates_an_integrity_event() {
         use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
         let dir = std::env::temp_dir().join(format!("zorva-fim-bytes-{}", Uuid::new_v4()));
@@ -443,6 +447,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn monitored_directory_permission_change_creates_alert() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-dir-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -469,6 +474,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn large_file_changes_generate_an_unverified_alert_and_survive_restart() {
         use std::io::{Seek as _, Write as _};
@@ -515,6 +521,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn notifications_detect_changes_before_the_periodic_scan() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-notify-{}", Uuid::new_v4()));

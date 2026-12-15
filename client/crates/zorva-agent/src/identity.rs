@@ -33,7 +33,8 @@ impl DeviceIdentityStore {
     /// Detects whether a TPM 2.0 resource manager device (`/dev/tpmrm0`) is present.
     #[must_use]
     pub fn has_tpm2_device() -> bool {
-        Path::new("/dev/tpmrm0").exists()
+        // `systemd-creds` and `/dev/tpmrm0` exist only on Linux hosts.
+        crate::host::linux_commands_available() && Path::new("/dev/tpmrm0").exists()
     }
 
     /// Loads an existing [`DeviceIdentityKey`] or generates and seals a new one.

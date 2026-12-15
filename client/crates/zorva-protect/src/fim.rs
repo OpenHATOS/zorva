@@ -5,15 +5,23 @@
 //! Drift detection reports additions, removals and modifications.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs;
-use std::io::{self, Read as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use sha2::{Digest as _, Sha256};
 
 /// Maximum directory depth captured below a configured root.
@@ -70,6 +78,7 @@ pub struct FimChange {
     pub permission_changed: bool,
 }
 
+#[cfg(unix)]
 fn same_snapshot(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.is_file()
         && right.is_file()
@@ -85,6 +94,7 @@ fn same_snapshot(left: &fs::Metadata, right: &fs::Metadata) -> bool {
         && left.ctime_nsec() == right.ctime_nsec()
 }
 
+#[cfg(unix)]
 fn changed_during_capture() -> io::Error {
     io::Error::new(
         io::ErrorKind::Interrupted,
@@ -92,6 +102,7 @@ fn changed_during_capture() -> io::Error {
     )
 }
 
+#[cfg(unix)]
 fn hash_bounded(reader: &mut impl io::Read) -> io::Result<String> {
     let mut reader = reader.take(MAX_HASH_BYTES + 1);
     let mut hasher = Sha256::new();
@@ -112,6 +123,7 @@ fn hash_bounded(reader: &mut impl io::Read) -> io::Result<String> {
 }
 
 /// Hashes one regular file.
+#[cfg(unix)]
 fn digest(path: &Path, metadata: &fs::Metadata) -> io::Result<String> {
     if metadata.len() > MAX_HASH_BYTES {
         if !same_snapshot(metadata, &fs::symlink_metadata(path)?) {
@@ -136,6 +148,7 @@ fn digest(path: &Path, metadata: &fs::Metadata) -> io::Result<String> {
 }
 
 // Absolute UTF-8 paths start with `/`, so they cannot collide with this prefix.
+#[cfg(unix)]
 fn path_key(path: &Path) -> String {
     path.to_str().map_or_else(
         || format!("nonutf8-hex:{}", hex::encode(path.as_os_str().as_bytes())),
@@ -143,6 +156,7 @@ fn path_key(path: &Path) -> String {
     )
 }
 
+#[cfg(unix)]
 fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
@@ -203,6 +217,7 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
 /// creation can be reported. Symbolic links and
 /// non-regular files are skipped, and files beyond [`MAX_HASH_BYTES`] are
 /// recorded without a digest. Non-UTF-8 paths use a reversible hex key.
+#[cfg(unix)]
 pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
     let mut baseline = FimBaseline::new();
     for root in roots {
@@ -222,6 +237,23 @@ pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
         }
     }
     Ok(baseline)
+}
+
+/// Captures the baseline for the configured roots.
+///
+/// The baseline records Unix owner, group and permission bits, and inode
+/// identity. Hosts without these facts get an explicit error, so no drift
+/// check can pass with placeholder metadata.
+///
+/// # Errors
+///
+/// Always returns [`io::ErrorKind::Unsupported`] on non-Unix hosts.
+#[cfg(not(unix))]
+pub fn capture(_roots: &[PathBuf]) -> io::Result<FimBaseline> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "file integrity baselines need Unix ownership and permission data",
+    ))
 }
 
 /// Compares two baselines and returns the drift.
@@ -275,7 +307,7 @@ pub fn diff(previous: &FimBaseline, current: &FimBaseline) -> Vec<FimChange> {
     changes
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{FimChangeKind, MAX_HASH_BYTES, capture, diff, digest, hash_bounded};
     use std::fs;
@@ -483,5 +515,16 @@ mod tests {
         let restored = capture(std::slice::from_ref(&root)).unwrap();
         assert_eq!(diff(&missing, &restored)[0].kind, FimChangeKind::Added);
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod non_unix_tests {
+    use super::*;
+
+    #[test]
+    fn capture_reports_unsupported_without_placeholder_metadata() {
+        let error = capture(&[PathBuf::from(r"C:\Windows")]).expect_err("capture must not succeed");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }

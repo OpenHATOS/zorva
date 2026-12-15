@@ -1350,17 +1350,19 @@ mod tests {
     }
 
     async fn assert_management_reservation_in_store(mut state: AppState) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let app = build_router(state.clone(), &[]);
         let first = DeviceId::new();
         let second = DeviceId::new();
         let first_peer = crate::tests::register_test_device(&app, first, "first").await;
         let second_peer = crate::tests::register_test_device(&app, second, "second").await;
-        let request = |id, label: &str, key| MeshRegisterRequest {
+        // Use per-device fixtures so other PostgreSQL tests can register their own keys.
+        let request = |id: DeviceId, label: &str| MeshRegisterRequest {
             device_id: id,
-            wireguard_pubkey: fixture_mesh_key(key),
+            wireguard_pubkey: STANDARD.encode(id.as_uuid().as_bytes().repeat(2)),
             endpoints: Vec::new(),
             advertised_subnets: Vec::new(),
-            magic_dns_label: Some(label.to_owned()),
+            magic_dns_label: Some(format!("{label}-{id}")),
         };
         let mut config = crate::PublicEnrollConfig {
             bind_addr: "127.0.0.1:8443".parse().unwrap(),
@@ -1375,7 +1377,7 @@ mod tests {
         let Json(original) = register_mesh_node(
             State(state.clone()),
             Some(Extension(first_peer.clone())),
-            Json(request(first, "first", true)),
+            Json(request(first, "first")),
         )
         .await
         .unwrap();
@@ -1385,7 +1387,7 @@ mod tests {
         let error = register_mesh_node(
             State(state.clone()),
             Some(Extension(first_peer)),
-            Json(request(first, "changed", true)),
+            Json(request(first, "changed")),
         )
         .await
         .unwrap_err();
@@ -1409,7 +1411,7 @@ mod tests {
         let Json(next) = register_mesh_node(
             State(state),
             Some(Extension(second_peer)),
-            Json(request(second, "second", false)),
+            Json(request(second, "second")),
         )
         .await
         .unwrap();

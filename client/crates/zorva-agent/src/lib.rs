@@ -20,6 +20,7 @@ pub mod firewall_provider;
 pub mod firmware;
 pub mod flatpak;
 pub mod guardrails;
+pub mod host;
 pub mod identity;
 pub mod integrity_provider;
 mod isolation_commands;
@@ -41,7 +42,10 @@ pub mod updates_auto_provider;
 pub mod usb_provider;
 mod usbguard_verify;
 
-use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
+use auth::{
+    DenyAllAuthorizer, LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction,
+    PolkitAuthorizer,
+};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, Query, State},
@@ -164,8 +168,8 @@ impl Default for ServiceConfig {
             socket_path: None,
             api_url: None,
             enrollment_token: None,
-            hostname: "fedora-workstation".to_owned(),
-            platform: Platform::Fedora,
+            hostname: host::detect_hostname(),
+            platform: host::detect_platform(),
             form_factor: FormFactor::Desktop,
             state_path: None,
             collect_packages: false,
@@ -352,8 +356,12 @@ impl ServiceState {
             .build()
             .expect("initialize rustls HTTP client");
 
-        let secret_store: Option<Arc<dyn DaemonSecretStore>> =
-            config.state_path.as_deref().map(|p| {
+        // Windows key storage is a later step. Until then no Linux credential helper runs there.
+        let secret_store: Option<Arc<dyn DaemonSecretStore>> = config
+            .state_path
+            .as_deref()
+            .filter(|_| host::runs_linux_providers(config.platform))
+            .map(|p| {
                 Arc::new(SystemdCredsSecretStore::from_state_path(p)) as Arc<dyn DaemonSecretStore>
             });
         let (identity_store, identity_key, client_cert) =
@@ -424,7 +432,12 @@ impl ServiceState {
             .filter(|snapshot| snapshot.configuration == initial_spec.checks);
         let evaluated_checks = cached_checks.map(|snapshot| snapshot.configuration.clone());
 
-        let os_version = fedora_packages::detect_os_version(env!("CARGO_PKG_VERSION"));
+        // `/etc/os-release` describes Linux only. Other platforms report their platform name.
+        let os_version = if host::runs_linux_providers(config.platform) {
+            fedora_packages::detect_os_version(env!("CARGO_PKG_VERSION"))
+        } else {
+            config.platform.to_string()
+        };
         let mut facts = build_initial_facts(&identity_key, client_cert.as_ref());
         if pending_bootstrap.is_some() {
             facts.insert(
@@ -480,34 +493,37 @@ impl ServiceState {
         ));
         let disk_posture_cache = Arc::new(std::sync::RwLock::new(None));
         let mut check_engine = checks::CheckEngine::default();
-        check_engine.register(Arc::new(providers::PackagesCheckProvider::new(Arc::clone(
-            &provider_cache,
-        ))));
-        check_engine.register(Arc::new(providers::FlatpakCheckProvider::new(Arc::clone(
-            &provider_cache,
-        ))));
-        check_engine.register(Arc::new(providers::FirmwareCheckProvider::new(Arc::clone(
-            &provider_cache,
-        ))));
-        check_engine.register(Arc::new(
-            storage_provider::DiskEncryptionCheckProvider::new(Arc::clone(&disk_posture_cache)),
-        ));
-        check_engine.register(Arc::new(posture_provider::PostureCheckProvider));
-        check_engine.register(Arc::new(selinux_audit_provider::SelinuxAuditCheckProvider));
-        check_engine.register(Arc::new(firewall_provider::FirewallCheckProvider));
-        check_engine.register(Arc::new(usb_provider::UsbCheckProvider));
-        check_engine.register(Arc::new(desktop_provider::DesktopCheckProvider));
-        check_engine.register(Arc::new(network_provider::NetworkCheckProvider));
-        check_engine.register(Arc::new(dns_trust_provider::DnsTrustCheckProvider));
-        check_engine.register(Arc::new(browser_provider::BrowserCheckProvider));
-        check_engine.register(Arc::new(accounts_provider::AccountsCheckProvider));
-        check_engine.register(Arc::new(updates_auto_provider::AutoUpdatesCheckProvider));
-        check_engine.register(Arc::new(crypto_provider::CryptoCheckProvider));
-        check_engine.register(Arc::new(ssh_provider::SshCheckProvider));
-        check_engine.register(Arc::new(logging_time_provider::LoggingTimeCheckProvider));
-        check_engine.register(Arc::new(surface_provider::SurfaceCheckProvider));
-        check_engine.register(Arc::new(backup_provider::BackupCheckProvider));
-        check_engine.register(Arc::new(integrity_provider::IntegrityCheckProvider));
+        // Built-in checks read Linux files and tools, so Windows starts with none.
+        if host::runs_linux_providers(config.platform) {
+            check_engine.register(Arc::new(providers::PackagesCheckProvider::new(Arc::clone(
+                &provider_cache,
+            ))));
+            check_engine.register(Arc::new(providers::FlatpakCheckProvider::new(Arc::clone(
+                &provider_cache,
+            ))));
+            check_engine.register(Arc::new(providers::FirmwareCheckProvider::new(Arc::clone(
+                &provider_cache,
+            ))));
+            check_engine.register(Arc::new(
+                storage_provider::DiskEncryptionCheckProvider::new(Arc::clone(&disk_posture_cache)),
+            ));
+            check_engine.register(Arc::new(posture_provider::PostureCheckProvider));
+            check_engine.register(Arc::new(selinux_audit_provider::SelinuxAuditCheckProvider));
+            check_engine.register(Arc::new(firewall_provider::FirewallCheckProvider));
+            check_engine.register(Arc::new(usb_provider::UsbCheckProvider));
+            check_engine.register(Arc::new(desktop_provider::DesktopCheckProvider));
+            check_engine.register(Arc::new(network_provider::NetworkCheckProvider));
+            check_engine.register(Arc::new(dns_trust_provider::DnsTrustCheckProvider));
+            check_engine.register(Arc::new(browser_provider::BrowserCheckProvider));
+            check_engine.register(Arc::new(accounts_provider::AccountsCheckProvider));
+            check_engine.register(Arc::new(updates_auto_provider::AutoUpdatesCheckProvider));
+            check_engine.register(Arc::new(crypto_provider::CryptoCheckProvider));
+            check_engine.register(Arc::new(ssh_provider::SshCheckProvider));
+            check_engine.register(Arc::new(logging_time_provider::LoggingTimeCheckProvider));
+            check_engine.register(Arc::new(surface_provider::SurfaceCheckProvider));
+            check_engine.register(Arc::new(backup_provider::BackupCheckProvider));
+            check_engine.register(Arc::new(integrity_provider::IntegrityCheckProvider));
+        }
 
         let state = Self {
             inner: Arc::new(RwLock::new(InnerState {
@@ -539,6 +555,7 @@ impl ServiceState {
             mesh: config
                 .mesh_endpoint
                 .zip(config.state_path.as_deref())
+                .filter(|_| host::runs_linux_providers(config.platform))
                 .map(|(endpoint, path)| {
                     Arc::new(tokio::sync::Mutex::new(mesh_runtime::MeshRuntime::new(
                         endpoint,
@@ -555,18 +572,26 @@ impl ServiceState {
             secret_store,
             identity_store,
             identity_key,
-            collect_packages: config.collect_packages,
+            collect_packages: config.collect_packages
+                && host::runs_linux_providers(config.platform),
             advisory_cache_path: config.advisory_cache_path.clone(),
-            apply_package_remediation: config.apply_package_remediation,
+            apply_package_remediation: config.apply_package_remediation
+                && host::runs_linux_providers(config.platform),
             policy_keyring,
             local_policy: config.local_policy.clone(),
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
             check_engine: Arc::new(check_engine),
             provider_cache,
             disk_posture_cache,
-            authorizer: Arc::new(PolkitAuthorizer {
-                require_peer_cred: config.socket_path.is_some(),
-            }),
+            // Polkit and SO_PEERCRED exist only on Linux. Other platforms deny
+            // mutations until their own authorizer exists.
+            authorizer: if host::runs_linux_providers(config.platform) {
+                Arc::new(PolkitAuthorizer {
+                    require_peer_cred: config.socket_path.is_some(),
+                })
+            } else {
+                Arc::new(DenyAllAuthorizer)
+            },
         };
 
         if let Some(path) = &state.state_path {
@@ -1120,13 +1145,26 @@ fn embedded_protection_config(
     protection
 }
 
+fn validate_platform_config(config: &ServiceConfig) -> std::io::Result<()> {
+    if host::runs_linux_providers(config.platform) {
+        return mesh_runtime::validate_config(config);
+    }
+    if config.mesh_endpoint.is_some() || config.protection_data_dir.is_some() {
+        tracing::warn!(
+            platform = %config.platform,
+            "mesh and endpoint protection are Linux-only and stay disabled on this platform"
+        );
+    }
+    Ok(())
+}
+
 /// Runs the local IPC HTTP server (and optional background sync loop) until shutdown.
 ///
 /// # Errors
 ///
 /// Returns an [`std::io::Error`] if binding or serving fails.
 pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
-    mesh_runtime::validate_config(&config)?;
+    validate_platform_config(&config)?;
     let sync_interval = config.sync_interval_secs;
     let reconcile_interval = config.reconcile_interval_secs;
     let protection_store = open_protection_store(&config)?;
@@ -1139,6 +1177,7 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
     let device_id = state.inner.read().await.device.id;
     let protection = if let (Some(data_dir), Some(store)) =
         (&config.protection_data_dir, protection_store)
+        && host::runs_linux_providers(config.platform)
     {
         let mut protection_config = embedded_protection_config(&config, data_dir);
         protection_config.enable_nftables = config.protection_ip_filter;
@@ -1232,6 +1271,9 @@ pub async fn serve(config: ServiceConfig) -> std::io::Result<()> {
 fn open_protection_store(
     config: &ServiceConfig,
 ) -> std::io::Result<Option<zorva_protect::store::Store>> {
+    if !host::runs_linux_providers(config.platform) {
+        return Ok(None);
+    }
     let Some(data_dir) = &config.protection_data_dir else {
         return Ok(None);
     };
@@ -2042,6 +2084,8 @@ async fn preview_usb_policy(
     let protection = state
         .protection
         .as_ref()
+        // The preview provider enumerates USB devices through Linux sysfs.
+        .filter(|_| cfg!(target_os = "linux"))
         .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
     protection
         .preview_usb_policy(update)
@@ -2814,6 +2858,12 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    /// Builds state that allows every mutation, so each test checks its own logic.
+    /// Authorization denial has its own tests.
+    fn test_state(config: &ServiceConfig) -> ServiceState {
+        ServiceState::new(config).with_authorizer(Arc::new(auth::AllowAllAuthorizer))
+    }
+
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -2966,6 +3016,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn user_flatpak_vulnerabilities_are_private_to_the_reporting_user() {
         let dir = std::env::temp_dir().join(format!("zorva-user-osv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -3021,6 +3072,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn user_flatpak_report_uses_real_unix_peer_credentials() {
         let directory =
             std::env::temp_dir().join(format!("zorva-user-peer-{}", uuid::Uuid::new_v4()));
@@ -3168,7 +3220,11 @@ mod tests {
         }
         assert_eq!(
             allowed.oneshot(request(true)).await.unwrap().status(),
-            StatusCode::OK
+            if cfg!(target_os = "linux") {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         );
         assert!(store.load_usb_policy().unwrap().is_none());
     }
@@ -3458,7 +3514,7 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_sync_succeeds_without_remote_api() {
-        let state = ServiceState::new(&ServiceConfig::default());
+        let state = test_state(&ServiceConfig::default());
         let app = build_router(state);
 
         let resp = app
@@ -3483,7 +3539,7 @@ mod tests {
 
     #[tokio::test]
     async fn enroll_rejects_empty_api_url() {
-        let state = ServiceState::new(&ServiceConfig::default());
+        let state = test_state(&ServiceConfig::default());
         let app = build_router(state);
 
         let resp = app
@@ -3791,8 +3847,11 @@ mod tests {
             ["cve-2026-12345"]
         );
         assert_eq!(report.kev_freshness, zorva_ipc::AdvisoryFreshness::Recent);
-        let file = std::fs::File::open(dir.join("kev.json")).unwrap();
-        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("kev.json"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
             .unwrap();
         let response = app.clone().oneshot(request()).await.unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -3997,6 +4056,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -4049,7 +4109,9 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].package, "example");
         assert_eq!(report.cache_freshness, zorva_ipc::AdvisoryFreshness::Recent);
-        std::fs::File::open(&path)
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
             .unwrap();
@@ -4327,7 +4389,7 @@ mod tests {
         }])
         .await;
 
-        let state = ServiceState::new(&ServiceConfig {
+        let state = test_state(&ServiceConfig {
             api_url: Some(api_url),
             management_ca: Some(management_ca),
             trusted_policy_keys: vec![signing_key.public_key()],
@@ -4376,7 +4438,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("mdm-svc-test-{}", DeviceId::new()));
         let state_path = temp_dir.join("state.json");
 
-        let pre_state = ServiceState::new(&ServiceConfig {
+        let pre_state = test_state(&ServiceConfig {
             state_path: Some(state_path.clone()),
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
@@ -4444,7 +4506,7 @@ mod tests {
         ])
         .await;
 
-        let state = ServiceState::new(&ServiceConfig {
+        let state = test_state(&ServiceConfig {
             api_url: Some(api_url),
             management_ca: Some(management_ca),
             state_path: Some(state_path.clone()),
@@ -4488,7 +4550,7 @@ mod tests {
             assert_eq!(guard.last_policy_sequence, 2);
         }
 
-        let reloaded = ServiceState::new(&ServiceConfig {
+        let reloaded = test_state(&ServiceConfig {
             state_path: Some(state_path),
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
@@ -4503,7 +4565,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("mdm-svc-offline-{}", DeviceId::new()));
         let state_path = temp_dir.join("state.json");
 
-        let pre_state = ServiceState::new(&ServiceConfig {
+        let pre_state = test_state(&ServiceConfig {
             state_path: Some(state_path.clone()),
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
@@ -4542,7 +4604,7 @@ mod tests {
         }])
         .await;
 
-        let state = ServiceState::new(&ServiceConfig {
+        let state = test_state(&ServiceConfig {
             api_url: Some(api_url),
             management_ca: Some(management_ca),
             state_path: Some(state_path),
@@ -4677,14 +4739,18 @@ mod tests {
         assert!(!state_json.contains(secret));
         assert!(!state_json.contains("enrollment_token"));
 
+        // The enrollment token is restored only through the Linux `systemd-creds`
+        // store. Windows has no such store yet, so it must not come back.
         let reloaded = ServiceState::new(&ServiceConfig {
             state_path: Some(state_path),
             ..ServiceConfig::default()
         });
-        assert_eq!(
-            reloaded.inner.read().await.enrollment_token.as_deref(),
-            Some(secret)
-        );
+        let restored = reloaded.inner.read().await.enrollment_token.clone();
+        if cfg!(target_os = "linux") {
+            assert_eq!(restored.as_deref(), Some(secret));
+        } else {
+            assert_eq!(restored, None);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5030,6 +5096,7 @@ mod tests {
         assert_eq!(defs[0].id.as_str(), "stub.check");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn builtin_packs_match_registered_catalog_and_validate_params() {
         let state = ServiceState::new(&ServiceConfig::default());
@@ -5067,6 +5134,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn local_checks_read_works_offline_and_run_triggers_evaluation() {
         let state = ServiceState::new(&ServiceConfig::default());
@@ -5304,7 +5372,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_endpoint_clears_a_pending_bootstrap() {
-        let state = ServiceState::new(&ServiceConfig::default());
+        let state = test_state(&ServiceConfig::default());
         let device_id = state.inner.read().await.device.id;
         {
             let mut guard = state.inner.write().await;
@@ -5354,5 +5422,76 @@ mod tests {
         let guard = state.inner.read().await;
         assert!(guard.pending_bootstrap.is_none());
         assert!(guard.management_bootstrap.is_none());
+    }
+}
+
+#[cfg(test)]
+mod platform_gate_tests {
+    use super::*;
+
+    fn config_for(platform: Platform, state_path: Option<PathBuf>) -> ServiceConfig {
+        ServiceConfig {
+            platform,
+            state_path,
+            collect_packages: true,
+            apply_package_remediation: true,
+            mesh_endpoint: Some(SocketAddr::from(([100, 64, 0, 10], 51820))),
+            ..ServiceConfig::default()
+        }
+    }
+
+    fn scratch_state_path(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("zorva-{name}-{}", uuid::Uuid::new_v4()))
+            .join("state.json")
+    }
+
+    #[tokio::test]
+    async fn windows_config_starts_without_linux_checks_mesh_or_package_collection() {
+        let state_path = scratch_state_path("windows-gates");
+        let mut config = config_for(Platform::Windows, Some(state_path.clone()));
+        config.protection_data_dir = Some(state_path.with_extension("db"));
+        assert!(open_protection_store(&config).unwrap().is_none());
+        let state = ServiceState::new(&config);
+
+        assert_eq!(state.check_engine.catalog(), &[]);
+        assert!(state.mesh.is_none());
+        assert!(!state.collect_packages);
+        assert!(!state.apply_package_remediation);
+        assert!(state.secret_store.is_none());
+
+        state.refresh_packages().await;
+        assert!(state.inner.read().await.packages.is_none());
+
+        if let Some(dir) = state_path.parent() {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_config_denies_every_mutation_without_polkit() {
+        let state = ServiceState::new(&config_for(Platform::Windows, None));
+
+        for action in [
+            PolkitAction::Enroll,
+            PolkitAction::Sync,
+            PolkitAction::Unenroll,
+            PolkitAction::ChecksRun,
+        ] {
+            assert!(
+                state.authorizer.authorize(None, action).is_err(),
+                "mutation must be denied on Windows"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn linux_checks_follow_the_host_operating_system() {
+        let state = ServiceState::new(&config_for(Platform::Fedora, None));
+
+        assert_eq!(
+            !state.check_engine.catalog().is_empty(),
+            cfg!(target_os = "linux")
+        );
     }
 }

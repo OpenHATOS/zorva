@@ -16,11 +16,13 @@ use std::time::UNIX_EPOCH;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+#[cfg(target_os = "linux")]
 use tracing::{info, warn};
+#[cfg(target_os = "linux")]
 use uuid::Uuid;
-use zorva_core::protection::{
-    AlertSeverity, EventKind, ProcessContext, ProcessNode, SecurityEvent,
-};
+use zorva_core::protection::{AlertSeverity, ProcessContext, ProcessNode};
+#[cfg(target_os = "linux")]
+use zorva_core::protection::{EventKind, SecurityEvent};
 
 use crate::store::Store;
 

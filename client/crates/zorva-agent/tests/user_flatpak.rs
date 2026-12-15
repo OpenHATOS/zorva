@@ -1,5 +1,7 @@
 //! Exercises the user collector binary against a real Unix socket.
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt as _;
 use zorva_agent::{ServiceConfig, ServiceState, auth::PeerConnectInfo, build_router};
 

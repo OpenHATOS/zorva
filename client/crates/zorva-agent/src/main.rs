@@ -1,15 +1,18 @@
 //! Entry point for `zorvad`.
 
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 use zorva_agent::{ServiceConfig, serve};
 use zorva_core::{DeviceSpec, TrustedPolicyKey};
+#[cfg(unix)]
 use zorva_ipc::DEFAULT_SERVICE_SOCKET;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--report-user-flatpaks"))
     {
         let report =
@@ -31,18 +34,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let mut config = ServiceConfig {
-        socket_path: Some(PathBuf::from(DEFAULT_SERVICE_SOCKET)),
+        socket_path: default_socket_path(),
         collect_packages: true,
         sync_interval_secs: 300,
         reconcile_interval_secs: 60,
         ..ServiceConfig::default()
     };
 
-    if let Ok(host) = std::fs::read_to_string("/etc/hostname")
-        && !host.trim().is_empty()
-    {
-        host.trim().clone_into(&mut config.hostname);
-    }
     if let Ok(bind) = std::env::var("MDM_SERVICE_BIND") {
         config.bind_addr = bind.parse::<SocketAddr>()?;
         config.socket_path = None;
@@ -114,7 +112,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn load_local_policy(policy_override: Option<&Path>) -> std::io::Result<Option<DeviceSpec>> {
-    let path = policy_override.unwrap_or_else(|| Path::new("/etc/zorva/agent-policy.json"));
+    let default_path = default_local_policy_path();
+    let path = policy_override.unwrap_or(&default_path);
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if policy_override.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
@@ -269,6 +268,40 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// Unix domain socket for local IPC. Other platforms serve loopback TCP instead.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Windows returns None, so the Option is part of the shared signature"
+)]
+fn default_socket_path() -> Option<PathBuf> {
+    Some(PathBuf::from(DEFAULT_SERVICE_SOCKET))
+}
+
+/// Windows has no Unix domain socket here, so the agent serves loopback TCP.
+#[cfg(not(unix))]
+fn default_socket_path() -> Option<PathBuf> {
+    None
+}
+
+/// Location of the offline policy file when `ZORVA_LOCAL_POLICY_PATH` is unset.
+#[cfg(not(windows))]
+fn default_local_policy_path() -> PathBuf {
+    PathBuf::from("/etc/zorva/agent-policy.json")
+}
+
+/// Location of the offline policy file under the machine-wide `ProgramData` folder.
+#[cfg(windows)]
+fn default_local_policy_path() -> PathBuf {
+    std::env::var_os("PROGRAMDATA")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
+        .join("Zorva")
+        .join("agent-policy.json")
+}
+
+/// Splits FIM paths on commas and legacy colons.
+#[cfg(unix)]
 fn parse_fim_paths(paths: &std::ffi::OsStr) -> Result<Vec<PathBuf>, &'static str> {
     let paths: Vec<_> = paths
         .as_bytes()
@@ -282,7 +315,40 @@ fn parse_fim_paths(paths: &std::ffi::OsStr) -> Result<Vec<PathBuf>, &'static str
     Ok(paths)
 }
 
-#[cfg(test)]
+/// Splits FIM paths on commas only, because Windows drive letters contain a colon.
+#[cfg(not(unix))]
+fn parse_fim_paths(paths: &std::ffi::OsStr) -> Result<Vec<PathBuf>, &'static str> {
+    let text = paths
+        .to_str()
+        .ok_or("ZORVA_PROTECTION_FIM_PATHS must be valid UTF-8 on this platform")?;
+    let paths: Vec<PathBuf> = text
+        .split(',')
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.iter().any(|path| !path.is_absolute()) {
+        return Err("ZORVA_PROTECTION_FIM_PATHS requires absolute paths");
+    }
+    Ok(paths)
+}
+
+#[cfg(all(test, not(unix)))]
+mod non_unix_tests {
+    use super::parse_fim_paths;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn fim_paths_keep_drive_letters_and_split_on_commas() {
+        assert_eq!(
+            parse_fim_paths(OsStr::new(r"C:\Windows,D:\data")).unwrap(),
+            [r"C:\Windows", r"D:\data"].map(PathBuf::from)
+        );
+        assert!(parse_fim_paths(OsStr::new(r"C:\Windows,relative")).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::parse_fim_paths;
     use std::ffi::{OsStr, OsString};

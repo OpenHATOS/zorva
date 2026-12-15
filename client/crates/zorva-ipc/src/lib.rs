@@ -24,8 +24,15 @@ const CHECK_OPERATION_TIMEOUT: Duration = Duration::from_secs(65);
 /// Default filesystem path where `mdm-serviced` listens on Unix platforms.
 pub const DEFAULT_SERVICE_SOCKET: &str = "/run/zorva/zorva.sock";
 
+/// Loopback endpoint where `zorvad` listens on platforms without Unix sockets.
+pub const DEFAULT_LOOPBACK_SERVICE_URL: &str = "http://127.0.0.1:47821";
+
 /// Default local endpoint where `mdm-service` listens for CLI and GUI requests.
+#[cfg(unix)]
 pub const DEFAULT_SERVICE_URL: &str = "unix:///run/zorva/zorva.sock";
+/// Default local endpoint where `mdm-service` listens for CLI and GUI requests.
+#[cfg(not(unix))]
+pub const DEFAULT_SERVICE_URL: &str = DEFAULT_LOOPBACK_SERVICE_URL;
 
 /// Offline-capable local check results, score, and catalog returned by `mdm-serviced`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,11 +318,11 @@ impl LocalServiceClient {
             ));
         }
 
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .use_rustls_tls()
             .timeout(Duration::from_secs(10));
 
-        let base_url = if let Some(sock_path) = parse_unix_socket_path(trimmed) {
+        let (builder, base_url) = if let Some(sock_path) = parse_unix_socket_path(trimmed) {
             if sock_path.is_empty() {
                 return Err(IpcError::InvalidEndpoint(
                     "Unix socket path must not be empty".to_owned(),
@@ -323,8 +330,10 @@ impl LocalServiceClient {
             }
             #[cfg(unix)]
             {
-                builder = builder.unix_socket(PathBuf::from(sock_path));
-                "http://localhost".to_owned()
+                (
+                    builder.unix_socket(PathBuf::from(sock_path)),
+                    "http://localhost".to_owned(),
+                )
             }
             #[cfg(not(unix))]
             {
@@ -334,7 +343,7 @@ impl LocalServiceClient {
                 ));
             }
         } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            trimmed.trim_end_matches('/').to_owned()
+            (builder, trimmed.trim_end_matches('/').to_owned())
         } else {
             return Err(IpcError::InvalidEndpoint(format!(
                 "unsupported IPC endpoint scheme: {trimmed}"

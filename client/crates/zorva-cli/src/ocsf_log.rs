@@ -2,6 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -25,11 +26,13 @@ pub(crate) fn append(path: &Path, text: &str, max_bytes: u64) -> io::Result<()> 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    // Owner-only permissions apply on Unix. Windows files inherit the ACL of
+    // their directory, so the agent's data directory must keep its own ACL.
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path)?;
     file.write_all(text.as_bytes())?;
     file.flush()
 }
@@ -40,7 +43,7 @@ fn rotated_path(path: &Path) -> std::path::PathBuf {
     path.with_file_name(name)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;

@@ -429,6 +429,7 @@ fn private_ready_url(origin: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) async fn probe_private_with_client(
     client: &reqwest::Client,
     origin: &str,
