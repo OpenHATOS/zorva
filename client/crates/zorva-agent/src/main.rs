@@ -296,7 +296,10 @@ mod tests {
             ["/etc/sudoers.d", "/etc/pam.d", "/usr/local/bin"].map(PathBuf::from)
         );
         assert!(parse_fim_paths(OsStr::new("/etc/sudoers.d,relative")).is_err());
-        assert!(parse_fim_paths(OsStr::new(",:")).unwrap().is_empty());
+        assert_eq!(
+            parse_fim_paths(OsStr::new(",:")).unwrap(),
+            Vec::<PathBuf>::new()
+        );
         let non_utf8 = OsString::from_vec(b"/tmp/\xff,/etc/pam.d".to_vec());
         let parsed = parse_fim_paths(&non_utf8).unwrap();
         assert_eq!(
