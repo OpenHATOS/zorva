@@ -668,8 +668,10 @@ include the time the auditor recorded each entry.
 ### File integrity monitoring
 
 Set `ZORVA_PROTECTION_FIM_PATHS` to a comma-separated list of absolute
-directories or files. The agent records file SHA-256 and the mode, owner and
-group of files and directories in its SQLite store. It rescans every `ZORVA_PROTECTION_FIM_INTERVAL_SECS`
+directories or files. The existing colon separator also works. Paths in this
+setting cannot contain commas or colons. The agent records file SHA-256 and the
+mode, owner and group of files and directories in its SQLite store. It rescans
+every `ZORVA_PROTECTION_FIM_INTERVAL_SECS`
 seconds (default 60, minimum 1). Each scan reports `integrity_changed` events
 with rule name `fim`; the summary names the change as `Added`, `Modified` or
 `Removed`, and a mode, owner or group change without a hash change is marked as

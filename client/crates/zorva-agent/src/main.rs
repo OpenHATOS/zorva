@@ -1,6 +1,7 @@
 //! Entry point for `zorvad`.
 
 use std::net::SocketAddr;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 use zorva_agent::{ServiceConfig, serve};
@@ -173,16 +174,7 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
         );
     }
     if let Some(paths) = std::env::var_os("ZORVA_PROTECTION_FIM_PATHS") {
-        config.protection_fim_paths = std::env::split_paths(&paths)
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect();
-        if config
-            .protection_fim_paths
-            .iter()
-            .any(|path| !path.is_absolute())
-        {
-            return Err("ZORVA_PROTECTION_FIM_PATHS requires absolute paths".into());
-        }
+        config.protection_fim_paths = parse_fim_paths(&paths)?;
     }
     if let Ok(mode) = std::env::var("ZORVA_PROTECTION_USB_MODE") {
         config.protection_usb_mode = Some(mode);
@@ -275,4 +267,42 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     config.protection_event_sync = std::env::var("ZORVA_SYNC_PROTECTION_EVENTS")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     Ok(())
+}
+
+fn parse_fim_paths(paths: &std::ffi::OsStr) -> Result<Vec<PathBuf>, &'static str> {
+    let paths: Vec<_> = paths
+        .as_bytes()
+        .split(|byte| matches!(byte, b',' | b':'))
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())))
+        .collect();
+    if paths.iter().any(|path| !path.is_absolute()) {
+        return Err("ZORVA_PROTECTION_FIM_PATHS requires absolute paths");
+    }
+    Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_fim_paths;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::path::PathBuf;
+
+    #[test]
+    fn fim_paths_accept_comma_and_legacy_colon_separators() {
+        assert_eq!(
+            parse_fim_paths(OsStr::new("/etc/sudoers.d,/etc/pam.d:/usr/local/bin")).unwrap(),
+            ["/etc/sudoers.d", "/etc/pam.d", "/usr/local/bin"].map(PathBuf::from)
+        );
+        assert!(parse_fim_paths(OsStr::new("/etc/sudoers.d,relative")).is_err());
+        assert!(parse_fim_paths(OsStr::new(",:")).unwrap().is_empty());
+        let non_utf8 = OsString::from_vec(b"/tmp/\xff,/etc/pam.d".to_vec());
+        let parsed = parse_fim_paths(&non_utf8).unwrap();
+        assert_eq!(
+            parsed[0],
+            PathBuf::from(OsString::from_vec(b"/tmp/\xff".to_vec()))
+        );
+        assert_eq!(parsed[1], PathBuf::from("/etc/pam.d"));
+    }
 }
