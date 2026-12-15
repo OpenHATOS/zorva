@@ -338,7 +338,9 @@ directory. The watcher works without enrolment.
 The agent needs read and write access to these directories. For paths
 outside the service's writable directories, adjust the systemd sandbox
 to allow access to each selected directory. The supplied unit hides home
-directories with `ProtectHome=yes`. Restart the agent after changes and
+directories with `ProtectHome=yes` and uses private `/tmp` and `/var/tmp`
+directories. Host paths in those locations are not visible to the service by
+default. The same restrictions apply to on-demand file scans. Restart the agent after changes and
 run `sudo zorva-cli protect status --json` to see the configured watch paths.
 
 ### Manage local protection rules

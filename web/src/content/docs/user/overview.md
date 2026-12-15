@@ -111,7 +111,14 @@ is complete.
 Run `sudo zorva-cli protect scan /path/to/file` to scan a file. Read the result in
 the terminal.
 
+The packaged agent scans from its own systemd filesystem namespace. By default,
+home directories are hidden and its `/tmp` and `/var/tmp` are private, so paths
+in those locations on the host are not available to the agent. Use a path that
+the agent can access, or ask an administrator to review the service sandbox.
+
 To quarantine the file if the scan finds a threat, add `--quarantine`.
+Quarantine also requires the agent to have write access to the original file's
+directory.
 When an on-demand scan detects a malicious file, the agent records a protection
 event with the file path, SHA-256 hash, and matching rule. If protection event sync is enabled,
 the event can also be sent to the management server.
