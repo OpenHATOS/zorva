@@ -59,7 +59,7 @@ pub struct FimChange {
     pub previous: Option<FimMetadata>,
     /// Current metadata, if any.
     pub current: Option<FimMetadata>,
-    /// True when only mode, UID or GID changed, not the digest.
+    /// True when mode, UID or GID changed, including alongside content changes.
     pub permission_changed: bool,
 }
 
@@ -208,7 +208,9 @@ pub fn diff(previous: &FimBaseline, current: &FimBaseline) -> Vec<FimChange> {
                 kind: FimChangeKind::Modified,
                 previous: Some(old.clone()),
                 current: Some(new.clone()),
-                permission_changed: new.sha256 == old.sha256,
+                permission_changed: new.mode != old.mode
+                    || new.uid != old.uid
+                    || new.gid != old.gid,
             }),
             Some(_) => {}
         }
@@ -261,7 +263,7 @@ mod tests {
         let path = file.to_str().expect("utf8 path").to_owned();
         assert_ne!(baseline[&path].sha256, "");
 
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o4777)).expect("chmod");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o777)).expect("chmod");
         let after_mode = capture(std::slice::from_ref(&watched)).expect("capture after chmod");
         let changes = diff(&baseline, &after_mode);
         assert_eq!(changes.len(), 1);
@@ -270,6 +272,8 @@ mod tests {
 
         fs::write(&file, b"bob ALL=(ALL) ALL\n").expect("rewrite file");
         let after_content = capture(std::slice::from_ref(&watched)).expect("capture after rewrite");
+        let combined = diff(&baseline, &after_content);
+        assert!(combined[0].permission_changed);
         let changes = diff(&after_mode, &after_content);
         assert_eq!(changes.len(), 1);
         assert!(!changes[0].permission_changed);

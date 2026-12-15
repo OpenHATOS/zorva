@@ -642,6 +642,10 @@ a permission change. Files larger than 8 MiB are recorded without a digest, and
 symbolic links are skipped. The standalone service uses `EEP_FIM_PATHS` and
 `EEP_FIM_INTERVAL_SECS`.
 
+Alerts identify content changes and changes to mode, user ID, or group ID.
+If a file crosses the hash size limit, the alert reports that its digest
+availability changed without claiming that its content changed.
+
 If the agent detects a file change during capture, it discards that scan and
 retries later. File reads are bounded to the 8 MiB hash limit plus one byte.
 

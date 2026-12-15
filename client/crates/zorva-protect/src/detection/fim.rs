@@ -84,6 +84,39 @@ fn start_watcher(
     Ok(watcher)
 }
 
+fn change_summary(change: &fim::FimChange) -> String {
+    let mut details = Vec::new();
+    if let (Some(old), Some(new)) = (&change.previous, &change.current) {
+        if old.sha256 != new.sha256 {
+            // An empty digest means the file was too large to hash, so this
+            // comparison cannot establish whether its content changed.
+            details.push(if old.sha256.is_empty() || new.sha256.is_empty() {
+                "digest availability changed".to_owned()
+            } else {
+                "content changed".to_owned()
+            });
+        }
+        if old.mode != new.mode {
+            details.push(format!("mode {:04o} to {:04o}", old.mode, new.mode));
+        }
+        if old.uid != new.uid {
+            details.push(format!("UID {} to {}", old.uid, new.uid));
+        }
+        if old.gid != new.gid {
+            details.push(format!("GID {} to {}", old.gid, new.gid));
+        }
+    }
+    let suffix = if details.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", details.join(", "))
+    };
+    format!(
+        "File integrity change ({:?}) for `{}`{suffix}",
+        change.kind, change.path
+    )
+}
+
 /// Captures a baseline, then reports drift after notifications and at each interval.
 pub async fn run_fim_monitor(
     store: Store,
@@ -162,10 +195,7 @@ pub async fn run_fim_monitor(
                         kind: EventKind::IntegrityChanged,
                         mitre_techniques: zorva_core::protection::event_techniques(EventKind::IntegrityChanged),
                         severity: AlertSeverity::High,
-                        summary: format!(
-                            "File integrity change ({:?}) for `{}`",
-                            change.kind, change.path
-                        ),
+                        summary: change_summary(&change),
                         target: change.path.clone(),
                         rule_name: Some("fim".to_owned()),
                         occurred_at: Timestamp::now(),
@@ -184,6 +214,40 @@ pub async fn run_fim_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn summary_reports_content_and_permission_changes_without_guessing_large_file_content() {
+        let old = fim::FimMetadata {
+            sha256: "old".into(),
+            mode: 0o600,
+            uid: 1,
+            gid: 2,
+        };
+        let mut new = fim::FimMetadata {
+            sha256: "new".into(),
+            mode: 0o644,
+            uid: 3,
+            gid: 4,
+        };
+        let mut change = fim::FimChange {
+            path: "/etc/example".into(),
+            kind: fim::FimChangeKind::Modified,
+            previous: Some(old),
+            current: Some(new.clone()),
+            permission_changed: true,
+        };
+        let summary = change_summary(&change);
+        assert!(summary.contains("content changed"));
+        assert!(summary.contains("mode 0600 to 0644"));
+        assert!(summary.contains("UID 1 to 3"));
+        assert!(summary.contains("GID 2 to 4"));
+        new.sha256.clear();
+        change.current = Some(new);
+        let summary = change_summary(&change);
+        assert!(summary.contains("digest availability changed"));
+        assert!(!summary.contains("content changed"));
+    }
 
     #[test]
     fn watcher_ignores_unrelated_and_access_only_events() {
@@ -243,6 +307,17 @@ mod tests {
                 .iter()
                 .any(|event| event.summary.contains("Added"))
                 && !store.load_fim_baseline().unwrap().is_empty()
+        })
+        .await;
+        let file = root.join("example");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
+        let new_mode = if mode == 0o600 { 0o644 } else { 0o600 };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(new_mode)).unwrap();
+        let expected = format!("to {new_mode:04o}");
+        wait_for(|| {
+            store.list_events(10).unwrap().iter().any(|event| {
+                event.target == file.to_string_lossy() && event.summary.contains(&expected)
+            })
         })
         .await;
         std::fs::remove_dir_all(&root).unwrap();
