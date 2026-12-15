@@ -707,7 +707,8 @@ below each root and directories up to three levels below it.
 
 On Linux, file notifications trigger scans between scheduled intervals. The
 agent coalesces notifications to limit scan frequency. If a watch cannot be
-established, scheduled scans continue and the agent logs a warning.
+established, scheduled scans continue and the agent logs a warning. If a watch
+reports an error, the agent logs it and attempts to establish the watch again.
 The monitor compares snapshots, so a change that is reversed before a scan may
 not produce an event.
 The agent stores each scan's alerts and its new baseline together. If storage

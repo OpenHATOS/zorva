@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -49,24 +51,36 @@ fn relevant_event(event: &Event, roots: &[PathBuf]) -> bool {
         })
 }
 
+fn queue_watcher_event(
+    result: notify::Result<Event>,
+    roots: &[PathBuf],
+    sender: &mpsc::Sender<()>,
+    needs_restart: &AtomicBool,
+) {
+    let relevant = match result {
+        Ok(event) => relevant_event(&event, roots),
+        Err(error) => {
+            tracing::warn!(%error, "file integrity watcher reported an error");
+            // A full channel must not lose the fact that the watcher needs replacement.
+            needs_restart.store(true, Ordering::Release);
+            true
+        }
+    };
+    if relevant {
+        let _ = sender.try_send(());
+    }
+}
+
 fn start_watcher(
     roots: &[PathBuf],
     targets: &BTreeMap<PathBuf, bool>,
     sender: mpsc::Sender<()>,
+    needs_restart: Arc<AtomicBool>,
 ) -> notify::Result<RecommendedWatcher> {
     let monitored = roots.to_vec();
     let mut watcher = RecommendedWatcher::new(
         move |result: notify::Result<Event>| {
-            let relevant = match result {
-                Ok(event) => relevant_event(&event, &monitored),
-                Err(error) => {
-                    tracing::warn!(%error, "file integrity watcher reported an error");
-                    true
-                }
-            };
-            if relevant {
-                let _ = sender.try_send(());
-            }
+            queue_watcher_event(result, &monitored, &sender, &needs_restart);
         },
         notify::Config::default().with_follow_symlinks(false),
     )?;
@@ -136,6 +150,7 @@ pub async fn run_fim_monitor(
 ) {
     let mut ticker = tokio::time::interval(interval);
     let (notifications, mut notified) = mpsc::channel(1);
+    let needs_restart = Arc::new(AtomicBool::new(false));
     let mut watcher = None;
     let mut watched_targets = BTreeMap::new();
     loop {
@@ -154,9 +169,12 @@ pub async fn run_fim_monitor(
                     }
                     while notified.try_recv().is_ok() {}
                 }
+                if needs_restart.swap(false, Ordering::AcqRel) {
+                    watcher = None;
+                }
                 let targets = watch_targets(&roots);
                 if watcher.is_none() || targets != watched_targets {
-                    match start_watcher(&roots, &targets, notifications.clone()) {
+                    match start_watcher(&roots, &targets, notifications.clone(), Arc::clone(&needs_restart)) {
                         Ok(replacement) => {
                             watcher = Some(replacement);
                             watched_targets = targets;
@@ -286,6 +304,23 @@ mod tests {
         let access = Event::new(NotifyEventKind::Access(notify::event::AccessKind::Any))
             .add_path(roots[0].clone());
         assert!(!relevant_event(&access, &roots));
+    }
+
+    #[test]
+    fn watcher_error_requests_restart_even_when_notification_channel_is_full() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let restart = AtomicBool::new(false);
+        let roots = vec![PathBuf::from("/etc/ssh")];
+        sender.try_send(()).unwrap();
+        queue_watcher_event(
+            Err(notify::Error::generic("watch failed")),
+            &roots,
+            &sender,
+            &restart,
+        );
+        assert!(restart.swap(false, Ordering::AcqRel));
+        assert!(receiver.try_recv().is_ok());
+        assert!(!restart.load(Ordering::Acquire));
     }
 
     #[cfg(unix)]
