@@ -3342,9 +3342,102 @@ mod tests {
     #[test]
     fn classified_routes_are_in_openapi() {
         let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let paths = spec["paths"].as_object().unwrap();
-        for (path, _) in route_classification() {
-            assert!(paths.contains_key(*path), "OpenAPI is missing route {path}");
+        let documented: std::collections::BTreeSet<_> = spec["paths"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let classified: std::collections::BTreeSet<_> = route_classification()
+            .iter()
+            .map(|(path, _)| *path)
+            .collect();
+        assert_eq!(
+            classified, documented,
+            "OpenAPI paths and route classification must agree"
+        );
+        for (path, zone) in route_classification() {
+            if *zone == RouteZone::Mixed {
+                let operations = spec["paths"][*path].as_object().unwrap();
+                for scheme in ["admin_session", "device_certificate"] {
+                    assert!(
+                        operations.values().any(|operation| operation["security"]
+                            .as_array()
+                            .is_some_and(|alternatives| alternatives
+                                .iter()
+                                .any(|entry| entry.get(scheme).is_some()))),
+                        "mixed route {path} lacks {scheme}"
+                    );
+                }
+            }
+            if *zone != RouteZone::Admin {
+                continue;
+            }
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let Some(operation) = spec["paths"][*path].get(method) else {
+                    continue;
+                };
+                assert!(
+                    operation["security"]
+                        .as_array()
+                        .is_some_and(|alternatives| alternatives
+                            .iter()
+                            .any(|entry| entry.get("admin_session").is_some())),
+                    "admin route {method} {path} has no session requirement in OpenAPI"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn documented_admin_methods_require_a_session() {
+        let app = build_router(AppState::default(), &[]);
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            let mut uri = String::new();
+            let mut parameter = false;
+            for ch in path.chars() {
+                match ch {
+                    '{' => {
+                        parameter = true;
+                        uri.push_str("00000000-0000-4000-8000-000000000001");
+                    }
+                    '}' => parameter = false,
+                    _ if !parameter => uri.push(ch),
+                    _ => {}
+                }
+            }
+            for method in ["get", "post", "put", "patch", "delete"] {
+                let Some(operation) = item.get(method) else {
+                    continue;
+                };
+                let admin = operation["security"]
+                    .as_array()
+                    .is_some_and(|alternatives| {
+                        alternatives
+                            .iter()
+                            .any(|entry| entry.get("admin_session").is_some())
+                    });
+                if !admin {
+                    continue;
+                }
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method.to_ascii_uppercase().as_str())
+                            .uri(&uri)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {path}"
+                );
+            }
         }
     }
 

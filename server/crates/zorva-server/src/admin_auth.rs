@@ -122,6 +122,8 @@ pub enum RouteZone {
     Auth,
     /// Privileged console routes protected by `require_admin_session`.
     Admin,
+    /// The path has both device and administrator methods; consult each method.
+    Mixed,
 }
 
 /// Optional OIDC provider configuration for enterprise SSO (`Authentik`, `Keycloak`, `Entra`, `Google`).
@@ -1446,7 +1448,7 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/mesh/register", RouteZone::Device),
         ("/api/v1/mesh/map/{id}", RouteZone::Device),
         ("/api/v1/mesh/relay-ticket/{id}", RouteZone::Device),
-        ("/api/v1/mesh/certs", RouteZone::Device),
+        ("/api/v1/mesh/certs", RouteZone::Mixed),
         ("/api/v1/enroll/renew", RouteZone::Device),
         ("/api/v1/devices/{id}/unenroll", RouteZone::Device),
         (
@@ -1466,11 +1468,33 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
         ("/api/v1/admin/users", RouteZone::Admin),
         ("/api/v1/admin/users/{id}/role", RouteZone::Admin),
         ("/api/v1/admin/audit", RouteZone::Admin),
+        ("/api/v1/checks", RouteZone::Admin),
+        ("/api/v1/fleet/compliance", RouteZone::Admin),
+        ("/api/v1/packs", RouteZone::Admin),
+        ("/api/v1/packs/{id}", RouteZone::Admin),
+        ("/api/v1/protection/events/ocsf", RouteZone::Admin),
+        ("/api/v1/protection/webhook-dead-letters", RouteZone::Admin),
+        (
+            "/api/v1/protection/webhook-dead-letters/{id}/retry",
+            RouteZone::Admin,
+        ),
         ("/api/v1/devices", RouteZone::Admin),
         ("/api/v1/devices/{id}", RouteZone::Admin),
         ("/api/v1/devices/{id}/protection/events", RouteZone::Admin),
         ("/api/v1/devices/{id}/packages", RouteZone::Admin),
         ("/api/v1/devices/{id}/assignment", RouteZone::Admin),
+        ("/api/v1/devices/{id}/spec", RouteZone::Admin),
+        ("/api/v1/devices/{id}/checks", RouteZone::Admin),
+        (
+            "/api/v1/devices/{id}/checks/{check}/history",
+            RouteZone::Admin,
+        ),
+        (
+            "/api/v1/devices/{id}/checks/{check}/confirm-enforcement",
+            RouteZone::Admin,
+        ),
+        ("/api/v1/devices/{id}/isolate", RouteZone::Admin),
+        ("/api/v1/devices/{id}/isolate/release", RouteZone::Admin),
         ("/api/v1/devices/{id}/flatpaks", RouteZone::Admin),
         ("/api/v1/devices/{id}/firmware", RouteZone::Admin),
         ("/api/v1/devices/{id}/unenroll-token", RouteZone::Admin),
