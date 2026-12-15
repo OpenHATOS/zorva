@@ -723,10 +723,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             } else {
                 None
             };
-            write_osv_cache(&output, &text)?;
-            if let Some(kev) = kev {
-                write_atomic_cache(&output.with_file_name("kev.json"), &kev)?;
-            }
+            write_advisory_caches(&output, &text, kev.as_deref())?;
             Ok(format!("Updated advisory cache {}", output.display()))
         }
         Command::Inventory {
@@ -1411,10 +1408,21 @@ async fn fetch_feed(url: &str) -> Result<String, CliError> {
     String::from_utf8(bytes).map_err(|_| CliError::InvalidArgs("feed is not UTF-8".to_owned()))
 }
 
-fn write_osv_cache(path: &std::path::Path, text: &str) -> Result<(), CliError> {
-    zorva_core::protection::advisories::advisories_from_osv_json(text)
+fn write_advisory_caches(
+    path: &std::path::Path,
+    osv: &str,
+    kev: Option<&str>,
+) -> Result<(), CliError> {
+    // Validate both inputs before either file changes. Write the OSV cache
+    // last so a failure to write KEV cannot replace a working OSV cache.
+    zorva_core::protection::advisories::advisories_from_osv_json(osv)
         .map_err(CliError::InvalidArgs)?;
-    write_atomic_cache(path, text)
+    if let Some(kev) = kev {
+        zorva_core::protection::advisories::known_exploited_from_json(kev)
+            .map_err(CliError::InvalidArgs)?;
+        write_atomic_cache(&path.with_file_name("kev.json"), kev)?;
+    }
+    write_atomic_cache(path, osv)
 }
 
 fn write_atomic_cache(path: &std::path::Path, text: &str) -> Result<(), CliError> {
@@ -2096,16 +2104,53 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("osv.json");
         let valid = r#"{"id":"FEDORA-1","affected":[{"package":{"name":"pkg"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#;
-        super::write_osv_cache(&path, valid).unwrap();
-        assert!(super::write_osv_cache(&path, "not JSON").is_err());
+        super::write_advisory_caches(&path, valid, None).unwrap();
+        assert!(super::write_advisory_caches(&path, "not JSON", None).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
         let partial = format!(
             r#"{{"vulns":[{valid},{{"id":"broken","affected":[{{"package":{{"name":"pkg"}},"ranges":{{}}}}]}}]}}"#
         );
-        assert!(super::write_osv_cache(&path, &partial).is_err());
+        assert!(super::write_advisory_caches(&path, &partial, None).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
-        super::write_osv_cache(&path, r#"{"vulns":[]}"#).unwrap();
+        super::write_advisory_caches(&path, r#"{"vulns":[]}"#, None).unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), r#"{"vulns":[]}"#);
+    }
+
+    #[test]
+    fn advisory_refresh_keeps_osv_cache_if_kev_write_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("osv.json");
+        let old = r#"{"vulns":[]}"#;
+        let new = r#"{"id":"FEDORA-1","affected":[{"package":{"name":"pkg"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#;
+        std::fs::write(&path, old).unwrap();
+        std::fs::create_dir(directory.path().join("kev.json")).unwrap();
+        assert!(super::write_advisory_caches(&path, new, Some("[]")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn advisory_refresh_validates_both_feeds_before_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("osv.json");
+        let kev_path = directory.path().join("kev.json");
+        std::fs::write(&path, r#"{"vulns":[]}"#).unwrap();
+        std::fs::write(&kev_path, "[]").unwrap();
+        assert!(super::write_advisory_caches(&path, "invalid", Some(r#"["CVE-2026-1"]"#)).is_err());
+        assert!(super::write_advisory_caches(&path, r#"{"vulns":[]}"#, Some("invalid")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"vulns":[]}"#);
+        assert_eq!(std::fs::read_to_string(&kev_path).unwrap(), "[]");
+    }
+
+    #[test]
+    fn advisory_refresh_can_update_kev_before_an_osv_write_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("osv.json");
+        let kev_path = directory.path().join("kev.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(&kev_path, "[]").unwrap();
+        let new_kev = r#"["CVE-2026-1"]"#;
+        assert!(super::write_advisory_caches(&path, r#"{"vulns":[]}"#, Some(new_kev)).is_err());
+        assert_eq!(std::fs::read_to_string(kev_path).unwrap(), new_kev);
     }
 
     #[tokio::test]

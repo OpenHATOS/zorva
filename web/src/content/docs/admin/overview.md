@@ -1090,7 +1090,11 @@ package is malformed or cannot be represented. It does not silently omit that
 record; correct the source feed and retry the refresh.
 To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
-refresh stores it as `/var/lib/zorva/kev.json`. The desktop and the local
+refresh stores it as `/var/lib/zorva/kev.json`. The refresh writes the KEV cache
+before the OSV cache. If the OSV file cannot
+be replaced, the previous OSV cache stays in place but the KEV cache can have
+the new data. Check the service error and retry the refresh.
+The desktop and the local
 `zorva-cli inventory vulns` report flag package advisory CVEs found in this
 catalog. If the RPM inventory query fails, the agent retains its previous RPM
 inventory and marks package update and advisory queries unavailable. Flatpak
