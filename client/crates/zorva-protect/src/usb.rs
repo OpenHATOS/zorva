@@ -134,7 +134,11 @@ impl UsbPolicy {
                     || device.interface_classes.iter().any(|class| class == "08")
                 {
                     UsbDecision::ReadOnly
-                } else if !device.interface_classes_complete {
+                } else if !device.interface_classes_complete
+                    || !device.class.as_deref().is_some_and(|class| {
+                        class.len() == 2 && class.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                {
                     UsbDecision::Unknown
                 } else {
                     UsbDecision::Allow
@@ -431,6 +435,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn read_only_requires_a_valid_device_class_for_an_allow_decision() {
+        let policy = UsbPolicy {
+            mode: UsbMode::ReadOnly,
+            allowlist: vec![],
+        };
+        for class in [None, Some(""), Some("0"), Some("zz"), Some("000")] {
+            let mut candidate = device("1234", "5678", class);
+            candidate.interface_classes = vec!["03".into()];
+            candidate.interface_classes_complete = true;
+            assert_eq!(
+                policy.evaluate(&candidate),
+                UsbDecision::Unknown,
+                "class {class:?}"
+            );
+            candidate.interface_classes.push("08".into());
+            assert_eq!(
+                policy.evaluate(&candidate),
+                UsbDecision::ReadOnly,
+                "class {class:?}"
+            );
+        }
     }
 
     #[test]
