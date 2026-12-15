@@ -7,6 +7,7 @@ fi
 # Run one disposable Fedora guest with 1 vCPU and 1.5 GiB of RAM.
 # Build debug binaries first, or set ZORVA_LINEAGE_AGENT_RPM to an agent RPM.
 # Set ZORVA_LINEAGE_SELINUX=1 with an RPM to build and test the current policy.
+# Set ZORVA_LINEAGE_DIAGNOSTICS=1 to expose SELinux dontaudit denials in the guest.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 base="$root/target/qemu-cache/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
 run_dir=$(mktemp -d "$root/target/lineage-vm-XXXXXX")
@@ -27,6 +28,9 @@ if ! git -C "$root" diff --quiet HEAD -- client; then
 fi
 rpm_path="${ZORVA_LINEAGE_AGENT_RPM:-}"
 selinux="${ZORVA_LINEAGE_SELINUX:-0}"
+diagnostics="${ZORVA_LINEAGE_DIAGNOSTICS:-0}"
+[[ "$diagnostics" == 0 || "$diagnostics" == 1 ]] || { echo 'ZORVA_LINEAGE_DIAGNOSTICS must be 0 or 1' >&2; exit 1; }
+[[ "$diagnostics" == 0 || "$selinux" == 1 ]] || { echo 'Diagnostics require SELinux mode' >&2; exit 1; }
 [[ "$selinux" == 0 || "$selinux" == 1 ]] || { echo 'ZORVA_LINEAGE_SELINUX must be 0 or 1' >&2; exit 1; }
 [[ "$selinux" == 0 || -n "$rpm_path" ]] || { echo 'SELinux mode requires an agent RPM' >&2; exit 1; }
 if [[ -n "$rpm_path" ]]; then
@@ -87,9 +91,9 @@ if [[ -n "$rpm_path" ]]; then
 else
     scp -q "${ssh_opts[@]}" -P "$port" "$root/client/target/debug/zorvad" "$root/client/target/debug/zorva-cli" fedora@127.0.0.1:/tmp/
 fi
-ssh "${ssh_opts[@]}" -p "$port" fedora@127.0.0.1 "sudo bash -s -- $mode $selinux" <<'GUEST'
+ssh "${ssh_opts[@]}" -p "$port" fedora@127.0.0.1 "sudo bash -s -- $mode $selinux $diagnostics" <<'GUEST'
 set -euo pipefail
-trap 'journalctl -u zorvad -u auditd -n 80 --no-pager || true; if command -v ausearch >/dev/null; then ausearch -m AVC,USER_AVC -ts boot 2>/dev/null | tail -80 || true; fi' ERR
+trap 'journalctl -u zorvad -u auditd -n 80 --no-pager || true; if command -v ausearch >/dev/null; then ausearch -m AVC,USER_AVC -ts boot 2>/dev/null | grep -F mdm_serviced_t | tail -50 || true; auditctl -s || true; fi' ERR
 install -d /run/zorva /var/lib/zorva /tmp/zorva-lineage-watch
 if [[ "$1" == rpm ]]; then
   dnf5 -y --setopt=max_parallel_downloads=1 install /tmp/zorva-lineage.rpm
@@ -107,6 +111,11 @@ if [[ "$1" == rpm ]]; then
     sha256sum "${policies[0]}"
     dnf5 -y --setopt=max_parallel_downloads=1 install "${policies[0]}"
     systemctl start auditd
+    if [[ "$3" == 1 ]]; then
+      auditctl -r 200
+      semodule -DB
+      echo 'Guest SELinux dontaudit rules are disabled for diagnosis.'
+    fi
   fi
   cli=/usr/bin/zorva-cli
   service=zorvad
@@ -184,7 +193,11 @@ for event in events:
     context=event.get("process") or {}
     chain=context.get("ancestors",[])+[context.get("process",{})]
     if context.get("lineage_complete") is not True:
-        print("Incomplete observed chain; oldest parent PID:",chain[0].get("ppid"), file=sys.stderr)
+        parent = chain[0].get("ppid")
+        print("Incomplete observed chain; oldest parent PID:", parent, file=sys.stderr)
+        if isinstance(parent, int) and parent > 0:
+            with open("/tmp/lineage-missing-parent", "w", encoding="ascii") as output:
+                output.write(str(parent))
         sys.exit(2)
     assert len(chain) >= 9, len(chain)
     assert all(chain[i]["ppid"] == chain[i-1]["pid"] for i in range(1,len(chain))), chain
@@ -194,7 +207,14 @@ for event in events:
 sys.exit(1)
 ' || result=$?
     if [[ "$result" == 0 ]]; then found=true; break; fi
-    if [[ "$result" == 2 ]]; then break; fi
+    if [[ "$result" == 2 ]]; then
+      if [[ -f /tmp/lineage-missing-parent ]]; then
+        parent=$(cat /tmp/lineage-missing-parent)
+        ps -o pid=,ppid=,label=,comm= -p "$parent" || true
+        ls -Zd "/proc/$parent" "/proc/$parent/comm" "/proc/$parent/stat" || true
+      fi
+      break
+    fi
     sleep 1
 done
 [[ "$found" == true ]]
