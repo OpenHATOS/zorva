@@ -3407,6 +3407,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks synchronization fields and wire enum values together"
+    )]
     fn sync_openapi_matches_wire_fields_and_device_authentication() {
         let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let operation = &spec["paths"]["/api/v1/sync"]["post"];
@@ -3419,7 +3423,13 @@ mod tests {
             "enrollment":"enrolled", "spec":{}, "synced_at":"2026-01-01T00:00:00Z"
         }))
         .unwrap();
+        let status = serde_json::to_value(&request.status).unwrap();
+        let policy = serde_json::to_value(&response.spec).unwrap();
+        let package_summary = status["package_summary"].clone();
         for (name, wire) in [
+            ("SyncDeviceStatusSchema", status),
+            ("SyncDeviceSpecSchema", policy),
+            ("SyncPackageSummarySchema", package_summary),
             ("SyncRequestSchema", serde_json::to_value(request).unwrap()),
             (
                 "SyncResponseSchema",
@@ -3440,6 +3450,71 @@ mod tests {
             assert!(required.contains(&serde_json::json!(key)));
         }
         assert!(!required.contains(&serde_json::json!("check_catalog")));
+        for (name, absent) in [
+            (
+                "SyncDeviceStatusSchema",
+                ["protection_state", "protection_summary", "mesh_state"].as_slice(),
+            ),
+            (
+                "SyncDeviceSpecSchema",
+                ["protection", "host_isolation"].as_slice(),
+            ),
+        ] {
+            let schema = &spec["components"]["schemas"][name];
+            for field in absent {
+                assert!(
+                    schema["properties"].get(field).is_some(),
+                    "{name} missing {field}"
+                );
+            }
+        }
+        for (name, values) in [
+            (
+                "SyncPackageDataStatusSchema",
+                serde_json::to_value([
+                    zorva_core::PackageDataStatus::Available,
+                    zorva_core::PackageDataStatus::Unavailable,
+                    zorva_core::PackageDataStatus::Unknown,
+                ])
+                .unwrap(),
+            ),
+            (
+                "SyncAdvisorySeveritySchema",
+                serde_json::to_value([
+                    zorva_core::AdvisorySeverity::Unknown,
+                    zorva_core::AdvisorySeverity::Low,
+                    zorva_core::AdvisorySeverity::Moderate,
+                    zorva_core::AdvisorySeverity::Important,
+                    zorva_core::AdvisorySeverity::Critical,
+                ])
+                .unwrap(),
+            ),
+            (
+                "SyncProtectionStatusSchema",
+                serde_json::to_value([
+                    zorva_core::protection::ProtectionStatus::Protected,
+                    zorva_core::protection::ProtectionStatus::Degraded,
+                    zorva_core::protection::ProtectionStatus::Isolated,
+                ])
+                .unwrap(),
+            ),
+            (
+                "SyncMeshStateSchema",
+                serde_json::to_value([
+                    zorva_core::MeshConfigurationState::Disabled,
+                    zorva_core::MeshConfigurationState::Pending,
+                    zorva_core::MeshConfigurationState::Configured,
+                    zorva_core::MeshConfigurationState::Error,
+                ])
+                .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][name]["enum"], values,
+                "{name}"
+            );
+        }
+
         for (name, values) in [
             (
                 "SyncPlatformSchema",

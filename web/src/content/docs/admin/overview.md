@@ -1169,8 +1169,8 @@ endpoints.
 It also describes the administrator enrollment-code endpoints, including their
 session and CSRF requirements, device certificate enrollment and renewal, and
 the device sync endpoint. The sync entry describes its top-level fields and
-certificate authentication; several nested inventory, policy and command
-objects do not yet have detailed schemas. Other API routes are not yet listed.
+certificate authentication, device status and desired policy; several nested
+inventory, audit and command objects do not yet have detailed schemas. Other API routes are not yet listed.
 The OCSF export returns the `application/x-ndjson` content type.
 
 Set `ZORVA_WEBHOOK_URL` and a non-empty `ZORVA_WEBHOOK_SECRET` on the server to

@@ -587,15 +587,15 @@ pub(crate) struct SyncRequestSchema {
     platform: SyncPlatformSchema,
     /// Device form factor as defined by the shared protocol.
     form_factor: SyncFormFactorSchema,
-    /// Observed device state; its detailed schema is not yet included in this document.
-    status: serde_json::Value,
+    /// Observed device state.
+    status: SyncDeviceStatusSchema,
     #[serde(default)]
     check_catalog: Vec<CheckDefinitionSchema>,
     /// Full package inventory; detailed schema is not yet included.
     packages: Option<serde_json::Value>,
-    /// Tamper event records; detailed schema is not yet included.
+    /// Tamper event records.
     #[serde(default)]
-    tamper_events: Vec<serde_json::Value>,
+    tamper_events: Vec<SyncTamperEventSchema>,
     /// Flatpak inventory; detailed schema is not yet included.
     flatpak: Option<serde_json::Value>,
     /// Firmware inventory; detailed schema is not yet included.
@@ -617,8 +617,8 @@ pub(crate) struct SignedPolicyBundleSchema {
 #[expect(dead_code, reason = "describes device synchronization")]
 pub(crate) struct SyncResponseSchema {
     enrollment: SyncEnrollmentSchema,
-    /// Desired device policy; detailed schema is not yet included.
-    spec: serde_json::Value,
+    /// Desired device policy.
+    spec: SyncDeviceSpecSchema,
     #[schema(format = DateTime)]
     synced_at: String,
     signed_bundle: Option<SignedPolicyBundleSchema>,
@@ -626,4 +626,207 @@ pub(crate) struct SyncResponseSchema {
     #[serde(default)]
     pending_commands: Vec<serde_json::Value>,
     protection_events_ack: Option<u64>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+#[expect(dead_code, reason = "describes package summary")]
+pub(crate) enum SyncAdvisorySeveritySchema {
+    Unknown,
+    Low,
+    Moderate,
+    Important,
+    Critical,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes package summary")]
+pub(crate) enum SyncPackageDataStatusSchema {
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes package summary")]
+pub(crate) struct SyncPackageSummarySchema {
+    installed_count: usize,
+    updates_available_count: usize,
+    security_updates_count: usize,
+    highest_severity: Option<SyncAdvisorySeveritySchema>,
+    #[serde(default)]
+    updates_status: SyncPackageDataStatusSchema,
+    #[serde(default)]
+    security_advisories_status: SyncPackageDataStatusSchema,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "kebab-case")]
+#[expect(dead_code, reason = "describes device policy reconciliation")]
+pub(crate) enum SyncReconciliationStateSchema {
+    Converged,
+    Drifted,
+    Failed,
+    Pending,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device policy reconciliation")]
+pub(crate) struct SyncPolicyStatusSchema {
+    domain: String,
+    key: String,
+    state: SyncReconciliationStateSchema,
+    drifted: bool,
+    message: String,
+    #[schema(format = DateTime)]
+    evaluated_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "kebab-case")]
+#[expect(dead_code, reason = "describes tamper events")]
+pub(crate) enum SyncTamperEventKindSchema {
+    InvalidUnenrollToken,
+    ExpiredUnenrollToken,
+    UnauthorizedUnenrollAttempt,
+    PolicyBundleTampered,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes tamper events")]
+pub(crate) struct SyncTamperEventSchema {
+    #[schema(format = "uuid")]
+    id: String,
+    kind: SyncTamperEventKindSchema,
+    detail: String,
+    #[schema(format = DateTime)]
+    occurred_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes protection and mesh state")]
+pub(crate) enum SyncProtectionStatusSchema {
+    Protected,
+    Degraded,
+    Isolated,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes protection and mesh state")]
+pub(crate) enum SyncMeshStateSchema {
+    Disabled,
+    Pending,
+    Configured,
+    Error,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes protection summary")]
+pub(crate) struct SyncProtectionSummarySchema {
+    quarantined_count: usize,
+    signed_feed_version: Option<u64>,
+}
+
+/// Device status. Some nested audit and hardware summaries are not yet described.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) struct SyncDeviceStatusSchema {
+    os_version: String,
+    compliant: bool,
+    #[schema(format = DateTime)]
+    last_seen: String,
+    #[serde(default)]
+    package_summary: SyncPackageSummarySchema,
+    #[serde(default)]
+    facts: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    policy_statuses: Vec<SyncPolicyStatusSchema>,
+    applied_policy_sequence: Option<u64>,
+    #[serde(default)]
+    tamper_events: Vec<SyncTamperEventSchema>,
+    #[serde(default)]
+    reboot_required: bool,
+    /// Repository audit report; detailed schema is not yet included.
+    repo_audit: Option<serde_json::Value>,
+    /// Flatpak summary; detailed schema is not yet included.
+    flatpak_summary: Option<serde_json::Value>,
+    /// Firmware summary; detailed schema is not yet included.
+    firmware_summary: Option<serde_json::Value>,
+    /// Disk encryption posture; detailed schema is not yet included.
+    disk_encryption: Option<serde_json::Value>,
+    #[serde(default)]
+    check_results: Vec<CheckResultSchema>,
+    protection_state: Option<SyncProtectionStatusSchema>,
+    protection_summary: Option<SyncProtectionSummarySchema>,
+    mesh_state: Option<SyncMeshStateSchema>,
+    #[serde(default)]
+    state: DeviceStateSchema,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes managed repository policy")]
+pub(crate) struct SyncManagedRepoSchema {
+    id: String,
+    name: String,
+    baseurl: String,
+    gpgkey: String,
+    enabled: bool,
+    gpgcheck: bool,
+    repo_gpgcheck: bool,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes Flatpak policy")]
+pub(crate) struct SyncFlatpakPolicySchema {
+    #[serde(default)]
+    allowed_remotes: Vec<String>,
+    #[serde(default)]
+    blocked_remotes: Vec<String>,
+    #[serde(default)]
+    required_apps: Vec<String>,
+    #[serde(default)]
+    prohibited_apps: Vec<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes endpoint protection policy")]
+pub(crate) struct SyncProtectionPolicySchema {
+    dns_bypass: Option<bool>,
+    report_events: Option<bool>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes host isolation policy")]
+pub(crate) struct SyncIsolationSchema {
+    #[serde(default)]
+    isolated: bool,
+    previous_default_zone: Option<String>,
+    control_plane_host: Option<String>,
+    control_plane_port: Option<u16>,
+    #[schema(format = DateTime)]
+    isolated_at: Option<String>,
+    reason: Option<String>,
+}
+
+/// Desired device policy returned by sync.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device synchronization")]
+pub(crate) struct SyncDeviceSpecSchema {
+    target_os_version: Option<String>,
+    #[serde(default)]
+    policies: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
+    managed_repos: Vec<SyncManagedRepoSchema>,
+    flatpak: Option<SyncFlatpakPolicySchema>,
+    #[serde(default)]
+    require_disk_encryption: bool,
+    #[serde(default)]
+    checks: Vec<ResolvedCheckSchema>,
+    protection: Option<SyncProtectionPolicySchema>,
+    host_isolation: Option<SyncIsolationSchema>,
 }

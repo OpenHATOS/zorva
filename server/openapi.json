@@ -1507,6 +1507,195 @@
         ],
         "type": "object"
       },
+      "SyncAdvisorySeveritySchema": {
+        "enum": [
+          "unknown",
+          "low",
+          "moderate",
+          "important",
+          "critical"
+        ],
+        "type": "string"
+      },
+      "SyncDeviceSpecSchema": {
+        "description": "Desired device policy returned by sync.",
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/ResolvedCheckSchema"
+            },
+            "type": "array"
+          },
+          "flatpak": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncFlatpakPolicySchema"
+              }
+            ]
+          },
+          "host_isolation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncIsolationSchema"
+              }
+            ]
+          },
+          "managed_repos": {
+            "items": {
+              "$ref": "#/components/schemas/SyncManagedRepoSchema"
+            },
+            "type": "array"
+          },
+          "packages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "policies": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "protection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncProtectionPolicySchema"
+              }
+            ]
+          },
+          "require_disk_encryption": {
+            "type": "boolean"
+          },
+          "target_os_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SyncDeviceStatusSchema": {
+        "description": "Device status. Some nested audit and hardware summaries are not yet described.",
+        "properties": {
+          "applied_policy_sequence": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "check_results": {
+            "items": {
+              "$ref": "#/components/schemas/CheckResultSchema"
+            },
+            "type": "array"
+          },
+          "compliant": {
+            "type": "boolean"
+          },
+          "disk_encryption": {
+            "description": "Disk encryption posture; detailed schema is not yet included."
+          },
+          "facts": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "firmware_summary": {
+            "description": "Firmware summary; detailed schema is not yet included."
+          },
+          "flatpak_summary": {
+            "description": "Flatpak summary; detailed schema is not yet included."
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "mesh_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncMeshStateSchema"
+              }
+            ]
+          },
+          "os_version": {
+            "type": "string"
+          },
+          "package_summary": {
+            "$ref": "#/components/schemas/SyncPackageSummarySchema"
+          },
+          "policy_statuses": {
+            "items": {
+              "$ref": "#/components/schemas/SyncPolicyStatusSchema"
+            },
+            "type": "array"
+          },
+          "protection_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncProtectionStatusSchema"
+              }
+            ]
+          },
+          "protection_summary": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncProtectionSummarySchema"
+              }
+            ]
+          },
+          "reboot_required": {
+            "type": "boolean"
+          },
+          "repo_audit": {
+            "description": "Repository audit report; detailed schema is not yet included."
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeviceStateSchema"
+          },
+          "tamper_events": {
+            "items": {
+              "$ref": "#/components/schemas/SyncTamperEventSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "os_version",
+          "compliant",
+          "last_seen"
+        ],
+        "type": "object"
+      },
       "SyncEnrollmentSchema": {
         "enum": [
           "standalone",
@@ -1516,6 +1705,35 @@
         ],
         "type": "string"
       },
+      "SyncFlatpakPolicySchema": {
+        "properties": {
+          "allowed_remotes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "blocked_remotes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "prohibited_apps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "required_apps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "SyncFormFactorSchema": {
         "enum": [
           "mobile",
@@ -1524,6 +1742,137 @@
           "server"
         ],
         "type": "string"
+      },
+      "SyncIsolationSchema": {
+        "properties": {
+          "control_plane_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "control_plane_port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "isolated": {
+            "type": "boolean"
+          },
+          "isolated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_default_zone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SyncManagedRepoSchema": {
+        "properties": {
+          "baseurl": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "gpgcheck": {
+            "type": "boolean"
+          },
+          "gpgkey": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "repo_gpgcheck": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "baseurl",
+          "gpgkey",
+          "enabled",
+          "gpgcheck",
+          "repo_gpgcheck"
+        ],
+        "type": "object"
+      },
+      "SyncMeshStateSchema": {
+        "enum": [
+          "disabled",
+          "pending",
+          "configured",
+          "error"
+        ],
+        "type": "string"
+      },
+      "SyncPackageDataStatusSchema": {
+        "enum": [
+          "available",
+          "unavailable",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "SyncPackageSummarySchema": {
+        "properties": {
+          "highest_severity": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncAdvisorySeveritySchema"
+              }
+            ]
+          },
+          "installed_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "security_advisories_status": {
+            "$ref": "#/components/schemas/SyncPackageDataStatusSchema"
+          },
+          "security_updates_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updates_available_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updates_status": {
+            "$ref": "#/components/schemas/SyncPackageDataStatusSchema"
+          }
+        },
+        "required": [
+          "installed_count",
+          "updates_available_count",
+          "security_updates_count"
+        ],
+        "type": "object"
       },
       "SyncPlatformSchema": {
         "enum": [
@@ -1535,6 +1884,38 @@
           "android"
         ],
         "type": "string"
+      },
+      "SyncPolicyStatusSchema": {
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "drifted": {
+            "type": "boolean"
+          },
+          "evaluated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SyncReconciliationStateSchema"
+          }
+        },
+        "required": [
+          "domain",
+          "key",
+          "state",
+          "drifted",
+          "message",
+          "evaluated_at"
+        ],
+        "type": "object"
       },
       "SyncProtectionEventPageSchema": {
         "description": "A page of endpoint events delivered during device sync.",
@@ -1556,6 +1937,60 @@
           "next_cursor"
         ],
         "type": "object"
+      },
+      "SyncProtectionPolicySchema": {
+        "properties": {
+          "dns_bypass": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "report_events": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SyncProtectionStatusSchema": {
+        "enum": [
+          "protected",
+          "degraded",
+          "isolated"
+        ],
+        "type": "string"
+      },
+      "SyncProtectionSummarySchema": {
+        "properties": {
+          "quarantined_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signed_feed_version": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "quarantined_count"
+        ],
+        "type": "object"
+      },
+      "SyncReconciliationStateSchema": {
+        "enum": [
+          "converged",
+          "drifted",
+          "failed",
+          "pending"
+        ],
+        "type": "string"
       },
       "SyncRequestSchema": {
         "description": "Device sync request. Nested inventory and status objects use the shared protocol wire types.",
@@ -1601,11 +2036,14 @@
             ]
           },
           "status": {
-            "description": "Observed device state; its detailed schema is not yet included in this document."
+            "$ref": "#/components/schemas/SyncDeviceStatusSchema",
+            "description": "Observed device state."
           },
           "tamper_events": {
-            "description": "Tamper event records; detailed schema is not yet included.",
-            "items": {},
+            "description": "Tamper event records.",
+            "items": {
+              "$ref": "#/components/schemas/SyncTamperEventSchema"
+            },
             "type": "array"
           }
         },
@@ -1648,7 +2086,8 @@
             ]
           },
           "spec": {
-            "description": "Desired device policy; detailed schema is not yet included."
+            "$ref": "#/components/schemas/SyncDeviceSpecSchema",
+            "description": "Desired device policy."
           },
           "synced_at": {
             "format": "date-time",
@@ -1659,6 +2098,40 @@
           "enrollment",
           "spec",
           "synced_at"
+        ],
+        "type": "object"
+      },
+      "SyncTamperEventKindSchema": {
+        "enum": [
+          "invalid-unenroll-token",
+          "expired-unenroll-token",
+          "unauthorized-unenroll-attempt",
+          "policy-bundle-tampered"
+        ],
+        "type": "string"
+      },
+      "SyncTamperEventSchema": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SyncTamperEventKindSchema"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "detail",
+          "occurred_at"
         ],
         "type": "object"
       },
