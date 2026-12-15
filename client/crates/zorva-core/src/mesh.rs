@@ -191,6 +191,11 @@ impl PosturePredicate {
         excepted_ids: &BTreeSet<CheckId>,
         now: DateTime<Utc>,
     ) -> bool {
+        if status.check_results_complete == Some(false)
+            && (self.require_state.is_some() || !self.require_checks.is_empty())
+        {
+            return false;
+        }
         if let Some(req_state) = self.require_state {
             let state_ok = match req_state {
                 RequiredMeshState::Compliant => status.state == DeviceState::Compliant,
@@ -553,12 +558,22 @@ mod tests {
                 evaluated_at: now,
                 duration_ms: 4,
             }],
+            check_results_complete: Some(true),
             protection_state: None,
             protection_summary: None,
             mesh_state: None,
             state: DeviceState::Compliant,
         };
         assert!(grant.posture.matches_at(&status, &BTreeSet::new(), now));
+        status.check_results_complete = Some(false);
+        let check_only = PosturePredicate {
+            require_state: None,
+            ..grant.posture.clone()
+        };
+        assert!(!check_only.matches_at(&status, &BTreeSet::new(), now));
+        let unrestricted = PosturePredicate::default();
+        assert!(unrestricted.matches_at(&status, &BTreeSet::new(), now));
+        status.check_results_complete = Some(true);
 
         // Stale check result (> max_result_age_secs) must fail predicate.
         assert!(!grant.posture.matches_at(

@@ -3114,6 +3114,13 @@
             },
             "type": "array"
           },
+          "check_results_complete": {
+            "description": "True when check results cover the current policy; false when evaluation is pending.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "compliant": {
             "type": "boolean"
           },

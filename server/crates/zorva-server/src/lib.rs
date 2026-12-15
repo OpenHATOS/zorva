@@ -1907,6 +1907,13 @@ async fn sync_device(
     }
 
     let synced_at = Utc::now();
+    let checks_complete = status
+        .check_results_complete
+        .unwrap_or(!status.check_results.is_empty());
+    status.check_results_complete = Some(checks_complete);
+    if !checks_complete {
+        status.check_results.clear();
+    }
     let check_results = status.check_results.clone();
     let catalog_snapshot = if req.check_catalog.is_empty() {
         checks_store::device_catalog(&state.store, req.device_id).await?
@@ -1932,8 +1939,12 @@ async fn sync_device(
         synced_at,
         synced_at,
     );
-    status.state = computed_state;
-    status.compliant = computed_state == zorva_core::DeviceState::Compliant;
+    status.state = if checks_complete {
+        computed_state
+    } else {
+        zorva_core::DeviceState::Stale
+    };
+    status.compliant = status.state == zorva_core::DeviceState::Compliant;
     let incoming_tamper_events = req.tamper_events;
 
     let (enrollment, spec, sequence) = upsert_synced_device(
@@ -1981,6 +1992,10 @@ async fn sync_device(
             &excepted_ids,
             synced_at,
         );
+    }
+
+    if checks_complete {
+        checks_store::retain_snapshot(&state.store, req.device_id, &check_results).await?;
     }
 
     if !incoming_tamper_events.is_empty() {
@@ -5614,6 +5629,7 @@ mod tests {
                     firmware_summary: None,
                     disk_encryption: None,
                     check_results: Vec::new(),
+                    check_results_complete: None,
                     protection_state: None,
                     protection_summary: None,
                     mesh_state: None,
@@ -5695,6 +5711,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
+                check_results_complete: None,
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,
@@ -5742,6 +5759,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
+                check_results_complete: None,
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,

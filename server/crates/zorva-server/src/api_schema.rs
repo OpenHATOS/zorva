@@ -890,6 +890,9 @@ pub(crate) struct SyncDeviceStatusSchema {
     disk_encryption: Option<SyncDiskEncryptionSchema>,
     #[serde(default)]
     check_results: Vec<CheckResultSchema>,
+    /// True when check results cover the current policy; false when evaluation is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_results_complete: Option<bool>,
     protection_state: Option<SyncProtectionStatusSchema>,
     protection_summary: Option<SyncProtectionSummarySchema>,
     mesh_state: Option<SyncMeshStateSchema>,

@@ -377,7 +377,7 @@ pub struct ProtectionPolicy {
 pub struct DeviceStatus {
     /// Current OS version reported by the device.
     pub os_version: String,
-    /// Whether the device satisfies its assigned [`DeviceSpec`] and has no unapplied security patches.
+    /// Whether the device is compliant according to its evaluated checks.
     pub compliant: bool,
     /// Timestamp of the last successful telemetry report.
     pub last_seen: DateTime<Utc>,
@@ -414,6 +414,9 @@ pub struct DeviceStatus {
     /// Per-check evaluation results reported by `mdm-serviced` (`RFC-0002`).
     #[serde(default)]
     pub check_results: Vec<CheckResult>,
+    /// Whether check results are a complete evaluation of the current policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_results_complete: Option<bool>,
     /// Last endpoint protection posture reported by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_state: Option<crate::protection::ProtectionStatus>,
@@ -715,6 +718,7 @@ mod tests {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results: Vec::new(),
+                check_results_complete: None,
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,

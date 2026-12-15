@@ -771,6 +771,7 @@ fn build_enrolled_device_record(
             firmware_summary: None,
             disk_encryption: None,
             check_results: Vec::new(),
+            check_results_complete: None,
             protection_state: None,
             protection_summary: None,
             mesh_state: None,

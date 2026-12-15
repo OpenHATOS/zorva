@@ -171,6 +171,7 @@ export interface DeviceStatus {
   firmware_summary?: FirmwareSummary | null
   disk_encryption?: DiskEncryptionPosture | null
   check_results?: CheckResult[]
+  check_results_complete?: boolean | null
 }
 
 export type CheckStatus = 'pass' | 'fail' | 'error' | 'not_applicable' | 'unknown'

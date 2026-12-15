@@ -331,6 +331,13 @@ mod tests {
         let check_id = CheckId::parse("boot.secure_boot").expect("id");
         if let DeviceStore::Memory(mem) = &state.store {
             let mut guard = mem.write().await;
+            guard
+                .devices
+                .get_mut(&device_id)
+                .unwrap()
+                .record
+                .status
+                .check_results_complete = Some(true);
             guard.checks.catalog.insert(
                 check_id.clone(),
                 CheckDefinition {

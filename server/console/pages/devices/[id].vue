@@ -147,6 +147,9 @@
 
       <div class="card table-card" role="region" aria-labelledby="security-checks-title" tabindex="0">
         <h2 id="security-checks-title">Security checks</h2>
+        <p v-if="device.status.check_results_complete === false" role="status">
+          The device has not reported a complete evaluation of its current policy. Any results shown are from an earlier evaluation.
+        </p>
         <p v-if="checksPending" role="status">Loading security checks…</p>
         <p v-else-if="checksError" class="error" role="alert">
           Could not load security checks. Reload the page to try again.

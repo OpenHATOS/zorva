@@ -267,6 +267,43 @@ pub(crate) async fn persist_check_results(
     }
 }
 
+/// Removes current results omitted from a complete device snapshot while retaining history.
+pub(crate) async fn retain_snapshot(
+    store: &DeviceStore,
+    device: DeviceId,
+    results: &[CheckResult],
+) -> Result<(), ApiError> {
+    let ids: BTreeSet<_> = results
+        .iter()
+        .map(|result| result.check_id.clone())
+        .collect();
+    match store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard
+                .checks
+                .latest
+                .retain(|(id, check), _| *id != device || ids.contains(check));
+            guard
+                .checks
+                .status_since
+                .retain(|(id, check), _| *id != device || ids.contains(check));
+        }
+        DeviceStore::Postgres(pool) => {
+            let names: Vec<_> = ids.iter().map(CheckId::as_str).collect();
+            sqlx::query(
+                "DELETE FROM check_results WHERE device_id = $1 AND NOT (check_id = ANY($2))",
+            )
+            .bind(device.as_uuid())
+            .bind(names)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
+    }
+    Ok(())
+}
+
 type StatusTimes = HashMap<(DeviceId, CheckId), (CheckStatus, CheckMode, DateTime<Utc>)>;
 
 /// Loads the start of each persisted check status for scoring.
@@ -440,7 +477,7 @@ pub(crate) async fn get_device_checks(
             } else {
                 &results
             };
-            let (dev_state, score) = score_device_results(
+            let (mut dev_state, score) = score_device_results(
                 device_id,
                 effective,
                 &status_times,
@@ -449,6 +486,9 @@ pub(crate) async fn get_device_checks(
                 rec.record.status.last_seen,
                 now,
             );
+            if rec.record.status.check_results_complete == Some(false) {
+                dev_state = DeviceState::Stale;
+            }
             Ok(Json(DeviceChecksResponse {
                 device_id,
                 state: dev_state,
@@ -458,7 +498,7 @@ pub(crate) async fn get_device_checks(
             }))
         }
         DeviceStore::Postgres(pool) => {
-            let dev_row = sqlx::query("SELECT COALESCE((status->>'last_seen')::timestamptz, updated_at) AS last_seen FROM devices WHERE id = $1")
+            let dev_row = sqlx::query("SELECT COALESCE((status->>'last_seen')::timestamptz, updated_at) AS last_seen, COALESCE((status->>'check_results_complete')::boolean, true) AS checks_complete FROM devices WHERE id = $1")
                 .bind(uuid)
                 .fetch_optional(pool)
                 .await
@@ -505,7 +545,7 @@ pub(crate) async fn get_device_checks(
                     duration_ms: u64::try_from(duration_i64).unwrap_or(0),
                 });
             }
-            let (dev_state, score) = score_device_results(
+            let (mut dev_state, score) = score_device_results(
                 device_id,
                 &results,
                 &status_times,
@@ -514,6 +554,12 @@ pub(crate) async fn get_device_checks(
                 last_seen,
                 now,
             );
+            if !dev_row
+                .try_get::<bool, _>("checks_complete")
+                .map_err(|_| ApiError::Internal)?
+            {
+                dev_state = DeviceState::Stale;
+            }
             Ok(Json(DeviceChecksResponse {
                 device_id,
                 state: dev_state,
@@ -687,7 +733,7 @@ pub(crate) async fn build_compliance_report_input(
                 *entry = definition.clone();
             }
         }
-        let (device_state, score) = score_device_results(
+        let (mut device_state, score) = score_device_results(
             id,
             &device.results.0,
             &status_times,
@@ -696,6 +742,9 @@ pub(crate) async fn build_compliance_report_input(
             device.last_seen,
             now,
         );
+        if !device.checks_complete {
+            device_state = DeviceState::Stale;
+        }
         devices.push(ComplianceReportDeviceRow {
             device_id: id,
             hostname: device.hostname,
@@ -740,6 +789,7 @@ pub(crate) async fn build_compliance_report_input(
                     id: id.as_uuid(),
                     hostname: rec.record.hostname.clone(),
                     last_seen: rec.record.status.last_seen,
+                    checks_complete: rec.record.status.check_results_complete != Some(false),
                     groups,
                     results: sqlx::types::Json(results.clone()),
                     definitions: sqlx::types::Json(definitions.into_values().collect()),
@@ -777,6 +827,7 @@ struct FleetInput {
     id: Uuid,
     hostname: String,
     last_seen: DateTime<Utc>,
+    checks_complete: bool,
     groups: Vec<String>,
     results: sqlx::types::Json<Vec<CheckResult>>,
     definitions: sqlx::types::Json<Vec<CheckDefinition>>,
@@ -788,6 +839,7 @@ async fn postgres_fleet_inputs(pool: &sqlx::PgPool) -> Result<Vec<FleetInput>, A
     sqlx::query_as::<_, FleetInput>(
         "SELECT d.id, d.hostname,
                     COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at) AS last_seen,
+                    COALESCE((d.status->>'check_results_complete')::boolean, true) AS checks_complete,
                     ARRAY(SELECT m.group_id FROM device_group_members m WHERE m.device_id = d.id) AS groups,
                     COALESCE(
                         (SELECT jsonb_agg((to_jsonb(r) - 'enforcement_json') ||
@@ -947,6 +999,118 @@ mod catalog_tests {
         }
     }
 
+    async fn exercise_check_snapshots(state: &AppState) {
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        let peer = crate::tests::register_test_device(&app, device, "snapshot-fixture").await;
+        let mut request = crate::tests::build_test_sync_req(device, "snapshot-fixture");
+        let result = |id: &str, status| CheckResult {
+            check_id: CheckId::parse(id).unwrap(),
+            status,
+            mode: CheckMode::Report,
+            enforcement: zorva_core::EnforcementOutcome::NotAttempted,
+            summary: "fixture".into(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: Utc::now(),
+            duration_ms: 0,
+        };
+        let first = result("fixture.first", CheckStatus::Pass);
+        let removed = result("fixture.removed", CheckStatus::Fail);
+        request.status.check_results = vec![first.clone(), removed];
+        request.status.check_results_complete = Some(true);
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(checks) = get_device_checks(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(checks.results.len(), 2);
+        request.status.check_results.clear();
+        request.status.check_results_complete = Some(false);
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(checks) = get_device_checks(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(checks.state, DeviceState::Stale);
+        assert_eq!(checks.results.len(), 2);
+        let (report, _) = build_compliance_report_input(state).await.unwrap();
+        assert_eq!(
+            report
+                .devices
+                .iter()
+                .find(|row| row.device_id == device)
+                .unwrap()
+                .state,
+            DeviceState::Stale
+        );
+        request.status.check_results_complete = Some(true);
+        request.status.check_results = vec![first];
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(checks) = get_device_checks(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(checks.results.len(), 1);
+        assert_eq!(checks.results[0].check_id.as_str(), "fixture.first");
+        request.status.check_results.clear();
+        request.status.check_results_complete = None; // Older agents cannot certify an empty snapshot.
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(checks) = get_device_checks(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(checks.state, DeviceState::Stale);
+        assert_eq!(checks.results.len(), 1);
+        request.status.check_results_complete = Some(true);
+        assert_eq!(
+            crate::tests::test_sync(&app, peer, &request).await.status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(checks) = get_device_checks(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(checks.results, Vec::<CheckResult>::new());
+        if let DeviceStore::Postgres(pool) = &state.store {
+            sqlx::query("DELETE FROM devices WHERE id = $1")
+                .bind(device.as_uuid())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_sync_distinguishes_complete_and_pending_check_snapshots() {
+        exercise_check_snapshots(&AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_sync_distinguishes_complete_and_pending_check_snapshots() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        exercise_check_snapshots(&state).await;
+    }
+
     async fn exercise_persistent_error_age(state: &AppState) {
         let app = crate::build_router(state.clone(), &[]);
         let device = DeviceId::new();
@@ -968,9 +1132,15 @@ mod catalog_tests {
             .unwrap();
         result.evaluated_at = now;
         result.status = CheckStatus::Unknown;
-        persist_check_results(&state.store, device, &[result.clone()], now)
-            .await
-            .unwrap();
+        let mut first_sync = crate::tests::build_test_sync_req(device, "error-age-fixture");
+        first_sync.status.check_results = vec![result.clone()];
+        first_sync.status.check_results_complete = Some(true);
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &first_sync)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
         let Json(checks) = get_device_checks(State(state.clone()), Path(device.to_string()))
             .await
             .unwrap();

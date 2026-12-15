@@ -1653,6 +1653,7 @@ mod tests {
             let mut guard = mem.write().await;
             if let Some(d) = guard.devices.get_mut(&ws) {
                 d.record.status.state = DeviceState::Compliant;
+                d.record.status.check_results_complete = Some(true);
             }
             guard.checks.latest.insert(
                 (ws, disk_id.clone()),
@@ -1702,6 +1703,45 @@ mod tests {
             .collect();
         let keyring = PolicyKeyRing::from_keys(&keys).expect("ring");
         verify_network_map(&keyring, &signed).expect("valid map signature");
+
+        if let DeviceStore::Memory(mem) = &state.store {
+            mem.write()
+                .await
+                .devices
+                .get_mut(&ws)
+                .unwrap()
+                .record
+                .status
+                .check_results_complete = Some(false);
+        }
+        let pending = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/mesh/map/{ws}"))
+                    .extension(tls_peer(ws))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let pending_map: SignedNetworkMap = serde_json::from_slice(
+            &axum::body::to_bytes(pending.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pending_map.payload.peers.len(), 0);
+        if let DeviceStore::Memory(mem) = &state.store {
+            mem.write()
+                .await
+                .devices
+                .get_mut(&ws)
+                .unwrap()
+                .record
+                .status
+                .check_results_complete = Some(true);
+        }
 
         // Flip disk.root_encrypted to Fail -> instant posture revocation!
         if let DeviceStore::Memory(mem) = &state.store {

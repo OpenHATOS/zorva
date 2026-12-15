@@ -431,6 +431,7 @@ impl ServiceState {
                 flatpak_summary: None,
                 firmware_summary: None,
                 disk_encryption: None,
+                check_results_complete: None,
                 check_results: cached_checks
                     .map_or_else(Vec::new, |snapshot| snapshot.results.clone()),
                 protection_state: None,
@@ -2497,6 +2498,10 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
             protection_state,
             protection_summary,
             mesh_state: Some(mesh_state),
+            check_results_complete: Some(
+                guard.check_results_fresh
+                    && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks),
+            ),
             check_results: if guard.check_results_fresh
                 && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks)
             {
@@ -3216,6 +3221,14 @@ mod tests {
         state.reconcile_now().await;
         let results = build_local_checks_response(&state).await.results;
         assert_eq!(results.len(), 1);
+        assert_eq!(
+            build_sync_payload(&state)
+                .await
+                .0
+                .status
+                .check_results_complete,
+            Some(true)
+        );
 
         let saved = load_or_initialize_database_state(&store, &path, &config).expect("read cache");
         let restarted = ServiceState::with_persisted_state(&config, Some(&saved), Some(store));
@@ -3227,6 +3240,14 @@ mod tests {
             build_sync_payload(&restarted).await.0.status.check_results,
             []
         );
+        assert_eq!(
+            build_sync_payload(&restarted)
+                .await
+                .0
+                .status
+                .check_results_complete,
+            Some(false)
+        );
 
         let changed = ServiceState::with_persisted_state(
             &ServiceConfig {
@@ -3237,6 +3258,13 @@ mod tests {
             None,
         );
         assert_eq!(build_local_checks_response(&changed).await.results, []);
+        changed.reconcile_now().await;
+        let complete_empty = build_sync_payload(&changed).await.0.status;
+        assert_eq!(complete_empty.check_results_complete, Some(true));
+        assert_eq!(
+            complete_empty.check_results,
+            Vec::<zorva_core::CheckResult>::new()
+        );
         std::fs::remove_dir_all(dir).expect("remove test files");
     }
 

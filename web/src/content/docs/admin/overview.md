@@ -1246,7 +1246,14 @@ the timer. Disabling the check resets the timer. Stale devices are reported
 separately. The server retains the last reported check catalog when a later sync
 omits it. If no definition is available for a check, the server uses medium
 severity. Fleet check summaries use the highest reported severity when devices
-report different severities for the same check ID.
+report different severities for the same check ID. If a device has not yet
+evaluated its current policy, the server keeps its previous check results and
+reports the check state as stale. A complete evaluation replaces the current
+results, including when the policy contains no checks. Older agents cannot
+identify a complete empty evaluation, so an empty report from one remains stale
+until it sends results or is upgraded. Check history is retained. While the
+evaluation is pending, new mesh maps omit grants that require compliance state
+or specific checks.
 
 Event-triggered administrator alert delivery history is available at
 `GET /api/v1/alerts/deliveries`, newest first, with up to 1,000 records.
