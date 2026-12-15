@@ -2388,6 +2388,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "devices_collected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "hsi_collected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "hsi_level": {
             "type": [
               "string",
@@ -2401,6 +2413,12 @@
           "pending_updates": {
             "minimum": 0,
             "type": "integer"
+          },
+          "updates_collected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [

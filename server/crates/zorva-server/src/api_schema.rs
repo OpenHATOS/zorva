@@ -982,6 +982,9 @@ pub(crate) struct SyncFirmwareSummarySchema {
     device_count: usize,
     pending_updates: usize,
     pending_security_updates: usize,
+    devices_collected: Option<bool>,
+    updates_collected: Option<bool>,
+    hsi_collected: Option<bool>,
 }
 
 #[derive(utoipa::ToSchema)]

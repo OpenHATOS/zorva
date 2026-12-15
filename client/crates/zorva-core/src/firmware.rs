@@ -33,6 +33,15 @@ pub struct FirmwareSummary {
     pub pending_updates: usize,
     /// Number of devices with a pending security firmware update.
     pub pending_security_updates: usize,
+    /// Whether device enumeration succeeded; absent on older agents.
+    #[serde(default)]
+    pub devices_collected: Option<bool>,
+    /// Whether an update query produced a complete result; absent on older agents.
+    #[serde(default)]
+    pub updates_collected: Option<bool>,
+    /// Whether the Host Security ID was obtained; absent on older agents.
+    #[serde(default)]
+    pub hsi_collected: Option<bool>,
 }
 
 /// Full hardware firmware inventory collected from `fwupd`.
@@ -68,6 +77,9 @@ impl FirmwareInventory {
             device_count: devices.len(),
             pending_updates,
             pending_security_updates,
+            devices_collected: None,
+            updates_collected: None,
+            hsi_collected: None,
         };
         Self {
             collected_at,

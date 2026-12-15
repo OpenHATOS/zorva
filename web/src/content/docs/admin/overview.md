@@ -1039,7 +1039,14 @@ refresh stores it as `/var/lib/zorva/kev.json`. The desktop and the local
 `zorva-cli inventory vulns` report flag package advisory CVEs found in this
 catalog. If the RPM inventory query fails, the agent retains its previous RPM
 inventory and marks package update and advisory queries unavailable. Flatpak
-and firmware inventory still refresh independently. Local vulnerability reports
+and firmware inventory still refresh independently. Firmware device enumeration,
+update lookup, and HSI lookup report their collection status. An unavailable
+or unverified update lookup is shown as unknown, not up to date. The agent uses
+`fwupdmgr get-updates --json --no-metadata-check --no-remote-check` to query
+updates and does not refresh metadata.
+If that command returns no structured result, including a no-action exit, the
+agent reports update availability as unknown.
+ Local vulnerability reports
 can match available Flatpak data even when no RPM inventory exists. They show
 the last RPM refresh result and collection time when available. The command
 `zorva-cli inventory packages` reports missing RPM inventory as unavailable.

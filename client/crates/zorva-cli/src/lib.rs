@@ -1567,9 +1567,21 @@ fn format_firmware_output(inv: &zorva_core::FirmwareInventory) -> String {
     let mut out = format!(
         "HSI Level: {} | Devices: {} | Pending Updates: {} (Security: {})\n",
         hsi,
-        inv.summary.device_count,
-        inv.summary.pending_updates,
-        inv.summary.pending_security_updates,
+        if inv.summary.devices_collected == Some(true) {
+            inv.summary.device_count.to_string()
+        } else {
+            "unknown".to_owned()
+        },
+        if inv.summary.updates_collected == Some(true) {
+            inv.summary.pending_updates.to_string()
+        } else {
+            "unknown".to_owned()
+        },
+        if inv.summary.updates_collected == Some(true) {
+            inv.summary.pending_security_updates.to_string()
+        } else {
+            "unknown".to_owned()
+        },
     );
     for dev in &inv.devices {
         let avail = dev.available_version.as_deref().unwrap_or("-");
@@ -1675,6 +1687,21 @@ mod tests {
         assert_eq!(json["inventory_reported"], false);
         assert_eq!(json["rpm_inventory_last_refresh_ok"], false);
         server.abort();
+    }
+
+    #[test]
+    fn firmware_output_does_not_treat_unverified_collection_as_zero() {
+        let mut inventory: zorva_core::FirmwareInventory = serde_json::from_value(serde_json::json!({
+            "collected_at":"2026-01-01T00:00:00Z", "summary":{"hsi_level":null,"device_count":0,"pending_updates":0,"pending_security_updates":0},"devices":[]
+        })).unwrap();
+        let output = format_firmware_output(&inventory);
+        assert!(output.contains("Devices: unknown"));
+        assert!(output.contains("Pending Updates: unknown"));
+        inventory.summary.devices_collected = Some(true);
+        inventory.summary.updates_collected = Some(true);
+        let output = format_firmware_output(&inventory);
+        assert!(output.contains("Devices: 0"));
+        assert!(output.contains("Pending Updates: 0"));
     }
 
     #[test]

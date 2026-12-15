@@ -135,24 +135,111 @@ pub fn parse_fwupdmgr_security_json(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Collects a read-only [`FirmwareInventory`] from `fwupdmgr` (degrading gracefully in VMs).
+/// Collects a read-only [`FirmwareInventory`] from `fwupdmgr`.
 #[must_use]
 pub fn collect_local_firmware_inventory() -> FirmwareInventory {
-    let devices = Command::new("fwupdmgr")
-        .args(["get-devices", "--json"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map_or_default(|o| parse_fwupdmgr_devices_json(&String::from_utf8_lossy(&o.stdout)));
+    fn query(args: &[&str]) -> Option<(i32, String)> {
+        let output = Command::new("fwupdmgr").args(args).output().ok()?;
+        Some((
+            output.status.code()?,
+            String::from_utf8(output.stdout).ok()?,
+        ))
+    }
+    inventory_from_queries(
+        query(&["get-devices", "--json"]).as_ref(),
+        query(&[
+            "get-updates",
+            "--json",
+            "--no-metadata-check",
+            "--no-remote-check",
+        ])
+        .as_ref(),
+        query(&["security", "--json"]).as_ref(),
+    )
+}
 
-    let hsi_level = Command::new("fwupdmgr")
-        .args(["security", "--json"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_fwupdmgr_security_json(&String::from_utf8_lossy(&o.stdout)));
+fn valid_devices(raw: &str) -> Option<Vec<FirmwareDevice>> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let devices = value.get("Devices")?.as_array()?;
+    let mut ids = std::collections::HashSet::new();
+    if devices.iter().any(|device| {
+        device
+            .get("DeviceId")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id.is_empty() || !ids.insert(id))
+    }) {
+        return None;
+    }
+    Some(parse_fwupdmgr_devices_json(raw))
+}
 
-    FirmwareInventory::from_parts(Utc::now(), hsi_level, devices)
+fn inventory_from_queries(
+    device_query: Option<&(i32, String)>,
+    update_query: Option<&(i32, String)>,
+    hsi_query: Option<&(i32, String)>,
+) -> FirmwareInventory {
+    let devices = device_query
+        .filter(|(code, _)| *code == 0)
+        .and_then(|(_, raw)| valid_devices(raw));
+    let devices_collected = devices.is_some();
+    let mut devices = devices.unwrap_or_default();
+    // get-devices is not the update query. Do not infer update availability from it.
+    for device in &mut devices {
+        device.available_version = None;
+        device.security_update = false;
+        device.embargoed = false;
+    }
+    let updates = update_query
+        .filter(|(code, _)| *code == 0 || *code == 2)
+        .and_then(|(code, raw)| {
+            let value: Value = serde_json::from_str(raw).ok()?;
+            let entries = value.get("Devices")?.as_array()?;
+            if *code == 2 && !entries.is_empty() {
+                return None;
+            }
+            if entries.iter().any(|entry| {
+                let id = entry.get("DeviceId").and_then(Value::as_str);
+                let release = entry
+                    .get("Releases")
+                    .and_then(Value::as_array)
+                    .and_then(|releases| releases.first())
+                    .and_then(|release| release.get("Version"))
+                    .and_then(Value::as_str);
+                id.is_none_or(str::is_empty) || release.is_none_or(str::is_empty)
+            }) {
+                return None;
+            }
+            valid_devices(raw)
+        });
+    let updates_collected = devices_collected
+        && updates.as_ref().is_some_and(|updates| {
+            updates.iter().all(|update| {
+                devices.iter().any(|device| {
+                    device.device_id == update.device_id && update.available_version.is_some()
+                })
+            })
+        });
+    if let Some(updates) = updates {
+        for update in updates {
+            if let Some(device) = devices
+                .iter_mut()
+                .find(|device| device.device_id == update.device_id)
+            {
+                device.available_version = update.available_version;
+                device.security_update = update.security_update;
+                device.embargoed = update.embargoed;
+            }
+        }
+    }
+    let hsi = hsi_query
+        .filter(|(code, _)| *code == 0)
+        .and_then(|(_, raw)| parse_fwupdmgr_security_json(raw));
+    let hsi_collected = hsi.is_some();
+    let mut inventory = FirmwareInventory::from_parts(Utc::now(), hsi, devices);
+    inventory.summary.devices_collected = Some(devices_collected);
+    inventory.summary.updates_collected = Some(updates_collected);
+    inventory.summary.hsi_collected = Some(hsi_collected);
+    inventory
 }
 
 /// Stages approved LVFS security firmware updates if the device is on AC power.
@@ -202,6 +289,69 @@ mod tests {
             self.staged.lock().expect("lock").push(device_id.to_owned());
             Ok(())
         }
+    }
+
+    #[test]
+    fn collection_distinguishes_devices_updates_and_failed_queries() {
+        let devices = r#"{"Devices":[{"DeviceId":"a","Name":"BIOS","Version":"1","Releases":[{"Version":"9"}]}]}"#;
+        let updates = r#"{"Devices":[{"DeviceId":"a","Version":"1","Releases":[{"Version":"2","Flags":["is-security"]}]}]}"#;
+        let query = |code, raw: &str| Some((code, raw.to_owned()));
+        let run = |devices: Option<(i32, String)>,
+                   updates: Option<(i32, String)>,
+                   hsi: Option<(i32, String)>| {
+            inventory_from_queries(devices.as_ref(), updates.as_ref(), hsi.as_ref())
+        };
+        let result = run(
+            query(0, devices),
+            query(0, updates),
+            query(0, r#"{"HostSecurityId":"HSI:2"}"#),
+        );
+        assert_eq!(result.summary.devices_collected, Some(true));
+        assert_eq!(result.summary.updates_collected, Some(true));
+        assert_eq!(result.summary.hsi_collected, Some(true));
+        assert_eq!(result.devices[0].available_version.as_deref(), Some("2"));
+        assert_eq!(result.summary.pending_security_updates, 1);
+        let uncertain = run(query(0, devices), query(2, ""), None);
+        assert_eq!(uncertain.summary.devices_collected, Some(true));
+        assert_eq!(uncertain.summary.updates_collected, Some(false));
+        assert_eq!(uncertain.summary.hsi_collected, Some(false));
+        assert!(uncertain.devices[0].available_version.is_none());
+        let malformed = run(query(0, "bad"), query(0, updates), None);
+        assert_eq!(malformed.summary.devices_collected, Some(false));
+        assert_eq!(malformed.summary.updates_collected, Some(false));
+        let unmatched = run(
+            query(0, devices),
+            query(
+                0,
+                r#"{"Devices":[{"DeviceId":"b","Releases":[{"Version":"2"}]}]}"#,
+            ),
+            None,
+        );
+        assert_eq!(unmatched.summary.updates_collected, Some(false));
+        let duplicate = run(
+            query(0, r#"{"Devices":[{"DeviceId":"a"},{"DeviceId":"a"}]}"#),
+            query(0, r#"{"Devices":[]}"#),
+            None,
+        );
+        assert_eq!(duplicate.summary.devices_collected, Some(false));
+        let empty = run(
+            query(0, r#"{"Devices":[]}"#),
+            query(0, r#"{"Devices":[]}"#),
+            None,
+        );
+        assert_eq!(empty.summary.devices_collected, Some(true));
+        assert_eq!(empty.summary.updates_collected, Some(true));
+        let no_action = run(query(0, devices), query(2, r#"{"Devices":[]}"#), None);
+        assert_eq!(no_action.summary.updates_collected, Some(true));
+    }
+
+    #[test]
+    fn older_firmware_inventory_has_unknown_collection_status() {
+        let old = r#"{"collected_at":"2026-01-01T00:00:00Z","summary":{"hsi_level":null,"device_count":0,"pending_updates":0,"pending_security_updates":0},"devices":[]}"#;
+        let inventory: FirmwareInventory = serde_json::from_str(old).unwrap();
+        assert_eq!(inventory.summary.devices_collected, None);
+        assert_eq!(inventory.summary.updates_collected, None);
+        assert_eq!(inventory.summary.hsi_collected, None);
     }
 
     #[test]

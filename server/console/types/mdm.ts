@@ -111,6 +111,9 @@ export interface FirmwareSummary {
   device_count: number
   pending_updates: number
   pending_security_updates: number
+  devices_collected?: boolean | null
+  updates_collected?: boolean | null
+  hsi_collected?: boolean | null
 }
 
 export interface FirmwareInventory {

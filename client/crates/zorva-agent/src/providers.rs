@@ -550,6 +550,10 @@ impl CheckProvider for FirmwareCheckProvider {
         ]
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "evaluates firmware updates and HSI with explicit unavailable states"
+    )]
     fn evaluate<'a>(
         &'a self,
         check_id: &'a CheckId,
@@ -565,7 +569,7 @@ impl CheckProvider for FirmwareCheckProvider {
             let Some(ref inv) = guard.firmware else {
                 return Ok(CheckResult {
                     check_id: check_id.clone(),
-                    status: CheckStatus::NotApplicable,
+                    status: CheckStatus::Unknown,
                     mode: CheckMode::Report,
                     enforcement: EnforcementOutcome::NotAttempted,
                     summary: "Firmware inventory not available".to_owned(),
@@ -578,6 +582,22 @@ impl CheckProvider for FirmwareCheckProvider {
 
             match check_id.as_str() {
                 "firmware.updates_pending" => {
+                    if inv.summary.pending_updates == 0
+                        && inv.summary.devices_collected != Some(true)
+                    {
+                        return Ok(CheckResult {
+                            check_id: check_id.clone(),
+                            status: CheckStatus::Unknown,
+                            mode: CheckMode::Report,
+                            enforcement: EnforcementOutcome::NotAttempted,
+                            summary: "Firmware device enumeration unavailable or unverified"
+                                .to_owned(),
+                            details: None,
+                            remediation_hint: None,
+                            evaluated_at: now,
+                            duration_ms: 0,
+                        });
+                    }
                     if inv.summary.device_count == 0 {
                         return Ok(CheckResult {
                             check_id: check_id.clone(),
@@ -587,6 +607,21 @@ impl CheckProvider for FirmwareCheckProvider {
                             summary: "No fwupd-managed devices found".to_owned(),
                             details: None,
                             remediation_hint: None,
+                            evaluated_at: now,
+                            duration_ms: 0,
+                        });
+                    }
+                    if inv.summary.pending_updates == 0
+                        && inv.summary.updates_collected != Some(true)
+                    {
+                        return Ok(CheckResult {
+                            check_id: check_id.clone(),
+                            status: CheckStatus::Unknown,
+                            mode: CheckMode::Report,
+                            enforcement: EnforcementOutcome::NotAttempted,
+                            summary: "Firmware update availability is unknown".to_owned(),
+                            details: None,
+                            remediation_hint: Some("Review `fwupdmgr get-updates`.".to_owned()),
                             evaluated_at: now,
                             duration_ms: 0,
                         });
@@ -620,10 +655,10 @@ impl CheckProvider for FirmwareCheckProvider {
                     let Some(ref raw_level) = inv.summary.hsi_level else {
                         return Ok(CheckResult {
                             check_id: check_id.clone(),
-                            status: CheckStatus::NotApplicable,
+                            status: CheckStatus::Unknown,
                             mode: CheckMode::Report,
                             enforcement: EnforcementOutcome::NotAttempted,
-                            summary: "HSI level unavailable on this hardware".to_owned(),
+                            summary: "HSI level unavailable or unverified".to_owned(),
                             details: None,
                             remediation_hint: None,
                             evaluated_at: now,
@@ -744,6 +779,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn firmware_updates_require_a_complete_query_before_passing() {
+        let cache = Arc::new(RwLock::new(ProviderInventoryCache::default()));
+        let provider = FirmwareCheckProvider::new(Arc::clone(&cache));
+        let ctx = CheckContext::system(BTreeMap::new());
+        let id = CheckId::parse("firmware.updates_pending").unwrap();
+        let mut inventory = FirmwareInventory::from_parts(
+            Utc::now(),
+            None,
+            vec![FirmwareDevice {
+                device_id: "id".into(),
+                name: "BIOS".into(),
+                vendor: "v".into(),
+                current_version: "1".into(),
+                available_version: None,
+                security_update: false,
+                embargoed: false,
+            }],
+        );
+        inventory.summary.devices_collected = Some(true);
+        inventory.summary.updates_collected = Some(false);
+        cache.write().unwrap().firmware = Some(inventory.clone());
+        assert_eq!(
+            provider
+                .evaluate(&id, &BTreeMap::new(), &ctx)
+                .await
+                .unwrap()
+                .status,
+            CheckStatus::Unknown
+        );
+        inventory.summary.updates_collected = Some(true);
+        cache.write().unwrap().firmware = Some(inventory.clone());
+        assert_eq!(
+            provider
+                .evaluate(&id, &BTreeMap::new(), &ctx)
+                .await
+                .unwrap()
+                .status,
+            CheckStatus::Pass
+        );
+        inventory.summary.updates_collected = Some(false);
+        inventory.devices[0].available_version = Some("2".into());
+        inventory.summary.pending_updates = 1;
+        cache.write().unwrap().firmware = Some(inventory);
+        assert_eq!(
+            provider
+                .evaluate(&id, &BTreeMap::new(), &ctx)
+                .await
+                .unwrap()
+                .status,
+            CheckStatus::Fail
+        );
+    }
+
+    #[tokio::test]
     async fn flatpak_and_firmware_providers_cover_pass_fail_and_not_applicable() {
         let cache = Arc::new(RwLock::new(ProviderInventoryCache::default()));
         let fp = FlatpakCheckProvider::new(Arc::clone(&cache));
@@ -764,7 +853,7 @@ mod tests {
                 .await
                 .expect("eval")
                 .status,
-            CheckStatus::NotApplicable
+            CheckStatus::Unknown
         );
 
         {

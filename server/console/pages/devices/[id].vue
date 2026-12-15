@@ -320,10 +320,18 @@
         <h2>Hardware Firmware (fwupd)</h2>
         <p>Firmware inventory was not reported or its availability is unknown.</p>
       </div>
+      <div v-if="firmware && firmware.inventory_reported === true && (firmware.summary.devices_collected !== true || firmware.summary.updates_collected !== true)" class="card">
+        <h2>Hardware Firmware (fwupd)</h2>
+        <p>Firmware device or update collection was unavailable or not reported; update status is unknown.</p>
+      </div>
+      <div v-if="firmware && firmware.inventory_reported === true && firmware.summary.hsi_collected !== true && !firmware.summary.hsi_level" class="card">
+        <h2>Host Security ID</h2>
+        <p>HSI collection was unavailable or not reported.</p>
+      </div>
       <div v-if="firmware && firmware.inventory_reported === true && (firmware.devices.length > 0 || firmware.summary.hsi_level)" class="card">
         <div class="title-row">
           <h2>Hardware Firmware (fwupd)</h2>
-          <span v-if="firmware.summary.hsi_level" class="badge badge-ok">{{ firmware.summary.hsi_level }}</span>
+          <span v-if="firmware.summary.hsi_level" class="badge">{{ firmware.summary.hsi_level }}</span>
         </div>
         <table v-if="firmware.devices.length > 0" class="data-table">
           <thead>
