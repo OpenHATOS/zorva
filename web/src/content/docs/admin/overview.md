@@ -1043,7 +1043,8 @@ Set `ZORVA_WEBHOOK_URL` and `ZORVA_WEBHOOK_SECRET` on the server to push every
 synced protection event as JSON. Each request carries
 `X-Zorva-Signature: sha256=<hex HMAC-SHA256 of the body>`, times out after
 `ZORVA_WEBHOOK_TIMEOUT_SECS` (default 5, maximum 30), and retries twice before
-the server records a dead letter. With PostgreSQL, the server stores each
+the server records a dead letter. Redirects are treated as delivery failures;
+configure the final receiver URL directly. With PostgreSQL, the server stores each
 queued delivery in the same transaction as its protection event. Pending and
 dead deliveries survive server restarts. The development-only in-memory store
 loses its queue when the server stops.

@@ -105,6 +105,7 @@ pub(crate) fn signature_header(secret: &str, body: &[u8]) -> String {
 
 pub(crate) async fn post_once(config: &WebhookConfig, body: &[u8]) -> Result<(), String> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(config.timeout)
         .build()
         .map_err(|error| error.to_string())?;
@@ -291,6 +292,37 @@ mod tests {
         let config = WebhookConfig::new(format!("http://{address}/hook"), "secret".to_owned(), 2);
         super::deliver(config, b"{\"event\":1}".to_vec()).await;
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn redirects_fail_without_sending_to_the_redirect_target() {
+        for status in ["302 Found", "307 Temporary Redirect"] {
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let source_address = source.local_addr().unwrap();
+            let target_address = target.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = source.accept().await.unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nlocation: http://{target_address}/other\r\ncontent-length: 0\r\n\r\n"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let config =
+                WebhookConfig::new(format!("http://{source_address}/hook"), "secret".into(), 2);
+            let error = super::post_once(&config, b"{\"event\":1}")
+                .await
+                .unwrap_err();
+            assert!(error.starts_with("HTTP 30"), "{error}");
+            server.await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), target.accept())
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]
