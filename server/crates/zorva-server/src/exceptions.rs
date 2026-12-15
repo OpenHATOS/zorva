@@ -338,6 +338,14 @@ mod tests {
                 .record
                 .status
                 .check_results_complete = Some(true);
+            guard
+                .devices
+                .get_mut(&device_id)
+                .unwrap()
+                .record
+                .status
+                .check_policy_fingerprint =
+                Some(zorva_core::check_policy_fingerprint(&[]).unwrap());
             guard.checks.catalog.insert(
                 check_id.clone(),
                 CheckDefinition {

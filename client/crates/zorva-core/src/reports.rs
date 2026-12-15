@@ -1,4 +1,4 @@
-use crate::{CheckException, CheckResult, CheckStatus, DeviceId, DeviceState};
+use crate::{CheckException, CheckMode, CheckResult, CheckStatus, DeviceId, DeviceState};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -45,10 +45,12 @@ pub struct ComplianceReportInput {
 pub enum InsuranceAnswer {
     /// Every evaluated device passes the mapped checks.
     Yes,
-    /// Some devices pass while others fail or lack results.
+    /// Some devices pass while others fail.
     Partly,
-    /// Zero devices pass (or all fail) the mapped checks.
+    /// All devices fail at least one mapped check.
     No,
+    /// One or more devices lack current, conclusive results.
+    Unknown,
 }
 
 /// Cyber-insurance question evaluated dynamically against fleet check results.
@@ -60,14 +62,17 @@ pub struct InsuranceQuestionResult {
     pub question: String,
     /// Mapped RFC-0002 check IDs.
     pub mapped_checks: Vec<String>,
-    /// Derived answer (`yes`, `partly`, `no`).
+    /// Derived answer (`yes`, `partly`, `no`, `unknown`).
     pub answer: InsuranceAnswer,
     /// Number of devices passing all mapped checks.
     pub passing_devices: usize,
     /// Total devices evaluated.
     pub total_devices: usize,
-    /// Hostnames failing or missing one or more mapped checks.
+    /// Hostnames with a confirmed failing mapped check.
     pub failing_hostnames: Vec<String>,
+    /// Hostnames without current, conclusive mapped results.
+    #[serde(default)]
+    pub unknown_hostnames: Vec<String>,
 }
 
 /// Renders a fleet compliance report as RFC 4180 CSV.
@@ -130,8 +135,15 @@ pub fn render_compliance_pdf(input: &ComplianceReportInput) -> Vec<u8> {
         "OpenHATOS MDM Fleet Compliance Summary".to_owned(),
         format!("Generated: {}", input.generated_at.to_rfc3339()),
         format!(
-            "Fleet Score: {}% | Devices: {}",
+            "Fleet Score: {}%{} | Devices: {}",
             input.fleet_score,
+            if input.devices.is_empty()
+                || input.devices.iter().any(|d| d.state == DeviceState::Stale)
+            {
+                " (not current)"
+            } else {
+                ""
+            },
             input.devices.len()
         ),
         COMPLIANCE_DISCLAIMER.to_owned(),
@@ -242,20 +254,39 @@ pub fn evaluate_insurance_questionnaire(
         .map(|(qid, question, checks)| {
             let mut passing_devices = 0_usize;
             let mut failing_hostnames = Vec::new();
+            let mut unknown_hostnames = Vec::new();
             for dev in devices {
-                let passes_all = checks.iter().all(|cid| {
-                    dev.check_results
-                        .iter()
-                        .any(|r| r.check_id.as_str() == *cid && r.status == CheckStatus::Pass)
-                });
-                if passes_all {
+                if dev.state == DeviceState::Stale {
+                    unknown_hostnames.push(dev.hostname.clone());
+                    continue;
+                }
+                let results: Vec<_> = checks
+                    .iter()
+                    .map(|cid| {
+                        dev.check_results
+                            .iter()
+                            .find(|r| r.check_id.as_str() == *cid && r.mode != CheckMode::Off)
+                    })
+                    .collect();
+                if results
+                    .iter()
+                    .flatten()
+                    .any(|r| r.status == CheckStatus::Fail)
+                {
+                    failing_hostnames.push(dev.hostname.clone());
+                } else if results
+                    .iter()
+                    .all(|r| r.is_some_and(|r| r.status == CheckStatus::Pass))
+                {
                     passing_devices += 1;
                 } else {
-                    failing_hostnames.push(dev.hostname.clone());
+                    unknown_hostnames.push(dev.hostname.clone());
                 }
             }
             let total = devices.len();
-            let answer = if total > 0 && passing_devices == total {
+            let answer = if total == 0 || !unknown_hostnames.is_empty() {
+                InsuranceAnswer::Unknown
+            } else if passing_devices == total {
                 InsuranceAnswer::Yes
             } else if passing_devices > 0 {
                 InsuranceAnswer::Partly
@@ -270,6 +301,7 @@ pub fn evaluate_insurance_questionnaire(
                 passing_devices,
                 total_devices: total,
                 failing_hostnames,
+                unknown_hostnames,
             }
         })
         .collect()
@@ -298,7 +330,7 @@ mod tests {
     fn renders_csv_pdf_with_disclaimer_and_evaluates_questionnaire() {
         let now = Utc::now();
         let disk_id = CheckId::parse("disk.root_encrypted").expect("id");
-        let input = ComplianceReportInput {
+        let mut input = ComplianceReportInput {
             generated_at: now,
             fleet_score: 75,
             devices: vec![
@@ -360,5 +392,26 @@ mod tests {
         let q = evaluate_insurance_questionnaire(&input.devices);
         assert_eq!(q[0].answer, InsuranceAnswer::Partly);
         assert_eq!(q[0].failing_hostnames, vec!["laptop-2".to_owned()]);
+        input.devices[0].state = DeviceState::Stale;
+        let q = evaluate_insurance_questionnaire(&input.devices);
+        assert_eq!(q[0].answer, InsuranceAnswer::Unknown);
+        assert_eq!(q[0].unknown_hostnames, vec!["laptop-1".to_owned()]);
+        assert!(String::from_utf8_lossy(&render_compliance_pdf(&input)).contains("not current"));
+        input.devices[0].state = DeviceState::Compliant;
+        input.devices[0].check_results[0].mode = CheckMode::Off;
+        assert_eq!(
+            evaluate_insurance_questionnaire(&input.devices)[0].answer,
+            InsuranceAnswer::Unknown
+        );
+        input.devices[0].check_results[0].mode = CheckMode::Enforce;
+        input.devices[0].check_results[0].status = CheckStatus::Error;
+        assert_eq!(
+            evaluate_insurance_questionnaire(&input.devices)[0].answer,
+            InsuranceAnswer::Unknown
+        );
+        assert_eq!(
+            evaluate_insurance_questionnaire(&[])[0].answer,
+            InsuranceAnswer::Unknown
+        );
     }
 }

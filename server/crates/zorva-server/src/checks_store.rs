@@ -457,6 +457,9 @@ pub(crate) async fn get_device_checks(
     let excepted_checks: Vec<CheckId> = excepted_ids.iter().cloned().collect();
     let catalog = device_catalog(&state.store, device_id).await?;
     let status_times = status_times(&state.store, Some(device_id)).await?;
+    let mut device = crate::raw_device(&state.store, device_id).await?;
+    crate::project_check_freshness(&state.store, &mut device).await?;
+    let policy_current = device.status.check_results_complete != Some(false);
 
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -486,7 +489,7 @@ pub(crate) async fn get_device_checks(
                 rec.record.status.last_seen,
                 now,
             );
-            if rec.record.status.check_results_complete == Some(false) {
+            if !policy_current || rec.record.status.check_results_complete == Some(false) {
                 dev_state = DeviceState::Stale;
             }
             Ok(Json(DeviceChecksResponse {
@@ -554,9 +557,10 @@ pub(crate) async fn get_device_checks(
                 last_seen,
                 now,
             );
-            if !dev_row
-                .try_get::<bool, _>("checks_complete")
-                .map_err(|_| ApiError::Internal)?
+            if !policy_current
+                || !dev_row
+                    .try_get::<bool, _>("checks_complete")
+                    .map_err(|_| ApiError::Internal)?
             {
                 dev_state = DeviceState::Stale;
             }
@@ -650,7 +654,8 @@ pub(crate) async fn get_fleet_compliance(
             DeviceState::Stale => counts.stale += 1,
         }
         for result in &device.check_results {
-            if result.mode != CheckMode::Off
+            if device.state != DeviceState::Stale
+                && result.mode != CheckMode::Off
                 && result.status == CheckStatus::Fail
                 && !device
                     .active_exceptions
@@ -682,6 +687,7 @@ pub(crate) async fn get_fleet_compliance(
     top.truncate(5);
     Ok(Json(FleetComplianceReport {
         fleet_score: input.fleet_score,
+        fleet_score_current: !input.devices.is_empty() && counts.stale == 0,
         total_devices: input.devices.len(),
         counts_by_state: counts,
         top_failing_checks: top,
@@ -703,6 +709,17 @@ pub(crate) async fn build_compliance_report_input(
         .collect();
     let exceptions = crate::exceptions::load_all_exceptions(&state.store).await?;
     let status_times = status_times(&state.store, None).await?;
+    let mut records = crate::raw_devices(&state.store).await?;
+    crate::project_check_freshness_for_many(&state.store, &mut records).await?;
+    let current_policies: HashMap<_, _> = records
+        .into_iter()
+        .map(|device| {
+            (
+                device.id,
+                device.status.check_results_complete != Some(false),
+            )
+        })
+        .collect();
     let mut devices = Vec::new();
     let mut add_device = |device: FleetInput| {
         let id = DeviceId::from_uuid(device.id);
@@ -742,7 +759,7 @@ pub(crate) async fn build_compliance_report_input(
             device.last_seen,
             now,
         );
-        if !device.checks_complete {
+        if !device.checks_complete || !current_policies.get(&id).copied().unwrap_or(false) {
             device_state = DeviceState::Stale;
         }
         devices.push(ComplianceReportDeviceRow {
@@ -997,6 +1014,252 @@ mod catalog_tests {
                 .await
                 .unwrap();
         }
+    }
+
+    async fn set_spec(state: &AppState, device: DeviceId, spec: &zorva_core::DeviceSpec) {
+        match &state.store {
+            DeviceStore::Memory(mem) => {
+                mem.write()
+                    .await
+                    .devices
+                    .get_mut(&device)
+                    .unwrap()
+                    .record
+                    .spec = spec.clone();
+            }
+            DeviceStore::Postgres(pool) => {
+                sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
+                    .bind(device.as_uuid())
+                    .bind(sqlx::types::Json(spec))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers policy changes, legacy clients and group inheritance"
+    )]
+    async fn exercise_policy_fingerprint(state: &AppState) {
+        use axum::{
+            body::Body,
+            http::{Request, header},
+        };
+        use tower::ServiceExt as _;
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        let peer =
+            crate::tests::register_test_device(&app, device, "policy-fingerprint-fixture").await;
+        let check_id = CheckId::parse("fixture.policy").unwrap();
+        let mut spec = zorva_core::DeviceSpec {
+            checks: vec![zorva_core::ResolvedCheck {
+                check_id: check_id.clone(),
+                mode: CheckMode::Report,
+                params: BTreeMap::from([("limit".into(), zorva_core::ParamValue::Int(1))]),
+                auto_confirm: false,
+                confirmed: false,
+                opt_in_fix: false,
+                settings_key: None,
+                excepted_until: None,
+            }],
+            ..Default::default()
+        };
+        set_spec(state, device, &spec).await;
+        let mut request = crate::tests::build_test_sync_req(device, "policy-fingerprint-fixture");
+        request.status.check_results_complete = Some(true);
+        request.status.check_policy_fingerprint =
+            Some(zorva_core::check_policy_fingerprint(&spec.checks).unwrap());
+        request.status.check_results = vec![CheckResult {
+            check_id: check_id.clone(),
+            status: CheckStatus::Pass,
+            mode: CheckMode::Report,
+            enforcement: zorva_core::EnforcementOutcome::NotAttempted,
+            summary: "pass".into(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: Utc::now(),
+            duration_ms: 0,
+        }];
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(before) = crate::get_device(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(before.status.state, DeviceState::Compliant);
+        spec.checks[0]
+            .params
+            .insert("limit".into(), zorva_core::ParamValue::Int(2));
+        set_spec(state, device, &spec).await;
+        let Json(changed) = crate::get_device(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(changed.status.state, DeviceState::Stale);
+        assert!(!changed.status.compliant);
+        let Json(list) = crate::list_devices(
+            State(state.clone()),
+            axum::extract::Query(crate::DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list.devices
+                .iter()
+                .find(|item| item.id == device)
+                .unwrap()
+                .status
+                .state,
+            DeviceState::Stale
+        );
+        let Json(checks) = get_device_checks(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(checks.state, DeviceState::Stale);
+        let (report, _) = build_compliance_report_input(state).await.unwrap();
+        assert_eq!(
+            report
+                .devices
+                .iter()
+                .find(|row| row.device_id == device)
+                .unwrap()
+                .state,
+            DeviceState::Stale
+        );
+        let predicate = zorva_core::PosturePredicate {
+            require_checks: vec![check_id.clone()],
+            ..Default::default()
+        };
+        assert!(!predicate.matches(&changed.status));
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(old) = crate::get_device(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(old.status.state, DeviceState::Stale);
+        request.status.check_policy_fingerprint =
+            Some(zorva_core::check_policy_fingerprint(&spec.checks).unwrap());
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(current) = crate::get_device(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(current.status.state, DeviceState::Compliant);
+        let fingerprint = request.status.check_policy_fingerprint.take();
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(unverified) = crate::get_device(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(unverified.status.state, DeviceState::Stale);
+        request.status.check_policy_fingerprint = fingerprint;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let (cookie, csrf) =
+            crate::tests::create_test_admin_session(state, zorva_core::AdminRole::Owner).await;
+        let mut group_spec = zorva_core::DeviceSpec::default();
+        let mut group_check = spec.checks[0].clone();
+        group_check.check_id = CheckId::parse("fixture.group_policy").unwrap();
+        group_spec.checks.push(group_check);
+        let group = zorva_core::UpsertGroupRequest {
+            name: format!("policy-fixture-{device}"),
+            priority: None,
+            tags: vec![],
+            spec: group_spec,
+            pack_id: None,
+            pack_version: None,
+            check_overrides: vec![],
+            device_ids: vec![device],
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/groups")
+                    .header(header::COOKIE, cookie)
+                    .header("x-csrf-token", csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&group).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+        let Json(group_changed) = crate::get_device(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(group_changed.status.state, DeviceState::Stale);
+        let Json(list) = crate::list_devices(
+            State(state.clone()),
+            axum::extract::Query(crate::DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list.devices
+                .iter()
+                .find(|item| item.id == device)
+                .unwrap()
+                .status
+                .state,
+            DeviceState::Stale
+        );
+        request.status.check_policy_fingerprint = None;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer, &request).await.status(),
+            axum::http::StatusCode::OK
+        );
+        let Json(legacy) = crate::get_device(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(legacy.status.state, DeviceState::Stale);
+        if let DeviceStore::Postgres(pool) = &state.store {
+            sqlx::query("DELETE FROM devices WHERE id = $1")
+                .bind(device.as_uuid())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_policy_fingerprint_detects_stale_snapshots() {
+        exercise_policy_fingerprint(&AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_policy_fingerprint_detects_stale_snapshots() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        exercise_policy_fingerprint(&state).await;
     }
 
     async fn exercise_check_snapshots(state: &AppState) {
@@ -1258,6 +1521,10 @@ mod catalog_tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises fleet transitions with real database fixtures"
+    )]
     async fn postgres_fleet_compliance_respects_group_exception_expiry() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
         let state = AppState::connect_postgres(&url, None, None, None)
@@ -1272,26 +1539,41 @@ mod catalog_tests {
         let group = Uuid::new_v4().to_string();
         let id = CheckId::parse("fixture.fleet_compliance").expect("check ID");
         let now = Utc::now();
+        let spec = zorva_core::DeviceSpec {
+            checks: vec![zorva_core::ResolvedCheck {
+                check_id: id.clone(),
+                mode: CheckMode::Report,
+                params: BTreeMap::new(),
+                auto_confirm: false,
+                confirmed: false,
+                opt_in_fix: false,
+                settings_key: None,
+                excepted_until: None,
+            }],
+            ..Default::default()
+        };
         for device in [first, second] {
-            crate::tests::register_test_device(&app, device, "fleet-fixture").await;
-            persist_check_results(
-                &state.store,
-                device,
-                &[CheckResult {
-                    check_id: id.clone(),
-                    status: CheckStatus::Fail,
-                    mode: CheckMode::Report,
-                    enforcement: zorva_core::EnforcementOutcome::NotAttempted,
-                    summary: "Fleet fixture".to_owned(),
-                    details: None,
-                    remediation_hint: None,
-                    evaluated_at: now,
-                    duration_ms: 0,
-                }],
-                now,
-            )
-            .await
-            .expect("store result");
+            let peer = crate::tests::register_test_device(&app, device, "fleet-fixture").await;
+            set_spec(&state, device, &spec).await;
+            let mut request = crate::tests::build_test_sync_req(device, "fleet-fixture");
+            request.status.check_results_complete = Some(true);
+            request.status.check_policy_fingerprint =
+                Some(zorva_core::check_policy_fingerprint(&spec.checks).unwrap());
+            request.status.check_results = vec![CheckResult {
+                check_id: id.clone(),
+                status: CheckStatus::Fail,
+                mode: CheckMode::Report,
+                enforcement: zorva_core::EnforcementOutcome::NotAttempted,
+                summary: "Fleet fixture".to_owned(),
+                details: None,
+                remediation_hint: None,
+                evaluated_at: now,
+                duration_ms: 0,
+            }];
+            assert_eq!(
+                crate::tests::test_sync(&app, peer, &request).await.status(),
+                axum::http::StatusCode::OK
+            );
         }
         sqlx::query("INSERT INTO device_groups (group_id, name, spec, created_at) VALUES ($1, $1, '{}', now())")
             .bind(&group).execute(pool).await.expect("group");
@@ -1332,6 +1614,18 @@ mod catalog_tests {
                 .expect("failing check")
                 .failing_devices,
             2
+        );
+        set_spec(&state, first, &zorva_core::DeviceSpec::default()).await;
+        let Json(report) = get_fleet_compliance(State(state.clone())).await.unwrap();
+        assert!(!report.fleet_score_current);
+        assert_eq!(
+            report
+                .top_failing_checks
+                .iter()
+                .find(|check| check.check_id == id)
+                .unwrap()
+                .failing_devices,
+            1
         );
     }
 

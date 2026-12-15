@@ -889,6 +889,10 @@ Confirm a check with `POST /api/v1/devices/{id}/checks/{check}/confirm-enforceme
 Use `GET /api/v1/fleet/compliance` for the fleet score, device counts by
 compliance state, and the five checks that fail on the most devices. Active
 check exceptions are excluded from scoring and failure counts until they expire.
+The response sets `fleet_score_current` to false when the fleet is empty or any
+device has a stale check snapshot. In that case, `fleet_score` is a last-reported
+average, and the dashboard shows the score as unavailable. Stale results are not
+included in the current failure counts.
 The signed policy includes each applicable exception's expiry, including for
 devices without a group. Exceptions do not turn off local checks or their
 configured enforcement mode. Local check reports mark active exceptions and
@@ -898,7 +902,10 @@ With an administrator session, use `GET /api/v1/reports/compliance?format=csv`
 to download device checks, assigned pack versions, and active exception reasons.
 Use `format=pdf` for a one-page fleet summary. The insurance questionnaire at
 `GET /api/v1/reports/questionnaire` uses reported check passes to answer its
-questions.
+questions. A device with a stale snapshot or without conclusive mapped results
+is listed in `unknown_hostnames`, and the answer is `unknown`. A current
+snapshot with a confirmed mapped failure counts as failing even if another
+mapped check is inconclusive. An empty fleet also returns `unknown`.
 
 ### Report recent SELinux denials
 
@@ -1255,11 +1262,12 @@ severity. Fleet check summaries use the highest reported severity when devices
 report different severities for the same check ID. If a device has not yet
 evaluated its current policy, the server keeps its previous check results and
 reports the check state as stale. A complete evaluation replaces the current
-results, including when the policy contains no checks. Older agents cannot
-identify a complete empty evaluation, so an empty report from one remains stale
-until it sends results or is upgraded. Check history is retained. While the
-evaluation is pending, new mesh maps omit grants that require compliance state
-or specific checks.
+results only when its check settings match the current effective policy, including
+group assignments. This also applies when the policy contains no checks. Older
+agents do not report the settings fingerprint, so their check state remains
+stale until they are upgraded. Check history is retained. While the evaluation is
+pending or unverified, new mesh maps omit grants that require compliance state
+or specific checks. Upgrade device agents before relying on those grants.
 
 Event-triggered administrator alert delivery history is available at
 `GET /api/v1/alerts/deliveries`, newest first, with up to 1,000 records.

@@ -418,6 +418,17 @@ fn memory_posture(
         .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
 
     let mut dev_status = dev_rec.record.status.clone();
+    let current = fleet::memory_policy_without_exceptions(guard, device_id, &dev_rec.record.spec)
+        .ok()
+        .and_then(|policy| zorva_core::check_policy_fingerprint(&policy.checks).ok());
+    if dev_status.check_results_complete != Some(true)
+        || current.as_deref() != dev_status.check_policy_fingerprint.as_deref()
+        || current.is_none()
+    {
+        dev_status.check_results_complete = Some(false);
+        dev_status.state = zorva_core::DeviceState::Stale;
+        dev_status.compliant = false;
+    }
     let latest_results: Vec<zorva_core::CheckResult> = guard
         .checks
         .latest
@@ -631,7 +642,7 @@ async fn compile_postgres_network_map(
     device_id: DeviceId,
     now: chrono::DateTime<Utc>,
 ) -> Result<NetworkMapPayload, ApiError> {
-    let (status, source_groups, excepted) = postgres_posture(store, pool, device_id, now).await?;
+    let (status, source_groups, excepted) = postgres_posture(store, device_id, now).await?;
     let nodes: Vec<sqlx::types::Json<MeshNodeConfig>> = sqlx::query_scalar(
         "SELECT m.config FROM mesh_nodes m JOIN devices d ON d.id = m.device_id WHERE d.enrollment = $1",
     ).bind(crate::serialize_enum(&zorva_core::EnrollmentState::Enrolled)?)
@@ -662,8 +673,7 @@ async fn compile_postgres_network_map(
             .values()
             .filter(|node| node.device_id != device_id)
         {
-            let (status, groups, excepted) =
-                postgres_posture(store, pool, node.device_id, now).await?;
+            let (status, groups, excepted) = postgres_posture(store, node.device_id, now).await?;
             add_ingress(
                 &mut payload,
                 node,
@@ -680,17 +690,11 @@ async fn compile_postgres_network_map(
 
 async fn postgres_posture(
     store: &DeviceStore,
-    pool: &sqlx::PgPool,
     device_id: DeviceId,
     now: chrono::DateTime<Utc>,
 ) -> Result<Posture, ApiError> {
-    let status: sqlx::types::Json<zorva_core::DeviceStatus> =
-        sqlx::query_scalar("SELECT status FROM devices WHERE id = $1")
-            .bind(device_id.as_uuid())
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?
-            .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+    let mut device = crate::raw_device(store, device_id).await?;
+    crate::project_check_freshness(store, &mut device).await?;
     let groups = fleet::list_groups_for_device(store, device_id).await?;
     let excepted = crate::exceptions::active_excepted_map_for_device(store, device_id, now)
         .await?
@@ -700,7 +704,7 @@ async fn postgres_posture(
         .into_iter()
         .flat_map(|group| [group.group_id, group.name].into_iter().chain(group.tags))
         .collect();
-    Ok((status.0, source_groups, excepted))
+    Ok((device.status, source_groups, excepted))
 }
 
 /// Lists all registered mesh nodes (admin-only).
@@ -1405,6 +1409,45 @@ mod tests {
                 2 * usize::from(status == CheckStatus::Pass)
             );
             assert_eq!(receiving.packet_rules, []);
+            if status == CheckStatus::Pass {
+                let original: sqlx::types::Json<zorva_core::DeviceSpec> =
+                    sqlx::query_scalar("SELECT spec FROM devices WHERE id = $1")
+                        .bind(first.as_uuid())
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                let mut changed = original.0.clone();
+                changed.checks.push(zorva_core::ResolvedCheck {
+                    check_id: CheckId::parse("fixture.new_policy").unwrap(),
+                    mode: CheckMode::Report,
+                    params: std::collections::BTreeMap::new(),
+                    auto_confirm: false,
+                    confirmed: false,
+                    opt_in_fix: false,
+                    settings_key: None,
+                    excepted_until: None,
+                });
+                sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
+                    .bind(first.as_uuid())
+                    .bind(sqlx::types::Json(&changed))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                let outgoing = compile_postgres_network_map(&state.store, pool, first, now)
+                    .await
+                    .unwrap();
+                let incoming = compile_postgres_network_map(&state.store, pool, second, now)
+                    .await
+                    .unwrap();
+                assert!(!outgoing.peers.contains(&second_node));
+                assert!(!incoming.peers.contains(&renamed));
+                sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
+                    .bind(first.as_uuid())
+                    .bind(sqlx::types::Json(&original.0))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
         }
         delete_grant(
             State(state.clone()),
@@ -1654,6 +1697,8 @@ mod tests {
             if let Some(d) = guard.devices.get_mut(&ws) {
                 d.record.status.state = DeviceState::Compliant;
                 d.record.status.check_results_complete = Some(true);
+                d.record.status.check_policy_fingerprint =
+                    Some(zorva_core::check_policy_fingerprint(&[]).unwrap());
             }
             guard.checks.latest.insert(
                 (ws, disk_id.clone()),
@@ -1703,6 +1748,50 @@ mod tests {
             .collect();
         let keyring = PolicyKeyRing::from_keys(&keys).expect("ring");
         verify_network_map(&keyring, &signed).expect("valid map signature");
+
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            let device = guard.devices.get_mut(&ws).unwrap();
+            device.record.spec.checks.push(zorva_core::ResolvedCheck {
+                check_id: disk_id.clone(),
+                mode: CheckMode::Report,
+                params: std::collections::BTreeMap::new(),
+                auto_confirm: false,
+                confirmed: false,
+                opt_in_fix: false,
+                settings_key: None,
+                excepted_until: None,
+            });
+        }
+        let changed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/mesh/map/{ws}"))
+                    .extension(tls_peer(ws))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let changed_map: SignedNetworkMap = serde_json::from_slice(
+            &axum::body::to_bytes(changed.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(changed_map.payload.peers.len(), 0);
+        if let DeviceStore::Memory(mem) = &state.store {
+            mem.write()
+                .await
+                .devices
+                .get_mut(&ws)
+                .unwrap()
+                .record
+                .spec
+                .checks
+                .clear();
+        }
 
         if let DeviceStore::Memory(mem) = &state.store {
             mem.write()

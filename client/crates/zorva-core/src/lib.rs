@@ -417,6 +417,9 @@ pub struct DeviceStatus {
     /// Whether check results are a complete evaluation of the current policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_results_complete: Option<bool>,
+    /// Fingerprint of the check settings used for the reported evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_policy_fingerprint: Option<String>,
     /// Last endpoint protection posture reported by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_state: Option<crate::protection::ProtectionStatus>,
@@ -719,6 +722,7 @@ mod tests {
                 disk_encryption: None,
                 check_results: Vec::new(),
                 check_results_complete: None,
+                check_policy_fingerprint: None,
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,

@@ -276,6 +276,7 @@ pub(crate) struct InsuranceQuestionResultSchema {
     passing_devices: usize,
     total_devices: usize,
     failing_hostnames: Vec<String>,
+    unknown_hostnames: Vec<String>,
 }
 
 #[derive(utoipa::ToSchema)]
@@ -285,6 +286,7 @@ pub(crate) enum InsuranceAnswerSchema {
     Yes,
     Partly,
     No,
+    Unknown,
 }
 
 #[derive(utoipa::ToSchema)]
@@ -662,6 +664,7 @@ pub(crate) struct FailingCheckSchema {
 #[expect(dead_code, reason = "describes fleet compliance")]
 pub(crate) struct FleetComplianceSchema {
     fleet_score: u8,
+    fleet_score_current: bool,
     total_devices: usize,
     counts_by_state: FleetStateCountsSchema,
     top_failing_checks: Vec<FailingCheckSchema>,
@@ -893,6 +896,9 @@ pub(crate) struct SyncDeviceStatusSchema {
     /// True when check results cover the current policy; false when evaluation is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check_results_complete: Option<bool>,
+    /// Fingerprint of the check settings used for the evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_policy_fingerprint: Option<String>,
     protection_state: Option<SyncProtectionStatusSchema>,
     protection_summary: Option<SyncProtectionSummarySchema>,
     mesh_state: Option<SyncMeshStateSchema>,

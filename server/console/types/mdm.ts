@@ -209,6 +209,7 @@ export interface DeviceChecksResponse {
 
 export interface FleetComplianceReport {
   fleet_score: number
+  fleet_score_current?: boolean
   total_devices: number
   counts_by_state: {
     compliant: number
@@ -449,7 +450,7 @@ export interface CreateAlertChannelRequest {
   secret?: string | null
 }
 
-export type InsuranceAnswer = 'yes' | 'partly' | 'no'
+export type InsuranceAnswer = 'yes' | 'partly' | 'no' | 'unknown'
 
 export interface InsuranceQuestionResult {
   question_id: string
@@ -459,6 +460,7 @@ export interface InsuranceQuestionResult {
   passing_devices: number
   total_devices: number
   failing_hostnames: string[]
+  unknown_hostnames?: string[]
 }
 
 export interface CreateEnrollmentCodeRequest {

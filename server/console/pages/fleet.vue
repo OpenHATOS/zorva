@@ -303,6 +303,7 @@ async function onRevokeEnrollmentCode(id: string) {
         <li v-for="q in questionnaire" :key="q.question_id">
           <strong>[{{ q.answer.toUpperCase() }}]</strong> {{ q.question }}
           ({{ q.passing_devices }}/{{ q.total_devices }} passing)
+          <span v-if="q.unknown_hostnames?.length"> — Unknown: {{ q.unknown_hostnames.join(', ') }}</span>
         </li>
       </ul>
     </div>

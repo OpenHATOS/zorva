@@ -432,6 +432,7 @@ impl ServiceState {
                 firmware_summary: None,
                 disk_encryption: None,
                 check_results_complete: None,
+                check_policy_fingerprint: None,
                 check_results: cached_checks
                     .map_or_else(Vec::new, |snapshot| snapshot.results.clone()),
                 protection_state: None,
@@ -2526,6 +2527,11 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
                 guard.check_results_fresh
                     && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks),
             ),
+            check_policy_fingerprint: guard
+                .evaluated_checks
+                .as_ref()
+                .filter(|checks| guard.check_results_fresh && *checks == &guard.device.spec.checks)
+                .and_then(|checks| zorva_core::check_policy_fingerprint(checks).ok()),
             check_results: if guard.check_results_fresh
                 && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks)
             {
@@ -3254,6 +3260,17 @@ mod tests {
             Some(true)
         );
 
+        let expected =
+            zorva_core::check_policy_fingerprint(&state.inner.read().await.device.spec.checks)
+                .unwrap();
+        assert_eq!(
+            build_sync_payload(&state)
+                .await
+                .0
+                .status
+                .check_policy_fingerprint,
+            Some(expected)
+        );
         let saved = load_or_initialize_database_state(&store, &path, &config).expect("read cache");
         let restarted = ServiceState::with_persisted_state(&config, Some(&saved), Some(store));
         assert_eq!(
@@ -3272,6 +3289,14 @@ mod tests {
                 .check_results_complete,
             Some(false)
         );
+        assert_eq!(
+            build_sync_payload(&restarted)
+                .await
+                .0
+                .status
+                .check_policy_fingerprint,
+            None
+        );
 
         let changed = ServiceState::with_persisted_state(
             &ServiceConfig {
@@ -3285,6 +3310,10 @@ mod tests {
         changed.reconcile_now().await;
         let complete_empty = build_sync_payload(&changed).await.0.status;
         assert_eq!(complete_empty.check_results_complete, Some(true));
+        assert_eq!(
+            complete_empty.check_policy_fingerprint,
+            Some(zorva_core::check_policy_fingerprint(&[]).unwrap())
+        );
         assert_eq!(
             complete_empty.check_results,
             Vec::<zorva_core::CheckResult>::new()

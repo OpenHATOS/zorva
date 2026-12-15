@@ -559,6 +559,7 @@ mod tests {
                 duration_ms: 4,
             }],
             check_results_complete: Some(true),
+            check_policy_fingerprint: None,
             protection_state: None,
             protection_summary: None,
             mesh_state: None,

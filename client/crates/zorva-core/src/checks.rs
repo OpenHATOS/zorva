@@ -371,6 +371,24 @@ pub struct ResolvedCheck {
     pub excepted_until: Option<DateTime<Utc>>,
 }
 
+/// Computes a stable fingerprint of the check settings that affect an evaluation.
+///
+/// Exception expiry is excluded because the server applies exceptions independently
+/// when it scores the observed result.
+///
+/// # Errors
+///
+/// Returns an error if the settings cannot be serialized.
+pub fn check_policy_fingerprint(checks: &[ResolvedCheck]) -> Result<String, serde_json::Error> {
+    let mut normalized = checks.to_vec();
+    for check in &mut normalized {
+        check.excepted_until = None;
+    }
+    let mut data = b"zorva-check-policy-v1\0".to_vec();
+    data.extend(serde_json::to_vec(&normalized)?);
+    Ok(crate::sha256_fingerprint_hex(&data))
+}
+
 /// Outcome of evaluating a single check on an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -629,6 +647,9 @@ pub struct FailingCheckCount {
 pub struct FleetComplianceReport {
     /// Average fleet score (0–100).
     pub fleet_score: u8,
+    /// Whether every device has a current snapshot and the fleet is nonempty.
+    #[serde(default)]
+    pub fleet_score_current: bool,
     /// Total registered devices.
     pub total_devices: usize,
     /// Device counts grouped by [`DeviceState`].
@@ -743,6 +764,37 @@ pub struct UpsertCheckPackRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_policy_fingerprint_tracks_order_and_settings_but_not_exceptions() {
+        let make = |name: &str| ResolvedCheck {
+            check_id: CheckId::parse(name).unwrap(),
+            mode: CheckMode::Report,
+            params: BTreeMap::new(),
+            auto_confirm: false,
+            confirmed: false,
+            opt_in_fix: false,
+            settings_key: None,
+            excepted_until: None,
+        };
+        let first = make("fixture.first");
+        let mut second = make("fixture.second");
+        let original = check_policy_fingerprint(&[first.clone(), second.clone()]).unwrap();
+        second.excepted_until = Some(Utc::now());
+        assert_eq!(
+            original,
+            check_policy_fingerprint(&[first.clone(), second.clone()]).unwrap()
+        );
+        assert_ne!(
+            original,
+            check_policy_fingerprint(&[second.clone(), first.clone()]).unwrap()
+        );
+        second.params.insert("limit".into(), ParamValue::Int(4));
+        assert_ne!(
+            original,
+            check_policy_fingerprint(&[first, second]).unwrap()
+        );
+    }
 
     #[test]
     fn check_id_validates_namespaced_lowercase_format() {

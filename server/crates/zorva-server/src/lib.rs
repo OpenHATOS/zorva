@@ -1284,7 +1284,32 @@ async fn list_devices(
     State(state): State<AppState>,
     Query(query): Query<DevicesQuery>,
 ) -> Result<Json<DeviceListResponse>, ApiError> {
-    let mut devices = match &state.store {
+    let mut devices = raw_devices(&state.store).await?;
+    if query.needs_security_patches {
+        devices.retain(|d| d.status.package_summary.security_updates_count > 0);
+    }
+    project_check_freshness_for_many(&state.store, &mut devices).await?;
+
+    // Surface devices with unapplied security patches at the top, ordered by severity & count.
+    devices.sort_by(|a, b| {
+        b.status
+            .package_summary
+            .highest_severity
+            .cmp(&a.status.package_summary.highest_severity)
+            .then_with(|| {
+                b.status
+                    .package_summary
+                    .security_updates_count
+                    .cmp(&a.status.package_summary.security_updates_count)
+            })
+            .then_with(|| a.hostname.cmp(&b.hostname))
+    });
+
+    Ok(Json(DeviceListResponse { devices }))
+}
+
+pub(crate) async fn raw_devices(store: &DeviceStore) -> Result<Vec<DeviceRecord>, ApiError> {
+    Ok(match store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
                 "SELECT id, hostname, platform, form_factor, enrollment, spec, status FROM devices",
@@ -1304,28 +1329,7 @@ async fn list_devices(
             let guard = mem.read().await;
             guard.devices.values().map(|s| s.record.clone()).collect()
         }
-    };
-
-    if query.needs_security_patches {
-        devices.retain(|d| d.status.package_summary.security_updates_count > 0);
-    }
-
-    // Surface devices with unapplied security patches at the top, ordered by severity & count.
-    devices.sort_by(|a, b| {
-        b.status
-            .package_summary
-            .highest_severity
-            .cmp(&a.status.package_summary.highest_severity)
-            .then_with(|| {
-                b.status
-                    .package_summary
-                    .security_updates_count
-                    .cmp(&a.status.package_summary.security_updates_count)
-            })
-            .then_with(|| a.hostname.cmp(&b.hostname))
-    });
-
-    Ok(Json(DeviceListResponse { devices }))
+    })
 }
 
 /// Returns a registered device and its desired and observed state.
@@ -1346,7 +1350,16 @@ async fn get_device(
     Path(id): Path<String>,
 ) -> Result<Json<DeviceRecord>, ApiError> {
     let device_id = parse_device_id(&id)?;
-    let record = match &state.store {
+    let mut record = raw_device(&state.store, device_id).await?;
+    project_check_freshness(&state.store, &mut record).await?;
+    Ok(Json(record))
+}
+
+pub(crate) async fn raw_device(
+    store: &DeviceStore,
+    device_id: DeviceId,
+) -> Result<DeviceRecord, ApiError> {
+    Ok(match store {
         DeviceStore::Postgres(pool) => {
             let row = sqlx::query(
                 "SELECT id, hostname, platform, form_factor, enrollment, spec, status FROM devices WHERE id = $1",
@@ -1372,8 +1385,87 @@ async fn get_device(
                 .map(|s| s.record.clone())
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?
         }
+    })
+}
+
+pub(crate) async fn project_check_freshness(
+    store: &DeviceStore,
+    record: &mut DeviceRecord,
+) -> Result<(), ApiError> {
+    if record.status.check_results_complete != Some(true) {
+        record.status.check_results_complete = Some(false);
+        record.status.state = zorva_core::DeviceState::Stale;
+        record.status.compliant = false;
+        return Ok(());
+    }
+    let Some(observed) = record.status.check_policy_fingerprint.as_deref() else {
+        record.status.check_results_complete = Some(false);
+        record.status.state = zorva_core::DeviceState::Stale;
+        record.status.compliant = false;
+        return Ok(());
     };
-    Ok(Json(record))
+    let desired = match fleet::effective_policy_without_exceptions(store, record.id, &record.spec)
+        .await
+    {
+        Ok(desired) => desired,
+        Err(error) => {
+            tracing::warn!(device = %record.id, ?error, "could not verify check policy freshness");
+            record.status.check_results_complete = Some(false);
+            record.status.state = zorva_core::DeviceState::Stale;
+            record.status.compliant = false;
+            return Ok(());
+        }
+    };
+    let expected =
+        zorva_core::check_policy_fingerprint(&desired.checks).map_err(|_| ApiError::Internal)?;
+    if observed != expected {
+        record.status.check_results_complete = Some(false);
+        record.status.state = zorva_core::DeviceState::Stale;
+        record.status.compliant = false;
+    }
+    Ok(())
+}
+
+/// Checks ungrouped devices in one batch and resolves group policy only where needed.
+pub(crate) async fn project_check_freshness_for_many(
+    store: &DeviceStore,
+    records: &mut [DeviceRecord],
+) -> Result<(), ApiError> {
+    let grouped: std::collections::HashSet<DeviceId> = match store {
+        DeviceStore::Memory(mem) => mem
+            .read()
+            .await
+            .fleet
+            .groups
+            .values()
+            .flat_map(|group| group.device_ids.iter().copied())
+            .collect(),
+        DeviceStore::Postgres(pool) => {
+            sqlx::query_scalar::<_, Uuid>("SELECT DISTINCT device_id FROM device_group_members")
+                .fetch_all(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?
+                .into_iter()
+                .map(DeviceId::from_uuid)
+                .collect()
+        }
+    };
+    for record in records {
+        if grouped.contains(&record.id) {
+            project_check_freshness(store, record).await?;
+            continue;
+        }
+        let expected = zorva_core::check_policy_fingerprint(&record.spec.checks)
+            .map_err(|_| ApiError::Internal)?;
+        if record.status.check_results_complete != Some(true)
+            || record.status.check_policy_fingerprint.as_deref() != Some(expected.as_str())
+        {
+            record.status.check_results_complete = Some(false);
+            record.status.state = zorva_core::DeviceState::Stale;
+            record.status.compliant = false;
+        }
+    }
+    Ok(())
 }
 
 /// Returns package inventory, with optional security and search filters.
@@ -1908,9 +2000,27 @@ async fn sync_device(
     }
 
     let synced_at = Utc::now();
-    let checks_complete = status
+    let claimed_complete = status
         .check_results_complete
         .unwrap_or(!status.check_results.is_empty());
+    let checks_complete = if claimed_complete {
+        if let Some(observed) = status.check_policy_fingerprint.as_deref() {
+            let current = raw_device(&state.store, req.device_id).await?;
+            let desired = fleet::effective_policy_without_exceptions(
+                &state.store,
+                req.device_id,
+                &current.spec,
+            )
+            .await?;
+            let expected = zorva_core::check_policy_fingerprint(&desired.checks)
+                .map_err(|_| ApiError::Internal)?;
+            observed == expected
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     status.check_results_complete = Some(checks_complete);
     if !checks_complete {
         status.check_results.clear();
@@ -4174,7 +4284,7 @@ mod tests {
         );
         assert_eq!(
             spec["components"]["schemas"]["InsuranceAnswerSchema"]["enum"],
-            serde_json::json!(["yes", "partly", "no"])
+            serde_json::json!(["yes", "partly", "no", "unknown"])
         );
     }
 
@@ -5650,6 +5760,7 @@ mod tests {
                     disk_encryption: None,
                     check_results: Vec::new(),
                     check_results_complete: None,
+                    check_policy_fingerprint: None,
                     protection_state: None,
                     protection_summary: None,
                     mesh_state: None,
@@ -5732,6 +5843,7 @@ mod tests {
                 disk_encryption: None,
                 check_results: Vec::new(),
                 check_results_complete: None,
+                check_policy_fingerprint: None,
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,
@@ -5780,6 +5892,7 @@ mod tests {
                 disk_encryption: None,
                 check_results: Vec::new(),
                 check_results_complete: None,
+                check_policy_fingerprint: Some(zorva_core::check_policy_fingerprint(&[]).unwrap()),
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,

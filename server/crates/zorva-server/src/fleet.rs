@@ -130,47 +130,102 @@ pub(crate) async fn apply_group_inheritance(
     device_id: DeviceId,
     device_spec: &DeviceSpec,
 ) -> Result<DeviceSpec, ApiError> {
-    let groups = list_groups_for_device(store, device_id).await?;
-    let mut sorted = groups;
-    sorted.sort_by(|a, b| {
+    let mut effective_spec =
+        effective_policy_without_exceptions(store, device_id, device_spec).await?;
+    let excepted_map =
+        crate::exceptions::active_excepted_map_for_device(store, device_id, Utc::now()).await?;
+    for check in &mut effective_spec.checks {
+        check.excepted_until = excepted_map.get(&check.check_id).copied();
+    }
+    Ok(effective_spec)
+}
+
+/// Resolves group policy without loading exception metadata, which does not affect check fingerprints.
+pub(crate) async fn effective_policy_without_exceptions(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    device_spec: &DeviceSpec,
+) -> Result<DeviceSpec, ApiError> {
+    let groups = ordered_groups(list_groups_for_device(store, device_id).await?);
+    let refs: Vec<&DeviceGroup> = groups.iter().collect();
+    let (pack, overrides) = resolve_group_and_device_assignment(&refs, None, &[]);
+    let resolved = if let Some(pack_id) = pack {
+        Some(packs::resolve_pack_checks_for_store(store, &pack_id, &overrides).await?)
+    } else {
+        None
+    };
+    Ok(merge_group_policy(device_spec, &groups, resolved))
+}
+
+fn ordered_groups(mut groups: Vec<DeviceGroup>) -> Vec<DeviceGroup> {
+    groups.sort_by(|a, b| {
         a.priority
             .cmp(&b.priority)
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.group_id.cmp(&b.group_id))
     });
+    groups
+}
 
-    let mut effective_spec = if sorted.is_empty() {
+fn merge_group_policy(
+    device_spec: &DeviceSpec,
+    groups: &[DeviceGroup],
+    resolved: Option<Vec<zorva_core::ResolvedCheck>>,
+) -> DeviceSpec {
+    let mut effective = if groups.is_empty() {
         device_spec.clone()
     } else {
         let mut merged = DeviceSpec::default();
-        for group in &sorted {
+        for group in groups {
             merged = merge_device_spec(&merged, &group.spec);
         }
         merge_device_spec(&merged, device_spec)
     };
-
-    let refs: Vec<&DeviceGroup> = sorted.iter().collect();
-    let (pack_opt, overrides) = resolve_group_and_device_assignment(&refs, None, &[]);
-    if let Some(pack_id) = pack_opt {
-        let resolved_checks =
-            packs::resolve_pack_checks_for_store(store, &pack_id, &overrides).await?;
-        let mut by_id: BTreeMap<String, zorva_core::ResolvedCheck> = resolved_checks
+    if let Some(resolved) = resolved {
+        let mut by_id: BTreeMap<String, zorva_core::ResolvedCheck> = resolved
             .into_iter()
-            .map(|c| (c.check_id.as_str().to_owned(), c))
+            .map(|check| (check.check_id.as_str().to_owned(), check))
             .collect();
-        for c in &device_spec.checks {
-            by_id.insert(c.check_id.as_str().to_owned(), c.clone());
+        for check in &device_spec.checks {
+            by_id.insert(check.check_id.as_str().to_owned(), check.clone());
         }
-        effective_spec.checks = by_id.into_values().collect();
+        effective.checks = by_id.into_values().collect();
     }
+    effective
+}
 
-    let excepted_map =
-        crate::exceptions::active_excepted_map_for_device(store, device_id, Utc::now()).await?;
-    for c in &mut effective_spec.checks {
-        c.excepted_until = excepted_map.get(&c.check_id).copied();
-    }
-
-    Ok(effective_spec)
+/// Resolves check policy from a locked in-memory snapshot.
+pub(crate) fn memory_policy_without_exceptions(
+    guard: &crate::MemoryStore,
+    device_id: DeviceId,
+    device_spec: &DeviceSpec,
+) -> Result<DeviceSpec, ApiError> {
+    let groups = ordered_groups(
+        guard
+            .fleet
+            .groups
+            .values()
+            .filter(|group| group.device_ids.contains(&device_id))
+            .cloned()
+            .collect(),
+    );
+    let refs: Vec<&DeviceGroup> = groups.iter().collect();
+    let (pack, overrides) = resolve_group_and_device_assignment(&refs, None, &[]);
+    let resolved = if let Some(pack_id) = pack {
+        let pack = guard
+            .packs
+            .packs
+            .get(&pack_id)
+            .ok_or_else(|| ApiError::NotFound(format!("check pack {pack_id} not found")))?;
+        Some(packs::resolve_checks(
+            &pack.pack,
+            &overrides,
+            &guard.checks.catalog,
+        )?)
+    } else {
+        None
+    };
+    Ok(merge_group_policy(device_spec, &groups, resolved))
 }
 
 /// Returns group IDs that `device_id` belongs to.

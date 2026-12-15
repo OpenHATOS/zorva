@@ -20,9 +20,9 @@
     </div>
 
     <div class="kpi-grid">
-      <div class="kpi-card" :class="{ 'kpi-alert': (compliance?.fleet_score ?? 100) < 80 }">
+      <div class="kpi-card" :class="{ 'kpi-alert': compliance?.fleet_score_current === true && compliance.fleet_score < 80 }">
         <span class="kpi-label">Fleet Compliance Score</span>
-        <strong class="kpi-value">{{ compliance?.fleet_score ?? 100 }}%</strong>
+        <strong class="kpi-value">{{ compliance?.fleet_score_current === true ? `${compliance.fleet_score}%` : 'Unavailable' }}</strong>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">Registered Devices</span>

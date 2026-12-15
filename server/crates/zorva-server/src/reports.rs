@@ -221,18 +221,10 @@ mod tests {
             .await
             .expect("body");
         let qs: Vec<InsuranceQuestionResult> = serde_json::from_slice(&q_bytes).expect("parse");
-        assert!(qs[0].passing_devices >= 1);
-        assert!(
-            qs[0]
-                .failing_hostnames
-                .iter()
-                .any(|name| name == "report-unchecked-fixture")
-        );
-        assert!(
-            !qs[0]
-                .failing_hostnames
-                .iter()
-                .any(|name| name == "report-host-01")
-        );
+        assert_eq!(qs[0].answer, zorva_core::InsuranceAnswer::Unknown);
+        for hostname in ["report-unchecked-fixture", "report-host-01"] {
+            assert!(qs[0].unknown_hostnames.iter().any(|name| name == hostname));
+            assert!(!qs[0].failing_hostnames.iter().any(|name| name == hostname));
+        }
     }
 }
