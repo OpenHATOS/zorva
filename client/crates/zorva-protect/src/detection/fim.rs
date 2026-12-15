@@ -369,6 +369,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_file_changes_generate_an_unverified_alert_and_survive_restart() {
+        use std::io::{Seek as _, Write as _};
+        let dir = std::env::temp_dir().join(format!("zorva-fim-large-monitor-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("large");
+        let mut file = std::fs::File::create(&file_path).unwrap();
+        file.set_len(fim::MAX_HASH_BYTES + 1).unwrap();
+        let db_path = dir.join("state.db");
+        let store = Store::open(&db_path).unwrap();
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(run_fim_monitor(
+            store.clone(),
+            vec![file_path.clone()],
+            Duration::from_millis(20),
+            receiver,
+        ));
+        wait_for(|| store.fim_baseline_initialized().unwrap()).await;
+        let initial = store.load_fim_baseline().unwrap();
+        assert!(
+            initial[file_path.to_str().unwrap()]
+                .unhashed_fingerprint
+                .is_some()
+        );
+        file.seek(std::io::SeekFrom::Start(0)).unwrap();
+        file.write_all(b"changed").unwrap();
+        file.sync_all().unwrap();
+        wait_for(|| {
+            store.list_events(10).unwrap().iter().any(|event| {
+                event.target == file_path.to_string_lossy()
+                    && event.summary.contains("content was not verified")
+            })
+        })
+        .await;
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        let saved = store.load_fim_baseline().unwrap();
+        assert_ne!(saved, initial);
+        drop(store);
+        let reopened = Store::open(&db_path).unwrap();
+        assert_eq!(reopened.load_fim_baseline().unwrap(), saved);
+        assert_eq!(reopened.list_events(10).unwrap().len(), 1);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn notifications_detect_changes_before_the_periodic_scan() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-notify-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
