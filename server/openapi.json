@@ -274,6 +274,154 @@
         ],
         "type": "object"
       },
+      "PolicyKeysSchema": {
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/TrustedPolicyKeySchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "keys"
+        ],
+        "type": "object"
+      },
+      "ProcessContextSchema": {
+        "properties": {
+          "ancestors": {
+            "items": {
+              "$ref": "#/components/schemas/ProcessNodeSchema"
+            },
+            "type": "array"
+          },
+          "lineage": {
+            "type": "string"
+          },
+          "process": {
+            "$ref": "#/components/schemas/ProcessNodeSchema"
+          }
+        },
+        "required": [
+          "process",
+          "ancestors",
+          "lineage"
+        ],
+        "type": "object"
+      },
+      "ProcessNodeSchema": {
+        "properties": {
+          "cmdline": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "comm": {
+            "type": "string"
+          },
+          "exe": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ppid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "uid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pid",
+          "ppid",
+          "comm",
+          "started_at"
+        ],
+        "type": "object"
+      },
+      "ProtectionEventSchema": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "mitre_techniques": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "process": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProcessContextSchema"
+              }
+            ]
+          },
+          "rule_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "severity": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "severity",
+          "summary",
+          "target",
+          "occurred_at"
+        ],
+        "type": "object"
+      },
       "SignedWireGuardBootstrapSchema": {
         "properties": {
           "key_id": {
@@ -290,6 +438,22 @@
           "payload",
           "key_id",
           "signature_b64"
+        ],
+        "type": "object"
+      },
+      "TrustedPolicyKeySchema": {
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "public_key_b64": {
+            "description": "Base64-encoded Ed25519 public key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "public_key_b64"
         ],
         "type": "object"
       },
@@ -374,6 +538,62 @@
         },
         "summary": "Returns the device certificate authority certificate in PEM format.",
         "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/protection/events": {
+      "get": {
+        "operationId": "list_recent",
+        "parameters": [
+          {
+            "description": "Device identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ProtectionEventSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Recent protection events in reverse receipt order"
+          },
+          "400": {
+            "description": "Invalid device identifier"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns up to 100 recent protection events for a device, newest first.",
+        "tags": [
+          "protection_events"
+        ]
       }
     },
     "/api/v1/enroll/csr": {
@@ -636,6 +856,25 @@
         "tags": [
           "enrollment"
         ]
+      }
+    },
+    "/api/v1/policy-keys": {
+      "get": {
+        "operationId": "get_policy_keys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyKeysSchema"
+                }
+              }
+            },
+            "description": "Trusted policy verification keys"
+          }
+        },
+        "summary": "Returns the public keys used to verify signed policy bundles.",
+        "tags": []
       }
     },
     "/api/v1/protection/events/ocsf": {

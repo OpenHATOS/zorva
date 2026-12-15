@@ -986,7 +986,8 @@ field in each line.
 
 The server publishes a partial OpenAPI document at `GET /api/v1/openapi.json`
 on its main listener. It describes the health and readiness checks, the device
-CA certificate, the fleet OCSF export, and the webhook dead-letter endpoints.
+CA certificate, policy verification keys, per-device protection events, the
+fleet OCSF export, and the webhook dead-letter endpoints.
 It also describes the administrator enrollment-code endpoints, including their
 session and CSRF requirements, and device certificate enrollment and renewal.
 Other API routes are not yet listed.

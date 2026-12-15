@@ -1075,9 +1075,11 @@ async fn healthz() -> &'static str {
     healthz,
     readyz,
     get_ca_pem,
+    get_policy_keys,
     enroll_csr,
     renew_cert,
     protection_events::export_ocsf,
+    protection_events::list_recent,
     enrollment::list_enrollment_codes,
     enrollment::create_enrollment_code,
     enrollment::revoke_enrollment_code,
@@ -1160,6 +1162,11 @@ async fn get_ca_pem(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
+/// Returns the public keys used to verify signed policy bundles.
+#[utoipa::path(
+    get, path = "/api/v1/policy-keys",
+    responses((status = 200, description = "Trusted policy verification keys", body = api_schema::PolicyKeysSchema))
+)]
 async fn get_policy_keys(State(state): State<AppState>) -> Json<PolicyKeysResponse> {
     Json(PolicyKeysResponse {
         keys: state.policy_keys().await,
@@ -2710,6 +2717,7 @@ mod tests {
         );
         for (path, method) in [
             ("/api/v1/protection/events/ocsf", "get"),
+            ("/api/v1/devices/{id}/protection/events", "get"),
             ("/api/v1/protection/webhook-dead-letters", "get"),
             ("/api/v1/protection/webhook-dead-letters/{id}/retry", "post"),
             ("/api/v1/enrollment-codes", "get"),
@@ -2844,6 +2852,54 @@ mod tests {
             spec["paths"]["/api/v1/enroll/csr"]["post"]
                 .get("security")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn protection_event_and_policy_key_openapi_match_wire_fields() {
+        use serde_json::json;
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let node = json!({"pid": 123, "ppid": 1, "uid": 1000, "comm": "example", "exe": "/usr/bin/example", "cmdline": "example", "sha256": "abcd", "started_at": "2026-01-01T00:00:00Z"});
+        let event = json!({"id": "00000000-0000-0000-0000-000000000001", "kind": "file_quarantined", "severity": "high", "summary": "sample", "target": "/tmp/sample", "rule_name": "rule", "occurred_at": "2026-01-01T00:00:00Z", "process": {"process": node, "ancestors": [], "lineage": "example"}, "mitre_techniques": ["T1204"]});
+        let event = serde_json::to_value(
+            serde_json::from_value::<zorva_core::ProtectionEvent>(event).unwrap(),
+        )
+        .unwrap();
+        let keys = serde_json::to_value(PolicyKeysResponse {
+            keys: vec![zorva_core::TrustedPolicyKey {
+                key_id: "key".into(),
+                public_key_b64: "pubkey".into(),
+            }],
+        })
+        .unwrap();
+        for (schema, wire) in [
+            ("ProtectionEventSchema", &event),
+            ("ProcessContextSchema", &event["process"]),
+            ("ProcessNodeSchema", &event["process"]["process"]),
+            ("PolicyKeysSchema", &keys),
+            ("TrustedPolicyKeySchema", &keys["keys"][0]),
+        ] {
+            let properties = spec["components"]["schemas"][schema]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+                "{schema}"
+            );
+        }
+        assert!(
+            spec["paths"]["/api/v1/policy-keys"]["get"]
+                .get("security")
+                .is_none()
+        );
+        let required = spec["components"]["schemas"]["ProtectionEventSchema"]["required"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !required
+                .iter()
+                .any(|value| value == "process" || value == "mitre_techniques")
         );
     }
 

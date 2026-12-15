@@ -80,6 +80,19 @@ pub(crate) async fn record_page(
     Ok((Some(page.next_cursor), inserted))
 }
 
+/// Returns up to 100 recent protection events for a device, newest first.
+#[utoipa::path(
+    get, path = "/api/v1/devices/{id}/protection/events", security(("admin_session" = [])),
+    params(("id" = String, Path, format = "uuid", description = "Device identifier")),
+    responses(
+        (status = 200, description = "Recent protection events in reverse receipt order", body = [crate::api_schema::ProtectionEventSchema]),
+        (status = 400, description = "Invalid device identifier"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 404, description = "Device not found"),
+        (status = 500, description = "Storage failure")
+    )
+)]
 pub(crate) async fn list_recent(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,

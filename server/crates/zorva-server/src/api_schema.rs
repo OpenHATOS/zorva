@@ -81,3 +81,55 @@ pub(crate) struct CertRenewResponseSchema {
     enrollment: String,
     certificate: ClientCertBundleSchema,
 }
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the policy verification API")]
+pub(crate) struct TrustedPolicyKeySchema {
+    key_id: String,
+    /// Base64-encoded Ed25519 public key.
+    public_key_b64: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the policy verification API")]
+pub(crate) struct PolicyKeysSchema {
+    keys: Vec<TrustedPolicyKeySchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the protection events API")]
+pub(crate) struct ProcessNodeSchema {
+    pid: u32,
+    ppid: u32,
+    uid: Option<u32>,
+    comm: String,
+    exe: Option<String>,
+    cmdline: Option<String>,
+    sha256: Option<String>,
+    #[schema(format = DateTime)]
+    started_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the protection events API")]
+pub(crate) struct ProcessContextSchema {
+    process: ProcessNodeSchema,
+    ancestors: Vec<ProcessNodeSchema>,
+    lineage: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the protection events API")]
+pub(crate) struct ProtectionEventSchema {
+    #[schema(format = "uuid")]
+    id: String,
+    kind: String,
+    severity: String,
+    summary: String,
+    target: String,
+    rule_name: Option<String>,
+    #[schema(format = DateTime)]
+    occurred_at: String,
+    process: Option<ProcessContextSchema>,
+    mitre_techniques: Option<Vec<String>>,
+}
