@@ -268,7 +268,8 @@ mod tests {
             ocsf,
             crate::protection_events::ocsf_event(device_id, &event).unwrap()
         );
-        assert_eq!(ocsf["device_id"], device_id.to_string());
+        assert_eq!(ocsf["unmapped"]["device_id"], device_id.to_string());
+        assert_eq!(ocsf["device"]["uid"], device_id.to_string());
         assert!(ocsf.get("class_uid").is_some());
         assert_eq!(ocsf["observables"][0]["type_id"], 99);
         assert_eq!(ocsf["observables"][0]["name"], "file.path");
@@ -288,6 +289,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises the full outbox and HTTP delivery path"
+    )]
     async fn ingested_hashed_detection_reaches_signed_ocsf_webhook_once() {
         use axum::{Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
         use std::sync::{Arc, Mutex};
@@ -373,7 +378,11 @@ mod tests {
         )
         .unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(payload["device_id"], device.as_uuid().to_string());
+        assert_eq!(
+            payload["unmapped"]["device_id"],
+            device.as_uuid().to_string()
+        );
+        assert_eq!(payload["device"]["uid"], device.as_uuid().to_string());
         assert_eq!(payload["class_uid"], 2004);
         assert_eq!(payload["unmapped"]["file_sha256"], "ab".repeat(32));
         assert!(payload.get("observables").is_none());

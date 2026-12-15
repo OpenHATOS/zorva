@@ -161,15 +161,39 @@ mod tests {
         assert!(body.ends_with('\n'));
         let value: serde_json::Value = serde_json::from_str(body.trim()).expect("json line");
         assert_eq!(
-            value["device_id"],
+            value["unmapped"]["device_id"],
             serde_json::json!(device.as_uuid().to_string())
         );
+        assert_eq!(value["device"]["uid"], device.as_uuid().to_string());
+        assert_eq!(value["device"]["type_id"], 0);
+        assert!(value.get("device_id").is_none());
         assert!(value.get("class_uid").is_some());
         assert_eq!(
             value["metadata"]["uid"],
             "6c1e5b1a-0000-4000-8000-000000000001"
         );
         assert!(value.get("finding_info").is_none());
+    }
+
+    #[test]
+    fn device_identity_uses_only_attributes_defined_for_each_class() {
+        use super::ocsf_event;
+        use zorva_core::protection::EventKind;
+        let device = uuid::Uuid::new_v4();
+        for (kind, has_device) in [
+            (EventKind::FileQuarantined, true),
+            (EventKind::SuspiciousProcessChain, true),
+            (EventKind::ExecutionBlocked, true),
+            (EventKind::NetworkFqdnBlocked, false),
+            (EventKind::FeedUpdated, false),
+        ] {
+            let mut event = sample_event();
+            event.kind = kind;
+            let value = ocsf_event(device, &event).expect("project event");
+            assert_eq!(value["unmapped"]["device_id"], device.to_string());
+            assert_eq!(value.get("device").is_some(), has_device);
+            assert!(value.get("device_id").is_none());
+        }
     }
 }
 
@@ -244,7 +268,11 @@ pub(crate) fn ocsf_event(
     event: &ProtectionEvent,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let mut value = serde_json::to_value(zorva_core::protection::ocsf::project(event))?;
-    value["device_id"] = serde_json::Value::String(device_id.to_string());
+    let uid = device_id.to_string();
+    value["unmapped"]["device_id"] = serde_json::Value::String(uid.clone());
+    if matches!(value["class_uid"].as_u64(), Some(1001 | 1007 | 2004)) {
+        value["device"] = serde_json::json!({"uid": uid, "type_id": 0});
+    }
     Ok(value)
 }
 

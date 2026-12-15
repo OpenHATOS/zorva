@@ -1267,8 +1267,11 @@ The agent keeps queued events when the connection fails. The server
 acknowledges each stored batch. Administrators can read the recent reports
 from `GET /api/v1/devices/{id}/protection/events`. For a SIEM, read the recent
 events of the whole fleet as newline-delimited OCSF JSON from
-`GET /api/v1/protection/events/ocsf?limit=1000`, which includes a `device_id`
-field in each line. The OCSF `unmapped` object contains the Zorva target and,
+`GET /api/v1/protection/events/ocsf?limit=1000`. Each line includes the device
+ID in `unmapped.device_id`. System activity and detection findings also put the
+ID in `device.uid`, with an unknown device type. Consumers that used the former
+top-level `device_id` must read `unmapped.device_id` instead. The OCSF
+`unmapped` object contains the Zorva target and,
 when available, the matching rule. The target and rule no longer appear as
 observables: consumers should read `unmapped.target` and `unmapped.rule`.
 DNS and file activity can include observables for `query.hostname`, `file.path`,
@@ -1281,7 +1284,7 @@ File system activity includes the target path in `file` when available, with
 the recorded SHA-256 hash when present. The file type is reported as unknown.
 Events with ATT&CK technique data declare the `security_control` profile;
 detection findings also include those techniques in `finding_info.attacks`.
-Some activity events lack required OCSF actor, device, API, or network endpoint
+Some activity events lack required OCSF actor, process, API, or network endpoint
 details, so strict OCSF validators can reject them.
 When a file hash is available, `unmapped.file_sha256` carries it. File activity
 also includes the hash in `file.hashes`. Older events may not contain a hash.
@@ -1358,8 +1361,8 @@ The list returns 100 entries per page, newest first. Add `?offset=100` for
 the next page. Pages can shift when deliveries are retried or added.
 
 By default, webhook JSON contains `device_id` and the native `event`. Set
-`ZORVA_WEBHOOK_FORMAT=ocsf` to send a single OCSF event with a `device_id`
-field instead. This has the same event structure as the fleet OCSF export.
+`ZORVA_WEBHOOK_FORMAT=ocsf` to send a single OCSF event instead. This has the
+same event structure as the fleet OCSF export, including `unmapped.device_id`.
 The signature covers the exact body in either format. Accepted format values
 are `native` and `ocsf`; an invalid value disables webhook delivery and writes
 a warning to the server log.
