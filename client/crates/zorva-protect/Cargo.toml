@@ -44,7 +44,7 @@ url.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["dir", "fs", "socket"] }
+nix = { workspace = true, features = ["dir", "fs", "process", "socket"] }
 
 [dev-dependencies]
 tempfile.workspace = true

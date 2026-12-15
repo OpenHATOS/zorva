@@ -265,6 +265,14 @@ sys.exit(1)
           echo 'Agent credentials and process mount:'
           sed -n '/^\(Uid\|Gid\|Groups\|CapInh\|CapPrm\|CapEff\|CapBnd\|CapAmb\|NoNewPrivs\):/p' "/proc/$service_pid/status" || true
           awk '$5 == "/proc" {print}' "/proc/$service_pid/mountinfo" || true
+          echo 'Agent thread credentials and SELinux contexts:'
+          for task in /proc/"$service_pid"/task/[0-9]*; do
+            [[ -d "$task" ]] || continue
+            printf 'Thread %s\n' "${task##*/}"
+            sed -n '/^\(Uid\|Gid\|CapEff\|NoNewPrivs\):/p' "$task/status" || true
+            cat "$task/attr/current" 2>/dev/null || true
+            printf '\n'
+          done
           echo 'Agent and missing parent user namespaces:'
           readlink "/proc/$service_pid/ns/user" "/proc/$parent/ns/user" || true
           sed -n '/^\(Uid\|Gid\):/p' "/proc/$parent/status" || true
