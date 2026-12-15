@@ -59,7 +59,7 @@ async fn real_user_flatpak_inventory_matches_local_advisory() {
         std::env::temp_dir().join(format!("zorva-real-user-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
     let cache = directory.join("osv.json");
-    std::fs::write(&cache, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.ZorvaTest","ecosystem":"Flatpak"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+    std::fs::write(&cache, r#"[{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.ZorvaTest","ecosystem":"Flatpak"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]},{"id":"CVE-2026-12346","affected":[{"package":{"name":"org.example.ZorvaUnversioned","ecosystem":"Flatpak"},"versions":["1.0"]}]}]"#).unwrap();
     let socket = directory.join("agent.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let state = ServiceState::new(&ServiceConfig {
@@ -93,6 +93,12 @@ async fn real_user_flatpak_inventory_matches_local_advisory() {
             .any(|app| app.app_id == "org.example.ZorvaTest" && app.version == "1.0")
     );
     assert!(
+        report
+            .apps
+            .iter()
+            .any(|app| { app.app_id == "org.example.ZorvaUnversioned" && app.version.is_empty() })
+    );
+    assert!(
         report.runtimes.iter().any(
             |runtime| runtime.runtime_id == "org.example.Platform" && runtime.version.is_none()
         )
@@ -109,6 +115,16 @@ async fn real_user_flatpak_inventory_matches_local_advisory() {
                     .iter()
                     .any(|cve| cve == "CVE-2026-12345")),
         "vulnerability report: {vulnerabilities:?}"
+    );
+    assert_eq!(
+        vulnerabilities.user_flatpak_coverage[0].apps_unversioned,
+        Some(1)
+    );
+    assert!(
+        vulnerabilities
+            .findings
+            .iter()
+            .all(|finding| finding.package != "org.example.ZorvaUnversioned")
     );
     assert_eq!(
         vulnerabilities.user_flatpak_coverage[0].runtimes_unversioned,

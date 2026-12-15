@@ -2,7 +2,7 @@
 # Exercise a real Flatpak CLI and isolated user installation without a VM or network.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
-work=$(mktemp -d /tmp/zorva-real-flatpak.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/zorva-real-flatpak.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 export FLATPAK_USER_DIR="$work/user"
 export XDG_CACHE_HOME="$work/cache"
@@ -29,6 +29,20 @@ flatpak build-update-repo "$work/repo" >/dev/null
 flatpak remote-add --user --no-gpg-verify zorva-fixture "file://$work/repo"
 flatpak install --user --noninteractive --no-deps --no-related zorva-fixture org.example.ZorvaTest stable
 flatpak update --user --appstream zorva-fixture
+# An app without catalog release data has no version in `flatpak list`.
+mkdir -p "$work/unversioned/files/bin"
+cat > "$work/unversioned/metadata" <<'META'
+[Application]
+name=org.example.ZorvaUnversioned
+runtime=org.example.Platform/x86_64/stable
+sdk=org.example.Sdk/x86_64/stable
+command=fixture
+META
+printf '#!/bin/sh\nexit 0\n' > "$work/unversioned/files/bin/fixture"
+chmod +x "$work/unversioned/files/bin/fixture"
+flatpak build-finish --command=fixture "$work/unversioned" >/dev/null
+flatpak build-export "$work/repo" "$work/unversioned" stable >/dev/null
+flatpak install --user --noninteractive --no-deps --no-related zorva-fixture org.example.ZorvaUnversioned stable
 cat > "$work/runtime/metadata" <<'META'
 [Runtime]
 name=org.example.Platform
