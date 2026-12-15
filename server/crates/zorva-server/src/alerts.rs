@@ -23,7 +23,7 @@ pub(crate) struct StoredAlertChannel {
     pub sealed_secret: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct AlertDeliveryRecord {
     pub delivery_id: String,
     pub channel_id: String,
@@ -44,6 +44,12 @@ pub(crate) struct MemoryAlertsState {
 /// # Errors
 ///
 /// Returns [`ApiError`] if persistence lookup fails.
+#[utoipa::path(get, path = "/api/v1/alerts/deliveries", security(("admin_session" = [])), responses(
+    (status = 200, description = "Up to 1,000 recent event-triggered alert delivery results, newest first", body = [AlertDeliveryRecord]),
+    (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn list_deliveries(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -51,9 +57,35 @@ pub(crate) async fn list_deliveries(
     match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            Ok(Json(guard.alerts.deliveries.clone()))
+            Ok(Json(
+                guard
+                    .alerts
+                    .deliveries
+                    .iter()
+                    .rev()
+                    .take(1000)
+                    .cloned()
+                    .collect(),
+            ))
         }
-        DeviceStore::Postgres(_) => Ok(Json(Vec::new())),
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query("SELECT delivery_id, channel_id, dedup_key, status, attempts FROM alert_deliveries ORDER BY delivered_at DESC, delivery_id DESC LIMIT 1000")
+                .fetch_all(pool).await.map_err(|_| ApiError::Internal)?;
+            let deliveries = rows
+                .into_iter()
+                .map(|row| {
+                    let attempts: i16 = row.try_get("attempts").map_err(|_| ApiError::Internal)?;
+                    Ok(AlertDeliveryRecord {
+                        delivery_id: row.try_get("delivery_id").map_err(|_| ApiError::Internal)?,
+                        channel_id: row.try_get("channel_id").map_err(|_| ApiError::Internal)?,
+                        dedup_key: row.try_get("dedup_key").map_err(|_| ApiError::Internal)?,
+                        status: row.try_get("status").map_err(|_| ApiError::Internal)?,
+                        attempts: u8::try_from(attempts).map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?;
+            Ok(Json(deliveries))
+        }
     }
 }
 
@@ -266,7 +298,8 @@ pub(crate) fn dispatch_alert_background(
 ///
 /// # Errors
 ///
-/// Returns an error string if any enabled channel fails after retries.
+/// Returns an error if channel configuration or delivery history cannot be read or stored.
+/// Failed sends are recorded and excluded from the returned count.
 pub(crate) async fn dispatch_alert_now(
     store: &DeviceStore,
     master_key: &[u8; 32],
@@ -294,13 +327,15 @@ pub(crate) async fn dispatch_alert_now(
             continue;
         }
 
-        if let DeviceStore::Memory(mem) = store {
-            let guard = mem.read().await;
-            let last_sent = guard
-                .alerts
-                .dedup_cache
-                .get(&(ch.view.channel_id.clone(), payload.dedup_key.clone()))
-                .copied();
+        if ch.view.dedup_window_secs > 0 {
+            let last_sent = match store {
+                DeviceStore::Memory(mem) => mem.read().await.alerts.dedup_cache
+                    .get(&(ch.view.channel_id.clone(), payload.dedup_key.clone())).copied(),
+                DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, DateTime<Utc>>(
+                    "SELECT delivered_at FROM alert_deliveries WHERE channel_id = $1 AND dedup_key = $2 AND status = 'delivered' ORDER BY delivered_at DESC LIMIT 1"
+                ).bind(&ch.view.channel_id).bind(&payload.dedup_key).fetch_optional(pool).await
+                    .map_err(|_| "failed to read alert delivery history".to_owned())?,
+            };
             if should_deduplicate(last_sent, now, ch.view.dedup_window_secs) {
                 continue;
             }
@@ -329,25 +364,39 @@ pub(crate) async fn dispatch_alert_now(
             tracing::warn!(channel_id = %ch.view.channel_id, %err, "alert delivery failed after retries");
         }
 
-        if let DeviceStore::Memory(mem) = store {
-            let mut guard = mem.write().await;
-            if ok {
-                guard
-                    .alerts
-                    .dedup_cache
-                    .insert((ch.view.channel_id.clone(), payload.dedup_key.clone()), now);
+        let recorded_at = Utc::now();
+        let status = if ok { "delivered" } else { "failed" };
+        let delivery_id = Uuid::new_v4().to_string();
+        match store {
+            DeviceStore::Memory(mem) => {
+                let mut guard = mem.write().await;
+                if ok {
+                    guard.alerts.dedup_cache.insert(
+                        (ch.view.channel_id.clone(), payload.dedup_key.clone()),
+                        recorded_at,
+                    );
+                }
+                guard.alerts.deliveries.push(AlertDeliveryRecord {
+                    delivery_id,
+                    channel_id: ch.view.channel_id.clone(),
+                    dedup_key: payload.dedup_key.clone(),
+                    status: status.to_owned(),
+                    attempts,
+                });
+                let excess = guard.alerts.deliveries.len().saturating_sub(1000);
+                guard.alerts.deliveries.drain(..excess);
             }
-            guard.alerts.deliveries.push(AlertDeliveryRecord {
-                delivery_id: Uuid::new_v4().to_string(),
-                channel_id: ch.view.channel_id.clone(),
-                dedup_key: payload.dedup_key.clone(),
-                status: if ok {
-                    "delivered".to_owned()
-                } else {
-                    "failed".to_owned()
-                },
-                attempts,
-            });
+            DeviceStore::Postgres(pool) => {
+                let event_kind = serde_json::to_value(payload.event_kind)
+                    .map_err(|_| "failed to encode alert event kind".to_owned())?;
+                let event_kind = event_kind
+                    .as_str()
+                    .ok_or_else(|| "invalid alert event kind".to_owned())?;
+                sqlx::query("INSERT INTO alert_deliveries (delivery_id, channel_id, dedup_key, event_kind, status, attempts, delivered_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                    .bind(delivery_id).bind(&ch.view.channel_id).bind(&payload.dedup_key)
+                    .bind(event_kind).bind(status).bind(i16::from(attempts)).bind(recorded_at)
+                    .execute(pool).await.map_err(|_| "failed to record alert delivery".to_owned())?;
+            }
         }
     }
 
@@ -559,6 +608,187 @@ mod tests {
     use tokio::net::TcpListener;
     use tower::ServiceExt;
     use zorva_core::AdminRole;
+
+    #[tokio::test]
+    async fn memory_delivery_history_is_newest_first_and_bounded() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = crate::tests::create_test_admin_session(&state, AdminRole::Viewer).await;
+        if let DeviceStore::Memory(mem) = &state.store {
+            let mut guard = mem.write().await;
+            for index in 0..1002 {
+                guard.alerts.deliveries.push(AlertDeliveryRecord {
+                    delivery_id: index.to_string(),
+                    channel_id: "test".into(),
+                    dedup_key: "key".into(),
+                    status: "delivered".into(),
+                    attempts: 1,
+                });
+            }
+        }
+        let response = app
+            .oneshot(
+                Request::get("/api/v1/alerts/deliveries")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let records: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(records.as_array().unwrap().len(), 1000);
+        assert_eq!(records[0]["delivery_id"], "1001");
+        assert_eq!(records[999]["delivery_id"], "2");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers delivery, reconnect, deduplication, failure, retry, and history"
+    )]
+    async fn postgres_alert_history_and_dedup_survive_reconnect() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) =
+            crate::tests::create_test_admin_session(&state, AdminRole::Owner).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(false));
+        let count_handler = Arc::clone(&count);
+        let fail_handler = Arc::clone(&fail);
+        let receiver = Router::new().route(
+            "/notify",
+            post(move || {
+                let count = Arc::clone(&count_handler);
+                let fail = Arc::clone(&fail_handler);
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if fail.load(Ordering::SeqCst) {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
+        let request = CreateAlertChannelRequest {
+            name: "postgres test".into(),
+            kind: AlertChannelKind::Ntfy,
+            target: format!("http://{address}/notify"),
+            recipient: None,
+            secret: None,
+            event_filters: vec![AlertEventKind::TestAlert],
+            daily_digest: false,
+            quiet_start_hour: None,
+            quiet_end_hour: None,
+            dedup_window_secs: Some(3600),
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/alerts/channels")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let channel: AlertChannelView = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let mut payload = AlertPayload {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: AlertEventKind::TestAlert,
+            title: "fixture".into(),
+            message: "test".into(),
+            device_id: None,
+            dedup_key: Uuid::new_v4().to_string(),
+            occurred_at: Utc::now(),
+        };
+        assert_eq!(
+            dispatch_alert_now(&state.store, &state.escrow_master_key, &payload)
+                .await
+                .unwrap(),
+            1
+        );
+        let restarted = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            dispatch_alert_now(&restarted.store, &restarted.escrow_master_key, &payload)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        fail.store(true, Ordering::SeqCst);
+        payload.dedup_key = Uuid::new_v4().to_string();
+        assert_eq!(
+            dispatch_alert_now(&state.store, &state.escrow_master_key, &payload)
+                .await
+                .unwrap(),
+            0
+        );
+        fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            dispatch_alert_now(&state.store, &state.escrow_master_key, &payload)
+                .await
+                .unwrap(),
+            1
+        );
+        let response = app
+            .oneshot(
+                Request::get("/api/v1/alerts/deliveries")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let records: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let records = records.as_array().unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|record| record["channel_id"] == channel.channel_id
+                    && record["status"] == "failed"
+                    && record["attempts"] == 3)
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["channel_id"] == channel.channel_id
+                    && record["status"] == "delivered")
+                .count(),
+            2
+        );
+        task.abort();
+    }
 
     #[tokio::test]
     #[expect(

@@ -1029,6 +1029,14 @@ A wildcard advisory without an ecosystem is ignored.
 Use `systemctl status zorva-advisory-refresh.timer` and
 `journalctl -u zorva-advisory-refresh.service` to check its status.
 
+Event-triggered administrator alert delivery history is available at
+`GET /api/v1/alerts/deliveries`, newest first, with up to 1,000 records.
+PostgreSQL stores delivery results and uses successful deliveries for the
+configured deduplication window, including after a server restart. PostgreSQL
+delivery records are not pruned automatically. Concurrent sends of the same
+alert can still produce duplicates. The in-memory development
+store retains only the latest 1,000 delivery records and loses them on restart.
+
 The protection panel also shows the number of files held in quarantine and
 the active signed feed version. The fleet list shows the protection state
 and flags devices with files in quarantine.
@@ -1057,7 +1065,8 @@ The server publishes a partial OpenAPI document at `GET /api/v1/openapi.json`
 on its main listener. It describes the health and readiness checks, the device
 CA certificate, policy verification keys, per-device protection events, the
 fleet OCSF export, the webhook dead-letter endpoints, the compliance report,
-insurance questionnaire, check-exception and check-pack endpoints.
+insurance questionnaire, check-exception, check-pack and alert-delivery history
+endpoints.
 It also describes the administrator enrollment-code endpoints, including their
 session and CSRF requirements, and device certificate enrollment and renewal.
 Other API routes are not yet listed.

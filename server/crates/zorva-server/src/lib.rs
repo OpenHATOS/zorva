@@ -1097,7 +1097,8 @@ async fn healthz() -> &'static str {
     packs::update_pack,
     packs::delete_pack,
     packs::get_device_assignment,
-    packs::assign_device_pack
+    packs::assign_device_pack,
+    alerts::list_deliveries
 ), modifiers(&AdminSessionSecurity))]
 struct ApiDoc;
 

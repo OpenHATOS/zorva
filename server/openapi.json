@@ -1,6 +1,35 @@
 {
   "components": {
     "schemas": {
+      "AlertDeliveryRecord": {
+        "properties": {
+          "attempts": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "channel_id": {
+            "type": "string"
+          },
+          "dedup_key": {
+            "type": "string"
+          },
+          "delivery_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "delivery_id",
+          "channel_id",
+          "dedup_key",
+          "status",
+          "attempts"
+        ],
+        "type": "object"
+      },
       "CertRenewRequestSchema": {
         "properties": {
           "csr": {
@@ -962,6 +991,45 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/alerts/deliveries": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if persistence lookup fails.",
+        "operationId": "list_deliveries",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AlertDeliveryRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Up to 1,000 recent event-triggered alert delivery results, newest first"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists recent alert delivery attempts (admin-only).",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
     "/api/v1/ca.pem": {
       "get": {
         "operationId": "get_ca_pem",
