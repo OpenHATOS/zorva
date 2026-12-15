@@ -859,10 +859,18 @@ after enrolment. It retains its last verified policy while offline.
 
 ## Standalone device policy
 
-Save the device spec as JSON in `/etc/zorva/agent-policy.json`. If you keep
-the policy elsewhere, set `ZORVA_LOCAL_POLICY_PATH` to its path. The packaged
-service reads optional settings from `/etc/zorva/agent.env`. Keep these files
-readable only by root. Restart `zorvad` to load the policy.
+Save the device spec as JSON. Use the default path for your system.
+
+- On Fedora, use `/etc/zorva/agent-policy.json`.
+- On Windows development builds, use `%PROGRAMDATA%\Zorva\agent-policy.json`.
+  If `PROGRAMDATA` is absent or empty, the agent uses `C:\ProgramData\Zorva\agent-policy.json`.
+
+If you keep the policy elsewhere, set `ZORVA_LOCAL_POLICY_PATH` to its path.
+Without this override, the agent starts without local policy if the default file is absent.
+
+On Fedora, the packaged service reads optional settings from `/etc/zorva/agent.env`.
+Give only root access to these files on Fedora.
+Restart `zorvad` to load the policy.
 
 For example, this policy adds a report-only check for security updates.
 

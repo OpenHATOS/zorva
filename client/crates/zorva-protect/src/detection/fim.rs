@@ -337,6 +337,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     async fn wait_for(mut ready: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(3), async {
             while !ready() {
@@ -473,6 +474,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn large_file_changes_generate_an_unverified_alert_and_survive_restart() {
         use std::io::{Seek as _, Write as _};
@@ -519,6 +521,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn notifications_detect_changes_before_the_periodic_scan() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-notify-{}", Uuid::new_v4()));
