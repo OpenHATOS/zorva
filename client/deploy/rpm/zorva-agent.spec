@@ -1,6 +1,6 @@
 Name:           zorva-agent
 Version:        %{zorva_version}
-Release:        10%{?dist}
+Release:        11%{?dist}
 Summary:        Zorva device management and endpoint protection agent
 License:        MIT OR Apache-2.0
 URL:            https://github.com/OpenHATOS/zorva

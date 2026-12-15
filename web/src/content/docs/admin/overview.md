@@ -1027,6 +1027,9 @@ mesh state. These states come from the last authenticated device sync.
 Mesh configuration status shows whether the agent applied its network map.
 The page shows **Not reported** when a device has yet to send a state.
 
+The agent can start when the system DNF cache directory has not yet been
+created. Package query results still depend on the package manager and its data.
+
 To refresh an OSV advisory cache daily on a Fedora device, create
 `/etc/zorva/advisories.env` with `ZORVA_OSV_URL=https://example.org/osv.json`,
 using the HTTPS URL of an OSV JSON export for the device's packages. Then run
@@ -1080,7 +1083,8 @@ To resume it, run `systemctl --user unmask zorva-user-flatpak.timer` and then
 `systemctl --user enable --now zorva-user-flatpak.timer`. The timer first runs
 within about four minutes and repeats hourly, with a random delay of up to two
 minutes. Use `systemctl --user list-timers zorva-user-flatpak.timer` to check it.
-If the agent uses a non-default Unix socket, set `ZORVA_USER_FLATPAK_SOCKET` to
+The RPM uses a vendor target link, so `systemctl --user is-enabled` can say
+`disabled` even while the timer is active. If the agent uses a non-default Unix socket, set `ZORVA_USER_FLATPAK_SOCKET` to
 its absolute path in a user service override.
 
 Both reports note when

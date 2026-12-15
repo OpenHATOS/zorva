@@ -24,7 +24,7 @@ Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=-/var/lib/zorva /run/zorva /run/mdm-serviced /var/cache/libdnf5 -/run/systemd/resolved.conf.d
+ReadWritePaths=-/var/lib/zorva /run/zorva /run/mdm-serviced -/var/cache/libdnf5 -/run/systemd/resolved.conf.d
 ProtectHome=yes
 PrivateTmp=yes
 
