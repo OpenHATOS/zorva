@@ -376,15 +376,31 @@ async fn create_challenge(
     let challenge_b64 = generate_random_b64(32);
     let expires_at = Utc::now() + ChronoDuration::minutes(5);
 
-    if let DeviceStore::Memory(mem) = &state.store {
-        mem.write().await.admin_auth.challenges.insert(
-            challenge_id.clone(),
-            StoredChallenge {
-                challenge_b64: challenge_b64.clone(),
-                user_id,
-                expires_at,
-            },
-        );
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard
+                .admin_auth
+                .challenges
+                .retain(|_, challenge| challenge.expires_at > Utc::now());
+            guard.admin_auth.challenges.insert(
+                challenge_id.clone(),
+                StoredChallenge {
+                    challenge_b64: challenge_b64.clone(),
+                    user_id,
+                    expires_at,
+                },
+            );
+        }
+        DeviceStore::Postgres(pool) => {
+            sqlx::query("DELETE FROM admin_auth_challenges WHERE expires_at <= now()")
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            sqlx::query("INSERT INTO admin_auth_challenges (challenge_id, challenge_b64, user_id, expires_at) VALUES ($1, $2, $3, $4)")
+                .bind(&challenge_id).bind(&challenge_b64).bind(user_id).bind(expires_at)
+                .execute(pool).await.map_err(|_| ApiError::Internal)?;
+        }
     }
 
     Ok(PasskeyChallengeResponse {
@@ -501,7 +517,9 @@ pub(crate) async fn passkey_login_finish(
                     "replayed authenticator counter".to_owned(),
                 ));
             }
-            stored.record.sign_count = req.sign_count;
+            if req.sign_count > 0 {
+                stored.record.sign_count = req.sign_count;
+            }
             let uid = stored.user_id;
             guard
                 .admin_auth
@@ -555,6 +573,7 @@ pub(crate) async fn passkey_login_finish(
                     "replayed authenticator counter".to_owned(),
                 ));
             }
+            advance_postgres_counter(pool, &req.credential_id, req.sign_count).await?;
             let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
             AdminUser {
                 id: row.try_get("id").map_err(|_| ApiError::Internal)?,
@@ -594,12 +613,31 @@ pub(crate) async fn oidc_login_start(
         ));
     };
     let nonce = generate_random_token().map_err(|_| ApiError::Internal)?;
-    if let DeviceStore::Memory(mem) = &state.store {
-        mem.write()
-            .await
-            .admin_auth
-            .oidc_states
-            .insert(nonce.clone(), Utc::now() + ChronoDuration::minutes(10));
+    let expires_at = Utc::now() + ChronoDuration::minutes(10);
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard
+                .admin_auth
+                .oidc_states
+                .retain(|_, expiry| *expiry > Utc::now());
+            guard
+                .admin_auth
+                .oidc_states
+                .insert(nonce.clone(), expires_at);
+        }
+        DeviceStore::Postgres(pool) => {
+            sqlx::query("DELETE FROM admin_oidc_states WHERE expires_at <= now()")
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            sqlx::query("INSERT INTO admin_oidc_states (state_hash, expires_at) VALUES ($1, $2)")
+                .bind(hash_token_hex(&nonce))
+                .bind(expires_at)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+        }
     }
     let url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&scope=openid%20email%20profile&state={nonce}",
@@ -632,18 +670,25 @@ pub(crate) async fn oidc_callback(
             "OIDC provider not configured".to_owned(),
         ));
     };
-    if let DeviceStore::Memory(mem) = &state.store {
-        let mut guard = mem.write().await;
-        let valid = guard
+    let expiry = match &state.store {
+        DeviceStore::Memory(mem) => mem
+            .write()
+            .await
             .admin_auth
             .oidc_states
-            .remove(&query.state)
-            .is_some_and(|exp| exp > Utc::now());
-        if !valid {
-            return Err(ApiError::Unauthorized(
-                "invalid or expired OIDC state".to_owned(),
-            ));
-        }
+            .remove(&query.state),
+        DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, DateTime<Utc>>(
+            "DELETE FROM admin_oidc_states WHERE state_hash = $1 RETURNING expires_at",
+        )
+        .bind(hash_token_hex(&query.state))
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?,
+    };
+    if expiry.is_none_or(|expires| expires <= Utc::now()) {
+        return Err(ApiError::Unauthorized(
+            "invalid or expired OIDC state".to_owned(),
+        ));
     }
 
     let client = reqwest::Client::new();
@@ -991,7 +1036,9 @@ pub(crate) async fn verify_fresh_passkey_assertion(
                     "replayed passkey authenticator counter".to_owned(),
                 ));
             }
-            stored.record.sign_count = req.sign_count;
+            if req.sign_count > 0 {
+                stored.record.sign_count = req.sign_count;
+            }
             Ok(())
         }
         DeviceStore::Postgres(pool) => {
@@ -1029,15 +1076,27 @@ pub(crate) async fn verify_fresh_passkey_assertion(
                     "replayed passkey authenticator counter".to_owned(),
                 ));
             }
-            sqlx::query("UPDATE admin_passkeys SET sign_count = $2 WHERE credential_id = $1")
-                .bind(&req.credential_id)
-                .bind(i32::try_from(req.sign_count).unwrap_or(i32::MAX))
-                .execute(pool)
-                .await
-                .map_err(|_| ApiError::Internal)?;
+            advance_postgres_counter(pool, &req.credential_id, req.sign_count).await?;
             Ok(())
         }
     }
+}
+
+async fn advance_postgres_counter(
+    pool: &sqlx::PgPool,
+    credential_id: &str,
+    count: u32,
+) -> Result<(), ApiError> {
+    let count = i32::try_from(count)
+        .map_err(|_| ApiError::Unauthorized("invalid authenticator counter".to_owned()))?;
+    let updated = sqlx::query("UPDATE admin_passkeys SET sign_count = CASE WHEN $2 = 0 THEN sign_count ELSE $2 END WHERE credential_id = $1 AND ($2 = 0 OR sign_count < $2)")
+        .bind(credential_id).bind(count).execute(pool).await.map_err(|_| ApiError::Internal)?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::Unauthorized(
+            "replayed authenticator counter".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Axum middleware enforcing an authenticated admin session, RBAC role check, and CSRF header.
@@ -1098,7 +1157,26 @@ async fn take_valid_challenge(
             }
             Ok(ch)
         }
-        DeviceStore::Postgres(_) => Err(ApiError::Internal),
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query("DELETE FROM admin_auth_challenges WHERE challenge_id = $1 RETURNING challenge_b64, user_id, expires_at")
+                .bind(challenge_id).fetch_optional(pool).await.map_err(|_| ApiError::Internal)?
+                .ok_or_else(|| ApiError::Unauthorized("invalid or expired challenge".to_owned()))?;
+            let ch = StoredChallenge {
+                challenge_b64: row
+                    .try_get("challenge_b64")
+                    .map_err(|_| ApiError::Internal)?,
+                user_id: row.try_get("user_id").map_err(|_| ApiError::Internal)?,
+                expires_at: row.try_get("expires_at").map_err(|_| ApiError::Internal)?,
+            };
+            if ch.expires_at <= Utc::now()
+                || (expected_user.is_some() && ch.user_id != expected_user)
+            {
+                return Err(ApiError::Unauthorized(
+                    "challenge expired or mismatched".to_owned(),
+                ));
+            }
+            Ok(ch)
+        }
     }
 }
 

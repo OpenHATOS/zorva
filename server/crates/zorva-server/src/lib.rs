@@ -6584,6 +6584,220 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_oidc_state_is_single_use_and_expires() {
+        let email = format!("{}@example.test", Uuid::new_v4());
+        let mock_app = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(serde_json::json!({"access_token":"test"})) }),
+            )
+            .route(
+                "/userinfo",
+                get(move || {
+                    let email = email.clone();
+                    async move { Json(serde_json::json!({"email":email,"name":"Test"})) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let mut state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        state.oidc = Some(OidcConfig {
+            client_id: "test".into(),
+            client_secret: "test".into(),
+            auth_url: format!("http://{addr}/auth"),
+            token_url: format!("http://{addr}/token"),
+            userinfo_url: format!("http://{addr}/userinfo"),
+            redirect_uri: "https://example.test/callback".into(),
+        });
+        let app = build_router(state.clone(), &[]);
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/oidc/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(start.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let nonce = data["state"].as_str().unwrap();
+        let callback = |nonce: &str| {
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/oidc/callback?code=test&state={nonce}"
+                ))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(callback("unknown"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone().oneshot(callback(nonce)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone().oneshot(callback(nonce)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/oidc/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(start.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let expired = data["state"].as_str().unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL store required")
+        };
+        sqlx::query("UPDATE admin_oidc_states SET expires_at = now() - interval '1 second' WHERE state_hash = $1")
+            .bind(hash_token_hex(expired)).execute(pool).await.unwrap();
+        assert_eq!(
+            app.oneshot(callback(expired)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests registration and replay protection through HTTP"
+    )]
+    async fn postgres_passkey_challenges_and_counters_are_single_use() {
+        async fn login(
+            app: &Router,
+            key: &zorva_core::DeviceIdentityKey,
+            credential: &str,
+            count: u32,
+        ) -> StatusCode {
+            let start = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/passkey/login/start")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start.status(), StatusCode::OK);
+            let challenge: zorva_core::PasskeyChallengeResponse = serde_json::from_slice(
+                &axum::body::to_bytes(start.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let assertion = zorva_core::PasskeyAssertionRequest {
+                challenge_id: challenge.challenge_id,
+                credential_id: credential.into(),
+                signature_b64: key.sign_b64(challenge.challenge_b64.as_bytes()),
+                sign_count: count,
+            };
+            let request = || {
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/login/finish")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&assertion).unwrap()))
+                    .unwrap()
+            };
+            let first = app.clone().oneshot(request()).await.unwrap();
+            assert_eq!(
+                app.clone().oneshot(request()).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            first.status()
+        }
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let app = build_router(state, &[]);
+        let key = zorva_core::DeviceIdentityKey::generate(false).unwrap();
+        let credential_id = format!("cred-{}", Uuid::new_v4());
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/register/start")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        let challenge: zorva_core::PasskeyChallengeResponse = serde_json::from_slice(
+            &axum::body::to_bytes(start.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let finish = zorva_core::PasskeyRegisterFinishRequest {
+            challenge_id: challenge.challenge_id,
+            credential_id: credential_id.clone(),
+            public_key_b64: key.public_key_b64(),
+            label: "test".into(),
+            signature_b64: key.sign_b64(challenge.challenge_b64.as_bytes()),
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/passkey/register/finish")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&finish).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(login(&app, &key, &credential_id, 1).await, StatusCode::OK);
+        assert_eq!(
+            login(&app, &key, &credential_id, 1).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(login(&app, &key, &credential_id, 0).await, StatusCode::OK);
+        assert_eq!(
+            login(&app, &key, &credential_id, 1).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(login(&app, &key, &credential_id, 2).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "Tests bootstrap, invalid signature rejection, and valid Ed25519 passkey login"
