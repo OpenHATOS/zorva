@@ -1098,8 +1098,10 @@ The desktop and the local
 `zorva-cli inventory vulns` report flag package advisory CVEs found in this
 catalog. If the RPM inventory query fails or returns a malformed row, the agent
 retains its previous RPM inventory and marks package update and advisory queries
-unavailable. Flatpak
-and firmware inventory still refresh independently. Firmware device enumeration,
+unavailable. If the DNF update query fails or returns malformed data, the agent
+marks package updates unavailable. This includes DNF versions that do not support
+structured `check-upgrade --json` output. Security advisories are collected
+separately. Flatpak and firmware inventory still refresh independently. Firmware device enumeration,
 update lookup, and HSI lookup report their collection status. An unavailable
 or unverified update lookup is shown as unknown, not up to date. The agent uses
 `fwupdmgr get-updates --json --no-metadata-check --no-remote-check` to query

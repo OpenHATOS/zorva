@@ -47,6 +47,10 @@ pub enum CollectorError {
     #[error("unexpected dnf5 advisory JSON format")]
     InvalidAdvisoryFormat,
 
+    /// The JSON does not contain recognisable upgrade records.
+    #[error("unexpected dnf5 upgrade JSON format")]
+    InvalidUpgradeFormat,
+
     /// RPM returned output that is not valid UTF-8.
     #[error("RPM inventory output is not valid UTF-8")]
     InvalidRpmEncoding,
@@ -160,14 +164,14 @@ fn query_dnf5_check_upgrade(
     installed_map: &HashMap<(&str, &str), String>,
 ) -> Result<Vec<AvailableUpdate>, CollectorError> {
     let output = dnf5_query_command()?
-        .args(["check-upgrade", "-q"])
+        .args(["check-upgrade", "-q", "--json"])
         .output()
         .map_err(|source| CollectorError::Spawn {
             program: "dnf5",
             source,
         })?;
 
-    // dnf5 check-upgrade returns 0 (no updates) or 100 (updates available).
+    // Text output may return 100 for updates; JSON output can return 0 even with updates.
     let code = output.status.code().unwrap_or(-1);
     if code != 0 && code != 100 {
         return Err(CollectorError::CommandFailed {
@@ -177,8 +181,8 @@ fn query_dnf5_check_upgrade(
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_dnf_check_upgrade(&stdout, installed_map))
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    parse_dnf5_upgrades_json(&json, installed_map)
 }
 
 fn query_dnf5_security_advisories() -> Result<Vec<SecurityAdvisory>, CollectorError> {
@@ -243,6 +247,66 @@ pub fn parse_rpm_qa(output: &str) -> Result<Vec<InstalledPackage>, CollectorErro
     }
     packages.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.arch.cmp(&b.arch)));
     Ok(packages)
+}
+
+/// Parses structured `dnf5 check-upgrade --json` output.
+///
+/// # Errors
+///
+/// Returns an error if a section or package record has an unexpected format.
+pub fn parse_dnf5_upgrades_json<S: std::hash::BuildHasher>(
+    json: &Value,
+    installed_map: &HashMap<(&str, &str), String, S>,
+) -> Result<Vec<AvailableUpdate>, CollectorError> {
+    fn fields(row: &Value) -> Result<(&str, &str, &str, &str), CollectorError> {
+        let field = |key| {
+            row.get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or(CollectorError::InvalidUpgradeFormat)
+        };
+        Ok((
+            field("name")?,
+            field("arch")?,
+            field("evr")?,
+            field("repository")?,
+        ))
+    }
+
+    let sections = json
+        .as_object()
+        .ok_or(CollectorError::InvalidUpgradeFormat)?;
+    let mut updates = Vec::new();
+    for (section, rows) in sections {
+        if section != "upgrades" && section != "obsoleting_packages" {
+            return Err(CollectorError::InvalidUpgradeFormat);
+        }
+        for row in rows
+            .as_array()
+            .ok_or(CollectorError::InvalidUpgradeFormat)?
+        {
+            let (name, arch, evr, repository) = fields(row)?;
+            if let Some(obsoletes) = row.get("obsoletes") {
+                for old in obsoletes
+                    .as_array()
+                    .ok_or(CollectorError::InvalidUpgradeFormat)?
+                {
+                    fields(old)?;
+                }
+            }
+            updates.push(AvailableUpdate {
+                name: name.to_owned(),
+                current_version: installed_map.get(&(name, arch)).cloned(),
+                available_version: evr.to_owned(),
+                arch: arch.to_owned(),
+                repository: repository.to_owned(),
+                advisory_id: None,
+                severity: None,
+            });
+        }
+    }
+    updates.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(updates)
 }
 
 /// Parses `dnf5 check-upgrade -q` output lines (`<name>.<arch> <available-evr> <repo>`).
@@ -518,6 +582,48 @@ pub fn parse_os_release_pretty_name(contents: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_upgrades_validate_all_sections_and_preserve_replacements() {
+        let installed = HashMap::from([(("pkg", "x86_64"), "1-1".to_owned())]);
+        let output = serde_json::json!({
+            "upgrades": [{"name":"pkg", "arch":"x86_64", "evr":"2-1", "repository":"updates"}],
+            "obsoleting_packages": [{"name":"new", "arch":"noarch", "evr":"3-1", "repository":"updates",
+                "obsoletes":[{"name":"old", "arch":"noarch", "evr":"1-1", "repository":"installed"}]}]
+        });
+        let updates = parse_dnf5_upgrades_json(&output, &installed).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].name, "new");
+        assert_eq!(updates[1].current_version.as_deref(), Some("1-1"));
+        assert_eq!(
+            parse_dnf5_upgrades_json(&serde_json::json!({}), &installed).unwrap(),
+            Vec::<AvailableUpdate>::new()
+        );
+
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!({"unknown": []}),
+            serde_json::json!({"upgrades": {}}),
+            serde_json::json!({"upgrades": [{"name":"pkg"}]}),
+            serde_json::json!({"upgrades": [{"name":"", "arch":"x", "evr":"1", "repository":"r"}]}),
+            serde_json::json!({"obsoleting_packages": [{"name":"new", "arch":"x", "evr":"1", "repository":"r", "obsoletes":[{}]}]}),
+        ] {
+            let inventory = inventory_from_queries(
+                Vec::new(),
+                Ok(Vec::new()),
+                parse_dnf5_upgrades_json(&invalid, &installed),
+            );
+            assert_eq!(
+                inventory.summary.updates_status,
+                PackageDataStatus::Unavailable
+            );
+            assert_eq!(
+                inventory.summary.security_advisories_status,
+                PackageDataStatus::Available
+            );
+        }
+        assert!(serde_json::from_slice::<Value>(b"\xff").is_err());
+    }
 
     #[test]
     fn failed_queries_are_not_reported_as_empty_successes() {
