@@ -1096,6 +1096,9 @@ async fn healthz() -> &'static str {
     fleet::list_rollouts,
     fleet::create_rollout,
     fleet::advance_rollout,
+    fleet::list_audit_events,
+    fleet::list_audit_sinks,
+    fleet::create_audit_sink,
     protection_events::export_ocsf,
     protection_events::list_recent,
     enrollment::list_enrollment_codes,
@@ -4018,6 +4021,79 @@ mod tests {
             spec["paths"]["/api/v1/rollouts/{rollout_id}/advance"]["post"]["responses"]
                 .get("422")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn fleet_audit_openapi_matches_wire_types_and_access() {
+        fn wire<T: serde::de::DeserializeOwned + serde::Serialize>(
+            value: serde_json::Value,
+        ) -> serde_json::Value {
+            serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
+        }
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for (name, wire) in [
+            (
+                "FleetAuditEventSchema",
+                wire::<zorva_core::FleetAuditEvent>(
+                    serde_json::json!({"event_id":"id","device_id":null,"category":"group_update","actor":"admin","summary":"summary","occurred_at":"2026-01-01T00:00:00Z"}),
+                ),
+            ),
+            (
+                "FleetAuditSinkCreateSchema",
+                wire::<zorva_core::CreateAuditSinkRequest>(
+                    serde_json::json!({"kind":"webhook","target_url":"https://example.test"}),
+                ),
+            ),
+            (
+                "FleetAuditSinkSchema",
+                wire::<zorva_core::AuditSinkConfig>(
+                    serde_json::json!({"sink_id":"id","kind":"webhook","target_url":"https://example.test","enabled":true,"created_at":"2026-01-01T00:00:00Z"}),
+                ),
+            ),
+        ] {
+            let properties = spec["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["FleetAuditSinkKindSchema"]["enum"],
+            serde_json::to_value([
+                zorva_core::AuditSinkKind::Rfc5425Syslog,
+                zorva_core::AuditSinkKind::Webhook
+            ])
+            .unwrap()
+        );
+        for (path, method) in [
+            ("/api/v1/audit", "get"),
+            ("/api/v1/audit/sinks", "get"),
+            ("/api/v1/audit/sinks", "post"),
+        ] {
+            assert!(
+                spec["paths"][path][method]["security"][0]
+                    .get("admin_session")
+                    .is_some(),
+                "{path} {method}"
+            );
+        }
+        let create = &spec["paths"]["/api/v1/audit/sinks"]["post"];
+        assert!(
+            create["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "x-csrf-token" && p["required"] == true)
+        );
+        assert!(
+            create["responses"]["201"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("not dispatched")
         );
     }
 

@@ -1236,3 +1236,43 @@ pub(crate) struct RolloutRingSchema {
     #[schema(format = DateTime)]
     updated_at: String,
 }
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes fleet audit sinks")]
+pub(crate) enum FleetAuditSinkKindSchema {
+    Rfc5425Syslog,
+    Webhook,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes fleet audit sinks")]
+pub(crate) struct FleetAuditSinkCreateSchema {
+    kind: FleetAuditSinkKindSchema,
+    target_url: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes fleet audit sinks")]
+pub(crate) struct FleetAuditSinkSchema {
+    sink_id: String,
+    kind: FleetAuditSinkKindSchema,
+    target_url: String,
+    #[serde(default)]
+    enabled: bool,
+    #[schema(format = DateTime)]
+    created_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes fleet audit events")]
+pub(crate) struct FleetAuditEventSchema {
+    event_id: String,
+    #[schema(format = "uuid")]
+    device_id: Option<String>,
+    category: String,
+    actor: String,
+    summary: String,
+    #[schema(format = DateTime)]
+    occurred_at: String,
+}

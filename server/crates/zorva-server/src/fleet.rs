@@ -24,7 +24,8 @@ pub(crate) struct MemoryFleetState {
     pub audit_sinks: HashMap<String, AuditSinkConfig>,
 }
 
-/// Records an append-only fleet audit event and dispatches enabled webhook/syslog sinks.
+/// Records a fleet audit event and sends best-effort webhook notifications.
+/// Syslog sink configurations are stored but are not dispatched.
 pub(crate) async fn record_fleet_audit(
     store: &DeviceStore,
     device_id: Option<DeviceId>,
@@ -732,6 +733,15 @@ fn evaluate_rollout(
 /// # Errors
 ///
 /// Returns [`ApiError`] if database lookup fails.
+#[utoipa::path(
+    get, path = "/api/v1/audit", security(("admin_session" = [])),
+    responses(
+        (status = 200, description = "Fleet audit events; PostgreSQL returns at most 200, while the in-memory store returns all", body = [crate::api_schema::FleetAuditEventSchema]),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn list_audit_events(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -773,7 +783,19 @@ pub(crate) async fn list_audit_events(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError`] if URL validation or persistence fails.
+/// Returns [`ApiError`] if the target is empty or persistence fails.
+#[utoipa::path(
+    post, path = "/api/v1/audit/sinks", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::FleetAuditSinkCreateSchema,
+    responses(
+        (status = 201, description = "Sink registered. Audit webhooks are best-effort; syslog sinks are stored but not dispatched", body = crate::api_schema::FleetAuditSinkSchema),
+        (status = 400, description = "Empty target URL"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn create_audit_sink(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -835,6 +857,15 @@ pub(crate) async fn create_audit_sink(
 /// # Errors
 ///
 /// Returns [`ApiError`] if database lookup fails.
+#[utoipa::path(
+    get, path = "/api/v1/audit/sinks", security(("admin_session" = [])),
+    responses(
+        (status = 200, description = "Configured audit sinks; syslog sinks are stored but not dispatched", body = [crate::api_schema::FleetAuditSinkSchema]),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Device store failure")
+    )
+)]
 pub(crate) async fn list_audit_sinks(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,

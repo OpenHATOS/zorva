@@ -1125,6 +1125,90 @@
         ],
         "type": "object"
       },
+      "FleetAuditEventSchema": {
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "category",
+          "actor",
+          "summary",
+          "occurred_at"
+        ],
+        "type": "object"
+      },
+      "FleetAuditSinkCreateSchema": {
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/FleetAuditSinkKindSchema"
+          },
+          "target_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "target_url"
+        ],
+        "type": "object"
+      },
+      "FleetAuditSinkKindSchema": {
+        "enum": [
+          "rfc5425_syslog",
+          "webhook"
+        ],
+        "type": "string"
+      },
+      "FleetAuditSinkSchema": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FleetAuditSinkKindSchema"
+          },
+          "sink_id": {
+            "type": "string"
+          },
+          "target_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sink_id",
+          "kind",
+          "target_url",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "FleetComplianceSchema": {
         "properties": {
           "counts_by_state": {
@@ -3580,6 +3664,142 @@
         "summary": "Lists recent alert delivery attempts (admin-only).",
         "tags": [
           "alerts"
+        ]
+      }
+    },
+    "/api/v1/audit": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if database lookup fails.",
+        "operationId": "list_audit_events",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/FleetAuditEventSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Fleet audit events; PostgreSQL returns at most 200, while the in-memory store returns all"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists append-only fleet audit events (admin-only).",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/audit/sinks": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if database lookup fails.",
+        "operationId": "list_audit_sinks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/FleetAuditSinkSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Configured audit sinks; syslog sinks are stored but not dispatched"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists configured audit forwarding sinks (admin-only).",
+        "tags": [
+          "fleet"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the target is empty or persistence fails.",
+        "operationId": "create_audit_sink",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FleetAuditSinkCreateSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetAuditSinkSchema"
+                }
+              }
+            },
+            "description": "Sink registered. Audit webhooks are best-effort; syslog sinks are stored but not dispatched"
+          },
+          "400": {
+            "description": "Empty target URL"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Device store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Registers an RFC 5425 syslog or webhook audit sink (admin-only).",
+        "tags": [
+          "fleet"
         ]
       }
     },

@@ -1170,12 +1170,17 @@ It also describes the administrator enrollment-code endpoints, including their
 session and CSRF requirements, device certificate enrollment and renewal, and
 the device sync endpoint. The sync entry describes its top-level fields and
 certificate authentication, device status, inventory, desired policy and
-signed command envelopes. It also includes group and rollout management, device
-listing, and package, Flatpak,
+signed command envelopes. It also includes group and rollout management, fleet
+audit and sink configuration, device listing, and package, Flatpak,
 and firmware inventory endpoints. If a device has not reported an inventory,
 the three inventory endpoints return an empty fallback with the current time;
 that time does
 not mean a scan succeeded. Other API routes are not yet listed.
+Fleet audit webhook sinks use best-effort delivery. The fleet audit API accepts
+`rfc5425_syslog` sink configurations, but the server does not dispatch them.
+These fleet audit sinks are separate from the signed protection-event webhooks
+described below.
+
 The OCSF export returns the `application/x-ndjson` content type.
 
 Set `ZORVA_WEBHOOK_URL` and a non-empty `ZORVA_WEBHOOK_SECRET` on the server to
