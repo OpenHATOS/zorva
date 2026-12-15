@@ -234,6 +234,7 @@ pub fn evaluate_timed_scan(
 mod linux_impl {
     use std::fmt::Write as _;
     use std::fs::File;
+    use std::io::Read as _;
     use std::os::fd::{AsFd as _, AsRawFd as _};
     use std::os::unix::fs::MetadataExt as _;
     use std::sync::Mutex;
@@ -711,7 +712,7 @@ mod linux_impl {
     }
 
     /// Reads one `/proc` node for process lineage.
-    pub(crate) fn read_process_node(pid: u32) -> Option<ProcessNode> {
+    fn read_process_node(pid: u32, include_cmdline: bool) -> Option<ProcessNode> {
         let base = PathBuf::from(format!("/proc/{pid}"));
         let comm = std::fs::read_to_string(base.join("comm"))
             .ok()?
@@ -729,8 +730,14 @@ mod linux_impl {
         let exe = std::fs::read_link(base.join("exe"))
             .ok()
             .map(|path| path.display().to_string());
-        let cmdline = std::fs::read(base.join("cmdline"))
-            .ok()
+        let cmdline = include_cmdline
+            .then(|| File::open(base.join("cmdline")))
+            .and_then(Result::ok)
+            .and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(4096).read_to_end(&mut bytes).ok()?;
+                Some(bytes)
+            })
             .map(|bytes| {
                 bytes
                     .split(|byte| *byte == 0)
@@ -753,33 +760,47 @@ mod linux_impl {
         })
     }
 
+    const MAX_BLOCKED_LINEAGE_DEPTH: usize = 64;
+
     /// Builds the blocked process and its ancestors for an audit event.
     pub(crate) fn process_lineage(pid: u32) -> Option<ProcessContext> {
-        let process = read_process_node(pid)?;
+        let process = read_process_node(pid, true)?;
+        Some(build_blocked_lineage(process, |parent| {
+            read_process_node(parent, false)
+        }))
+    }
+
+    pub(crate) fn build_blocked_lineage(
+        process: ProcessNode,
+        mut read: impl FnMut(u32) -> Option<ProcessNode>,
+    ) -> ProcessContext {
         let mut ancestors = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(process.pid);
         let mut next = process.ppid;
-        for _ in 0..4 {
-            if next == 0 {
+        while next != 0 && ancestors.len() < MAX_BLOCKED_LINEAGE_DEPTH {
+            if !visited.insert(next) {
                 break;
             }
-            let Some(node) = read_process_node(next) else {
+            let Some(node) = read(next).filter(|node| node.pid == next) else {
                 break;
             };
             next = node.ppid;
             ancestors.push(node);
         }
-        // The contract is root-most first; the walk collects the immediate parent first.
+        let complete = next == 0;
         ancestors.reverse();
         let mut lineage = String::new();
         for node in &ancestors {
             let _ = write!(lineage, "{}({}) -> ", node.comm, node.pid);
         }
         let _ = write!(lineage, "{}({})", process.comm, process.pid);
-        Some(ProcessContext {
+        ProcessContext {
             process,
             ancestors,
             lineage,
-        })
+            lineage_complete: Some(complete),
+        }
     }
 
     pub(crate) fn same_file(exe: &str, target: &Path) -> bool {
@@ -1057,6 +1078,81 @@ mod tests {
             evaluate_timed_scan(Some(Ok(report)), &policy, &|sha| sha == "ab".repeat(32));
         assert_eq!(allowed, FanotifyDecision::Allow);
         assert!(cacheable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocked_lineage_reports_complete_missing_cyclic_and_limited_chains() {
+        use super::linux_impl::build_blocked_lineage;
+        use zorva_core::protection::ProcessNode;
+        let node = |pid, ppid| ProcessNode {
+            pid,
+            ppid,
+            uid: None,
+            comm: format!("process-{pid}"),
+            exe: None,
+            executable_unlinked: None,
+            cmdline: None,
+            sha256: None,
+            started_at: jiff::Timestamp::now(),
+        };
+        let complete = build_blocked_lineage(node(9, 8), |pid| Some(node(pid, pid - 1)));
+        assert_eq!(complete.lineage_complete, Some(true));
+        assert_eq!(
+            complete
+                .ancestors
+                .iter()
+                .map(|node| node.pid)
+                .collect::<Vec<_>>(),
+            (1..9).collect::<Vec<_>>()
+        );
+        let missing =
+            build_blocked_lineage(node(9, 8), |pid| (pid != 5).then(|| node(pid, pid - 1)));
+        assert_eq!(missing.lineage_complete, Some(false));
+        assert_eq!(missing.ancestors.first().unwrap().pid, 6);
+        let cyclic = build_blocked_lineage(node(9, 8), |pid| {
+            Some(node(pid, if pid == 7 { 8 } else { 7 }))
+        });
+        assert_eq!(cyclic.lineage_complete, Some(false));
+        assert_eq!(cyclic.ancestors.len(), 2);
+        let limited = build_blocked_lineage(node(100, 99), |pid| Some(node(pid, pid - 1)));
+        assert_eq!(limited.lineage_complete, Some(false));
+        assert_eq!(limited.ancestors.len(), 64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocked_lineage_walks_more_than_four_real_parents() {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let mut script = "printf '%s\\n' \"$$\"; sleep 2".to_owned();
+        for _ in 0..7 {
+            script = format!("sh -c '{}'; :", script.replace('\'', "'\\''"));
+        }
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        let context = super::linux_impl::process_lineage(pid).unwrap();
+        assert!(
+            context.ancestors.len() >= 7,
+            "only {} ancestors observed",
+            context.ancestors.len()
+        );
+        assert!(
+            context
+                .ancestors
+                .iter()
+                .all(|ancestor| ancestor.cmdline.is_none())
+        );
+        assert!(child.wait().unwrap().success());
     }
 
     #[cfg(target_os = "linux")]

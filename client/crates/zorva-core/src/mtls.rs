@@ -13,6 +13,7 @@ use crate::{DeviceId, EnrollmentState, FormFactor, Platform};
 
 const ED25519_SEED_LEN: usize = 32;
 const CSR_DOMAIN_SEPARATOR: &[u8] = b"openhatos-mdm-device-csr-v1\0";
+const WIREGUARD_BINDING_DOMAIN: &[u8] = b"zorva-wireguard-bootstrap-v1\0";
 
 /// OID `1.3.101.112` (`id-Ed25519`) encoded as DER OID content bytes.
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
@@ -83,6 +84,9 @@ pub struct CsrEnrollRequest {
     /// `WireGuard` public key the agent generated before enrollment.
     #[serde(default)]
     pub wireguard_pubkey_b64: Option<String>,
+    /// Identity signature over the device ID and `WireGuard` public key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_key_signature_b64: Option<String>,
 }
 
 /// Response returned by `POST /api/v1/enroll/csr`.
@@ -263,6 +267,19 @@ impl DeviceIdentityKey {
         BASE64_STANDARD.encode(self.key_pair.sign(message).as_ref())
     }
 
+    /// Signs the `WireGuard` key for this device's bootstrap request.
+    ///
+    /// # Errors
+    /// Returns an error if the `WireGuard` public key is malformed.
+    pub fn sign_wireguard_binding(
+        &self,
+        device_id: DeviceId,
+        public_key: &str,
+    ) -> Result<String, MtlsError> {
+        let message = wireguard_binding_message(device_id, public_key)?;
+        Ok(self.sign_b64(&message))
+    }
+
     /// Signs a [`DeviceCsr`] proving possession of this device identity key.
     #[must_use]
     pub fn sign_csr(&self, device_id: DeviceId) -> DeviceCsr {
@@ -302,6 +319,41 @@ pub fn verify_device_csr(csr: &DeviceCsr) -> Result<Vec<u8>, MtlsError> {
         .map_err(|_| MtlsError::InvalidCsrSignature)?;
 
     Ok(pub_bytes)
+}
+
+/// Verifies that the device identity signed the requested `WireGuard` public key.
+///
+/// # Errors
+/// Returns an error if the CSR, `WireGuard` key, or binding signature is invalid.
+pub fn verify_wireguard_binding(
+    csr: &DeviceCsr,
+    public_key: &str,
+    signature: &str,
+) -> Result<(), MtlsError> {
+    let identity_key = verify_device_csr(csr)?;
+    let message = wireguard_binding_message(csr.device_id, public_key)?;
+    let signature = BASE64_STANDARD
+        .decode(signature)
+        .map_err(|error| MtlsError::InvalidEncoding(format!("wireguard binding: {error}")))?;
+    UnparsedPublicKey::new(&ED25519, identity_key)
+        .verify(&message, &signature)
+        .map_err(|_| MtlsError::InvalidCsrSignature)
+}
+
+fn wireguard_binding_message(device_id: DeviceId, public_key: &str) -> Result<Vec<u8>, MtlsError> {
+    let key = BASE64_STANDARD
+        .decode(public_key)
+        .map_err(|error| MtlsError::InvalidEncoding(format!("WireGuard public key: {error}")))?;
+    if key.len() != 32 || key.iter().all(|byte| *byte == 0) {
+        return Err(MtlsError::InvalidKey(
+            "WireGuard public key must be 32 bytes and not all zero".to_owned(),
+        ));
+    }
+    let mut message = Vec::with_capacity(WIREGUARD_BINDING_DOMAIN.len() + 16 + key.len());
+    message.extend_from_slice(WIREGUARD_BINDING_DOMAIN);
+    message.extend_from_slice(device_id.as_uuid().as_bytes());
+    message.extend_from_slice(&key);
+    Ok(message)
 }
 
 /// Internal Ed25519 X.509v3 Certificate Authority used by `mdm-api` for mTLS device certificates.
@@ -872,6 +924,29 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wireguard_binding_rejects_changed_key_device_and_signer() {
+        let identity = DeviceIdentityKey::generate(false).unwrap();
+        let other = DeviceIdentityKey::generate(false).unwrap();
+        let device = DeviceId::new();
+        let key = BASE64_STANDARD.encode([1_u8; 32]);
+        let proof = identity.sign_wireguard_binding(device, &key).unwrap();
+        let csr = identity.sign_csr(device);
+        verify_wireguard_binding(&csr, &key, &proof).unwrap();
+        assert!(
+            verify_wireguard_binding(&csr, &BASE64_STANDARD.encode([2_u8; 32]), &proof).is_err()
+        );
+        assert!(
+            verify_wireguard_binding(&identity.sign_csr(DeviceId::new()), &key, &proof).is_err()
+        );
+        assert!(verify_wireguard_binding(&other.sign_csr(device), &key, &proof).is_err());
+        assert!(
+            identity
+                .sign_wireguard_binding(device, &BASE64_STANDARD.encode([0_u8; 32]))
+                .is_err()
+        );
+    }
 
     #[test]
     fn csr_sign_and_verify_round_trip() {

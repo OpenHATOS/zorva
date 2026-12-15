@@ -316,6 +316,7 @@ pub(crate) async fn enroll_code_csr(
     verify_ca_pin_sha256(state.device_ca.ca_cert_der(), pin).map_err(ApiError::Forbidden)?;
     let (record, cert) = prepare_csr_enrollment(state, &req)?;
     ensure_enrollment_allowed(&state.store, token, record.id).await?;
+    verify_bootstrap_key_binding(state, &req)?;
     let bootstrap = issue_bootstrap(state, record.id, req.wireguard_pubkey_b64.as_deref()).await?;
     let device_id = record.id;
     let record = match redeem_code(
@@ -328,7 +329,7 @@ pub(crate) async fn enroll_code_csr(
     {
         Ok(record) => record,
         Err(error) => {
-            rollback_bootstrap(state, bootstrap.as_ref(), device_id);
+            rollback_bootstrap(state, bootstrap.as_ref(), device_id).await;
             return Err(error);
         }
     };
@@ -379,6 +380,7 @@ pub(crate) async fn enroll_bootstrap_csr(
 ) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
     let (record, cert) = prepare_csr_enrollment(state, &req)?;
     ensure_enrollment_allowed_for_token(state, record.id).await?;
+    verify_bootstrap_key_binding(state, &req)?;
     let bootstrap = issue_bootstrap(state, record.id, req.wireguard_pubkey_b64.as_deref()).await?;
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -427,6 +429,23 @@ pub(crate) async fn enroll_bootstrap_csr(
     ))
 }
 
+fn verify_bootstrap_key_binding(
+    state: &AppState,
+    req: &zorva_core::CsrEnrollRequest,
+) -> Result<(), ApiError> {
+    let (Some(_), Some(key)) = (state.public_enroll(), req.wireguard_pubkey_b64.as_deref()) else {
+        return Ok(());
+    };
+    let signature = req.wireguard_key_signature_b64.as_deref().ok_or_else(|| {
+        ApiError::BadRequest(
+            "device identity signature for the WireGuard key is required".to_owned(),
+        )
+    })?;
+    zorva_core::verify_wireguard_binding(&req.csr, key, signature).map_err(|_| {
+        ApiError::BadRequest("invalid device identity signature for the WireGuard key".to_owned())
+    })
+}
+
 async fn issue_bootstrap(
     state: &AppState,
     device_id: zorva_core::DeviceId,
@@ -450,16 +469,19 @@ async fn issue_bootstrap(
         private_management_url: config.private_management_url.clone(),
         issued_at: Utc::now(),
     };
-    crate::provision_peer(config, &payload.device_public_key_b64, &payload.address).map_err(
-        |err| {
-            tracing::error!(%err, "wireguard peer provisioning failed");
-            ApiError::Internal
-        },
-    )?;
     let key = state.active_signing_key().await;
-    sign_wireguard_bootstrap(&key, payload)
-        .map(Some)
-        .map_err(|_| ApiError::Internal)
+    let signed = sign_wireguard_bootstrap(&key, payload).map_err(|_| ApiError::Internal)?;
+    crate::provision_peer(
+        config,
+        &signed.payload.device_public_key_b64,
+        &signed.payload.address,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(%err, "wireguard peer provisioning failed");
+        ApiError::Internal
+    })?;
+    Ok(Some(signed))
 }
 
 fn prepare_csr_enrollment(
@@ -597,7 +619,7 @@ async fn ensure_enrollment_allowed_for_token(
 }
 
 /// Removes a provisioned peer when the enrollment commit fails.
-fn rollback_bootstrap(
+async fn rollback_bootstrap(
     state: &AppState,
     bootstrap: Option<&zorva_core::enrollment::SignedWireGuardBootstrap>,
     device_id: zorva_core::DeviceId,
@@ -605,7 +627,8 @@ fn rollback_bootstrap(
     let (Some(signed), Some(config)) = (bootstrap, state.public_enroll()) else {
         return;
     };
-    if let Err(error) = crate::deprovision_peer(config, &signed.payload.device_public_key_b64) {
+    if let Err(error) = crate::deprovision_peer(config, &signed.payload.device_public_key_b64).await
+    {
         tracing::warn!(%error, device = %device_id, "peer rollback failed");
     }
 }
@@ -894,6 +917,7 @@ mod tests {
                 .expect("identity")
                 .sign_csr(DeviceId::new()),
             wireguard_pubkey_b64: None,
+            wireguard_key_signature_b64: None,
         };
         assert!(matches!(
             enroll_code_csr(&state, &token, "bad-pin", request()).await,
@@ -1011,6 +1035,7 @@ mod tests {
                 .expect("identity")
                 .sign_csr(DeviceId::new()),
             wireguard_pubkey_b64: Some("ZGV2aWNl".to_owned()),
+            wireguard_key_signature_b64: None,
         };
         assert!(matches!(
             enroll_code_csr(&state, "unknown-token", &pin, request()).await,
@@ -1043,8 +1068,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn provision_skips_without_an_interface_and_builds_wg_arguments() {
+    #[tokio::test]
+    async fn provision_skips_without_an_interface_and_builds_wg_arguments() {
         let without = crate::PublicEnrollConfig {
             bind_addr: "127.0.0.1:8443".parse().expect("addr"),
             origin: "https://zorva.example".to_owned(),
@@ -1054,7 +1079,9 @@ mod tests {
             wireguard_interface: None,
             tls_files: None,
         };
-        crate::provision_peer(&without, "ZGV2aWNl", "100.64.0.2/32").expect("skipped");
+        crate::provision_peer(&without, "ZGV2aWNl", "100.64.0.2/32")
+            .await
+            .expect("skipped");
         assert_eq!(
             crate::wireguard_peer_args("wg-srv", "ZGV2aWNl", "100.64.0.2/32"),
             vec![
@@ -1213,6 +1240,7 @@ mod tests {
             form_factor: FormFactor::Desktop,
             csr: identity.sign_csr(id),
             wireguard_pubkey_b64: None,
+            wireguard_key_signature_b64: None,
         };
         let send = |req: &zorva_core::CsrEnrollRequest, pin_header: Option<&str>| {
             let mut builder = Request::builder()
@@ -1244,6 +1272,23 @@ mod tests {
             assert!(!guard.devices.contains_key(&id));
         }
         req.wireguard_pubkey_b64 = Some(STANDARD.encode([1_u8; 32]));
+        let unsigned = app.clone().oneshot(send(&req, Some(&pin))).await.unwrap();
+        assert_eq!(unsigned.status(), StatusCode::BAD_REQUEST);
+        req.wireguard_key_signature_b64 = Some(
+            identity
+                .sign_wireguard_binding(id, req.wireguard_pubkey_b64.as_deref().unwrap())
+                .unwrap(),
+        );
+        let original_key = req.wireguard_pubkey_b64.clone();
+        req.wireguard_pubkey_b64 = Some(STANDARD.encode([2_u8; 32]));
+        let tampered = app.clone().oneshot(send(&req, Some(&pin))).await.unwrap();
+        assert_eq!(tampered.status(), StatusCode::BAD_REQUEST);
+        if let DeviceStore::Memory(mem) = &state.store {
+            let guard = mem.read().await;
+            assert_eq!(guard.enrollment.codes["test"].view.used_count, 0);
+            assert!(!guard.devices.contains_key(&id));
+        }
+        req.wireguard_pubkey_b64 = original_key;
         let missing_token = Request::builder()
             .method("POST")
             .uri("/api/v1/enroll/csr")

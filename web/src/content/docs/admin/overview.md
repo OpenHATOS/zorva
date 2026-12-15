@@ -645,6 +645,15 @@ outcome does not claim an action or disposition. Finding `status_id` is not
 used for the control outcome. Update consumers that used `status_id` to detect
 execution blocks.
 
+For a blocked or audited execution, the local event records up to 64 observed
+ancestors in root-first order. `process.lineage_complete` is `true` when the
+walk reached a process with no parent and `false` when a parent was unavailable,
+a cycle was detected, or the limit was reached. It may be absent from older
+events and events from other monitors. The text event list marks incomplete or
+unknown lineage. Ancestor command lines are not collected;
+the triggering process command line is limited to 4 KiB. Process details remain
+on the device and are removed from synchronized events.
+
 Set `ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true` with
 `ZORVA_PROTECTION_EXEC_TIMEOUT_MS` to allow execution in the watched
 directories only when the file SHA-256 is allowlisted. Add such a rule with
@@ -1053,7 +1062,11 @@ with `api_url` as a fallback. Without that option, an explicit `api_url`
 continues to take precedence.
 
 An agent that has `wireguard-tools` and a state path generates its WireGuard
-key locally and sends the public key with the enrollment request. The server
+key locally and signs the public key with its device identity in the enrollment
+request. The server checks that signature before it provisions the peer. Agents
+that do not send the signature cannot request a WireGuard bootstrap when public
+enrollment is configured, including through a private listener. Update agents
+before the server when you use public enrollment. The server
 signs a bootstrap payload with its active policy signing key. The payload
 carries the device identity, the device public key, the assigned tunnel
 address, the server public key and endpoint, and the private management URL.
@@ -1061,16 +1074,27 @@ Verify it with the keys in the enrollment code.
 
 The current public bootstrap derives a tunnel address from the device identifier.
 Different devices can receive the same address, and mesh registration can select
-a different address. Do not rely on public bootstrap for multiple devices until
+a different address. When the configured private management origin has a literal
+IP address, mesh registration reserves that address. An existing conflicting node
+is reported and keeps its address. DNS names and bootstrap allocations are not yet
+covered by that reservation. Do not rely on public bootstrap for multiple devices until
 the server has a shared, collision-safe allocation and recovery mechanism.
-Applying a mesh map can also replace the management peer and interrupt sync.
-Keep the optional mesh runtime disabled on publicly bootstrapped devices until
-the management peer is preserved across mesh updates.
+The agent pauses mesh updates for a device with a saved or pending management
+bootstrap. The mesh status explains why. This prevents a mesh update from
+replacing the management peer until the agent can preserve and verify that path.
+On normal agent shutdown, the existing bootstrap interface stays present. Before
+sync, the agent tries to recreate a missing interface from the verified bootstrap
+and existing private key. It does not replace existing routes or change an
+existing interface. Recovery pauses while host isolation is active. Check the
+`wireguard_bootstrap` fact if recovery fails; the agent retries on a later sync.
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the
-code stays usable for a retry. Without the setting, add the returned public key
-and address to the server WireGuard configuration by hand.
+code stays usable for a retry. The server requests termination of a peer command
+that runs longer than ten seconds. A timeout can leave the peer changed even though enrollment
+failed. Check the server interface and resolve any conflict before a retry.
+Without the setting, add the returned public key and address to the server
+WireGuard configuration by hand.
 
 When the signed payload verifies and the device key matches, the agent creates
 or reuses its own `wg-mdm0` interface, installs the local private key, adds the
