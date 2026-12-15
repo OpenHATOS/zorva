@@ -1094,6 +1094,8 @@ async fn healthz() -> &'static str {
     enroll_csr,
     enrollment::enroll_with_code,
     mesh::list_resources,
+    mesh::list_mesh_nodes,
+    mesh::approve_mesh_subnets,
     mesh::upsert_resource,
     mesh::delete_resource,
     mesh::list_grants,
@@ -3056,6 +3058,60 @@ mod tests {
                     .iter()
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
             );
+        }
+    }
+
+    #[test]
+    fn mesh_node_openapi_matches_wire_type_and_admin_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let node: zorva_core::MeshNodeConfig = serde_json::from_value(serde_json::json!({
+            "device_id": "00000000-0000-0000-0000-000000000001",
+            "ipv4_cgnat": "100.64.0.1", "wireguard_pubkey": "example", "magic_dns_label": "node"
+        }))
+        .unwrap();
+        let wire = serde_json::to_value(node).unwrap();
+        let schema = &spec["components"]["schemas"]["MeshNodeConfigSchema"];
+        assert_eq!(
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            wire.as_object().unwrap().keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            schema["required"],
+            serde_json::json!([
+                "device_id",
+                "ipv4_cgnat",
+                "wireguard_pubkey",
+                "magic_dns_label"
+            ])
+        );
+        for (path, method) in [
+            ("/api/v1/mesh/nodes", "get"),
+            ("/api/v1/mesh/nodes/{id}/approve-routes", "post"),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert_eq!(
+                operation["security"][0]["admin_session"],
+                serde_json::json!([])
+            );
+            if method == "post" {
+                assert!(
+                    operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+                );
+                assert!(
+                    operation["responses"]["404"]["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("PostgreSQL")
+                );
+            }
         }
     }
 

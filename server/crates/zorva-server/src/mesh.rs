@@ -97,6 +97,30 @@ struct AccessGrantSchema {
     expires_at: Option<String>,
 }
 
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI schema")]
+struct MeshNodeConfigSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    #[schema(format = Ipv4)]
+    ipv4_cgnat: String,
+    #[schema(format = Ipv6)]
+    ipv6_ula: Option<String>,
+    wireguard_pubkey: String,
+    #[serde(default)]
+    endpoints: Vec<String>,
+    #[serde(default)]
+    advertised_subnets: Vec<String>,
+    magic_dns_label: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI schema")]
+struct ApproveSubnetsRequestSchema {
+    /// IPv4 or IPv6 CIDRs approved for the node.
+    subnets: Vec<String>,
+}
+
 /// Registers a device's `WireGuard` public key and endpoints and allocates overlay IPs (`POST /api/v1/mesh/register`).
 ///
 /// # Errors
@@ -574,6 +598,11 @@ async fn postgres_posture(
 }
 
 /// Lists all registered mesh nodes (admin-only).
+#[utoipa::path(get, path = "/api/v1/mesh/nodes", security(("admin_session" = [])),
+    responses((status = 200, description = "Registered mesh nodes", body = [MeshNodeConfigSchema]),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn list_mesh_nodes(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -595,6 +624,15 @@ pub(crate) async fn list_mesh_nodes(
 }
 
 /// Approves advertised subnet router CIDRs for a mesh node (admin-only).
+#[utoipa::path(post, path = "/api/v1/mesh/nodes/{id}/approve-routes", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = ApproveSubnetsRequestSchema,
+    responses((status = 200, description = "Updated node; supported only with in-memory storage", body = MeshNodeConfigSchema),
+              (status = 400, description = "Invalid device UUID or subnet CIDR"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Node not found, or PostgreSQL storage in use")))]
 pub(crate) async fn approve_mesh_subnets(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,

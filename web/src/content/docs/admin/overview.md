@@ -399,6 +399,10 @@ Base64. For each endpoint, specify an address or DNS name and a port.
 Use CIDR notation for advertised subnets and subnet resources. The
 server assigns overlay addresses and keeps them when the device registers again. Each mesh DNS label must be
 unique. Administrators can list registered nodes with `GET /api/v1/mesh/nodes`.
+Subnet route approval currently works only with in-memory storage; a server
+using PostgreSQL returns 404 for the approval endpoint. A subnet resource
+alone does not select a router in a device's network map, so subnet routing
+is not yet supported end to end.
 
 Name a private node in `/api/v1/mesh/resources` and grant access to it in
 `/api/v1/mesh/grants`. The self-hosted server stores these settings in
@@ -1225,7 +1229,7 @@ and renewal, and the device sync endpoint. Code redemption creates a device
 record; it does not issue a device certificate. The sync entry describes its top-level fields and
 certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
-audit and sink configuration, mesh resource and access-grant administration,
+audit and sink configuration, mesh node, resource and access-grant administration,
 device listing, policy updates and check
 enforcement confirmation, and package, Flatpak,
 and firmware inventory endpoints. If a device has not reported an inventory,

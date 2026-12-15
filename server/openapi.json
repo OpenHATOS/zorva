@@ -186,6 +186,21 @@
         ],
         "type": "object"
       },
+      "ApproveSubnetsRequestSchema": {
+        "properties": {
+          "subnets": {
+            "description": "IPv4 or IPv6 CIDRs approved for the node.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "subnets"
+        ],
+        "type": "object"
+      },
       "CertRenewRequestSchema": {
         "properties": {
           "csr": {
@@ -1471,6 +1486,50 @@
           "passing_devices",
           "total_devices",
           "failing_hostnames"
+        ],
+        "type": "object"
+      },
+      "MeshNodeConfigSchema": {
+        "properties": {
+          "advertised_subnets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "endpoints": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ipv4_cgnat": {
+            "format": "ipv4",
+            "type": "string"
+          },
+          "ipv6_ula": {
+            "format": "ipv6",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "magic_dns_label": {
+            "type": "string"
+          },
+          "wireguard_pubkey": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "ipv4_cgnat",
+          "wireguard_pubkey",
+          "magic_dns_label"
         ],
         "type": "object"
       },
@@ -5711,6 +5770,112 @@
           }
         ],
         "summary": "Deletes a posture-gated access grant (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
+    "/api/v1/mesh/nodes": {
+      "get": {
+        "operationId": "list_mesh_nodes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/MeshNodeConfigSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Registered mesh nodes"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists all registered mesh nodes (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
+    "/api/v1/mesh/nodes/{id}/approve-routes": {
+      "post": {
+        "operationId": "approve_mesh_subnets",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveSubnetsRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeshNodeConfigSchema"
+                }
+              }
+            },
+            "description": "Updated node; supported only with in-memory storage"
+          },
+          "400": {
+            "description": "Invalid device UUID or subnet CIDR"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Node not found, or PostgreSQL storage in use"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Approves advertised subnet router CIDRs for a mesh node (admin-only).",
         "tags": [
           "mesh"
         ]
