@@ -11,7 +11,7 @@ the server to enrol devices and view their status in the administrator console.
 :::note[Windows development builds]
 The agent reads the Windows computer name from `COMPUTERNAME`.
 It uses `zorva-device` if the name is absent or invalid.
-Windows builds have no Windows protection checks yet.
+Windows builds have no Windows protection checks or USB policy preview yet.
 An empty list of checks gives no evidence that the computer complies with policy.
 :::
 

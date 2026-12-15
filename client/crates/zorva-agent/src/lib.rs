@@ -2082,6 +2082,8 @@ async fn preview_usb_policy(
     let protection = state
         .protection
         .as_ref()
+        // The preview provider enumerates USB devices through Linux sysfs.
+        .filter(|_| cfg!(target_os = "linux"))
         .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
     protection
         .preview_usb_policy(update)
@@ -3205,7 +3207,11 @@ mod tests {
         }
         assert_eq!(
             allowed.oneshot(request(true)).await.unwrap().status(),
-            StatusCode::OK
+            if cfg!(target_os = "linux") {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         );
         assert!(store.load_usb_policy().unwrap().is_none());
     }
