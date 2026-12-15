@@ -95,7 +95,9 @@ The app and the status commands work without a server.
 
 When an administrator configures download directories,
 the agent scans files as their downloads complete and quarantines files
-that match a blocking rule.
+that match a blocking rule. A detection event records the file path and matching
+rule even if quarantine fails. If protection event sync is enabled, the event
+can also be sent to the management server.
 
 ## Enrol your device
 

@@ -1316,22 +1316,7 @@ async fn post_scan(
             .map_err(|e| ServiceError::Internal(format!("scan failed: {e}")))?;
 
     if report.verdict == ScanVerdict::Malicious {
-        let event = SecurityEvent {
-            execution_outcome: None,
-            id: Uuid::new_v4(),
-            kind: EventKind::FileMalicious,
-            mitre_techniques: zorva_core::protection::event_techniques(EventKind::FileMalicious),
-            severity: AlertSeverity::High,
-            summary: format!(
-                "Malicious file detected by on-demand scan: `{}`",
-                report.path
-            ),
-            target: report.path.clone(),
-            rule_name: report.rule_name.clone(),
-            occurred_at: Timestamp::now(),
-            process: None,
-        };
-        state.store.insert_event(&event).map_err(|error| {
+        scanner::record_detection(&state.store, &report, "on-demand scan").map_err(|error| {
             ServiceError::Internal(format!("could not record scan detection: {error}"))
         })?;
     }

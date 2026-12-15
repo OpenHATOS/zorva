@@ -8,16 +8,27 @@ use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{Event, EventKind as NotifyEventKind, RecursiveMode, Watcher};
 use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
-use zorva_core::protection::ScanVerdict;
+use zorva_core::protection::{QuarantineEntry, ScanReport, ScanVerdict};
 
 use crate::feeds::ThreatIndex;
 use crate::scanner::engine::scan_file_with_yara;
-use crate::scanner::quarantine::quarantine_file;
+use crate::scanner::quarantine::{QuarantineError, quarantine_file};
 use crate::scanner::yara::YaraRuleSet;
 use crate::store::Store;
 
 /// Temporary file extensions created by browsers while downloads are still in progress.
 const PARTIAL_DOWNLOAD_EXTENSIONS: &[&str] = &["part", "crdownload", "tmp", "download", "filepart"];
+
+fn record_and_quarantine_download(
+    quarantine_dir: &Path,
+    report: &ScanReport,
+    store: &Store,
+) -> Result<QuarantineEntry, QuarantineError> {
+    if let Err(error) = super::record_detection(store, report, "download scan") {
+        warn!(%error, "could not record downloaded file detection");
+    }
+    quarantine_file(quarantine_dir, report, store)
+}
 
 /// Returns `true` if `path` looks like an incomplete browser download that should be skipped
 /// until renamed on completion.
@@ -136,7 +147,7 @@ pub async fn run_download_watcher(
                             let q_dir = quarantine_dir.clone();
                             let store_clone = store.clone();
                             let q_res = tokio::task::spawn_blocking(move || {
-                                quarantine_file(&q_dir, &report, &store_clone)
+                                record_and_quarantine_download(&q_dir, &report, &store_clone)
                             })
                             .await;
                             match q_res {
@@ -182,5 +193,33 @@ mod tests {
         assert!(!is_partial_download(Path::new(
             "/home/u/Downloads/eicar.com"
         )));
+    }
+
+    #[test]
+    fn failed_quarantine_keeps_the_download_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("download");
+        std::fs::write(&file, b"sample").unwrap();
+        let invalid_vault = dir.path().join("not-a-directory");
+        std::fs::write(&invalid_vault, b"file").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let report = ScanReport {
+            path: file.display().to_string(),
+            sha256: "example".into(),
+            file_size: 6,
+            verdict: ScanVerdict::Malicious,
+            rule_name: Some("test-rule".into()),
+            quarantined_id: None,
+        };
+        assert!(record_and_quarantine_download(&invalid_vault, &report, &store).is_err());
+        assert!(file.exists());
+        let events = store.list_events_after(0, 10).unwrap().events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].kind,
+            zorva_core::protection::EventKind::FileMalicious
+        );
+        assert_eq!(events[0].target, report.path);
+        assert_eq!(events[0].rule_name.as_deref(), Some("test-rule"));
     }
 }
