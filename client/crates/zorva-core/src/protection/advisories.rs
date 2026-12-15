@@ -268,6 +268,19 @@ fn fixed_evr(advisory: &VulnAdvisory) -> String {
     value.to_owned()
 }
 
+fn rpm_range_is_comparable(advisory: &VulnAdvisory) -> bool {
+    advisory
+        .introduced_version
+        .as_deref()
+        .is_none_or(crate::vuln::rpm_evr_is_comparable)
+        && advisory
+            .last_affected
+            .as_deref()
+            .is_none_or(crate::vuln::rpm_evr_is_comparable)
+        && (advisory.fixed_version.is_empty()
+            || crate::vuln::rpm_evr_is_comparable(&fixed_evr(advisory)))
+}
+
 /// Returns `true` when the installed version is in the affected version range.
 #[must_use]
 pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
@@ -275,6 +288,12 @@ pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
         return installed_evr == exact;
     }
     if advisory.version_scheme == VersionScheme::Unsupported {
+        return false;
+    }
+    if advisory.version_scheme == VersionScheme::Rpm
+        && (!crate::vuln::rpm_evr_is_comparable(installed_evr)
+            || !rpm_range_is_comparable(advisory))
+    {
         return false;
     }
     let compare = |bound: &str| match advisory.version_scheme {
@@ -393,7 +412,9 @@ pub fn ecosystem_coverage(
     let mut ignored = std::collections::BTreeSet::new();
     let mut unsupported = std::collections::BTreeSet::new();
     for advisory in advisories {
-        if advisory.version_scheme == VersionScheme::Unsupported
+        if (advisory.version_scheme == VersionScheme::Unsupported
+            || (advisory.version_scheme == VersionScheme::Rpm
+                && !rpm_range_is_comparable(advisory)))
             && advisory.exact_version.is_none()
             && advisory.ecosystem.as_deref().is_none_or(|ecosystem| {
                 sources
@@ -424,8 +445,8 @@ pub fn ecosystem_coverage(
     }
 }
 
-/// Adds advisories whose `SemVer` ranges cannot be checked against an installed
-/// version. Exact-version entries remain independently matchable.
+/// Adds advisories whose ranges cannot be checked against an installed version.
+/// Exact-version entries remain independently matchable.
 pub fn include_uncheckable_versions(
     coverage: &mut EcosystemCoverage,
     installed: &[InstalledSoftware],
@@ -437,7 +458,7 @@ pub fn include_uncheckable_versions(
         .cloned()
         .collect();
     for advisory in advisories {
-        if advisory.version_scheme != VersionScheme::Semver
+        if advisory.version_scheme == VersionScheme::Unsupported
             || advisory.exact_version.is_some()
             || (advisory.package == "*" && advisory.ecosystem.is_none())
         {
@@ -449,7 +470,11 @@ pub fn include_uncheckable_versions(
                     .ecosystem
                     .as_deref()
                     .is_none_or(|scope| ecosystem_matches(scope, &item.source))
-                && semver::Version::parse(&item.version).is_err()
+                && match advisory.version_scheme {
+                    VersionScheme::Semver => semver::Version::parse(&item.version).is_err(),
+                    VersionScheme::Rpm => !crate::vuln::rpm_evr_is_comparable(&item.version),
+                    VersionScheme::Unsupported => false,
+                }
         }) {
             ids.insert(advisory.id.clone());
         }
@@ -615,6 +640,10 @@ fn ordered_osv_events(
             _ => return None,
         };
         let sentinel = kind == "introduced" && version == "0";
+        if scheme == VersionScheme::Rpm && !sentinel && !crate::vuln::rpm_evr_is_comparable(version)
+        {
+            return None;
+        }
         let parsed = if scheme == VersionScheme::Semver && !sentinel {
             Some(semver::Version::parse(version).ok()?)
         } else {
@@ -1283,6 +1312,61 @@ mod tests {
         super::include_uncheckable_versions(&mut coverage, &software("1.0.0"), &feed);
         assert_eq!(coverage.unsupported_range_advisories, Vec::<String>::new());
         assert_eq!(match_scoped_advisories(software("1.0.0"), &feed).len(), 1);
+    }
+
+    #[test]
+    fn malformed_rpm_epochs_are_reported_as_incomplete_coverage() {
+        let record = serde_json::json!({"id": "CVE-2026-12347", "affected": [{
+            "package": {"name": "pkg", "ecosystem": "Fedora:45"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2:2.0-1.fc45"}]}]
+        }]});
+        let feed = advisories_from_osv_json(&record.to_string()).unwrap();
+        let source = PackageSource::Fedora {
+            release: Some("45".into()),
+        };
+        for version in [
+            "bad:1.0-1.fc45",
+            "18446744073709551616:1.0-1",
+            "1::2",
+            "1.0-",
+        ] {
+            let installed = vec![InstalledSoftware {
+                name: "pkg".into(),
+                version: version.into(),
+                source: source.clone(),
+            }];
+            let mut coverage = ecosystem_coverage(&feed, std::slice::from_ref(&source));
+            super::include_uncheckable_versions(&mut coverage, &installed, &feed);
+            assert_eq!(
+                coverage.unsupported_range_advisories,
+                ["CVE-2026-12347:pkg"],
+                "{version}"
+            );
+            assert!(
+                match_scoped_advisories(installed, &feed).is_empty(),
+                "{version}"
+            );
+        }
+        let installed = vec![InstalledSoftware {
+            name: "pkg".into(),
+            version: "1:1.0~rc1-1.fc45".into(),
+            source: source.clone(),
+        }];
+        let mut coverage = ecosystem_coverage(&feed, std::slice::from_ref(&source));
+        super::include_uncheckable_versions(&mut coverage, &installed, &feed);
+        assert_eq!(coverage.unsupported_range_advisories, Vec::<String>::new());
+        assert_eq!(match_scoped_advisories(installed, &feed).len(), 1);
+
+        let malformed = serde_json::json!({"id": "CVE-2026-12348", "affected": [{
+            "package": {"name": "pkg", "ecosystem": "Fedora:45"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "bad:2.0"}]}]
+        }]});
+        let feed = advisories_from_osv_json(&malformed.to_string()).unwrap();
+        let coverage = ecosystem_coverage(&feed, &[source]);
+        assert_eq!(
+            coverage.unsupported_range_advisories,
+            ["CVE-2026-12348:pkg"]
+        );
     }
 
     #[test]

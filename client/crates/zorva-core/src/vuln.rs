@@ -149,6 +149,33 @@ fn split_epoch(value: &str) -> (u64, &str) {
     )
 }
 
+/// Returns whether an RPM epoch, version and optional release can be compared.
+pub(crate) fn rpm_evr_is_comparable(value: &str) -> bool {
+    let rest = if let Some((epoch, rest)) = value.split_once(':') {
+        if epoch.is_empty()
+            || !epoch.bytes().all(|byte| byte.is_ascii_digit())
+            || epoch.parse::<u64>().is_err()
+            || rest.contains(':')
+        {
+            return false;
+        }
+        rest
+    } else {
+        value
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part.bytes().any(|byte| byte.is_ascii_alphanumeric())
+            && part.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'~' | b'^')
+            })
+    };
+    match rest.split_once('-') {
+        Some((version, release)) => valid_part(version) && valid_part(release),
+        None => valid_part(rest),
+    }
+}
+
 /// Compares RPM `[epoch:]version-release` strings, treating a missing epoch as zero.
 #[must_use]
 pub fn rpm_evr_cmp(left: &str, right: &str) -> Ordering {

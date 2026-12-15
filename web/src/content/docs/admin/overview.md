@@ -1153,7 +1153,8 @@ list affected advisory IDs as incomplete coverage. Explicit OSV `versions`
 entries still match exactly, and valid `SEMVER` ranges use semantic version
 ordering. Unscoped `ECOSYSTEM`, `GIT`, and unrecognized ranges are also reported
 as unsupported. A report also lists advisory IDs when an installed version cannot
-be parsed for a `SEMVER` range, or when range events are malformed.
+be parsed for a `SEMVER` range, when an RPM version has an invalid epoch or format,
+or when range events are malformed.
 A wildcard advisory without an ecosystem is ignored.
 Use `systemctl status zorva-advisory-refresh.timer` and
 `journalctl -u zorva-advisory-refresh.service` to check its status.
