@@ -46,6 +46,17 @@ pub enum CollectorError {
     /// The JSON does not contain recognisable advisory records.
     #[error("unexpected dnf5 advisory JSON format")]
     InvalidAdvisoryFormat,
+
+    /// RPM returned output that is not valid UTF-8.
+    #[error("RPM inventory output is not valid UTF-8")]
+    InvalidRpmEncoding,
+
+    /// RPM returned a row with missing, extra or invalid fields.
+    #[error("invalid RPM inventory row {line}")]
+    InvalidRpmRow {
+        /// One-based row number in the RPM output.
+        line: usize,
+    },
 }
 
 /// Collects installed RPMs, available `dnf5` upgrades, and unapplied security advisories.
@@ -119,8 +130,9 @@ fn query_installed_rpms() -> Result<Vec<InstalledPackage>, CollectorError> {
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_rpm_qa(&stdout))
+    let stdout =
+        String::from_utf8(output.stdout).map_err(|_| CollectorError::InvalidRpmEncoding)?;
+    parse_rpm_qa(&stdout)
 }
 
 fn dnf5_query_command() -> Result<Command, CollectorError> {
@@ -191,15 +203,18 @@ fn query_dnf5_security_advisories() -> Result<Vec<SecurityAdvisory>, CollectorEr
 }
 
 /// Parses tab-separated output from `rpm -qa --qf '%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n'`.
-#[must_use]
-pub fn parse_rpm_qa(output: &str) -> Vec<InstalledPackage> {
+///
+/// # Errors
+///
+/// Returns an error if a row is incomplete or its epoch is invalid.
+pub fn parse_rpm_qa(output: &str) -> Result<Vec<InstalledPackage>, CollectorError> {
     let mut packages = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for (index, line) in output.lines().enumerate() {
+        if line.is_empty() {
             continue;
         }
-        let mut parts = trimmed.split('\t');
+        let invalid = || CollectorError::InvalidRpmRow { line: index + 1 };
+        let mut parts = line.split('\t');
         let (Some(name), Some(epoch_str), Some(version), Some(release), Some(arch)) = (
             parts.next(),
             parts.next(),
@@ -207,12 +222,17 @@ pub fn parse_rpm_qa(output: &str) -> Vec<InstalledPackage> {
             parts.next(),
             parts.next(),
         ) else {
-            continue;
+            return Err(invalid());
         };
-        if name.is_empty() || version.is_empty() {
-            continue;
+        if parts.next().is_some()
+            || [name, epoch_str, version, release, arch]
+                .iter()
+                .any(|field| field.is_empty() || field.trim() != *field)
+            || !epoch_str.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(invalid());
         }
-        let epoch = epoch_str.parse::<u32>().unwrap_or(0);
+        let epoch = epoch_str.parse::<u32>().map_err(|_| invalid())?;
         packages.push(InstalledPackage {
             name: name.to_owned(),
             epoch,
@@ -222,7 +242,7 @@ pub fn parse_rpm_qa(output: &str) -> Vec<InstalledPackage> {
         });
     }
     packages.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.arch.cmp(&b.arch)));
-    packages
+    Ok(packages)
 }
 
 /// Parses `dnf5 check-upgrade -q` output lines (`<name>.<arch> <available-evr> <repo>`).
@@ -523,16 +543,38 @@ mod tests {
     }
 
     #[test]
-    fn parses_rpm_qa_lines_and_ignores_malformed() {
+    fn parses_rpm_qa_lines() {
         let raw = "openssl-libs\t1\t3.2.4\t1.fc45\tx86_64\n\
-                   hatos-test-pkg\t0\t1.0.0\t1.fc45\tnoarch\n\
-                   corrupted-line\n";
-        let pkgs = parse_rpm_qa(raw);
+                   hatos-test-pkg\t0\t1.0.0\t1.fc45\tnoarch\n";
+        let pkgs = parse_rpm_qa(raw).unwrap();
         assert_eq!(pkgs.len(), 2);
         assert_eq!(pkgs[0].name, "hatos-test-pkg");
         assert_eq!(pkgs[0].evr(), "1.0.0-1.fc45");
         assert_eq!(pkgs[1].name, "openssl-libs");
         assert_eq!(pkgs[1].evr(), "1:3.2.4-1.fc45");
+    }
+
+    #[test]
+    fn rejects_incomplete_or_invalid_rpm_inventory_rows() {
+        for row in [
+            "corrupted-line",
+            "pkg\tbad\t1.0\t1.fc45\tx86_64",
+            "pkg\t+1\t1.0\t1.fc45\tx86_64",
+            "pkg\t4294967296\t1.0\t1.fc45\tx86_64",
+            "pkg\t0\t1.0\t\tx86_64",
+            "pkg\t0\t1.0\t1.fc45\tx86_64\textra",
+            "pkg\t0\t1.0\t1.fc45\t x86_64",
+        ] {
+            let input = format!("good\t0\t1.0\t1.fc45\tx86_64\n{row}\n");
+            assert!(
+                matches!(
+                    parse_rpm_qa(&input),
+                    Err(CollectorError::InvalidRpmRow { line: 2 })
+                ),
+                "{row}"
+            );
+        }
+        assert_eq!(parse_rpm_qa("").unwrap(), Vec::<InstalledPackage>::new());
     }
 
     #[test]

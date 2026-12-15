@@ -3438,7 +3438,7 @@ mod tests {
         let facts = BTreeMap::from([("source".into(), "fresh".into())]);
         state
             .apply_collected_inventory(CollectedInventory {
-                packages: Err(fedora_packages::CollectorError::InvalidAdvisoryFormat),
+                packages: Err(fedora_packages::parse_rpm_qa("pkg\tbad\t1\t1\tx86_64").unwrap_err()),
                 reboot_required: true,
                 repo_audit,
                 flatpak: flatpak.clone(),

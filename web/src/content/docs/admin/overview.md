@@ -1096,8 +1096,9 @@ be replaced, the previous OSV cache stays in place but the KEV cache can have
 the new data. Check the service error and retry the refresh.
 The desktop and the local
 `zorva-cli inventory vulns` report flag package advisory CVEs found in this
-catalog. If the RPM inventory query fails, the agent retains its previous RPM
-inventory and marks package update and advisory queries unavailable. Flatpak
+catalog. If the RPM inventory query fails or returns a malformed row, the agent
+retains its previous RPM inventory and marks package update and advisory queries
+unavailable. Flatpak
 and firmware inventory still refresh independently. Firmware device enumeration,
 update lookup, and HSI lookup report their collection status. An unavailable
 or unverified update lookup is shown as unknown, not up to date. The agent uses
