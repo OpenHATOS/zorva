@@ -132,6 +132,7 @@ pub(crate) struct ProtectionEventSchema {
     occurred_at: String,
     process: Option<ProcessContextSchema>,
     mitre_techniques: Option<Vec<String>>,
+    execution_outcome: Option<ExecutionOutcomeSchema>,
 }
 
 #[derive(utoipa::ToSchema)]
@@ -153,4 +154,13 @@ pub(crate) enum InsuranceAnswerSchema {
     Yes,
     Partly,
     No,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes execution policy outcomes")]
+pub(crate) enum ExecutionOutcomeSchema {
+    Blocked,
+    Audited,
+    Unconfirmed,
 }

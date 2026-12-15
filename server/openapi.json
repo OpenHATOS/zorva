@@ -274,6 +274,14 @@
         ],
         "type": "object"
       },
+      "ExecutionOutcomeSchema": {
+        "enum": [
+          "blocked",
+          "audited",
+          "unconfirmed"
+        ],
+        "type": "string"
+      },
       "InsuranceAnswerSchema": {
         "enum": [
           "yes",
@@ -417,6 +425,16 @@
       },
       "ProtectionEventSchema": {
         "properties": {
+          "execution_outcome": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExecutionOutcomeSchema"
+              }
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"

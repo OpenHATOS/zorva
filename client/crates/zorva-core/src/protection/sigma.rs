@@ -621,6 +621,7 @@ mod tests {
 
     fn event(kind: EventKind, target: &str, cmdline: Option<&str>) -> SecurityEvent {
         SecurityEvent {
+            execution_outcome: None,
             id: uuid::Uuid::nil(),
             kind,
             mitre_techniques: crate::protection::event_techniques(kind),

@@ -266,6 +266,31 @@ mod replay_tests {
     }
 
     #[tokio::test]
+    async fn synced_execution_outcomes_drive_ocsf_status() {
+        let store = DeviceStore::Memory(Arc::new(RwLock::new(crate::MemoryStore::default())));
+        let device = DeviceId::new();
+        for (outcome, expected_block) in [
+            ("audited", false),
+            ("unconfirmed", false),
+            ("blocked", true),
+        ] {
+            let mut wire = serde_json::to_value(event()).unwrap();
+            wire["id"] = serde_json::json!(uuid::Uuid::new_v4());
+            wire["kind"] = serde_json::json!("execution_blocked");
+            wire["execution_outcome"] = serde_json::json!(outcome);
+            let page = ProtectionEventPage {
+                events: vec![serde_json::from_value(wire).unwrap()],
+                next_cursor: 1,
+            };
+            let (_, inserted) = record_page(&store, device, Some(&page), true)
+                .await
+                .unwrap();
+            let exported = super::ocsf_event(device.as_uuid(), &inserted[0]).unwrap();
+            assert_eq!(exported.get("status_id").is_some(), expected_block);
+        }
+    }
+
+    #[tokio::test]
     async fn replaying_a_page_inserts_and_reports_nothing() {
         let store = DeviceStore::Memory(Arc::new(RwLock::new(crate::MemoryStore::default())));
         let device = DeviceId::new();

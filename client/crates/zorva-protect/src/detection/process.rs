@@ -792,6 +792,7 @@ fn run_trace_loop(
                         .clone()
                         .unwrap_or_else(|| ctx.process.comm.clone());
                     let event = SecurityEvent {
+                        execution_outcome: None,
                         id: Uuid::new_v4(),
                         kind: EventKind::SuspiciousProcessChain,
                         mitre_techniques: zorva_core::protection::event_techniques(

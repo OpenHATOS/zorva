@@ -185,7 +185,8 @@ impl Store {
                 rule_name TEXT,
                 occurred_at TEXT NOT NULL,
                 process_json TEXT,
-                mitre_techniques TEXT NOT NULL DEFAULT '[]'
+                mitre_techniques TEXT NOT NULL DEFAULT '[]',
+                execution_outcome TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC);
 
@@ -257,6 +258,14 @@ impl Store {
                 [],
             )?;
         }
+        let has_execution_outcome = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "execution_outcome");
+        if !has_execution_outcome {
+            conn.execute("ALTER TABLE events ADD COLUMN execution_outcome TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -284,6 +293,7 @@ impl Store {
         ts_str: &str,
         process_json: Option<&str>,
         techniques_json: Option<&str>,
+        outcome_json: Option<&str>,
     ) -> Result<SecurityEvent, StoreError> {
         let id = Uuid::parse_str(id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         let kind: EventKind =
@@ -302,7 +312,12 @@ impl Store {
             .transpose()
             .map_err(|e| StoreError::CorruptRecord(e.to_string()))?
             .unwrap_or_default();
+        let execution_outcome = outcome_json
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         Ok(SecurityEvent {
+            execution_outcome,
             id,
             kind,
             severity,
@@ -324,7 +339,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques
+            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome
              FROM events
              ORDER BY occurred_at DESC
              LIMIT ?1",
@@ -339,6 +354,7 @@ impl Store {
             let ts_str: String = row.get(6)?;
             let process_json: Option<String> = row.get(7)?;
             let techniques_json: Option<String> = row.get(8)?;
+            let outcome_json: Option<String> = row.get(9)?;
             Ok((
                 id_str,
                 kind_str,
@@ -349,6 +365,7 @@ impl Store {
                 ts_str,
                 process_json,
                 techniques_json,
+                outcome_json,
             ))
         })?;
 
@@ -364,6 +381,7 @@ impl Store {
                 ts_str,
                 process_json,
                 techniques_json,
+                outcome_json,
             ) = row?;
             out.push(Self::decode_event_row(
                 &id_str,
@@ -375,6 +393,7 @@ impl Store {
                 &ts_str,
                 process_json.as_deref(),
                 techniques_json.as_deref(),
+                outcome_json.as_deref(),
             )?);
         }
         Ok(out)
@@ -433,7 +452,7 @@ impl Store {
         let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques
+            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome
              FROM events
              WHERE rowid > ?1
              ORDER BY rowid ASC
@@ -450,6 +469,7 @@ impl Store {
             let ts_str: String = row.get(7)?;
             let process_json: Option<String> = row.get(8)?;
             let techniques_json: Option<String> = row.get(9)?;
+            let outcome_json: Option<String> = row.get(10)?;
             Ok((
                 seq,
                 id_str,
@@ -461,6 +481,7 @@ impl Store {
                 ts_str,
                 process_json,
                 techniques_json,
+                outcome_json,
             ))
         })?;
 
@@ -478,6 +499,7 @@ impl Store {
                 ts_str,
                 process_json,
                 techniques_json,
+                outcome_json,
             ) = row?;
             let seq_u64 = u64::try_from(seq).unwrap_or(next_cursor);
             next_cursor = next_cursor.max(seq_u64);
@@ -491,6 +513,7 @@ impl Store {
                 &ts_str,
                 process_json.as_deref(),
                 techniques_json.as_deref(),
+                outcome_json.as_deref(),
             )?);
         }
         Ok(EventPage {
@@ -876,9 +899,15 @@ fn insert_event_conn(conn: &Connection, event: &SecurityEvent) -> Result<(), Sto
         .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
     let techniques_json = serde_json::to_string(&event.mitre_techniques)
         .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+    let outcome_json = event
+        .execution_outcome
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
     conn.execute(
-        "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             event.id.to_string(),
             kind,
@@ -889,6 +918,7 @@ fn insert_event_conn(conn: &Connection, event: &SecurityEvent) -> Result<(), Sto
             event.occurred_at.to_string(),
             process_json,
             techniques_json,
+            outcome_json,
         ],
     )?;
     Ok(())
@@ -992,6 +1022,7 @@ mod tests {
             },
         );
         let event = SecurityEvent {
+            execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::IntegrityChanged,
             mitre_techniques: vec![],
@@ -1081,8 +1112,51 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].target, "/tmp/old");
         assert_eq!(events[0].mitre_techniques.len(), 0);
+        assert_eq!(events[0].execution_outcome, None);
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn execution_outcome_survives_event_storage_and_pagination() {
+        let store = Store::open_in_memory().unwrap();
+        for outcome in [
+            zorva_core::protection::ExecutionOutcome::Blocked,
+            zorva_core::protection::ExecutionOutcome::Audited,
+            zorva_core::protection::ExecutionOutcome::Unconfirmed,
+        ] {
+            let event = SecurityEvent {
+                execution_outcome: Some(outcome),
+                id: Uuid::new_v4(),
+                kind: EventKind::ExecutionBlocked,
+                severity: AlertSeverity::High,
+                summary: "execution policy".into(),
+                target: "/tmp/test".into(),
+                rule_name: None,
+                occurred_at: Timestamp::now(),
+                process: None,
+                mitre_techniques: vec![],
+            };
+            store.insert_event(&event).unwrap();
+        }
+        let events = store.list_events(10).unwrap();
+        let page = store.list_events_after(0, 10).unwrap();
+        for outcome in [
+            zorva_core::protection::ExecutionOutcome::Blocked,
+            zorva_core::protection::ExecutionOutcome::Audited,
+            zorva_core::protection::ExecutionOutcome::Unconfirmed,
+        ] {
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.execution_outcome == Some(outcome))
+            );
+            assert!(
+                page.events
+                    .iter()
+                    .any(|event| event.execution_outcome == Some(outcome))
+            );
+        }
     }
 
     #[test]
@@ -1090,6 +1164,7 @@ mod tests {
         let store = Store::open_in_memory().expect("in-memory sqlite");
 
         let event = SecurityEvent {
+            execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::NetworkFqdnBlocked,
             mitre_techniques: zorva_core::protection::event_techniques(
@@ -1135,6 +1210,7 @@ mod tests {
         let timestamps = [ts_same, ts_same, ts_same, ts_earlier];
         for (idx, occurred_at) in timestamps.into_iter().enumerate() {
             let event = SecurityEvent {
+                execution_outcome: None,
                 id: Uuid::new_v4(),
                 kind: EventKind::NetworkFqdnBlocked,
                 mitre_techniques: zorva_core::protection::event_techniques(
@@ -1203,6 +1279,7 @@ mod tests {
             lineage: "firefox (1000) -> bash (4242)".to_owned(),
         };
         let event = SecurityEvent {
+            execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::SuspiciousProcessChain,
             mitre_techniques: zorva_core::protection::event_techniques(
@@ -1261,6 +1338,7 @@ mod tests {
         assert_eq!(reloaded, updated);
 
         let audit_event = SecurityEvent {
+            execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::PersistenceChanged,
             mitre_techniques: zorva_core::protection::event_techniques(

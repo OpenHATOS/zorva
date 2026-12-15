@@ -363,6 +363,7 @@ async fn handle_dns_packet(
             let _ = socket.send_to(&reply, peer).await;
         }
         let event = SecurityEvent {
+            execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::NetworkFqdnBlocked,
             mitre_techniques: zorva_core::protection::event_techniques(

@@ -818,6 +818,13 @@ mod linux_impl {
                 .clone()
                 .unwrap_or_else(|| "Fanotify.Policy".to_owned());
             let security_event = SecurityEvent {
+                execution_outcome: Some(if !response_written {
+                    zorva_core::protection::ExecutionOutcome::Unconfirmed
+                } else if audit_only {
+                    zorva_core::protection::ExecutionOutcome::Audited
+                } else {
+                    zorva_core::protection::ExecutionOutcome::Blocked
+                }),
                 id: Uuid::new_v4(),
                 kind: EventKind::ExecutionBlocked,
                 mitre_techniques: zorva_core::protection::event_techniques(

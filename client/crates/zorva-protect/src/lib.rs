@@ -1156,6 +1156,7 @@ async fn post_rollback_restore(
         .map_err(ServiceError::BadRequest)?;
 
     let event = SecurityEvent {
+        execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FileRestored,
         mitre_techniques: zorva_core::protection::event_techniques(EventKind::FileRestored),
@@ -1361,6 +1362,7 @@ async fn post_feeds_update(
     state.sync_nftables().await;
 
     let event = SecurityEvent {
+        execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FeedUpdated,
         mitre_techniques: zorva_core::protection::event_techniques(EventKind::FeedUpdated),
@@ -1412,6 +1414,7 @@ async fn post_feed_bundle(
     state.policy_generation.fetch_add(1, Ordering::Relaxed);
 
     let event = SecurityEvent {
+        execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FeedUpdated,
         mitre_techniques: zorva_core::protection::event_techniques(EventKind::FeedUpdated),

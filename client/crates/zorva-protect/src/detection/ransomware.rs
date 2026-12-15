@@ -477,6 +477,7 @@ async fn reconcile_canaries(
 
 async fn record_canary_trip(path: &Path, action: &str, state: &ServiceState) {
     let sec_event = SecurityEvent {
+        execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::RansomwareCanaryTripped,
         mitre_techniques: zorva_core::protection::event_techniques(
@@ -555,6 +556,7 @@ async fn handle_fs_event(
 
     if let Some(summary) = alert_summary {
         let sec_event = SecurityEvent {
+            execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::RansomwareEntropyBurst,
             mitre_techniques: zorva_core::protection::event_techniques(

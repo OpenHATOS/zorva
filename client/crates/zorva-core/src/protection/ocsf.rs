@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use super::{AlertSeverity, EventKind, SecurityEvent};
+use super::{AlertSeverity, EventKind, ExecutionOutcome, SecurityEvent};
 
 /// OCSF schema version used for each projected event.
 pub const OCSF_VERSION: &str = "1.4.0";
@@ -119,10 +119,9 @@ const fn severity_name(severity: AlertSeverity) -> &'static str {
 /// `status_id` for a blocked or failed action.
 const fn status(kind: EventKind) -> Option<(u32, &'static str)> {
     match kind {
-        EventKind::NetworkIpBlocked
-        | EventKind::NetworkFqdnBlocked
-        | EventKind::ExecutionBlocked
-        | EventKind::FeedRollback => Some((2, "Failure")),
+        EventKind::NetworkIpBlocked | EventKind::NetworkFqdnBlocked | EventKind::FeedRollback => {
+            Some((2, "Failure"))
+        }
         EventKind::FileQuarantined
         | EventKind::FileRestored
         | EventKind::FeedUpdated
@@ -132,7 +131,8 @@ const fn status(kind: EventKind) -> Option<(u32, &'static str)> {
         | EventKind::RansomwareEntropyBurst
         | EventKind::FileMalicious
         | EventKind::IntegrityChanged
-        | EventKind::UsbDeviceAttached => None,
+        | EventKind::UsbDeviceAttached
+        | EventKind::ExecutionBlocked => None,
     }
 }
 
@@ -227,7 +227,14 @@ pub struct OcsfEvent {
 #[must_use]
 pub fn project(event: &SecurityEvent) -> OcsfEvent {
     let (class, activity_id) = class_and_activity(event.kind);
-    let (status_id, status) = match status(event.kind) {
+    let event_status = if event.kind == EventKind::ExecutionBlocked
+        && event.execution_outcome == Some(ExecutionOutcome::Blocked)
+    {
+        Some((2, "Failure"))
+    } else {
+        status(event.kind)
+    };
+    let (status_id, status) = match event_status {
         Some((id, name)) => (Some(id), Some(name)),
         None => (None, None),
     };
@@ -322,6 +329,7 @@ mod tests {
 
     fn event(kind: EventKind, severity: AlertSeverity) -> SecurityEvent {
         SecurityEvent {
+            execution_outcome: None,
             id: Uuid::from_u128(7),
             kind,
             mitre_techniques: crate::protection::event_techniques(kind),
@@ -422,13 +430,28 @@ mod tests {
         let finding = json(&event(EventKind::ExecutionBlocked, AlertSeverity::Low));
         assert_eq!(finding["class_uid"], 2004);
         assert_eq!(finding["severity_id"], 2);
-        assert_eq!(finding["status_id"], 2);
+        assert!(finding.get("status_id").is_none());
         assert_eq!(finding["type_uid"], 200_401);
         let canary = json(&event(
             EventKind::RansomwareCanaryTripped,
             AlertSeverity::High,
         ));
         assert!(canary.get("status_id").is_none());
+    }
+
+    #[test]
+    fn execution_status_requires_a_confirmed_block() {
+        let mut sample = event(EventKind::ExecutionBlocked, AlertSeverity::High);
+        for outcome in [
+            None,
+            Some(ExecutionOutcome::Audited),
+            Some(ExecutionOutcome::Unconfirmed),
+        ] {
+            sample.execution_outcome = outcome;
+            assert!(json(&sample).get("status_id").is_none());
+        }
+        sample.execution_outcome = Some(ExecutionOutcome::Blocked);
+        assert_eq!(json(&sample)["status_id"], 2);
     }
 
     #[test]

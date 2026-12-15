@@ -63,6 +63,7 @@ pub fn quarantine_file(
     store.insert_quarantine(&entry)?;
 
     let event = SecurityEvent {
+        execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FileQuarantined,
         mitre_techniques: zorva_core::protection::event_techniques(EventKind::FileQuarantined),
@@ -98,6 +99,7 @@ pub fn restore_entry(id: Uuid, store: &Store) -> Result<QuarantineEntry, Quarant
     let _ = store.delete_quarantine(id)?;
 
     let event = SecurityEvent {
+        execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FileRestored,
         mitre_techniques: zorva_core::protection::event_techniques(EventKind::FileRestored),

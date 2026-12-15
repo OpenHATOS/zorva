@@ -191,6 +191,7 @@ pub async fn run_fim_monitor(
                 }
                 let events: Vec<_> = fim::diff(&baseline, &current).into_iter().map(|change| {
                     SecurityEvent {
+            execution_outcome: None,
                         id: Uuid::new_v4(),
                         kind: EventKind::IntegrityChanged,
                         mitre_techniques: zorva_core::protection::event_techniques(EventKind::IntegrityChanged),

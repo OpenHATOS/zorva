@@ -356,9 +356,24 @@ pub struct ProcessContext {
     pub lineage: String,
 }
 
+/// Outcome of an execution policy response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionOutcome {
+    /// A denial response was sent to the kernel.
+    Blocked,
+    /// An allow response was sent for a policy match in audit mode.
+    Audited,
+    /// The kernel response could not be sent.
+    Unconfirmed,
+}
+
 /// Persisted security event displayed in `eep-cli` and `eep-gui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityEvent {
+    /// Execution policy outcome, when recorded by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_outcome: Option<ExecutionOutcome>,
     /// Unique event identifier.
     pub id: Uuid,
     /// Event category.
