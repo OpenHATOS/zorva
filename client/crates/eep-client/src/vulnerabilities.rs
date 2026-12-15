@@ -89,6 +89,13 @@ impl VulnerabilityReports {
                         report.flatpak_runtimes_unversioned
                     ));
                 }
+                if let Some(warning) =
+                    zorva_ipc::zorva_core::protection::advisories::unsupported_range_warning(
+                        &report.unsupported_range_advisories,
+                    )
+                {
+                    lines.push(warning);
+                }
                 if report.unscoped_advisories > 0 {
                     lines.push(format!(
                         "{} advisories lack ecosystem information; matches are uncertain.",

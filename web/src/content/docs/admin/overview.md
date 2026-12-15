@@ -1091,6 +1091,13 @@ Both reports note when
 exploitation status is unknown because the catalog is unavailable; the desktop
 also shows its update time. OSV advisories that apply to every package in an
 ecosystem match only packages in that ecosystem.
+OSV `ECOSYSTEM` ranges are compared with RPM ordering only for Fedora. Flatpak
+and other unsupported ecosystem ranges are not ordered as RPM versions. Reports
+list affected advisory IDs as incomplete coverage. Explicit OSV `versions`
+entries still match exactly, and valid `SEMVER` ranges use semantic version
+ordering. Unscoped `ECOSYSTEM`, `GIT`, and unrecognized ranges are also reported
+as unsupported. A report also lists advisory IDs when an installed version cannot
+be parsed for a `SEMVER` range, or when range events are malformed.
 A wildcard advisory without an ecosystem is ignored.
 Use `systemctl status zorva-advisory-refresh.timer` and
 `journalctl -u zorva-advisory-refresh.service` to check its status.

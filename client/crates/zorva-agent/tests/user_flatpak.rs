@@ -47,3 +47,75 @@ esac
     server.abort();
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a prepared isolated real Flatpak installation"]
+async fn real_user_flatpak_inventory_matches_local_advisory() {
+    let user_dir =
+        std::env::var_os("ZORVA_TEST_FLATPAK_USER_DIR").expect("prepared Flatpak installation");
+    let directory =
+        std::env::temp_dir().join(format!("zorva-real-user-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let cache = directory.join("osv.json");
+    std::fs::write(&cache, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.ZorvaTest","ecosystem":"Flatpak"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+    let socket = directory.join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let state = ServiceState::new(&ServiceConfig {
+        advisory_cache_path: cache,
+        ..ServiceConfig::default()
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<PeerConnectInfo>(),
+        )
+        .await
+        .unwrap();
+    });
+    let status = tokio::process::Command::new(env!("CARGO_BIN_EXE_zorvad"))
+        .arg("--report-user-flatpaks")
+        .env("FLATPAK_USER_DIR", user_dir)
+        .env("ZORVA_USER_FLATPAK_SOCKET", &socket)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let client = zorva_ipc::LocalServiceClient::new(socket.to_str().unwrap()).unwrap();
+    let inventory = client.flatpaks().await.unwrap();
+    let report = &inventory.user_inventories[0];
+    assert!(report.apps_collected && report.runtimes_collected);
+    assert!(
+        report
+            .apps
+            .iter()
+            .any(|app| app.app_id == "org.example.ZorvaTest" && app.version == "1.0")
+    );
+    assert!(
+        report.runtimes.iter().any(
+            |runtime| runtime.runtime_id == "org.example.Platform" && runtime.version.is_none()
+        )
+    );
+    let vulnerabilities = client.vulnerabilities().await.unwrap();
+    assert!(
+        vulnerabilities
+            .findings
+            .iter()
+            .any(|finding| finding.package == "org.example.ZorvaTest"
+                && finding
+                    .advisory
+                    .cves
+                    .iter()
+                    .any(|cve| cve == "CVE-2026-12345")),
+        "vulnerability report: {vulnerabilities:?}"
+    );
+    assert_eq!(
+        vulnerabilities.user_flatpak_coverage[0].runtimes_unversioned,
+        Some(1)
+    );
+    assert_eq!(
+        vulnerabilities.unsupported_range_advisories,
+        ["CVE-2026-12345:org.example.ZorvaTest"]
+    );
+    server.abort();
+    std::fs::remove_dir_all(directory).unwrap();
+}

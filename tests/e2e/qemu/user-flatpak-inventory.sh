@@ -128,7 +128,7 @@ printf 'PASS: packaged user service reports app and runtime data without exposin
 sudo python3 - "$uid" "$second" <<'PY'
 import json, sys
 ids = sys.argv[1:]
-advisories = [{'id': f'CVE-2026-{12340+i}', 'affected': [{'package': {'name': f'org.example.User{uid}', 'ecosystem': 'Flatpak'}, 'ranges': [{'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '2.0'}]}]}]} for i, uid in enumerate(ids)]
+advisories = [{'id': f'CVE-2026-{12340+i}', 'affected': [{'package': {'name': f'org.example.User{uid}', 'ecosystem': 'Flatpak'}, 'versions': ['1.0'], 'ranges': [{'type': 'ECOSYSTEM', 'events': [{'introduced': '0'}, {'fixed': '2.0'}]}]}]} for i, uid in enumerate(ids)]
 with open('/var/lib/zorva/osv.json', 'w') as f: json.dump(advisories, f)
 PY
 curl -fsS --unix-socket /run/zorva/zorva.sock http://localhost/v1/vulnerabilities > /tmp/fedora-vulns.json

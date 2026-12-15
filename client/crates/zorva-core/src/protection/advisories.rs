@@ -55,6 +55,8 @@ pub enum VersionScheme {
     Rpm,
     /// Semantic Versioning 2.0 precedence.
     Semver,
+    /// A range whose version ordering is not supported.
+    Unsupported,
 }
 
 /// Origin of an installed package.
@@ -260,6 +262,9 @@ pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
     if let Some(exact) = &advisory.exact_version {
         return installed_evr == exact;
     }
+    if advisory.version_scheme == VersionScheme::Unsupported {
+        return false;
+    }
     let compare = |bound: &str| match advisory.version_scheme {
         VersionScheme::Rpm => Some(evr_cmp(installed_evr, bound)),
         VersionScheme::Semver => Some(
@@ -267,6 +272,7 @@ pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
                 .ok()?
                 .cmp_precedence(&semver::Version::parse(bound).ok()?),
         ),
+        VersionScheme::Unsupported => None,
     };
     // Reject an unparseable SemVer even when the range has no bounds.
     if advisory.version_scheme == VersionScheme::Semver
@@ -282,7 +288,7 @@ pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
     if !advisory.fixed_version.is_empty() {
         let fixed = match advisory.version_scheme {
             VersionScheme::Rpm => fixed_evr(advisory),
-            VersionScheme::Semver => advisory.fixed_version.clone(),
+            VersionScheme::Semver | VersionScheme::Unsupported => advisory.fixed_version.clone(),
         };
         return compare(&fixed) == Some(Ordering::Less);
     }
@@ -361,6 +367,8 @@ pub struct EcosystemCoverage {
     pub unscoped_advisories: usize,
     /// Ecosystems that do not match any available package source.
     pub ignored_ecosystems: Vec<String>,
+    /// Advisory IDs with unsupported ranges or uncheckable installed versions.
+    pub unsupported_range_advisories: Vec<String>,
 }
 
 /// Reports unscoped and incompatible advisory ecosystems for the available sources.
@@ -371,7 +379,18 @@ pub fn ecosystem_coverage(
 ) -> EcosystemCoverage {
     let mut unscoped = std::collections::BTreeSet::new();
     let mut ignored = std::collections::BTreeSet::new();
+    let mut unsupported = std::collections::BTreeSet::new();
     for advisory in advisories {
+        if advisory.version_scheme == VersionScheme::Unsupported
+            && advisory.exact_version.is_none()
+            && advisory.ecosystem.as_deref().is_none_or(|ecosystem| {
+                sources
+                    .iter()
+                    .any(|source| ecosystem_matches(ecosystem, source))
+            })
+        {
+            unsupported.insert(&advisory.id);
+        }
         match &advisory.ecosystem {
             None => {
                 unscoped.insert(&advisory.id);
@@ -389,7 +408,65 @@ pub fn ecosystem_coverage(
     EcosystemCoverage {
         unscoped_advisories: unscoped.len(),
         ignored_ecosystems: ignored.into_iter().collect(),
+        unsupported_range_advisories: unsupported.into_iter().cloned().collect(),
     }
+}
+
+/// Adds advisories whose `SemVer` ranges cannot be checked against an installed
+/// version. Exact-version entries remain independently matchable.
+pub fn include_uncheckable_versions(
+    coverage: &mut EcosystemCoverage,
+    installed: &[InstalledSoftware],
+    advisories: &[VulnAdvisory],
+) {
+    let mut ids: std::collections::BTreeSet<String> = coverage
+        .unsupported_range_advisories
+        .iter()
+        .cloned()
+        .collect();
+    for advisory in advisories {
+        if advisory.version_scheme != VersionScheme::Semver
+            || advisory.exact_version.is_some()
+            || (advisory.package == "*" && advisory.ecosystem.is_none())
+        {
+            continue;
+        }
+        if installed.iter().any(|item| {
+            (advisory.package == "*" || advisory.package == item.name)
+                && advisory
+                    .ecosystem
+                    .as_deref()
+                    .is_none_or(|scope| ecosystem_matches(scope, &item.source))
+                && semver::Version::parse(&item.version).is_err()
+        }) {
+            ids.insert(advisory.id.clone());
+        }
+    }
+    coverage.unsupported_range_advisories = ids.into_iter().collect();
+}
+
+/// Describes advisories that could not be fully checked because their version
+/// ordering is unknown. Identifiers are bounded for display.
+#[must_use]
+pub fn unsupported_range_warning(ids: &[String]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let examples = ids
+        .iter()
+        .take(3)
+        .map(|id| {
+            id.chars()
+                .filter(|ch| !ch.is_control())
+                .take(80)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "{} advisories were not fully checked because version ranges or installed version formats are unsupported. Examples: {examples}.",
+        ids.len()
+    ))
 }
 
 /// Matches advisories only against compatible package sources.
@@ -557,6 +634,35 @@ fn ordered_osv_events(
     Some(ordered.into_iter().map(|(event, ..)| event).collect())
 }
 
+fn osv_range_scheme(range_type: Option<&str>, ecosystem: Option<&str>) -> VersionScheme {
+    match range_type {
+        Some("ECOSYSTEM")
+            if ecosystem.is_some_and(|value| {
+                value
+                    .split(':')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("fedora"))
+            }) =>
+        {
+            VersionScheme::Rpm
+        }
+        Some("SEMVER") => VersionScheme::Semver,
+        _ => VersionScheme::Unsupported,
+    }
+}
+
+fn osv_withdrawn(record: &serde_json::Value) -> Result<bool, String> {
+    let Some(withdrawn) = record.get("withdrawn").filter(|value| !value.is_null()) else {
+        return Ok(false);
+    };
+    let date = withdrawn
+        .as_str()
+        .ok_or_else(|| "OSV withdrawn timestamp is not a string".to_owned())?;
+    let date = chrono::DateTime::parse_from_rfc3339(date)
+        .map_err(|error| format!("invalid OSV withdrawn timestamp: {error}"))?;
+    Ok(date <= chrono::Utc::now())
+}
+
 /// Builds advisories from one OSV record.
 ///
 /// Each supported affected range or explicit version becomes one advisory.
@@ -570,15 +676,8 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
         .get("id")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "OSV record has no id".to_owned())?;
-    if let Some(withdrawn) = record.get("withdrawn").filter(|value| !value.is_null()) {
-        let date = withdrawn
-            .as_str()
-            .ok_or_else(|| "OSV withdrawn timestamp is not a string".to_owned())?;
-        let date = chrono::DateTime::parse_from_rfc3339(date)
-            .map_err(|error| format!("invalid OSV withdrawn timestamp: {error}"))?;
-        if date <= chrono::Utc::now() {
-            return Ok(Vec::new());
-        }
+    if osv_withdrawn(record)? {
+        return Ok(Vec::new());
     }
     let (cves, severity) = osv_metadata(record, id);
     let affected = record
@@ -613,19 +712,28 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                 known_exploited: false,
                 remediation: None,
             };
-        let ranges = entry.get("ranges").and_then(serde_json::Value::as_array);
-        for range in ranges.into_iter().flatten() {
-            // Git commit hashes are not comparable to installed package versions.
-            let version_scheme = match range.get("type").and_then(serde_json::Value::as_str) {
-                Some("ECOSYSTEM") => VersionScheme::Rpm,
-                Some("SEMVER") => VersionScheme::Semver,
-                _ => continue,
-            };
+        for range in entry
+            .get("ranges")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            // Git and other unsupported ranges cannot be compared to installed versions.
+            let version_scheme = osv_range_scheme(
+                range.get("type").and_then(serde_json::Value::as_str),
+                ecosystem.as_deref(),
+            );
             let Some(events) = range.get("events").and_then(serde_json::Value::as_array) else {
+                advisories.push(make_advisory("0", "", None, VersionScheme::Unsupported));
                 continue;
             };
-            // Reject malformed and unsupported ranges before evaluating them.
+            if version_scheme == VersionScheme::Unsupported {
+                advisories.push(make_advisory("0", "", None, VersionScheme::Unsupported));
+                continue;
+            }
+            // Keep a coverage marker for ranges that cannot be interpreted safely.
             let Some(events) = ordered_osv_events(events, version_scheme) else {
+                advisories.push(make_advisory("0", "", None, VersionScheme::Unsupported));
                 continue;
             };
             let mut introduced = None;
@@ -929,7 +1037,13 @@ mod tests {
             }]
         });
         let feed = advisories_from_osv_json(&document.to_string()).unwrap();
-        assert_eq!(feed.len(), 2);
+        assert_eq!(feed.len(), 3);
+        assert_eq!(
+            feed.iter()
+                .filter(|item| item.version_scheme == VersionScheme::Unsupported)
+                .count(),
+            1
+        );
         for (version, expected) in [
             ("0.9", false),
             ("1.0", true),
@@ -985,16 +1099,22 @@ mod tests {
     #[test]
     fn osv_skips_ranges_with_limits_or_empty_version_boundaries() {
         let document = serde_json::json!({
-            "id": "FEDORA-2026-limits", "affected": [{"package": {"name": "example"}, "ranges": [
+            "id": "FEDORA-2026-limits", "affected": [{"package": {"name": "example", "ecosystem": "Fedora"}, "ranges": [
                 {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3"}, {"limit": "2"}]},
                 {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": ""}]},
                 {"type": "ECOSYSTEM", "events": [{"introduced": "4"}, {"fixed": "5"}]}
             ]}]
         });
         let feed = advisories_from_osv_json(&document.to_string()).unwrap();
-        assert_eq!(feed.len(), 1);
-        assert!(!advisory_applies("1", &feed[0]));
-        assert!(advisory_applies("4", &feed[0]));
+        assert_eq!(feed.len(), 3);
+        assert_eq!(
+            feed.iter()
+                .filter(|item| item.version_scheme == VersionScheme::Unsupported)
+                .count(),
+            2
+        );
+        assert!(!feed.iter().any(|item| advisory_applies("1", item)));
+        assert!(feed.iter().any(|item| advisory_applies("4", item)));
     }
 
     #[test]
@@ -1065,9 +1185,74 @@ mod tests {
     }
 
     #[test]
+    fn unparseable_installed_semver_is_reported_as_incomplete_coverage() {
+        let record = serde_json::json!({"id": "CVE-2026-12346", "affected": [{
+            "package": {"name": "org.example.App", "ecosystem": "Flatpak"},
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "2.0.0"}]}]
+        }]});
+        let feed = advisories_from_osv_json(&record.to_string()).unwrap();
+        let sources = [PackageSource::Flatpak];
+        let software = |version: &str| {
+            vec![InstalledSoftware {
+                name: "org.example.App".into(),
+                version: version.into(),
+                source: PackageSource::Flatpak,
+            }]
+        };
+        let mut coverage = ecosystem_coverage(&feed, &sources);
+        super::include_uncheckable_versions(&mut coverage, &software("1.0"), &feed);
+        assert_eq!(
+            coverage.unsupported_range_advisories,
+            ["CVE-2026-12346:org.example.App"]
+        );
+        let mut coverage = ecosystem_coverage(&feed, &sources);
+        super::include_uncheckable_versions(&mut coverage, &software("1.0.0"), &feed);
+        assert_eq!(coverage.unsupported_range_advisories, Vec::<String>::new());
+        assert_eq!(match_scoped_advisories(software("1.0.0"), &feed).len(), 1);
+    }
+
+    #[test]
+    fn unsupported_ranges_never_use_rpm_ordering_but_exact_versions_still_match() {
+        let record = serde_json::json!({
+            "id": "CVE-2026-12345", "affected": [{
+                "package": {"name": "org.example.App", "ecosystem": "Flatpak"},
+                "versions": ["1.0"],
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.0"}]}]
+            }]
+        });
+        let feed = advisories_from_osv_json(&record.to_string()).unwrap();
+        let installed = |version: &str| {
+            vec![InstalledSoftware {
+                name: "org.example.App".into(),
+                version: version.into(),
+                source: PackageSource::Flatpak,
+            }]
+        };
+        assert_eq!(match_scoped_advisories(installed("1.0"), &feed).len(), 1);
+        assert_eq!(match_scoped_advisories(installed("1.5"), &feed), []);
+        let coverage = ecosystem_coverage(&feed, &[PackageSource::Flatpak]);
+        assert_eq!(
+            coverage.unsupported_range_advisories,
+            ["CVE-2026-12345:org.example.App"]
+        );
+        assert!(
+            super::unsupported_range_warning(&coverage.unsupported_range_advisories)
+                .unwrap()
+                .contains("CVE-2026-12345:org.example.App")
+        );
+        let fedora = ecosystem_coverage(
+            &feed,
+            &[PackageSource::Fedora {
+                release: Some("45".into()),
+            }],
+        );
+        assert_eq!(fedora.unsupported_range_advisories, Vec::<String>::new());
+    }
+
+    #[test]
     fn osv_exact_versions_match_without_ranges_and_do_not_duplicate_ranges() {
         let document = serde_json::json!({
-            "id": "CVE-2026-56789", "affected": [{"package": {"name": "example"},
+            "id": "CVE-2026-56789", "affected": [{"package": {"name": "example", "ecosystem": "Fedora"},
                 "versions": ["1.0", "3.0"], "ranges": [{"type": "ECOSYSTEM", "events": [
                     {"introduced": "0"}, {"fixed": "2.0"}
                 ]}]

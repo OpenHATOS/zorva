@@ -109,6 +109,9 @@ pub struct LocalVulnerabilities {
     /// Distinct advisories whose package ecosystem is not identified.
     #[serde(default)]
     pub unscoped_advisories: usize,
+    /// Advisory IDs with unsupported ranges or uncheckable installed versions.
+    #[serde(default)]
+    pub unsupported_range_advisories: Vec<String>,
     /// Feed ecosystems excluded because they do not match the available sources.
     #[serde(default)]
     pub ignored_ecosystems: Vec<String>,

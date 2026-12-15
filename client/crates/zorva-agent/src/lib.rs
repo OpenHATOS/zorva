@@ -1667,7 +1667,7 @@ fn local_vulnerabilities(
 ) -> Result<zorva_ipc::LocalVulnerabilities, String> {
     use zorva_core::protection::advisories::{
         advisories_from_osv_json, annotate_known_exploited, ecosystem_coverage,
-        known_exploited_from_json, match_scoped_advisories,
+        include_uncheckable_versions, known_exploited_from_json, match_scoped_advisories,
     };
     let (text, updated) = read_advisory_cache(path)?;
     let mut advisories = advisories_from_osv_json(&text)?;
@@ -1681,7 +1681,8 @@ fn local_vulnerabilities(
     if let Some((known, _)) = &kev {
         annotate_known_exploited(&mut advisories, known);
     }
-    let coverage = ecosystem_coverage(&advisories, sources);
+    let mut coverage = ecosystem_coverage(&advisories, sources);
+    include_uncheckable_versions(&mut coverage, &installed, &advisories);
     Ok(zorva_ipc::LocalVulnerabilities {
         cache_updated_at: updated,
         kev_updated_at: kev.map(|(_, updated)| updated),
@@ -1693,6 +1694,7 @@ fn local_vulnerabilities(
         flatpak_runtimes_unversioned: inventory_coverage.flatpak_runtimes_unversioned,
         user_flatpak_coverage: inventory_coverage.user_flatpak_coverage.clone(),
         unscoped_advisories: coverage.unscoped_advisories,
+        unsupported_range_advisories: coverage.unsupported_range_advisories,
         ignored_ecosystems: coverage.ignored_ecosystems,
         findings: match_scoped_advisories(installed, &advisories),
     })
@@ -2802,7 +2804,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zorva-user-osv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("osv.json");
-        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.App","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.App","ecosystem":"Flatpak"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
         let state = ServiceState::new(&ServiceConfig {
             advisory_cache_path: path,
             ..ServiceConfig::default()
@@ -3571,7 +3573,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zorva-flatpak-only-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("osv.json");
-        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.App","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.App","ecosystem":"Flatpak"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
         let state = ServiceState::new(&ServiceConfig {
             advisory_cache_path: path,
             ..ServiceConfig::default()
@@ -3677,7 +3679,7 @@ mod tests {
             app.clone().oneshot(request()).await.unwrap().status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example","ecosystem":"Fedora"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
         let response = app.clone().oneshot(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -3719,7 +3721,7 @@ mod tests {
             },
         ];
         state.inner.write().await.flatpak = Some(flatpaks);
-        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example","ecosystem":"Fedora"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"example","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Platform","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Unknown","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example","ecosystem":"Fedora"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"example","ecosystem":"Debian:12"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Platform","ecosystem":"Flatpak"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]},{"package":{"name":"org.example.Unknown","ecosystem":"Flatpak"},"versions":["1.0"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
         std::fs::write(
             dir.join("kev.json"),
             r#"{"vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,

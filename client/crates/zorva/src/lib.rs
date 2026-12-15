@@ -503,6 +503,10 @@ impl App {
         Task::none()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the report and its coverage warnings together"
+    )]
     fn vulnerability_view(&self) -> iced::widget::Column<'_, Message> {
         match &self.vulnerabilities {
             Some(Ok(report)) => {
@@ -541,6 +545,11 @@ impl App {
                     items = items.push(text(format!("User {} Flatpak inventory received {} (applications without versions: {}; runtimes without versions: {}).", user.uid, user.received_at,
                         user.apps_unversioned.map_or_else(|| "unknown".to_owned(), |count| count.to_string()),
                         user.runtimes_unversioned.map_or_else(|| "unknown".to_owned(), |count| count.to_string()))));
+                }
+                if let Some(warning) = zorva_core::protection::advisories::unsupported_range_warning(
+                    &report.unsupported_range_advisories,
+                ) {
+                    items = items.push(text(warning));
                 }
                 if report.unscoped_advisories > 0 {
                     items = items.push(text(format!(

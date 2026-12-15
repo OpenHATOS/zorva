@@ -885,7 +885,17 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             if flatpaks.is_some() {
                 sources.push(PackageSource::Flatpak);
             }
-            let coverage = ecosystem_coverage(&feed, &sources);
+            let mut coverage = ecosystem_coverage(&feed, &sources);
+            zorva_core::protection::advisories::include_uncheckable_versions(
+                &mut coverage,
+                &installed,
+                &feed,
+            );
+            if let Some(warning) = zorva_core::protection::advisories::unsupported_range_warning(
+                &coverage.unsupported_range_advisories,
+            ) {
+                eprintln!("Warning: {warning}");
+            }
             if coverage.unscoped_advisories > 0 || !coverage.ignored_ecosystems.is_empty() {
                 eprintln!(
                     "Warning: {} advisories lack ecosystem information; {} feed ecosystems do not match the available inventory.",
