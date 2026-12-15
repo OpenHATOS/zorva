@@ -3828,8 +3828,11 @@ mod tests {
             ["cve-2026-12345"]
         );
         assert_eq!(report.kev_freshness, zorva_ipc::AdvisoryFreshness::Recent);
-        let file = std::fs::File::open(dir.join("kev.json")).unwrap();
-        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("kev.json"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
             .unwrap();
         let response = app.clone().oneshot(request()).await.unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -4087,7 +4090,9 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].package, "example");
         assert_eq!(report.cache_freshness, zorva_ipc::AdvisoryFreshness::Recent);
-        std::fs::File::open(&path)
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
             .unwrap();

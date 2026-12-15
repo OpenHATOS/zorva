@@ -227,7 +227,7 @@ jobs:
         run: cargo build --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli
 
       - name: Run the Windows client unit tests
-        run: cargo nextest run --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli
+        run: cargo nextest run --no-fail-fast --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli
 
       - name: Verify that Windows reports unsupported Unix file metadata
         run: cargo test --locked -p zorva-protect --lib capture_reports_unsupported_without_placeholder_metadata

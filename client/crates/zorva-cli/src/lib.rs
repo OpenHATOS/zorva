@@ -1979,7 +1979,9 @@ mod tests {
         );
         std::fs::write(&path, "[]").unwrap();
         assert!(feed_file_age_warning(&path, "Advisory file").is_none());
-        std::fs::File::open(&path)
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(49))
             .unwrap();
