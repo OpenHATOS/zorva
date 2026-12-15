@@ -101,7 +101,7 @@
           </label>
         </div>
 
-        <table v-if="selectedPack" class="data-table" style="margin-top: 0.75rem;">
+        <table v-if="selectedPack" class="data-table assignment-table" style="margin-top: 0.75rem;">
           <thead>
             <tr>
               <th>Check</th>
@@ -115,7 +115,7 @@
               <td>{{ entry.mode }}</td>
               <td>
                 <select v-model="modeOverrides[entry.check_id]" :disabled="!assignmentReady" :aria-label="`Override mode for ${entry.check_id}`">
-                  <option :value="undefined">default ({{ entry.mode }})</option>
+                  <option :value="undefined">default</option>
                   <option value="off">off</option>
                   <option value="report">report</option>
                   <option value="enforce">enforce</option>
@@ -627,6 +627,46 @@ dd {
   text-align: left;
   padding: 0.6rem 0.75rem;
   border-bottom: 1px solid #e5e7eb;
+}
+
+@media (max-width: 600px) {
+  .pack-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .pack-controls label {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .assignment-table {
+    table-layout: fixed;
+    font-size: 0.85rem;
+  }
+
+  .assignment-table th,
+  .assignment-table td {
+    padding: 0.5rem 0.25rem;
+  }
+
+  .assignment-table td {
+    overflow-wrap: anywhere;
+  }
+
+  .assignment-table th:first-child {
+    width: 40%;
+  }
+
+  .assignment-table th:nth-child(2) {
+    width: 24%;
+  }
+
+  .assignment-table select {
+    max-width: 100%;
+    font-size: 0.8rem;
+  }
 }
 
 .row-security {

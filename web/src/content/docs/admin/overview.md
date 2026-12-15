@@ -805,7 +805,8 @@ shows the device's current maintenance window. Clear that field and save the
 assignment to remove the window from the device policy on its next sync. The
 assignment form loads the current pack and overrides before it enables saving.
 When editing the same pack, it preserves parameter and severity overrides that
-are not shown in the form. Changing packs starts with the new pack's defaults.
+are not shown in the form. The `default` mode uses the value in the Pack Default
+column. Changing packs starts with the new pack's defaults.
 The current assignment is also available at `GET /api/v1/devices/{id}/assignment`;
 the response is `null` if the device has no assignment.
 
