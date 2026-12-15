@@ -1,5 +1,6 @@
 use crate::checks::{CheckContext, CheckFuture, CheckProvider, PreviewAction};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use zorva_core::{
     CheckDefinition, CheckId, CheckMode, CheckResult, CheckStatus, EnforcementOutcome, ParamSpec,
     ParamType, ParamValue, Reference, RemediationKind, Severity,
@@ -8,6 +9,14 @@ use zorva_core::{
 /// Built-in [`CheckProvider`] for `USBGuard` peripheral control (`#25`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UsbCheckProvider;
+
+fn service_active(code: i32, output: &str) -> Result<bool, String> {
+    match (code, output.trim()) {
+        (0, "active") => Ok(true),
+        (3 | 4, _) => Ok(false),
+        _ => Err("USBGuard service probe failed or timed out".to_owned()),
+    }
+}
 
 impl CheckProvider for UsbCheckProvider {
     fn definitions(&self) -> Vec<CheckDefinition> {
@@ -80,8 +89,13 @@ impl CheckProvider for UsbCheckProvider {
                 });
             }
 
-            let (code, stdout, _) = ctx.cmd.run("systemctl", &["is-active", "usbguard"])?;
-            if code != 0 || stdout.trim() != "active" {
+            let runner = Arc::clone(&ctx.cmd);
+            let (code, stdout, _) = tokio::task::spawn_blocking(move || {
+                runner.run("timeout", &["5s", "systemctl", "is-active", "usbguard"])
+            })
+            .await
+            .map_err(|error| format!("USBGuard service probe task failed: {error}"))??;
+            if !service_active(code, &stdout)? {
                 return Ok(CheckResult {
                     check_id: check_id.clone(),
                     status: CheckStatus::Fail,
@@ -95,6 +109,36 @@ impl CheckProvider for UsbCheckProvider {
                     ),
                     evaluated_at: now,
                     duration_ms: 0,
+                });
+            }
+
+            if preset == "block-mass-storage" {
+                let runner = Arc::clone(&ctx.cmd);
+                let verification = tokio::task::spawn_blocking(move || {
+                    crate::usbguard_verify::verify(runner.as_ref())
+                })
+                .await
+                .map_err(|error| format!("USBGuard verification task failed: {error}"))??;
+                let (status, summary) = match verification {
+                    crate::usbguard_verify::Verification::AllowedStorage => (
+                        CheckStatus::Fail,
+                        "USBGuard currently allows a mass-storage device",
+                    ),
+                    crate::usbguard_verify::Verification::Verified => (
+                        CheckStatus::Pass,
+                        "USBGuard reports no allowed mass-storage device and its current insertion policy blocks storage interfaces",
+                    ),
+                    crate::usbguard_verify::Verification::Unverified => (
+                        CheckStatus::Error,
+                        "USBGuard is active, but its effective mass-storage policy is not verified",
+                    ),
+                };
+                return Ok(CheckResult {
+                    check_id: check_id.clone(), status, mode: CheckMode::Report,
+                    enforcement: EnforcementOutcome::NotAttempted, summary: summary.to_owned(),
+                    details: Some("This is a point-in-time check of active USBGuard state.".to_owned()),
+                    remediation_hint: (status != CheckStatus::Pass).then(|| "Review the active USBGuard policy and connected devices with an administrator.".to_owned()),
+                    evaluated_at: now, duration_ms: 0,
                 });
             }
 
@@ -156,17 +200,56 @@ mod tests {
         active: Arc<AtomicBool>,
     }
 
+    struct EffectiveUsbCmd {
+        allowed_storage: bool,
+    }
+
+    impl CheckCommandRunner for EffectiveUsbCmd {
+        fn run(&self, program: &str, args: &[&str]) -> Result<(i32, String, String), String> {
+            let output = match (program, args) {
+                ("timeout", ["5s", "systemctl", "is-active", "usbguard"]) => "active\n",
+                ("timeout", ["5s", "usbguard", "list-devices", "--allowed"])
+                    if self.allowed_storage =>
+                {
+                    "1: allow with-interface 08:06:50\n"
+                }
+                ("timeout", ["5s", "usbguard", "list-devices", "--allowed"]) => {
+                    "1: allow with-interface 03:01:01\n"
+                }
+                ("timeout", ["5s", "usbguard", "get-parameter", "InsertedDevicePolicy"]) => {
+                    "apply-policy\n"
+                }
+                ("timeout", ["5s", "usbguard", "list-rules"]) => {
+                    "1: reject with-interface one-of { 08:*:* }\n"
+                }
+                _ => return Err(format!("unexpected command: {program}")),
+            };
+            Ok((0, output.to_owned(), String::new()))
+        }
+    }
+
     impl CheckCommandRunner for FakeUsbCmd {
         fn run(&self, program: &str, args: &[&str]) -> Result<(i32, String, String), String> {
             match (program, args) {
-                ("systemctl", ["is-active", "usbguard"]) => {
+                ("timeout", ["5s", "systemctl", "is-active", "usbguard"]) => {
                     let is_act = self.active.load(Ordering::SeqCst);
                     Ok((
-                        i32::from(!is_act),
+                        if is_act { 0 } else { 3 },
                         if is_act { "active\n" } else { "inactive\n" }.to_owned(),
                         String::new(),
                     ))
                 }
+                ("timeout", ["5s", "usbguard", "list-devices", "--allowed"]) => {
+                    Ok((0, String::new(), String::new()))
+                }
+                ("timeout", ["5s", "usbguard", "get-parameter", "InsertedDevicePolicy"]) => {
+                    Ok((0, "apply-policy\n".to_owned(), String::new()))
+                }
+                ("timeout", ["5s", "usbguard", "list-rules"]) => Ok((
+                    0,
+                    "1: allow\n2: reject with-interface equals { 08:*:* }\n".to_owned(),
+                    String::new(),
+                )),
                 _ => Err(format!("unexpected command: {program}")),
             }
         }
@@ -246,5 +329,35 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(rules_path).unwrap(), misleading);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn usb_provider_reports_verified_and_currently_allowed_storage() {
+        let provider = UsbCheckProvider;
+        let id = CheckId::parse("usb.mass_storage_blocked").unwrap();
+        for (allowed_storage, expected) in [(false, CheckStatus::Pass), (true, CheckStatus::Fail)] {
+            let ctx = CheckContext {
+                facts: BTreeMap::new(),
+                fs_root: std::path::PathBuf::from("/"),
+                now_fn: Arc::new(chrono::Utc::now),
+                cmd: Arc::new(EffectiveUsbCmd { allowed_storage }),
+            };
+            let result = provider
+                .evaluate(&id, &BTreeMap::new(), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(result.status, expected);
+            assert_eq!(result.enforcement, EnforcementOutcome::NotAttempted);
+        }
+    }
+
+    #[test]
+    fn service_probe_distinguishes_inactive_from_failed_or_timed_out() {
+        assert_eq!(service_active(0, "active\n"), Ok(true));
+        assert_eq!(service_active(3, "inactive\n"), Ok(false));
+        assert_eq!(service_active(4, "unknown\n"), Ok(false));
+        assert!(service_active(124, "").is_err());
+        assert!(service_active(1, "").is_err());
+        assert!(service_active(0, "unexpected").is_err());
     }
 }

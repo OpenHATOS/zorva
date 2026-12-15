@@ -39,6 +39,7 @@ pub mod storage_provider;
 pub mod surface_provider;
 pub mod updates_auto_provider;
 pub mod usb_provider;
+mod usbguard_verify;
 
 use auth::{LocalAuthorizer, PeerConnectInfo, PeerCredentials, PolkitAction, PolkitAuthorizer};
 use axum::{
