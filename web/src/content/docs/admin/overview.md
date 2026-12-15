@@ -1056,7 +1056,10 @@ older agent. RPM advisory matching compares epoch, version and release, and
 treats a missing epoch as zero. Flatpak applications and runtimes with no usable
 version are excluded from OSV version matching; the desktop and explicit-feed
 CLI reports note incomplete coverage, including when application collection
-fails or an older agent does not report its status. Both report when
+fails, returns malformed data, or an older agent does not report its status.
+The system agent inventories system-wide Flatpaks, including runtime extensions,
+and those visible to its own service account. Its service hides home directories, so this inventory does not
+cover Flatpaks installed separately by other users. Both reports note when
 exploitation status is unknown because the catalog is unavailable; the desktop
 also shows its update time. OSV advisories that apply to every package in an
 ecosystem match only packages in that ecosystem.

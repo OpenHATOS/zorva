@@ -62,6 +62,11 @@ impl VulnerabilityReports {
                 if !report.flatpak_included {
                     lines.push("Flatpak inventory unavailable for this report.".into());
                 }
+                if report.flatpak_included {
+                    lines.push(
+                        "Other users’ private Flatpak installations may not be included.".into(),
+                    );
+                }
                 if report.flatpak_included && report.flatpak_apps_unversioned.is_none() {
                     lines.push("Flatpak application inventory unavailable or not reported.".into());
                 }
@@ -195,6 +200,12 @@ mod tests {
                 .lines()
                 .join("\n")
                 .contains("RPM inventory refresh status is unknown")
+        );
+        assert!(
+            results(report.clone())
+                .lines()
+                .join("\n")
+                .contains("Other users’ private Flatpak installations may not be included.")
         );
         report.rpm_inventory_last_refresh_ok = Some(false);
         assert!(

@@ -805,6 +805,9 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             let flatpaks = client.flatpaks().await.ok();
             let source = rpm_source(status.device.platform, &status.device.status.os_version);
             if let Some(inventory) = &flatpaks {
+                eprintln!(
+                    "Warning: Other users’ private Flatpak installations may not be included."
+                );
                 if !inventory.apps_collected {
                     eprintln!(
                         "Warning: Flatpak application inventory was unavailable or not reported."

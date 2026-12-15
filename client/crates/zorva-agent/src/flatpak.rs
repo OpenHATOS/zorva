@@ -83,12 +83,12 @@ pub fn parse_flatpak_apps(output: &str) -> Vec<FlatpakApp> {
     output
         .lines()
         .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() {
                 return None;
             }
-            let cols: Vec<&str> = trimmed.split('\t').collect();
-            if cols.len() < 6 {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 6 || cols[0].trim().is_empty() {
                 return None;
             }
             let installation = if cols[5].eq_ignore_ascii_case("user") {
@@ -201,89 +201,90 @@ pub fn parse_flatpak_updates(output: &str) -> Vec<FlatpakUpdate> {
         .collect()
 }
 
+// A successful command can still return malformed or non-UTF-8 output. Keep
+// parsed rows for display, but never claim that such an inventory is complete.
+fn parse_collection<T>(
+    output: Option<std::process::Output>,
+    columns: usize,
+    parse: fn(&str) -> Vec<T>,
+) -> (Vec<T>, bool) {
+    let Some(output) = output.filter(|output| output.status.success()) else {
+        return (Vec::new(), false);
+    };
+    let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        return (Vec::new(), false);
+    };
+    let rows = parse(text);
+    let nonempty = text.lines().filter(|line| !line.trim().is_empty());
+    let mut valid = true;
+    let mut count = 0;
+    for line in nonempty {
+        count += 1;
+        if line.split('\t').count() < columns
+            || line
+                .split('\t')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            valid = false;
+        }
+    }
+    let complete = valid && rows.len() == count;
+    (rows, complete)
+}
+
 /// Collects a read-only [`FlatpakInventory`] from the local host (gracefully empty if `flatpak` is absent).
 #[must_use]
 pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
-    let apps_output = Command::new("flatpak")
+    collect_flatpak_inventory_with(std::ffi::OsStr::new("flatpak"))
+}
+
+fn collect_flatpak_inventory_with(program: &std::ffi::OsStr) -> FlatpakInventory {
+    let apps_output = Command::new(program)
         .args([
             "list",
             "--app",
             "--columns=application,name,version,branch,origin,installation,runtime",
         ])
         .output()
-        .ok()
-        .filter(|o| o.status.success());
-    let apps_collected = apps_output.is_some();
-    let apps =
-        apps_output.map_or_default(|o| parse_flatpak_apps(&String::from_utf8_lossy(&o.stdout)));
+        .ok();
+    let (apps, apps_collected) = parse_collection(apps_output, 6, parse_flatpak_apps);
 
-    let remotes_output = Command::new("flatpak")
+    let remotes_output = Command::new(program)
         .args(["remotes", "--show-disabled", "--columns=name,url,options"])
         .output()
-        .ok()
-        .filter(|o| o.status.success());
-    let remotes_collected = remotes_output.as_ref().is_some_and(|o| {
-        std::str::from_utf8(&o.stdout).is_ok_and(|text| {
-            text.lines()
-                .filter(|line| !line.trim().is_empty())
-                .all(|line| {
-                    line.split('\t').count() >= 2
-                        && !line
-                            .split('\t')
-                            .next()
-                            .unwrap_or_default()
-                            .trim()
-                            .is_empty()
-                })
-        })
-    });
-    let remotes = remotes_output
-        .map_or_default(|o| parse_flatpak_remotes(&String::from_utf8_lossy(&o.stdout)));
+        .ok();
+    let (remotes, remotes_collected) = parse_collection(remotes_output, 2, parse_flatpak_remotes);
 
-    let updates_output = Command::new("flatpak")
+    let updates_output = Command::new(program)
         .args([
             "remote-ls",
             "--updates",
             "--columns=application,branch,origin,version",
         ])
         .output()
-        .ok()
-        .filter(|o| o.status.success());
-    let updates_collected = updates_output.as_ref().is_some_and(|o| {
-        std::str::from_utf8(&o.stdout).is_ok_and(|text| {
-            text.lines()
-                .filter(|line| !line.trim().is_empty())
-                .all(|line| {
-                    line.split('\t').count() >= 3
-                        && !line
-                            .split('\t')
-                            .next()
-                            .unwrap_or_default()
-                            .trim()
-                            .is_empty()
-                })
-        })
-    });
-    let updates = updates_output
-        .map_or_default(|o| parse_flatpak_updates(&String::from_utf8_lossy(&o.stdout)));
+        .ok();
+    let (updates, updates_collected) = parse_collection(updates_output, 3, parse_flatpak_updates);
 
-    let runtimes = Command::new("flatpak")
+    let runtimes_output = Command::new(program)
         .args([
             "list",
             "--runtime",
+            "--all",
             "--columns=application,name,version,branch,origin,installation",
         ])
         .output()
-        .ok()
-        .filter(|output| output.status.success());
+        .ok();
+    let (runtimes, runtimes_collected) =
+        parse_collection(runtimes_output, 6, parse_flatpak_runtimes);
     let mut inventory = FlatpakInventory::from_parts(Utc::now(), apps, remotes, updates);
     inventory.apps_collected = apps_collected;
     inventory.remotes_collected = Some(remotes_collected);
     inventory.updates_collected = Some(updates_collected);
-    if let Some(output) = runtimes {
-        inventory.runtimes = parse_flatpak_runtimes(&String::from_utf8_lossy(&output.stdout));
-        inventory.runtimes_collected = true;
-    }
+    inventory.runtimes = runtimes;
+    inventory.runtimes_collected = runtimes_collected;
     inventory
 }
 
@@ -423,6 +424,61 @@ mod tests {
         assert_eq!(outcome.installed_apps, vec!["org.mozilla.firefox"]);
         assert_eq!(outcome.uninstalled_apps, vec!["com.example.Prohibited"]);
         assert_eq!(outcome.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn collector_queries_all_runtimes_and_reports_partial_results() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory =
+            std::env::temp_dir().join(format!("zorva-flatpak-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let executable = directory.join("flatpak");
+        std::fs::write(&executable, r#"#!/bin/sh
+case "$1:$2" in
+ list:--app) printf 'org.example.App\tApp\t1\tstable\tremote\tsystem\t\nmalformed\n' ;;
+ list:--runtime) test "$3" = --all || exit 9; printf 'org.example.Extension\tExtension\t1\tstable\tremote\tsystem\n' ;;
+ remotes:*) exit 7 ;;
+ remote-ls:*) exit 0 ;;
+ *) exit 8 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let inventory = collect_flatpak_inventory_with(executable.as_os_str());
+        assert!(!inventory.apps_collected);
+        assert_eq!(inventory.apps.len(), 1);
+        assert!(inventory.runtimes_collected);
+        assert_eq!(inventory.runtimes[0].runtime_id, "org.example.Extension");
+        assert_eq!(inventory.remotes_collected, Some(false));
+        assert_eq!(inventory.updates_collected, Some(true));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn collection_rejects_failed_malformed_and_non_utf8_output() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let output = |status, stdout: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout: stdout.to_vec(),
+            stderr: vec![],
+        };
+        let app = b"org.example.App\tApp\t1.0\tstable\tremote\tsystem\t\n";
+        let (apps, complete) = parse_collection(Some(output(0, app)), 6, parse_flatpak_apps);
+        assert!(complete);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].runtime, None);
+        let partial = b"org.example.App\tApp\t1.0\tstable\tremote\tsystem\t\nmalformed\n";
+        let (apps, complete) = parse_collection(Some(output(0, partial)), 6, parse_flatpak_apps);
+        assert_eq!(apps.len(), 1);
+        assert!(!complete);
+        assert!(!parse_collection(Some(output(256, app)), 6, parse_flatpak_apps).1);
+        assert!(!parse_collection(Some(output(0, b"\xff")), 6, parse_flatpak_apps).1);
+        assert!(parse_collection(Some(output(0, b"")), 6, parse_flatpak_apps).1);
+        assert!(!parse_collection(None, 6, parse_flatpak_apps).1);
+        let runtime = b"org.example.Platform\tPlatform\t1\tstable\tremote\tsystem\ninvalid\n";
+        let (runtimes, complete) =
+            parse_collection(Some(output(0, runtime)), 6, parse_flatpak_runtimes);
+        assert_eq!(runtimes.len(), 1);
+        assert!(!complete);
     }
 
     #[test]

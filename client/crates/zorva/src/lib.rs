@@ -525,6 +525,9 @@ impl App {
                         items.push(text("Flatpak inventory was not available for this report."));
                 }
                 if report.flatpak_included {
+                    items = items.push(text(
+                        "Other users’ private Flatpak installations may not be included.",
+                    ));
                     match report.flatpak_apps_unversioned {
                         Some(count) if count > 0 => items = items.push(text(format!(
                             "{count} Flatpak application(s) have no reported version and were not checked."
