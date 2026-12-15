@@ -1278,6 +1278,10 @@ include `finding_info`. Consumers of activity events that used
 DNS activity includes the queried domain in `query.hostname` when available.
 File system activity includes the target path in `file` when available, with
 the recorded SHA-256 hash when present. The file type is reported as unknown.
+Events with ATT&CK technique data declare the `security_control` profile;
+detection findings also include those techniques in `finding_info.attacks`.
+Some activity events lack required OCSF actor, device, API, or network endpoint
+details, so strict OCSF validators can reject them.
 When a file hash is available, `unmapped.file_sha256` carries it, with an
 observable of type ID 8 (File Hash). Older events may not contain a hash.
 

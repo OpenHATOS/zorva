@@ -207,12 +207,12 @@ fn dns_query(event: &SecurityEvent) -> Option<OcsfDnsQuery> {
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct OcsfTechnique {
     uid: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct OcsfAttack {
     technique: OcsfTechnique,
 }
@@ -241,6 +241,8 @@ struct OcsfFindingInfo {
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     desc: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attacks: Vec<OcsfAttack>,
 }
 
 /// One OCSF event. Field names follow the OCSF JSON encoding.
@@ -312,6 +314,13 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         None => (None, None),
     };
     let (action_id, action, disposition_id, disposition) = control_outcome(event);
+    let attacks: Vec<_> = event
+        .techniques()
+        .into_iter()
+        .map(|uid| OcsfAttack {
+            technique: OcsfTechnique { uid },
+        })
+        .collect();
     let mut observables = vec![OcsfObservable {
         name: "unmapped.target",
         type_id: 99,
@@ -368,7 +377,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
                 name: "Zorva",
                 vendor_name: "OpenHATOS",
             },
-            profiles: if action_id.is_some() {
+            profiles: if action_id.is_some() || !attacks.is_empty() {
                 vec!["security_control"]
             } else {
                 Vec::new()
@@ -382,6 +391,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
                 .process
                 .as_ref()
                 .map(|process| process.lineage.clone()),
+            attacks: attacks.clone(),
         }),
         observables,
         unmapped: OcsfUnmapped {
@@ -394,13 +404,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             .then(|| file(&event.target, event.file_sha256.as_deref()))
             .flatten(),
         query: dns_query(event),
-        attacks: event
-            .techniques()
-            .into_iter()
-            .map(|uid| OcsfAttack {
-                technique: OcsfTechnique { uid },
-            })
-            .collect(),
+        attacks,
     }
 }
 
@@ -505,6 +509,21 @@ mod tests {
                 .iter()
                 .any(|attack| attack.technique.uid == "T9999")
         );
+        let value = json(&sample);
+        assert_eq!(
+            value["metadata"]["profiles"],
+            serde_json::json!(["security_control"])
+        );
+        assert_eq!(value["attacks"], value["finding_info"]["attacks"]);
+        let no_attacks = json(&event(EventKind::FileRestored, AlertSeverity::Low));
+        assert!(no_attacks.get("attacks").is_none());
+        assert!(no_attacks["metadata"].get("profiles").is_none());
+        let activity = json(&event(EventKind::FileQuarantined, AlertSeverity::High));
+        assert_eq!(
+            activity["metadata"]["profiles"],
+            serde_json::json!(["security_control"])
+        );
+        assert!(activity.get("finding_info").is_none());
     }
 
     #[test]
