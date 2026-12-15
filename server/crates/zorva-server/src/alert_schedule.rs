@@ -52,6 +52,29 @@ fn exception_alert(
     }
 }
 
+fn enrollment_code_alert(id: String, expires: DateTime<Utc>, now: DateTime<Utc>) -> ScheduledAlert {
+    let key = format!("enrollment:{id}");
+    let message = format!("Enrollment code {id} expires at {}", expires.to_rfc3339());
+    ScheduledAlert {
+        event_key: key.clone(),
+        source_id: id,
+        source_expires_at: expires,
+        payload: AlertPayload {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: AlertEventKind::CertOrTokenExpiring,
+            title: "Enrollment code expiring".into(),
+            message,
+            device_id: None,
+            dedup_key: key,
+            occurred_at: now,
+        },
+        next_attempt_at: now,
+        lease_id: None,
+        lease_until: None,
+        completed_at: None,
+    }
+}
+
 async fn discover(store: &DeviceStore, now: DateTime<Utc>) -> Result<(), String> {
     let horizon = now + Duration::days(7);
     match store {
@@ -81,6 +104,32 @@ async fn discover(store: &DeviceStore, now: DateTime<Utc>) -> Result<(), String>
                 let item = exception_alert(id, &check, expires, now);
                 guard.alerts.scheduled.insert(item.event_key.clone(), item);
             }
+            let mut codes = std::collections::BTreeSet::new();
+            for code in guard
+                .enrollment
+                .codes
+                .values()
+                .map(|code| &code.view)
+                .filter(|code| {
+                    code.revoked_at.is_none()
+                        && code.used_count < code.max_uses
+                        && code.expires_at > now
+                        && code.expires_at <= now + Duration::hours(1)
+                        && !guard
+                            .alerts
+                            .scheduled
+                            .contains_key(&format!("enrollment:{}", code.code_id))
+                })
+            {
+                codes.insert((code.expires_at, code.code_id.clone()));
+                if codes.len() > DISCOVERY_LIMIT {
+                    codes.pop_last();
+                }
+            }
+            for (expires, id) in codes {
+                let item = enrollment_code_alert(id, expires, now);
+                guard.alerts.scheduled.insert(item.event_key.clone(), item);
+            }
         }
         DeviceStore::Postgres(pool) => {
             sqlx::query("DELETE FROM scheduled_alerts WHERE event_key IN (SELECT event_key FROM scheduled_alerts WHERE completed_at IS NOT NULL AND source_expires_at <= $1 - interval '30 days' ORDER BY source_expires_at, event_key LIMIT 100)")
@@ -101,6 +150,19 @@ async fn discover(store: &DeviceStore, now: DateTime<Utc>) -> Result<(), String>
                 sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
                     .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
                     .execute(pool).await.map_err(|e| format!("failed to schedule exception alert: {e}"))?;
+            }
+            let codes = sqlx::query("SELECT c.code_id, c.expires_at FROM enrollment_codes c WHERE c.revoked_at IS NULL AND c.used_count < c.max_uses AND c.expires_at > $1 AND c.expires_at <= $1 + interval '1 hour' AND NOT EXISTS (SELECT 1 FROM scheduled_alerts s WHERE s.event_key = 'enrollment:' || c.code_id) ORDER BY c.expires_at, c.code_id LIMIT $2")
+                .bind(now).bind(i64::try_from(DISCOVERY_LIMIT).expect("limit fits in i64"))
+                .fetch_all(pool).await.map_err(|e| format!("failed to find expiring enrollment codes: {e}"))?;
+            for row in codes {
+                let item = enrollment_code_alert(
+                    row.try_get("code_id").map_err(|e| e.to_string())?,
+                    row.try_get("expires_at").map_err(|e| e.to_string())?,
+                    now,
+                );
+                sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
+                    .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
+                    .execute(pool).await.map_err(|e| format!("failed to schedule enrollment alert: {e}"))?;
             }
         }
     }
@@ -159,19 +221,45 @@ async fn claim(
     }
 }
 
+/// Checks whether a recognized scheduled warning still applies. Unknown keys return `None`.
+pub(crate) async fn scheduled_source_current(
+    store: &DeviceStore,
+    key: &str,
+    deadline: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<Option<bool>, String> {
+    if let Some(id) = key.strip_prefix("exception:") {
+        let active = match store {
+            DeviceStore::Memory(mem) => mem.read().await.exceptions.exceptions.get(id).is_some_and(|e| e.expires_at > now && deadline.is_none_or(|d| d == e.expires_at)),
+            DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM check_exceptions WHERE exception_id = $1 AND expires_at > $2 AND ($3::timestamptz IS NULL OR expires_at = $3))")
+                .bind(id).bind(now).bind(deadline).fetch_one(pool).await.map_err(|e| format!("failed to check exception: {e}"))?,
+        };
+        Ok(Some(active))
+    } else if let Some(id) = key.strip_prefix("enrollment:") {
+        let active = match store {
+            DeviceStore::Memory(mem) => mem.read().await.enrollment.codes.get(id).is_some_and(|code| {
+                let view = &code.view;
+                view.revoked_at.is_none() && view.used_count < view.max_uses && view.expires_at > now && deadline.is_none_or(|d| d == view.expires_at)
+            }),
+            DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM enrollment_codes WHERE code_id = $1 AND revoked_at IS NULL AND used_count < max_uses AND expires_at > $2 AND ($3::timestamptz IS NULL OR expires_at = $3))")
+                .bind(id).bind(now).bind(deadline).fetch_one(pool).await.map_err(|e| format!("failed to check enrollment code: {e}"))?,
+        };
+        Ok(Some(active))
+    } else {
+        Ok(None)
+    }
+}
+
 async fn source_active(
     store: &DeviceStore,
     item: &ScheduledAlert,
     now: DateTime<Utc>,
 ) -> Result<bool, String> {
-    if item.source_expires_at <= now {
-        return Ok(false);
-    }
-    match store {
-        DeviceStore::Memory(mem) => Ok(mem.read().await.exceptions.exceptions.get(&item.source_id).is_some_and(|e| e.expires_at == item.source_expires_at)),
-        DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM check_exceptions WHERE exception_id = $1 AND expires_at = $2 AND expires_at > $3)")
-            .bind(&item.source_id).bind(item.source_expires_at).bind(now).fetch_one(pool).await.map_err(|e| format!("failed to check exception: {e}")),
-    }
+    Ok(
+        scheduled_source_current(store, &item.event_key, Some(item.source_expires_at), now)
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 async fn finish(
@@ -292,6 +380,256 @@ mod tests {
             created_at: Utc::now(),
             expires_at: expires,
         }
+    }
+
+    #[tokio::test]
+    async fn enrollment_warnings_skip_used_revoked_and_expired_codes() {
+        use crate::enrollment::StoredEnrollmentCode;
+        use zorva_core::EnrollmentCodeView;
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let now = Utc::now();
+        let cases = [
+            ("active", now + Duration::minutes(30), None, 0),
+            ("used", now + Duration::minutes(30), None, 1),
+            ("revoked", now + Duration::minutes(30), Some(now), 0),
+            ("expired", now - Duration::minutes(1), None, 0),
+            ("later", now + Duration::hours(2), None, 0),
+        ];
+        {
+            let mut guard = mem.write().await;
+            for (id, expires, revoked_at, used_count) in cases {
+                guard.enrollment.codes.insert(
+                    id.to_owned(),
+                    StoredEnrollmentCode {
+                        code_hash: format!("secret-hash-{id}"),
+                        view: EnrollmentCodeView {
+                            code_id: id.to_owned(),
+                            max_uses: 1,
+                            used_count,
+                            default_pack_id: None,
+                            created_by: "fixture".into(),
+                            created_at: now,
+                            expires_at: expires,
+                            revoked_at,
+                            compact_code: None,
+                        },
+                    },
+                );
+            }
+        }
+        discover(&state.store, now).await.unwrap();
+        {
+            let guard = mem.read().await;
+            assert_eq!(guard.alerts.scheduled.len(), 1);
+            let item = &guard.alerts.scheduled["enrollment:active"];
+            assert_eq!(item.payload.event_kind, AlertEventKind::CertOrTokenExpiring);
+            assert!(
+                !serde_json::to_string(&item.payload)
+                    .unwrap()
+                    .contains("secret-hash")
+            );
+        }
+        assert_eq!(
+            scheduled_source_current(&state.store, "enrollment:active", None, now)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        mem.write()
+            .await
+            .enrollment
+            .codes
+            .get_mut("active")
+            .unwrap()
+            .view
+            .revoked_at = Some(now);
+        run_once(&state.store, &state.escrow_master_key, now)
+            .await
+            .unwrap();
+        assert!(
+            mem.read().await.alerts.scheduled["enrollment:active"]
+                .completed_at
+                .is_some()
+        );
+        assert_eq!(
+            scheduled_source_current(&state.store, "enrollment:active", None, now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn expiring_enrollment_code_reaches_matching_webhook_once() {
+        use crate::enrollment::StoredEnrollmentCode;
+        use zorva_core::EnrollmentCodeView;
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AlertPayload>(2);
+        let app = Router::new().route(
+            "/",
+            post(move |axum::Json(payload): axum::Json<AlertPayload>| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(payload).await.unwrap();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let now = Utc::now();
+        let channel_id = Uuid::new_v4().to_string();
+        {
+            let mut guard = mem.write().await;
+            guard.enrollment.codes.insert(
+                "fixture".into(),
+                StoredEnrollmentCode {
+                    code_hash: "private-hash".into(),
+                    view: EnrollmentCodeView {
+                        code_id: "fixture".into(),
+                        max_uses: 1,
+                        used_count: 0,
+                        default_pack_id: None,
+                        created_by: "fixture".into(),
+                        created_at: now,
+                        expires_at: now + Duration::minutes(30),
+                        revoked_at: None,
+                        compact_code: None,
+                    },
+                },
+            );
+            guard.alerts.channels.insert(
+                channel_id.clone(),
+                StoredAlertChannel {
+                    view: AlertChannelView {
+                        channel_id,
+                        name: "fixture".into(),
+                        kind: AlertChannelKind::Webhook,
+                        target: format!("http://{address}/"),
+                        recipient: None,
+                        has_secret: false,
+                        event_filters: vec![AlertEventKind::CertOrTokenExpiring],
+                        daily_digest: false,
+                        quiet_start_hour: None,
+                        quiet_end_hour: None,
+                        dedup_window_secs: 0,
+                        enabled: true,
+                        created_at: now,
+                    },
+                    sealed_secret: None,
+                },
+            );
+        }
+        run_once(&state.store, &state.escrow_master_key, now)
+            .await
+            .unwrap();
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.event_kind, AlertEventKind::CertOrTokenExpiring);
+        assert_eq!(payload.dedup_key, "enrollment:fixture");
+        assert!(
+            !serde_json::to_string(&payload)
+                .unwrap()
+                .contains("private-hash")
+        );
+        run_once(&state.store, &state.escrow_master_key, Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), receiver.recv())
+                .await
+                .is_err()
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn revoked_enrollment_code_is_removed_from_digest() {
+        use crate::enrollment::StoredEnrollmentCode;
+        use zorva_core::EnrollmentCodeView;
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let now = Utc::now();
+        let channel_id = Uuid::new_v4().to_string();
+        {
+            let mut guard = mem.write().await;
+            guard.enrollment.codes.insert(
+                "fixture".into(),
+                StoredEnrollmentCode {
+                    code_hash: "secret".into(),
+                    view: EnrollmentCodeView {
+                        code_id: "fixture".into(),
+                        max_uses: 1,
+                        used_count: 0,
+                        default_pack_id: None,
+                        created_by: "fixture".into(),
+                        created_at: now,
+                        expires_at: now + Duration::hours(1),
+                        revoked_at: None,
+                        compact_code: None,
+                    },
+                },
+            );
+            guard.alerts.channels.insert(
+                channel_id.clone(),
+                StoredAlertChannel {
+                    view: AlertChannelView {
+                        channel_id: channel_id.clone(),
+                        name: "fixture".into(),
+                        kind: AlertChannelKind::Webhook,
+                        target: "http://127.0.0.1:1".into(),
+                        recipient: None,
+                        has_secret: false,
+                        event_filters: vec![],
+                        daily_digest: true,
+                        quiet_start_hour: None,
+                        quiet_end_hour: None,
+                        dedup_window_secs: 0,
+                        enabled: true,
+                        created_at: now,
+                    },
+                    sealed_secret: None,
+                },
+            );
+        }
+        let payload =
+            enrollment_code_alert("fixture".into(), now + Duration::hours(1), now).payload;
+        crate::alert_digest::enqueue(
+            &state.store,
+            &channel_id,
+            &payload,
+            now - Duration::days(2),
+            0,
+        )
+        .await
+        .unwrap();
+        mem.write()
+            .await
+            .enrollment
+            .codes
+            .get_mut("fixture")
+            .unwrap()
+            .view
+            .revoked_at = Some(now);
+        crate::alert_digest::flush(&state.store, &state.escrow_master_key, now)
+            .await
+            .unwrap();
+        let guard = mem.read().await;
+        assert_eq!(guard.alerts.digests.len(), 0);
+        assert_eq!(guard.alerts.deliveries.len(), 0);
     }
 
     #[tokio::test]
@@ -523,6 +861,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers PostgreSQL discovery, leases, reconnect and enrollment code state"
+    )]
     async fn postgres_scheduled_alert_leases_survive_reconnect() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
         let state = AppState::connect_postgres(&url, None, None, None)
@@ -619,6 +961,52 @@ mod tests {
             .unwrap();
         sqlx::query("DELETE FROM check_exceptions WHERE exception_id = $1")
             .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let code_id = Uuid::new_v4().to_string();
+        let code_hash = Uuid::new_v4().to_string();
+        let code_expiry = now + Duration::minutes(30);
+        sqlx::query("INSERT INTO enrollment_codes (code_id, code_hash, max_uses, used_count, created_by, created_at, expires_at) VALUES ($1, $2, 1, 0, 'fixture', $3, $4)")
+            .bind(&code_id).bind(&code_hash).bind(now).bind(code_expiry).execute(pool).await.unwrap();
+        discover(&restarted.store, now).await.unwrap();
+        let code_key = format!("enrollment:{code_id}");
+        let payload: sqlx::types::Json<AlertPayload> =
+            sqlx::query_scalar("SELECT payload FROM scheduled_alerts WHERE event_key = $1")
+                .bind(&code_key)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(payload.0.event_kind, AlertEventKind::CertOrTokenExpiring);
+        assert!(
+            !serde_json::to_string(&payload.0)
+                .unwrap()
+                .contains(&code_hash)
+        );
+        assert_eq!(
+            scheduled_source_current(&restarted.store, &code_key, Some(code_expiry), now)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        sqlx::query("UPDATE enrollment_codes SET used_count = max_uses WHERE code_id = $1")
+            .bind(&code_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            scheduled_source_current(&restarted.store, &code_key, Some(code_expiry), now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        sqlx::query("DELETE FROM scheduled_alerts WHERE event_key = $1")
+            .bind(code_key)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM enrollment_codes WHERE code_id = $1")
+            .bind(code_id)
             .execute(pool)
             .await
             .unwrap();

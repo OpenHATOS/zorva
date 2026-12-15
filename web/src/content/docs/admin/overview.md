@@ -1042,7 +1042,7 @@ When enforcement for an active check changes to suspended, it sends an
 subject to the channel's filters, deduplication and quiet hours. An unknown
 check severity does not generate a critical or high failure alert. The server
 also reports tamper events and non-compliant device syncs. It does not yet
-generate alerts for stale devices or expiring certificates or tokens.
+generate alerts for stale devices or expiring device certificates.
 
 The server schedules one warning per check exception during the seven days
 before it expires. It checks for new warnings every minute and processes up to
@@ -1056,6 +1056,13 @@ sent individually instead, subject to quiet hours. A retry or a server
 interruption can cause duplicate deliveries,
 including when another channel already accepted the same warning. Completed
 warning records become eligible for removal 30 days after the exception expires.
+
+The server also schedules a warning one hour before an unused enrollment code
+expires. Revoked codes and codes with no remaining uses do not generate a
+warning. If a code is revoked or fully used before delivery, the scheduler and
+digest worker discard its queued warning. Delivery retries and retention follow
+the same rules as exception warnings. The alert includes the code ID, not its
+secret.
 
 Alert channels with `daily_digest` enabled batch device noncompliance and stale
 state, expiring exceptions, and expiring certificates or tokens if those event

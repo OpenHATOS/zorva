@@ -207,8 +207,8 @@ async fn finish(
     Ok(())
 }
 
-// Discard scheduled exception warnings that became obsolete before digest delivery.
-async fn retain_current_exceptions(
+// Discard scheduled warnings that became obsolete before digest delivery.
+async fn retain_current_sources(
     store: &DeviceStore,
     items: Vec<QueuedAlert>,
     lease: Uuid,
@@ -216,18 +216,19 @@ async fn retain_current_exceptions(
 ) -> Result<Vec<QueuedAlert>, String> {
     let mut retained = Vec::with_capacity(items.len());
     for item in items {
-        let source = if item.payload.event_kind == zorva_core::AlertEventKind::ExceptionExpiringSoon
-        {
-            item.payload.dedup_key.strip_prefix("exception:")
-        } else {
-            None
-        };
-        let active = if let Some(id) = source {
-            match store {
-                DeviceStore::Memory(mem) => mem.read().await.exceptions.exceptions.get(id).is_some_and(|e| e.expires_at > now),
-                DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM check_exceptions WHERE exception_id = $1 AND expires_at > $2)")
-                    .bind(id).bind(now).fetch_one(pool).await.map_err(|e| format!("failed to check digest exception: {e}"))?,
-            }
+        let active = if matches!(
+            item.payload.event_kind,
+            zorva_core::AlertEventKind::ExceptionExpiringSoon
+                | zorva_core::AlertEventKind::CertOrTokenExpiring
+        ) {
+            crate::alert_schedule::scheduled_source_current(
+                store,
+                &item.payload.dedup_key,
+                None,
+                now,
+            )
+            .await?
+            .unwrap_or(true)
         } else {
             true
         };
@@ -286,7 +287,7 @@ pub(crate) async fn flush(
                 break;
             }
             batches += 1;
-            let items = retain_current_exceptions(store, items, lease, now).await?;
+            let items = retain_current_sources(store, items, lease, now).await?;
             if items.is_empty() {
                 continue;
             }
@@ -609,7 +610,7 @@ mod tests {
         let lease = Uuid::new_v4();
         let items = claim(&state.store, &channel, now, lease).await.unwrap();
         assert_eq!(items.len(), 1);
-        let retained = retain_current_exceptions(&state.store, items, lease, now)
+        let retained = retain_current_sources(&state.store, items, lease, now)
             .await
             .unwrap();
         assert_eq!(retained.len(), 0);
