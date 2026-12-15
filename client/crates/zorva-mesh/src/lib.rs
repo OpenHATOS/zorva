@@ -1,5 +1,6 @@
 //! Linux mesh configuration, local DNS, and relay transport for Zorva.
 
+mod command;
 pub mod magicdns;
 pub mod relay;
 
@@ -28,6 +29,7 @@ fn clear_mesh_chains() -> String {
 use zorva_core::MeshDataplaneStatus;
 
 const OWNER: &str = "zorva-managed-mesh";
+const NETWORK_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Trait abstracting `WireGuard` (`wg-mdm0`) and `nftables` grant rule application.
 pub trait MeshDataplaneExecutor: Send + Sync {
@@ -61,25 +63,17 @@ impl MeshDataplaneExecutor for SystemMeshDataplaneExecutor {
 }
 
 fn apply_config(tool: &str, args: &[&str], config: &str) -> Result<(), String> {
-    let mut child = Command::new(tool)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("failed to invoke {tool}: {err}"))?;
-    let written = child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(config.as_bytes());
-    let status = child
-        .wait()
-        .map_err(|err| format!("could not wait for {tool}: {err}"))?;
-    if !status.success() {
-        return Err(format!("{tool} exited with {status}"));
+    let mut command = Command::new(tool);
+    command.args(args);
+    let output = command::run(
+        command,
+        Some(config.as_bytes().to_vec()),
+        NETWORK_COMMAND_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(format!("{tool} exited with {}", output.status));
     }
-    written.map_err(|err| format!("could not send configuration to {tool}: {err}"))
+    Ok(())
 }
 
 /// Renders `wg-mdm0` peer configuration from a [`NetworkMapPayload`].
@@ -325,7 +319,7 @@ pub fn wireguard_public_key(path: &Path) -> Result<String, String> {
             .map_err(|err| err.to_string())?;
     }
     let key = std::fs::File::open(path).map_err(|err| err.to_string())?;
-    let output = run(Command::new("wg").arg("pubkey").stdin(Stdio::from(key)))?;
+    let output = run_with_input(Command::new("wg").arg("pubkey").stdin(Stdio::from(key)))?;
     String::from_utf8(output)
         .map(|key| key.trim().to_owned())
         .map_err(|err| err.to_string())
@@ -497,13 +491,20 @@ fn ip(args: &[&str]) -> Result<(), String> {
 }
 
 fn run(command: &mut Command) -> Result<Vec<u8>, String> {
-    let output = command.output().map_err(|err| err.to_string())?;
+    command.stdin(Stdio::null());
+    run_with_input(command)
+}
+
+fn run_with_input(command: &mut Command) -> Result<Vec<u8>, String> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let command = std::mem::replace(command, Command::new("unused"));
+    let output = command::run(command, None, NETWORK_COMMAND_TIMEOUT)?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
         Err(format!(
             "{} failed: {}",
-            command.get_program().to_string_lossy(),
+            name,
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
@@ -580,6 +581,34 @@ mod tests {
         assert!(!reconcile_mesh_dataplane(&exec, &map).compliant);
         assert_eq!(exec.wg_confs.lock().expect("lock").len(), 0);
         assert_eq!(exec.nft_rules.lock().expect("lock").len(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a disposable Linux user and network namespace with nft"]
+    fn bounded_command_applies_nft_in_a_network_namespace() {
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        apply_config("nft", &["-f", "-"], "add table inet zorva_bounded_test\n").unwrap();
+        let output =
+            run(Command::new("nft").args(["list", "table", "inet", "zorva_bounded_test"])).unwrap();
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("zorva_bounded_test")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn bounded_command_preserves_explicit_stdin_file() {
+        let expected = std::fs::read("/etc/hostname").unwrap();
+        let file = std::fs::File::open("/etc/hostname").unwrap();
+        let output = run_with_input(Command::new("/usr/bin/cat").stdin(Stdio::from(file))).unwrap();
+        assert_eq!(output, expected);
     }
 
     #[test]
