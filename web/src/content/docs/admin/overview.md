@@ -646,6 +646,12 @@ An empty or missing monitored root is recorded as an empty baseline. If a root
 is removed, the next scan reports its monitored files as removed. A later scan
 reports files created under that root as added.
 
+On Linux, file notifications trigger scans between scheduled intervals. The
+agent coalesces notifications to limit scan frequency. If a watch cannot be
+established, scheduled scans continue and the agent logs a warning.
+The monitor compares snapshots, so a change that is reversed before a scan may
+not produce an event.
+
 ### USB device monitoring
 
 Set `ZORVA_PROTECTION_USB_MODE` to `audit`, `allowlist` or `read_only` and
