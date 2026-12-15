@@ -49,6 +49,18 @@ struct EnrollmentCodeSchema {
     compact_code: Option<String>,
 }
 
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI request schema")]
+struct CodeEnrollRequestSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    hostname: String,
+    /// Secret token extracted from the enrollment bundle.
+    token: String,
+    /// Optional SHA-256 fingerprint of the server's device CA.
+    ca_fingerprint_sha256: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StoredEnrollmentCode {
     pub code_hash: String,
@@ -263,6 +275,18 @@ pub(crate) async fn revoke_enrollment_code(
 /// # Errors
 ///
 /// Returns clear RFC 9457 error messages if the code is unknown, expired, exhausted, revoked, or CA pin mismatches.
+#[utoipa::path(
+    post, path = "/api/v1/enroll/code",
+    request_body = CodeEnrollRequestSchema,
+    responses(
+        (status = 201, description = "Device enrolled", body = crate::api_schema::DeviceRecordSchema),
+        (status = 400, description = "Invalid hostname or request"),
+        (status = 401, description = "Unknown enrollment code"),
+        (status = 403, description = "Expired, exhausted or revoked code, duplicate device, or CA fingerprint mismatch"),
+        (status = 404, description = "The code's assigned check pack was not found"),
+        (status = 500, description = "Enrollment store failure")
+    )
+)]
 pub(crate) async fn enroll_with_code(
     State(state): State<AppState>,
     Json(req): Json<CodeEnrollRequest>,

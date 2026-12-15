@@ -488,6 +488,34 @@
         ],
         "type": "object"
       },
+      "CodeEnrollRequestSchema": {
+        "properties": {
+          "ca_fingerprint_sha256": {
+            "description": "Optional SHA-256 fingerprint of the server's device CA.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "token": {
+            "description": "Secret token extracted from the enrollment bundle.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "hostname",
+          "token"
+        ],
+        "type": "object"
+      },
       "ConfirmEnforcementRequestSchema": {
         "properties": {
           "opt_in_fix": {
@@ -4740,6 +4768,53 @@
         "summary": "`PUT /api/v1/devices/{id}/spec`",
         "tags": [
           "packs"
+        ]
+      }
+    },
+    "/api/v1/enroll/code": {
+      "post": {
+        "description": "# Errors\n\nReturns clear RFC 9457 error messages if the code is unknown, expired, exhausted, revoked, or CA pin mismatches.",
+        "operationId": "enroll_with_code",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodeEnrollRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceRecordSchema"
+                }
+              }
+            },
+            "description": "Device enrolled"
+          },
+          "400": {
+            "description": "Invalid hostname or request"
+          },
+          "401": {
+            "description": "Unknown enrollment code"
+          },
+          "403": {
+            "description": "Expired, exhausted or revoked code, duplicate device, or CA fingerprint mismatch"
+          },
+          "404": {
+            "description": "The code's assigned check pack was not found"
+          },
+          "500": {
+            "description": "Enrollment store failure"
+          }
+        },
+        "summary": "Redeems an enrollment code to enroll a device, pinning CA fingerprint and applying default pack.",
+        "tags": [
+          "enrollment"
         ]
       }
     },

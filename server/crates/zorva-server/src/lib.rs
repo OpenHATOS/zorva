@@ -1092,6 +1092,7 @@ async fn healthz() -> &'static str {
     get_ca_pem,
     get_policy_keys,
     enroll_csr,
+    enrollment::enroll_with_code,
     renew_cert,
     sync_device,
     list_devices,
@@ -3008,6 +3009,16 @@ mod tests {
                 "EnrollmentCodeSchema",
                 serde_json::to_value(response).unwrap(),
             ),
+            (
+                "CodeEnrollRequestSchema",
+                serde_json::to_value(zorva_core::CodeEnrollRequest {
+                    device_id: zorva_core::DeviceId::new(),
+                    hostname: "device".into(),
+                    token: "secret".into(),
+                    ca_fingerprint_sha256: None,
+                })
+                .unwrap(),
+            ),
         ] {
             let properties = spec["components"]["schemas"][schema]["properties"]
                 .as_object()
@@ -3018,6 +3029,16 @@ mod tests {
                 fields.keys().collect::<Vec<_>>()
             );
         }
+        let redeem = &spec["paths"]["/api/v1/enroll/code"]["post"];
+        assert!(redeem.get("security").is_none());
+        assert_eq!(
+            redeem["responses"]["201"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/DeviceRecordSchema"
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["CodeEnrollRequestSchema"]["required"],
+            serde_json::json!(["device_id", "hostname", "token"])
+        );
         for (path, method) in [
             ("/api/v1/enrollment-codes", "post"),
             ("/api/v1/enrollment-codes/{code_id}", "delete"),

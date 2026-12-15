@@ -1220,8 +1220,9 @@ fleet OCSF export, the webhook dead-letter endpoints, the compliance report,
 insurance questionnaire, check-exception, check-pack and alert-delivery history
 endpoints.
 It also describes the administrator enrollment-code endpoints, including their
-session and CSRF requirements, device certificate enrollment and renewal, and
-the device sync endpoint. The sync entry describes its top-level fields and
+session and CSRF requirements, code redemption, device certificate enrollment
+and renewal, and the device sync endpoint. Code redemption creates a device
+record; it does not issue a device certificate. The sync entry describes its top-level fields and
 certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
 audit and sink configuration, device listing, policy updates and check
