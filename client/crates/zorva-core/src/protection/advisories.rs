@@ -388,28 +388,35 @@ where
             .or_default()
             .insert((item.version, item.source));
     }
-    let mut matches: Vec<_> = advisories
-        .iter()
-        .flat_map(|advisory| {
-            by_name
-                .get(&advisory.package)
-                .into_iter()
-                .flatten()
-                .filter(|(version, source)| {
-                    advisory
-                        .ecosystem
-                        .as_deref()
-                        .is_none_or(|scope| ecosystem_matches(scope, source))
-                        && advisory_applies(version, advisory)
-                })
-                .map(|(version, source)| VulnerablePackage {
-                    package: advisory.package.clone(),
-                    installed: version.clone(),
-                    source: Some(source.clone()),
-                    advisory: advisory.clone(),
-                })
-        })
-        .collect();
+    let mut matches = Vec::new();
+    for advisory in advisories {
+        // A wildcard without an ecosystem cannot safely identify a package source.
+        let candidates: Box<dyn Iterator<Item = _>> = if advisory.package == "*" {
+            if advisory.ecosystem.is_none() {
+                continue;
+            }
+            Box::new(by_name.iter())
+        } else {
+            Box::new(by_name.get_key_value(&advisory.package).into_iter())
+        };
+        for (package, versions) in candidates {
+            for (version, source) in versions {
+                if advisory
+                    .ecosystem
+                    .as_deref()
+                    .is_none_or(|scope| ecosystem_matches(scope, source))
+                    && advisory_applies(version, advisory)
+                {
+                    matches.push(VulnerablePackage {
+                        package: package.clone(),
+                        installed: version.clone(),
+                        source: Some(source.clone()),
+                        advisory: advisory.clone(),
+                    });
+                }
+            }
+        }
+    }
     matches.sort_by(|left, right| {
         right
             .advisory
@@ -983,6 +990,52 @@ mod tests {
                 "{version}"
             );
         }
+    }
+
+    #[test]
+    fn ecosystem_wildcard_matches_only_packages_in_its_scope() {
+        let document = serde_json::json!({
+            "id": "FEDORA-2026-EOL", "affected": [{
+                "package": {"name": "*", "ecosystem": "Fedora:45"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]
+            }]
+        });
+        let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+        let installed = vec![
+            InstalledSoftware {
+                name: "bash".into(),
+                version: "1.0-1".into(),
+                source: PackageSource::Fedora {
+                    release: Some("45".into()),
+                },
+            },
+            InstalledSoftware {
+                name: "openssl".into(),
+                version: "2.0-1".into(),
+                source: PackageSource::Fedora {
+                    release: Some("45".into()),
+                },
+            },
+            InstalledSoftware {
+                name: "other-release".into(),
+                version: "1.0-1".into(),
+                source: PackageSource::Fedora {
+                    release: Some("44".into()),
+                },
+            },
+            InstalledSoftware {
+                name: "org.example.App".into(),
+                version: "1.0".into(),
+                source: PackageSource::Flatpak,
+            },
+        ];
+        let found = match_scoped_advisories(installed.clone(), &feed);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].package, "bash");
+        assert_eq!(found[1].package, "openssl");
+        let mut unscoped = feed;
+        unscoped[0].ecosystem = None;
+        assert_eq!(match_scoped_advisories(installed, &unscoped), []);
     }
 
     #[test]
