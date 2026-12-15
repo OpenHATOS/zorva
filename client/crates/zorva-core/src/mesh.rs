@@ -84,7 +84,7 @@ impl MeshNodeConfig {
             return Err(MeshValidationError::InvalidPublicKey);
         }
         for endpoint in &self.endpoints {
-            if !valid_endpoint(endpoint) {
+            if !valid_wireguard_endpoint(endpoint) {
                 return Err(MeshValidationError::InvalidEndpoint(endpoint.clone()));
             }
         }
@@ -96,7 +96,9 @@ impl MeshNodeConfig {
     }
 }
 
-fn valid_endpoint(endpoint: &str) -> bool {
+/// Returns whether an endpoint is a valid IP address or DNS name with a nonzero port.
+#[must_use]
+pub fn valid_wireguard_endpoint(endpoint: &str) -> bool {
     if let Ok(addr) = endpoint.parse::<SocketAddr>() {
         return addr.port() != 0;
     }
