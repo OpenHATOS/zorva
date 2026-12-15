@@ -4163,6 +4163,47 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn bootstrap_probe_checks_private_readiness_and_tls() {
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let app = Router::new().route("/readyz", get(|| async { "ready" }));
+        let (origin, root, server) = spawn_https_mock(app, &ca).await;
+        let trusted = management_http_builder(Some(&root))
+            .no_proxy()
+            .build()
+            .unwrap();
+        assert!(
+            enrollment_code::probe_private_with_client(&trusted, &origin)
+                .await
+                .is_ok()
+        );
+        assert!(
+            enrollment_code::probe_private_with_client(&trusted, &format!("{origin}/other"))
+                .await
+                .is_err()
+        );
+        let untrusted = management_http_builder(None).no_proxy().build().unwrap();
+        assert!(
+            enrollment_code::probe_private_with_client(&untrusted, &origin)
+                .await
+                .is_err()
+        );
+        server.abort();
+
+        let app = Router::new().route("/readyz", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let (origin, root, server) = spawn_https_mock(app, &ca).await;
+        let trusted = management_http_builder(Some(&root))
+            .no_proxy()
+            .build()
+            .unwrap();
+        assert!(
+            enrollment_code::probe_private_with_client(&trusted, &origin)
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
     fn mock_csr_route(ca: Arc<zorva_core::DeviceCa>) -> axum::routing::MethodRouter {
         post(move |Json(req): Json<CsrEnrollRequest>| {
             let ca = Arc::clone(&ca);

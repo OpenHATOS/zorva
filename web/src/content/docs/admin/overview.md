@@ -1034,16 +1034,19 @@ and address to the server WireGuard configuration by hand.
 When the signed payload verifies and the device key matches, the agent creates
 or reuses its own `wg-mdm0` interface, installs the local private key, adds the
 assigned address and the `100.64.0.0/10` and `fd7a::/32` routes, and applies the
-first peer. It then stores the private management URL as its sync origin. An
-interface with a different owner alias is not changed, and a failed bootstrap
-removes the interface so enrolment can retry. It records the outcome in the `wireguard_bootstrap` fact.
+first peer. It checks the private `/readyz` endpoint over the WireGuard
+interface with the device certificate before it stores the private management
+URL as its sync origin. The management address must be reachable through the
+bootstrap peer's `100.64.0.0/10` or `fd7a::/32` routes. An
+interface with a different owner alias is not changed. A failed WireGuard
+configuration removes the interface. If the readiness check fails after the
+configuration succeeds, the interface remains for the retry. The agent records
+the outcome in the `wireguard_bootstrap` fact.
 
 If the bootstrap fails, the agent keeps the device certificate and the signed
 payload, does not set a sync origin, and reports `failed: <reason>`. Run the
 enrolment command again with the same code: the agent retries only the
-WireGuard apply and does not redeem the code a second time. The agent does not
-test the private endpoint before it switches, so verify that the private
-listener is reachable before you generate codes.
+WireGuard apply and readiness check and does not redeem the code a second time.
 
 ## Retry an unenrolment
 

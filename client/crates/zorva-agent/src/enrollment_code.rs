@@ -126,32 +126,17 @@ async fn apply_bootstrap(
         .map_err(|err| format!("policy keys: {err}"))?;
     zorva_core::enrollment::verify_wireguard_bootstrap(&ring, signed)
         .map_err(|err| format!("signature: {err}"))?;
-    let payload = &signed.payload;
-    let device_id = state.inner.read().await.device.id;
-    if payload.device_id != device_id {
-        return Err("bootstrap names a different device".to_owned());
-    }
-    let Some(public_key) = state.enrollment_wireguard_public_key() else {
-        return Err("the agent has no WireGuard key".to_owned());
-    };
-    if payload.device_public_key_b64 != public_key {
-        return Err("bootstrap names a different device key".to_owned());
-    }
-    let server_key = payload.server_public_key_b64.clone();
-    let endpoint = payload.endpoint.clone();
-    let address = payload.address.clone();
-    let key = state
-        .state_path
-        .as_ref()
-        .map(|path| path.with_extension("mesh.key"))
-        .ok_or_else(|| "the agent has no state path for the WireGuard key".to_owned())?;
-    tokio::task::spawn_blocking(move || {
-        zorva_mesh::apply_bootstrap_peer(&key, &address, &server_key, &endpoint)
-    })
-    .await
-    .map_err(|err| err.to_string())??;
+    private_ready_url(&signed.payload.private_management_url)?;
+    apply_signed_bootstrap(state, signed).await?;
+    probe_private_endpoint(
+        state,
+        &enrolled.certificate,
+        &signed.payload.private_management_url,
+    )
+    .await?;
     Ok(Some(
-        payload
+        signed
+            .payload
             .private_management_url
             .trim_end_matches('/')
             .to_owned(),
@@ -174,7 +159,16 @@ async fn retry_pending_bootstrap(
         let message = format!("The pending bootstrap is not valid: {detail}");
         return error(StatusCode::BAD_REQUEST, &message);
     }
-    match apply_signed_bootstrap(state, pending).await {
+    let certificate = state.inner.read().await.client_cert.clone();
+    let result = async {
+        let certificate =
+            certificate.ok_or_else(|| "the device certificate is unavailable".to_owned())?;
+        private_ready_url(&pending.payload.private_management_url)?;
+        apply_signed_bootstrap(state, pending).await?;
+        probe_private_endpoint(state, &certificate, &pending.payload.private_management_url).await
+    }
+    .await;
+    match result {
         Ok(()) => {
             let mut guard = state.inner.write().await;
             guard.api_url = Some(
@@ -203,6 +197,72 @@ async fn retry_pending_bootstrap(
             error(StatusCode::BAD_GATEWAY, &message)
         }
     }
+}
+
+fn private_ready_url(origin: &str) -> Result<reqwest::Url, String> {
+    let mut url =
+        reqwest::Url::parse(origin).map_err(|_| "invalid private management origin".to_owned())?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err("private management URL must be an HTTPS origin".to_owned());
+    }
+    url.set_path("/readyz");
+    Ok(url)
+}
+
+pub(super) async fn probe_private_with_client(
+    client: &reqwest::Client,
+    origin: &str,
+) -> Result<(), String> {
+    let url = private_ready_url(origin)?;
+    let response = client.get(url).send().await.map_err(|_| {
+        "private management endpoint is unreachable or its TLS certificate is invalid".to_owned()
+    })?;
+    if response.status() != StatusCode::OK {
+        return Err(format!(
+            "private management readiness returned HTTP {}",
+            response.status()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_private_endpoint(
+    state: &ServiceState,
+    certificate: &ClientCertBundle,
+    origin: &str,
+) -> Result<(), String> {
+    let pem = format!(
+        "{}\n{}",
+        certificate.cert_pem,
+        state.identity_key.pkcs8_pem()
+    );
+    let identity = reqwest::Identity::from_pem(pem.as_bytes())
+        .map_err(|_| "invalid device TLS identity".to_owned())?;
+    let client = crate::management_http_builder(state.management_ca.as_ref())
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .identity(identity)
+        .interface(zorva_mesh::MESH_INTERFACE_NAME)
+        .build()
+        .map_err(|_| "could not initialize private management TLS".to_owned())?;
+    probe_private_with_client(&client, origin).await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn probe_private_endpoint(
+    _state: &ServiceState,
+    _certificate: &ClientCertBundle,
+    _origin: &str,
+) -> Result<(), String> {
+    Err("WireGuard bootstrap probing is only supported on Linux".to_owned())
 }
 
 /// Verifies the signed bootstrap, applies the peer, and returns the private origin.
@@ -342,7 +402,26 @@ fn error(status: StatusCode, detail: impl Into<String>) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::bootstrap_state;
+    use super::{bootstrap_state, private_ready_url};
+
+    #[test]
+    fn private_readiness_accepts_only_https_origins() {
+        assert_eq!(
+            private_ready_url("https://example.test:8443")
+                .unwrap()
+                .as_str(),
+            "https://example.test:8443/readyz"
+        );
+        for invalid in [
+            "http://example.test",
+            "https://user@example.test",
+            "https://example.test/path",
+            "https://example.test/?q=1",
+            "https://example.test/#fragment",
+        ] {
+            assert!(private_ready_url(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn a_failed_bootstrap_keeps_no_sync_origin() {
