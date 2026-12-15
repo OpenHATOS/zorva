@@ -51,6 +51,20 @@ pub struct LocalServiceStatus {
     pub last_sync: Option<DateTime<Utc>>,
 }
 
+/// Local package inventory with collection availability from newer agents.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalPackageInventory {
+    /// Package inventory, including any cached data.
+    #[serde(flatten)]
+    pub inventory: PackageInventory,
+    /// Whether the agent has a package inventory; absent on older agents.
+    #[serde(default)]
+    pub inventory_reported: Option<bool>,
+    /// Whether the last RPM collection succeeded; absent on older agents.
+    #[serde(default)]
+    pub rpm_inventory_last_refresh_ok: Option<bool>,
+}
+
 /// Vulnerability matches computed from the local package inventory and OSV cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalVulnerabilities {
@@ -622,6 +636,23 @@ impl LocalServiceClient {
         };
         let resp = self.http.get(url).send().await?;
         parse_json_response(resp).await
+    }
+
+    /// Fetches local package inventory and its collection availability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on network failure or non-2xx responses.
+    pub async fn package_inventory(
+        &self,
+        security_only: bool,
+    ) -> Result<LocalPackageInventory, IpcError> {
+        let url = if security_only {
+            format!("{}/v1/packages?security_only=true", self.base_url)
+        } else {
+            format!("{}/v1/packages", self.base_url)
+        };
+        parse_json_response(self.http.get(url).send().await?).await
     }
 
     /// Fetches package advisories with local known-exploited annotations.

@@ -661,11 +661,20 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
         | Command::Inventory {
             action: InventoryAction::Packages { security_only },
         } => {
-            let inv = client.packages(security_only).await?;
+            let report = client.package_inventory(security_only).await?;
             if cli.json {
-                Ok(serde_json::to_string_pretty(&inv)?)
+                Ok(serde_json::to_string_pretty(&report)?)
+            } else if report.inventory_reported == Some(false) {
+                Ok(
+                    "RPM inventory unavailable; no package inventory has been collected."
+                        .to_owned(),
+                )
             } else {
-                Ok(format_packages_output(&inv))
+                let mut output = format_packages_output(&report.inventory);
+                if let Some(warning) = rpm_inventory_warning(&report) {
+                    let _ = write!(output, "\nWarning: {warning}");
+                }
+                Ok(output)
             }
         }
         Command::Flatpaks
@@ -783,7 +792,15 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     .map_err(CliError::InvalidArgs)?;
                 zorva_core::protection::advisories::annotate_known_exploited(&mut feed, &known);
             }
-            let inv = client.packages(false).await?;
+            let report = client.package_inventory(false).await?;
+            if let Some(warning) = rpm_inventory_warning(&report) {
+                eprintln!("Warning: {warning}");
+            }
+            let rpm_available = report.inventory_reported != Some(false);
+            let mut inv = report.inventory;
+            if !rpm_available {
+                inv.installed.clear();
+            }
             let status = client.status().await?;
             let flatpaks = client.flatpaks().await.ok();
             let source = rpm_source(status.device.platform, &status.device.status.os_version);
@@ -822,7 +839,10 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 eprintln!("Warning: Flatpak inventory was not available for this report.");
             }
             let installed = inventory_software(&inv, flatpaks.as_ref(), &source);
-            let mut sources = vec![source];
+            let mut sources = Vec::new();
+            if rpm_available {
+                sources.push(source);
+            }
             if flatpaks.is_some() {
                 sources.push(PackageSource::Flatpak);
             }
@@ -1361,6 +1381,23 @@ fn format_usb_policy(policy: Option<&zorva_core::protection::UsbPolicyStatus>) -
     policy.summary()
 }
 
+fn rpm_inventory_warning(report: &zorva_ipc::LocalPackageInventory) -> Option<String> {
+    match (
+        report.inventory_reported,
+        report.rpm_inventory_last_refresh_ok,
+    ) {
+        (Some(false), _) => {
+            Some("RPM inventory is unavailable; RPM packages were not checked.".to_owned())
+        }
+        (Some(true), Some(false)) => Some(format!(
+            "RPM inventory refresh failed; matches use the inventory collected {}.",
+            report.inventory.collected_at
+        )),
+        (Some(true), Some(true)) => None,
+        _ => Some("RPM inventory availability or last refresh status is unknown.".to_owned()),
+    }
+}
+
 fn format_package_advisories(report: &zorva_ipc::LocalPackageAdvisories) -> String {
     if report.status != zorva_core::PackageDataStatus::Available {
         return "Package security advisories: unknown (data unavailable).\n".to_owned();
@@ -1597,6 +1634,77 @@ mod tests {
         assert_eq!(mode, "allowlist");
         assert!(!preview);
         assert_eq!(allowlist, ["1234:5678", "abcd:0001"]);
+    }
+
+    #[tokio::test]
+    async fn package_cli_does_not_present_missing_inventory_as_zero_packages() {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new().route("/v1/packages", get(|| async { Json(serde_json::json!({
+            "collected_at":"2026-01-01T00:00:00Z",
+            "summary":{"installed_count":0,"updates_available_count":0,"security_updates_count":0,"highest_severity":null},
+            "installed":[],"updates":[],"security_advisories":[],
+            "inventory_reported":false,"rpm_inventory_last_refresh_ok":false
+        })) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let target = format!("http://{address}");
+        let cli = Cli::try_parse_from([
+            "zorva-cli",
+            "--service-url",
+            &target,
+            "inventory",
+            "packages",
+        ])
+        .unwrap();
+        let text = run(cli).await.unwrap();
+        assert!(text.contains("inventory unavailable"));
+        assert!(!text.contains("Installed: 0"));
+        let cli = Cli::try_parse_from([
+            "zorva-cli",
+            "--service-url",
+            &target,
+            "--json",
+            "inventory",
+            "packages",
+        ])
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&run(cli).await.unwrap()).unwrap();
+        assert_eq!(json["inventory_reported"], false);
+        assert_eq!(json["rpm_inventory_last_refresh_ok"], false);
+        server.abort();
+    }
+
+    #[test]
+    fn explicit_vulnerability_feed_warns_for_missing_stale_and_old_inventory() {
+        let inventory: zorva_core::PackageInventory = serde_json::from_value(serde_json::json!({
+            "collected_at":"2026-01-01T00:00:00Z",
+            "summary":{"installed_count":0,"updates_available_count":0,"security_updates_count":0,"highest_severity":null},
+            "installed":[],"updates":[],"security_advisories":[]
+        })).unwrap();
+        let mut report = zorva_ipc::LocalPackageInventory {
+            inventory,
+            inventory_reported: Some(false),
+            rpm_inventory_last_refresh_ok: Some(false),
+        };
+        assert!(
+            rpm_inventory_warning(&report)
+                .unwrap()
+                .contains("not checked")
+        );
+        report.inventory_reported = Some(true);
+        assert!(
+            rpm_inventory_warning(&report)
+                .unwrap()
+                .contains("refresh failed")
+        );
+        report.rpm_inventory_last_refresh_ok = Some(true);
+        assert!(rpm_inventory_warning(&report).is_none());
+        report.inventory_reported = None;
+        report.rpm_inventory_last_refresh_ok = None;
+        assert!(rpm_inventory_warning(&report).unwrap().contains("unknown"));
     }
 
     #[test]

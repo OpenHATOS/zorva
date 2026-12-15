@@ -1488,7 +1488,7 @@ async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatu
 async fn get_packages(
     State(state): State<ServiceState>,
     Query(query): Query<PackagesQuery>,
-) -> Json<PackageInventory> {
+) -> Json<zorva_ipc::LocalPackageInventory> {
     let guard = state.inner.read().await;
     let mut inv = guard.packages.clone().unwrap_or_else(|| {
         let mut inventory =
@@ -1502,7 +1502,11 @@ async fn get_packages(
         inv.installed.clear();
         inv.updates.retain(|u| u.advisory_id.is_some());
     }
-    Json(inv)
+    Json(zorva_ipc::LocalPackageInventory {
+        inventory: inv,
+        inventory_reported: Some(guard.packages.is_some()),
+        rpm_inventory_last_refresh_ok: guard.rpm_inventory_last_refresh_ok,
+    })
 }
 
 async fn get_package_advisories(
@@ -2966,6 +2970,45 @@ mod tests {
             .expect("read body");
         let inv: PackageInventory = serde_json::from_slice(&bytes).expect("parse inventory");
         assert_eq!(inv.summary.installed_count, 0);
+        let report: zorva_ipc::LocalPackageInventory = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report.inventory_reported, Some(false));
+        assert_eq!(report.rpm_inventory_last_refresh_ok, None);
+    }
+
+    #[tokio::test]
+    async fn package_endpoint_reports_cached_inventory_refresh_state() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let inventory = PackageInventory::from_parts(Utc::now(), vec![], vec![], vec![]);
+        {
+            let mut guard = state.inner.write().await;
+            guard.packages = Some(inventory.clone());
+            guard.rpm_inventory_last_refresh_ok = Some(true);
+        }
+        let app = build_router(state.clone());
+        let request = || {
+            Request::builder()
+                .uri("/v1/packages?security_only=true")
+                .body(Body::empty())
+                .unwrap()
+        };
+        for expected in [true, false] {
+            if !expected {
+                state.mark_package_queries_unavailable().await;
+            }
+            let response = app.clone().oneshot(request()).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let report: zorva_ipc::LocalPackageInventory = serde_json::from_slice(&body).unwrap();
+            assert_eq!(report.inventory_reported, Some(true));
+            assert_eq!(report.rpm_inventory_last_refresh_ok, Some(expected));
+            assert_eq!(report.inventory.collected_at, inventory.collected_at);
+            serde_json::from_slice::<PackageInventory>(&body).unwrap();
+        }
+        let old: zorva_ipc::LocalPackageInventory =
+            serde_json::from_value(serde_json::to_value(inventory).unwrap()).unwrap();
+        assert_eq!(old.inventory_reported, None);
+        assert_eq!(old.rpm_inventory_last_refresh_ok, None);
     }
 
     #[tokio::test]
