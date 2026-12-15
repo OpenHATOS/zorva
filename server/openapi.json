@@ -2334,6 +2334,27 @@
         ],
         "type": "object"
       },
+      "RevokeDeviceResponseSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "enrollment": {
+            "$ref": "#/components/schemas/SyncEnrollmentSchema"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "enrollment",
+          "revoked_at"
+        ],
+        "type": "object"
+      },
       "RolloutCreateSchema": {
         "properties": {
           "failure_threshold_percent": {
@@ -4029,6 +4050,54 @@
         ],
         "type": "object"
       },
+      "TamperEventKindSchema": {
+        "enum": [
+          "invalid-unenroll-token",
+          "expired-unenroll-token",
+          "unauthorized-unenroll-attempt",
+          "policy-bundle-tampered"
+        ],
+        "type": "string"
+      },
+      "TamperEventSchema": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TamperEventKindSchema"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "detail",
+          "occurred_at"
+        ],
+        "type": "object"
+      },
+      "TamperEventsResponseSchema": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/TamperEventSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "events"
+        ],
+        "type": "object"
+      },
       "TrustedPolicyKeySchema": {
         "properties": {
           "key_id": {
@@ -4042,6 +4111,75 @@
         "required": [
           "key_id",
           "public_key_b64"
+        ],
+        "type": "object"
+      },
+      "UnenrollTokenIssueSchema": {
+        "properties": {
+          "ttl_secs": {
+            "description": "Defaults to 300 seconds, clamped to 30–3600 seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UnenrollTokenResponseSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "token": {
+            "format": "password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "token",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "UnenrollVerifyRequestSchema": {
+        "properties": {
+          "token": {
+            "format": "password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      },
+      "UnenrollVerifyResponseSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "enrollment": {
+            "$ref": "#/components/schemas/SyncEnrollmentSchema"
+          },
+          "unenrolled_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "enrollment",
+          "unenrolled_at"
         ],
         "type": "object"
       },
@@ -5963,6 +6101,64 @@
         "tags": []
       }
     },
+    "/api/v1/devices/{id}/revoke": {
+      "post": {
+        "operationId": "revoke_device",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeDeviceResponseSchema"
+                }
+              }
+            },
+            "description": "Device and certificates revoked"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": []
+      }
+    },
     "/api/v1/devices/{id}/spec": {
       "put": {
         "operationId": "update_device_spec",
@@ -6032,6 +6228,177 @@
         "tags": [
           "packs"
         ]
+      }
+    },
+    "/api/v1/devices/{id}/tamper-events": {
+      "get": {
+        "operationId": "get_tamper_events",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TamperEventsResponseSchema"
+                }
+              }
+            },
+            "description": "Device tamper events"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/unenroll": {
+      "post": {
+        "operationId": "verify_unenroll",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnenrollVerifyRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnenrollVerifyResponseSchema"
+                }
+              }
+            },
+            "description": "Token consumed and device unenrolled"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "403": {
+            "description": "Invalid, expired, consumed or mismatched token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/unenroll-token": {
+      "post": {
+        "operationId": "issue_unenroll_token",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/UnenrollTokenIssueSchema"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnenrollTokenResponseSchema"
+                }
+              }
+            },
+            "description": "Single-use token issued"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Store or token generation failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": []
       }
     },
     "/api/v1/enroll/code": {

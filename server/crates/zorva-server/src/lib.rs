@@ -1099,6 +1099,10 @@ async fn healthz() -> &'static str {
     escrow_recovery_key,
     reveal_recovery_key,
     get_recovery_key_audit,
+    issue_unenroll_token,
+    verify_unenroll,
+    get_tamper_events,
+    revoke_device,
     readyz,
     get_ca_pem,
     get_policy_keys,
@@ -2189,6 +2193,16 @@ async fn sign_device_bundle(
         })
 }
 
+#[utoipa::path(post, path = "/api/v1/devices/{id}/unenroll-token", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = Option<api_schema::UnenrollTokenIssueSchema>,
+    responses((status = 201, description = "Single-use token issued", body = api_schema::UnenrollTokenResponseSchema),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Store or token generation failure")))]
 async fn issue_unenroll_token(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2256,6 +2270,14 @@ async fn issue_unenroll_token(
     ))
 }
 
+#[utoipa::path(post, path = "/api/v1/devices/{id}/unenroll",
+    params(("id" = String, Path, description = "Device UUID")),
+    request_body = api_schema::UnenrollVerifyRequestSchema,
+    responses((status = 200, description = "Token consumed and device unenrolled", body = api_schema::UnenrollVerifyResponseSchema),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 403, description = "Invalid, expired, consumed or mismatched token"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Store failure")))]
 async fn verify_unenroll(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2442,6 +2464,13 @@ async fn verify_unenroll_memory(
     }))
 }
 
+#[utoipa::path(get, path = "/api/v1/devices/{id}/tamper-events", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID")),
+    responses((status = 200, description = "Device tamper events", body = api_schema::TamperEventsResponseSchema),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Store failure")))]
 async fn get_tamper_events(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2665,6 +2694,15 @@ async fn renew_cert(
     }))
 }
 
+#[utoipa::path(post, path = "/api/v1/devices/{id}/revoke", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses((status = 200, description = "Device and certificates revoked", body = api_schema::RevokeDeviceResponseSchema),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Store failure")))]
 async fn revoke_device(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3107,6 +3145,107 @@ mod tests {
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
             );
         }
+    }
+
+    #[test]
+    fn lifecycle_openapi_matches_wire_types_and_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let device_id = DeviceId::new();
+        let now = Utc::now();
+        let issue = UnenrollTokenIssueRequest {
+            ttl_secs: Some(300),
+        };
+        let token = UnenrollTokenResponse {
+            device_id,
+            token: "example".into(),
+            expires_at: now,
+        };
+        let verify = UnenrollVerifyRequest {
+            token: "example".into(),
+        };
+        let verified = UnenrollVerifyResponse {
+            device_id,
+            enrollment: EnrollmentState::Revoked,
+            unenrolled_at: now,
+        };
+        let revoke = RevokeDeviceResponse {
+            device_id,
+            enrollment: EnrollmentState::Revoked,
+            revoked_at: now,
+        };
+        let event = TamperEvent {
+            id: uuid::Uuid::new_v4(),
+            kind: TamperEventKind::InvalidUnenrollToken,
+            detail: "invalid".into(),
+            occurred_at: now,
+        };
+        let wrapper = TamperEventsResponse {
+            events: vec![event.clone()],
+        };
+        for (schema, wire) in [
+            (
+                "UnenrollTokenIssueSchema",
+                serde_json::to_value(issue).unwrap(),
+            ),
+            (
+                "UnenrollTokenResponseSchema",
+                serde_json::to_value(token).unwrap(),
+            ),
+            (
+                "UnenrollVerifyRequestSchema",
+                serde_json::to_value(verify).unwrap(),
+            ),
+            (
+                "UnenrollVerifyResponseSchema",
+                serde_json::to_value(verified).unwrap(),
+            ),
+            (
+                "RevokeDeviceResponseSchema",
+                serde_json::to_value(revoke).unwrap(),
+            ),
+            ("TamperEventSchema", serde_json::to_value(event).unwrap()),
+            (
+                "TamperEventsResponseSchema",
+                serde_json::to_value(wrapper).unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][schema]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        let issue = &spec["paths"]["/api/v1/devices/{id}/unenroll-token"]["post"];
+        assert_eq!(issue["security"][0]["admin_session"], serde_json::json!([]));
+        assert_ne!(issue["requestBody"]["required"], true);
+        assert!(
+            issue["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+        );
+        assert!(
+            spec["paths"]["/api/v1/devices/{id}/unenroll"]["post"]
+                .get("security")
+                .is_none()
+        );
+        assert_eq!(
+            spec["paths"]["/api/v1/devices/{id}/revoke"]["post"]["security"][0]["admin_session"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["TamperEventKindSchema"]["enum"],
+            serde_json::json!([
+                "invalid-unenroll-token",
+                "expired-unenroll-token",
+                "unauthorized-unenroll-attempt",
+                "policy-bundle-tampered"
+            ])
+        );
     }
 
     #[test]

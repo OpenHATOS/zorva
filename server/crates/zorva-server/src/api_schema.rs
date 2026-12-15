@@ -4,6 +4,78 @@
 //! need to depend on `OpenAPI` tooling. Tests compare their fields to wire types.
 
 #[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes unenrollment token issuance")]
+pub(crate) struct UnenrollTokenIssueSchema {
+    /// Defaults to 300 seconds, clamped to 30–3600 seconds.
+    ttl_secs: Option<u64>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes unenrollment token issuance")]
+pub(crate) struct UnenrollTokenResponseSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    #[schema(format = Password)]
+    token: String,
+    #[schema(format = DateTime)]
+    expires_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes unenrollment token redemption")]
+pub(crate) struct UnenrollVerifyRequestSchema {
+    #[schema(format = Password)]
+    token: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes unenrollment token redemption")]
+pub(crate) struct UnenrollVerifyResponseSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    enrollment: SyncEnrollmentSchema,
+    #[schema(format = DateTime)]
+    unenrolled_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device revocation")]
+pub(crate) struct RevokeDeviceResponseSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    enrollment: SyncEnrollmentSchema,
+    #[schema(format = DateTime)]
+    revoked_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "kebab-case")]
+#[expect(dead_code, reason = "describes device tamper events")]
+pub(crate) enum TamperEventKindSchema {
+    InvalidUnenrollToken,
+    ExpiredUnenrollToken,
+    UnauthorizedUnenrollAttempt,
+    PolicyBundleTampered,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device tamper events")]
+pub(crate) struct TamperEventSchema {
+    #[schema(format = "uuid")]
+    id: String,
+    kind: TamperEventKindSchema,
+    detail: String,
+    #[schema(format = DateTime)]
+    occurred_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device tamper events")]
+pub(crate) struct TamperEventsResponseSchema {
+    events: Vec<TamperEventSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes recovery key escrow")]
 pub(crate) struct EscrowRecoveryKeyRequestSchema {
     key_id: String,
