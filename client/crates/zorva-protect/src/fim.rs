@@ -25,6 +25,9 @@ pub const MAX_HASH_BYTES: u64 = 8 * 1024 * 1024;
 pub struct FimMetadata {
     /// Hex-encoded SHA-256, empty when the file exceeds [`MAX_HASH_BYTES`].
     pub sha256: String,
+    /// Size and modification timestamps for files that exceed the hash limit.
+    #[serde(default)]
+    pub unhashed_fingerprint: Option<String>,
     /// Permission bits including setuid and setgid bits.
     pub mode: u32,
     /// Owning user ID.
@@ -152,6 +155,16 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
         path.to_owned(),
         FimMetadata {
             sha256: digest(path.as_ref(), &metadata)?,
+            unhashed_fingerprint: (metadata.len() > MAX_HASH_BYTES).then(|| {
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    metadata.len(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec()
+                )
+            }),
             mode: metadata.mode() & 0o7777,
             uid: metadata.uid(),
             gid: metadata.gid(),
@@ -203,15 +216,25 @@ pub fn diff(previous: &FimBaseline, current: &FimBaseline) -> Vec<FimChange> {
                 current: None,
                 permission_changed: false,
             }),
-            Some(new) if new != old => changes.push(FimChange {
-                path: path.clone(),
-                kind: FimChangeKind::Modified,
-                previous: Some(old.clone()),
-                current: Some(new.clone()),
-                permission_changed: new.mode != old.mode
+            Some(new)
+                if new.sha256 != old.sha256
+                    || new.mode != old.mode
                     || new.uid != old.uid
-                    || new.gid != old.gid,
-            }),
+                    || new.gid != old.gid
+                    || (old.unhashed_fingerprint.is_some()
+                        && new.unhashed_fingerprint.is_some()
+                        && old.unhashed_fingerprint != new.unhashed_fingerprint) =>
+            {
+                changes.push(FimChange {
+                    path: path.clone(),
+                    kind: FimChangeKind::Modified,
+                    previous: Some(old.clone()),
+                    current: Some(new.clone()),
+                    permission_changed: new.mode != old.mode
+                        || new.uid != old.uid
+                        || new.gid != old.gid,
+                });
+            }
             Some(_) => {}
         }
     }
@@ -306,6 +329,34 @@ mod tests {
         let mut infinite = std::io::repeat(0);
         let error = hash_bounded(&mut infinite).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn reports_metadata_changes_for_unhashed_files_without_upgrade_noise() {
+        use std::io::{Seek as _, Write as _};
+        let dir = scratch("large-change");
+        let path = dir.join("large");
+        let mut file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_HASH_BYTES + 1).unwrap();
+        let before = capture(std::slice::from_ref(&path)).unwrap();
+        let metadata = &before[path.to_str().unwrap()];
+        assert_eq!(metadata.sha256, "");
+        assert!(metadata.unhashed_fingerprint.is_some());
+        let mut legacy = before.clone();
+        legacy
+            .get_mut(path.to_str().unwrap())
+            .unwrap()
+            .unhashed_fingerprint = None;
+        assert_eq!(diff(&legacy, &before), []);
+        file.seek(std::io::SeekFrom::Start(0)).unwrap();
+        file.write_all(b"change").unwrap();
+        file.sync_all().unwrap();
+        let after = capture(std::slice::from_ref(&path)).unwrap();
+        let changes = diff(&before, &after);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, FimChangeKind::Modified);
+        assert_eq!(changes[0].current.as_ref().unwrap().sha256, "");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

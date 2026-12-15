@@ -219,7 +219,8 @@ impl Store {
                 sha256 TEXT NOT NULL,
                 mode INTEGER NOT NULL,
                 uid INTEGER NOT NULL,
-                gid INTEGER NOT NULL
+                gid INTEGER NOT NULL,
+                unhashed_fingerprint TEXT
             );
 
             CREATE TABLE IF NOT EXISTS fim_state (
@@ -265,6 +266,23 @@ impl Store {
             .any(|name| name == "execution_outcome");
         if !has_execution_outcome {
             conn.execute("ALTER TABLE events ADD COLUMN execution_outcome TEXT", [])?;
+        }
+        Self::migrate_fim_schema(&conn)?;
+        Ok(())
+    }
+
+    fn migrate_fim_schema(conn: &Connection) -> Result<(), StoreError> {
+        let mut fim_columns = conn.prepare("PRAGMA table_info(fim_baseline)")?;
+        let has_fingerprint = fim_columns
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "unhashed_fingerprint");
+        if !has_fingerprint {
+            conn.execute(
+                "ALTER TABLE fim_baseline ADD COLUMN unhashed_fingerprint TEXT",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -763,7 +781,7 @@ impl Store {
     pub fn load_fim_baseline(&self) -> Result<crate::fim::FimBaseline, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT path, sha256, mode, uid, gid
+            "SELECT path, sha256, mode, uid, gid, unhashed_fingerprint
              FROM fim_baseline
              ORDER BY path ASC",
         )?;
@@ -772,6 +790,7 @@ impl Store {
                 row.get::<_, String>(0)?,
                 crate::fim::FimMetadata {
                     sha256: row.get(1)?,
+                    unhashed_fingerprint: row.get(5)?,
                     mode: u32::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
                     uid: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                     gid: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
@@ -831,8 +850,8 @@ impl Store {
         tx.execute("INSERT OR IGNORE INTO fim_state (singleton) VALUES (1)", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO fim_baseline (path, sha256, mode, uid, gid)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO fim_baseline (path, sha256, mode, uid, gid, unhashed_fingerprint)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for (path, metadata) in baseline {
                 stmt.execute((
@@ -841,6 +860,7 @@ impl Store {
                     i64::from(metadata.mode),
                     i64::from(metadata.uid),
                     i64::from(metadata.gid),
+                    &metadata.unhashed_fingerprint,
                 ))?;
             }
         }
@@ -991,6 +1011,7 @@ mod tests {
             "/etc/sudoers.d/example".to_owned(),
             crate::fim::FimMetadata {
                 sha256: "aa".repeat(32),
+                unhashed_fingerprint: Some("8388609:1:2:3:4".into()),
                 mode: 0o440,
                 uid: 0,
                 gid: 0,
@@ -1016,6 +1037,7 @@ mod tests {
             "/etc/example".into(),
             crate::fim::FimMetadata {
                 sha256: "abc".into(),
+                unhashed_fingerprint: None,
                 mode: 0o644,
                 uid: 0,
                 gid: 0,
@@ -1060,6 +1082,10 @@ mod tests {
                 .load_fim_baseline()
                 .unwrap()
                 .contains_key("/etc/example")
+        );
+        assert_eq!(
+            store.load_fim_baseline().unwrap()["/etc/example"].unhashed_fingerprint,
+            None
         );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();

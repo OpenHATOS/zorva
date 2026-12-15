@@ -660,6 +660,12 @@ a permission change. Files larger than 8 MiB are recorded without a digest, and
 symbolic links are skipped. The standalone service uses `EEP_FIM_PATHS` and
 `EEP_FIM_INTERVAL_SECS`.
 
+For files above the hash limit, the agent also records size and modification
+and change timestamps. It reports changes to those values as unverified; they
+do not prove that file content changed, and unchanged metadata does not prove
+that content is intact. Existing baselines acquire these values on the next
+successful scan without a one-time change alert.
+
 Alerts identify content changes and changes to mode, user ID, or group ID.
 If a file crosses the hash size limit, the alert reports that its digest
 availability changed without claiming that its content changed.

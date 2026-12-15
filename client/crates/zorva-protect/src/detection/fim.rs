@@ -96,6 +96,14 @@ fn change_summary(change: &fim::FimChange) -> String {
                 "content changed".to_owned()
             });
         }
+        if old.unhashed_fingerprint.is_some()
+            && new.unhashed_fingerprint.is_some()
+            && old.unhashed_fingerprint != new.unhashed_fingerprint
+        {
+            details.push(
+                "unhashed file size or timestamps changed; content was not verified".to_owned(),
+            );
+        }
         if old.mode != new.mode {
             details.push(format!("mode {:04o} to {:04o}", old.mode, new.mode));
         }
@@ -221,12 +229,14 @@ mod tests {
     fn summary_reports_content_and_permission_changes_without_guessing_large_file_content() {
         let old = fim::FimMetadata {
             sha256: "old".into(),
+            unhashed_fingerprint: None,
             mode: 0o600,
             uid: 1,
             gid: 2,
         };
         let mut new = fim::FimMetadata {
             sha256: "new".into(),
+            unhashed_fingerprint: None,
             mode: 0o644,
             uid: 3,
             gid: 4,
@@ -247,6 +257,16 @@ mod tests {
         change.current = Some(new);
         let summary = change_summary(&change);
         assert!(summary.contains("digest availability changed"));
+        assert!(!summary.contains("content changed"));
+        let mut previous = change.previous.take().unwrap();
+        let mut current = change.current.take().unwrap();
+        previous.sha256.clear();
+        previous.unhashed_fingerprint = Some("old".into());
+        current.unhashed_fingerprint = Some("new".into());
+        change.previous = Some(previous);
+        change.current = Some(current);
+        let summary = change_summary(&change);
+        assert!(summary.contains("content was not verified"));
         assert!(!summary.contains("content changed"));
     }
 
