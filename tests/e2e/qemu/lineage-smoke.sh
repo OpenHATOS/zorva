@@ -11,6 +11,7 @@ fi
 # Set ZORVA_LINEAGE_AGENT_OVERRIDE to test a replacement binary in the RPM guest.
 # Set ZORVA_LINEAGE_FIM=1 to run the confined FIM check and exit before lineage.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+python3 "$root/tests/e2e/qemu/check-host-capacity.py" "$root/target"
 base="$root/target/qemu-cache/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
 run_dir=$(mktemp -d "$root/target/lineage-vm-XXXXXX")
 vm_pid=
