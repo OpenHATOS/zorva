@@ -41,6 +41,62 @@ pub(crate) struct ApproveSubnetsRequest {
     pub subnets: Vec<String>,
 }
 
+// Schema-only copies keep OpenAPI tooling out of the permissive client crate.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI schema")]
+#[serde(rename_all = "snake_case")]
+enum PrivateResourceKindSchema {
+    Node,
+    SubnetCidr,
+    DnsAlias,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI schema")]
+struct PrivateResourceSchema {
+    resource_id: String,
+    name: String,
+    kind: PrivateResourceKindSchema,
+    target: String,
+    dns_alias: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI schema")]
+#[serde(rename_all = "snake_case")]
+enum RequiredMeshStateSchema {
+    Compliant,
+    AtRisk,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI schema")]
+struct PosturePredicateSchema {
+    require_state: Option<RequiredMeshStateSchema>,
+    #[serde(default)]
+    require_checks: Vec<String>,
+    #[serde(default)]
+    allow_excepted: bool,
+    max_result_age_secs: Option<i64>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI schema")]
+struct AccessGrantSchema {
+    grant_id: String,
+    name: String,
+    #[serde(default)]
+    source_groups: Vec<String>,
+    #[serde(default)]
+    destination_resources: Vec<String>,
+    #[serde(default)]
+    ports: Vec<String>,
+    #[serde(default)]
+    posture: PosturePredicateSchema,
+    #[schema(format = DateTime)]
+    expires_at: Option<String>,
+}
+
 /// Registers a device's `WireGuard` public key and endpoints and allocates overlay IPs (`POST /api/v1/mesh/register`).
 ///
 /// # Errors
@@ -602,6 +658,11 @@ async fn postgres_grants(pool: &sqlx::PgPool) -> Result<Vec<AccessGrant>, ApiErr
 }
 
 /// Lists private resources (admin-only).
+#[utoipa::path(get, path = "/api/v1/mesh/resources", security(("admin_session" = [])),
+    responses((status = 200, description = "Private resources", body = [PrivateResourceSchema]),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn list_resources(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -616,6 +677,14 @@ pub(crate) async fn list_resources(
 }
 
 /// Creates or updates a private resource (admin-only).
+#[utoipa::path(post, path = "/api/v1/mesh/resources", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = PrivateResourceSchema,
+    responses((status = 201, description = "Resource created or updated", body = PrivateResourceSchema),
+              (status = 400, description = "Invalid resource"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn upsert_resource(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -660,6 +729,14 @@ pub(crate) async fn upsert_resource(
 }
 
 /// Deletes a private resource (admin-only).
+#[utoipa::path(delete, path = "/api/v1/mesh/resources/{id}", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Resource ID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses((status = 204, description = "Resource deleted"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Resource not found"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn delete_resource(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -692,6 +769,11 @@ pub(crate) async fn delete_resource(
 }
 
 /// Lists posture-gated access grants (admin-only).
+#[utoipa::path(get, path = "/api/v1/mesh/grants", security(("admin_session" = [])),
+    responses((status = 200, description = "Access grants", body = [AccessGrantSchema]),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn list_grants(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -706,6 +788,14 @@ pub(crate) async fn list_grants(
 }
 
 /// Creates or updates a posture-gated access grant (admin-only).
+#[utoipa::path(post, path = "/api/v1/mesh/grants", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = AccessGrantSchema,
+    responses((status = 201, description = "Grant created or updated", body = AccessGrantSchema),
+              (status = 400, description = "Invalid grant"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn upsert_grant(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -739,6 +829,14 @@ pub(crate) async fn upsert_grant(
 }
 
 /// Deletes a posture-gated access grant (admin-only).
+#[utoipa::path(delete, path = "/api/v1/mesh/grants/{id}", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Grant ID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses((status = 204, description = "Grant deleted"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Grant not found"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn delete_grant(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,

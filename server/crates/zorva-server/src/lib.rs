@@ -1093,6 +1093,12 @@ async fn healthz() -> &'static str {
     get_policy_keys,
     enroll_csr,
     enrollment::enroll_with_code,
+    mesh::list_resources,
+    mesh::upsert_resource,
+    mesh::delete_resource,
+    mesh::list_grants,
+    mesh::upsert_grant,
+    mesh::delete_grant,
     renew_cert,
     sync_device,
     list_devices,
@@ -3050,6 +3056,78 @@ mod tests {
                     .iter()
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
             );
+        }
+    }
+
+    #[test]
+    fn mesh_resource_and_grant_openapi_match_wire_types_and_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let resource: zorva_core::PrivateResource = serde_json::from_value(serde_json::json!({
+            "resource_id": "db", "name": "Database", "kind": "subnet_cidr", "target": "10.0.0.0/24"
+        }))
+        .unwrap();
+        let grant: zorva_core::AccessGrant = serde_json::from_value(serde_json::json!({
+            "grant_id": "g1", "name": "Database access"
+        }))
+        .unwrap();
+        for (schema, wire) in [
+            (
+                "PrivateResourceSchema",
+                serde_json::to_value(resource).unwrap(),
+            ),
+            ("AccessGrantSchema", serde_json::to_value(&grant).unwrap()),
+            (
+                "PosturePredicateSchema",
+                serde_json::to_value(&grant.posture).unwrap(),
+            ),
+        ] {
+            let properties = spec["components"]["schemas"][schema]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["AccessGrantSchema"]["required"],
+            serde_json::json!(["grant_id", "name"])
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["PrivateResourceKindSchema"]["enum"],
+            serde_json::json!(["node", "subnet_cidr", "dns_alias"])
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["RequiredMeshStateSchema"]["enum"],
+            serde_json::json!(["compliant", "at_risk"])
+        );
+        assert!(
+            spec["components"]["schemas"]["PosturePredicateSchema"]
+                .get("required")
+                .is_none()
+        );
+        for (path, method) in [
+            ("/api/v1/mesh/resources", "get"),
+            ("/api/v1/mesh/resources", "post"),
+            ("/api/v1/mesh/resources/{id}", "delete"),
+            ("/api/v1/mesh/grants", "get"),
+            ("/api/v1/mesh/grants", "post"),
+            ("/api/v1/mesh/grants/{id}", "delete"),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert_eq!(
+                operation["security"][0]["admin_session"],
+                serde_json::json!([])
+            );
+            if method != "get" {
+                assert!(
+                    operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+                );
+            }
         }
     }
 

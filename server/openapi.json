@@ -1,6 +1,49 @@
 {
   "components": {
     "schemas": {
+      "AccessGrantSchema": {
+        "properties": {
+          "destination_resources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "ports": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "posture": {
+            "$ref": "#/components/schemas/PosturePredicateSchema"
+          },
+          "source_groups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "grant_id",
+          "name"
+        ],
+        "type": "object"
+      },
       "AlertChannelKindSchema": {
         "enum": [
           "smtp",
@@ -1541,6 +1584,74 @@
         ],
         "type": "object"
       },
+      "PosturePredicateSchema": {
+        "properties": {
+          "allow_excepted": {
+            "type": "boolean"
+          },
+          "max_result_age_secs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "require_checks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "require_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RequiredMeshStateSchema"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PrivateResourceKindSchema": {
+        "enum": [
+          "node",
+          "subnet_cidr",
+          "dns_alias"
+        ],
+        "type": "string"
+      },
+      "PrivateResourceSchema": {
+        "properties": {
+          "dns_alias": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PrivateResourceKindSchema"
+          },
+          "name": {
+            "type": "string"
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource_id",
+          "name",
+          "kind",
+          "target"
+        ],
+        "type": "object"
+      },
       "ProcessContextSchema": {
         "properties": {
           "ancestors": {
@@ -1752,6 +1863,13 @@
           }
         ],
         "description": "A package inventory response and its report availability."
+      },
+      "RequiredMeshStateSchema": {
+        "enum": [
+          "compliant",
+          "at_risk"
+        ],
+        "type": "string"
       },
       "ResolvedCheckSchema": {
         "properties": {
@@ -5449,6 +5567,298 @@
         "summary": "Deletes a device group (admin-only).",
         "tags": [
           "fleet"
+        ]
+      }
+    },
+    "/api/v1/mesh/grants": {
+      "get": {
+        "operationId": "list_grants",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AccessGrantSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Access grants"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists posture-gated access grants (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      },
+      "post": {
+        "operationId": "upsert_grant",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccessGrantSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessGrantSchema"
+                }
+              }
+            },
+            "description": "Grant created or updated"
+          },
+          "400": {
+            "description": "Invalid grant"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Creates or updates a posture-gated access grant (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
+    "/api/v1/mesh/grants/{id}": {
+      "delete": {
+        "operationId": "delete_grant",
+        "parameters": [
+          {
+            "description": "Grant ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Grant deleted"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Grant not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Deletes a posture-gated access grant (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
+    "/api/v1/mesh/resources": {
+      "get": {
+        "operationId": "list_resources",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PrivateResourceSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Private resources"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists private resources (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      },
+      "post": {
+        "operationId": "upsert_resource",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrivateResourceSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrivateResourceSchema"
+                }
+              }
+            },
+            "description": "Resource created or updated"
+          },
+          "400": {
+            "description": "Invalid resource"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Creates or updates a private resource (admin-only).",
+        "tags": [
+          "mesh"
+        ]
+      }
+    },
+    "/api/v1/mesh/resources/{id}": {
+      "delete": {
+        "operationId": "delete_resource",
+        "parameters": [
+          {
+            "description": "Resource ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Resource deleted"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Resource not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Deletes a private resource (admin-only).",
+        "tags": [
+          "mesh"
         ]
       }
     },
