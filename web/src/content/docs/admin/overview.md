@@ -674,6 +674,15 @@ These USB decisions are recorded, not enforced: nothing is ejected, unmounted
 or remounted read-only. Use the events to review devices and to build an
 allowlist before you rely on the policy.
 
+The separate `usb.mass_storage_blocked` check reports an inactive USBGuard
+service as a failure. When USBGuard is active, the check reports an error
+because it cannot yet verify the effective policy or attached devices. It does
+not change USBGuard configuration automatically. An administrator must review
+the active policy and connected devices. Existing USBGuard configuration and
+service state remain in place. [USBGuard evaluates rules in
+order](https://usbguard.github.io/documentation/rule-language), so a rule's
+presence in a file does not by itself prove that storage is blocked.
+
 To change the local reporting policy without restarting, run as root:
 
 ```sh
