@@ -5108,7 +5108,7 @@
             "description": "Missing administrator session"
           },
           "404": {
-            "description": "Device not found in the in-memory store"
+            "description": "Device not found"
           },
           "500": {
             "description": "Store failure"

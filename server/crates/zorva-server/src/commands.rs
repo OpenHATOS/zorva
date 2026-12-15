@@ -215,7 +215,7 @@ async fn enqueue_postgres(
     responses((status = 200, description = "Signed commands and their lifecycle", body = [crate::api_schema::SyncSignedCommandSchema]),
               (status = 400, description = "Invalid device UUID"),
               (status = 401, description = "Missing administrator session"),
-              (status = 404, description = "Device not found in the in-memory store"),
+              (status = 404, description = "Device not found"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn list_device_commands(
     State(state): State<AppState>,
@@ -226,19 +226,25 @@ pub(crate) async fn list_device_commands(
     let list = match &state.store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
-                "SELECT envelope FROM device_commands WHERE device_id = $1 ORDER BY sequence DESC",
+                "SELECT c.envelope FROM devices d LEFT JOIN device_commands c ON c.device_id = d.id WHERE d.id = $1 ORDER BY c.sequence DESC",
             )
             .bind(device_id.as_uuid())
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
+            if rows.is_empty() {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
             rows.into_iter()
-                .map(|r| -> Result<SignedRemoteCommand, ApiError> {
-                    let env: sqlx::types::Json<SignedRemoteCommand> =
-                        r.try_get("envelope").map_err(|_| ApiError::Internal)?;
-                    Ok(env.0)
+                .map(|row| {
+                    row.try_get::<Option<sqlx::types::Json<SignedRemoteCommand>>, _>("envelope")
+                        .map_err(|_| ApiError::Internal)
                 })
                 .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .map(|value| value.0)
+                .collect()
         }
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
@@ -458,6 +464,73 @@ mod tests {
         EnqueueCommandRequest, PasskeyAssertionRequest, PasskeyCredentialRecord, RemoteCommandKind,
         SignedRemoteCommand, SyncResponse, generate_random_b64,
     };
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_command_list_distinguishes_missing_and_empty_devices() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) =
+            crate::tests::create_test_admin_session(&state, AdminRole::Owner).await;
+        let missing = DeviceId::new();
+        let existing = DeviceId::new();
+        crate::tests::register_test_device(&app, existing, "command-list-postgres").await;
+        let list = |id: DeviceId| {
+            Request::builder()
+                .uri(format!("/api/v1/devices/{id}/commands"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(list(missing)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app.clone().oneshot(list(existing)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<SignedRemoteCommand>>(&body)
+                .unwrap()
+                .len(),
+            0
+        );
+        let request = EnqueueCommandRequest {
+            kind: RemoteCommandKind::Lock,
+            expires_in_secs: None,
+            wipe_confirm_hostname: None,
+            wipe_target_device: None,
+            wipe_passkey_assertion: None,
+        };
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{existing}/commands"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = app.oneshot(list(existing)).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<SignedRemoteCommand>>(&body)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn pending_commands_replay_until_terminal_and_expire() {

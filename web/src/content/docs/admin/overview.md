@@ -366,6 +366,8 @@ Use an administrator session to send `POST /api/v1/devices/{id}/commands`
 with `{"kind":"isolate_host"}` to isolate a device, or
 `{"kind":"release_isolation"}` to release it. Check the result with
 `GET /api/v1/devices/{id}/commands`.
+The list returns 404 if the device does not exist and an empty array if it
+exists but has no commands.
 
 The agent verifies the signed command and applies it during authenticated HTTPS
 sync. The server accepts results from the enrolled device certificate. If the
