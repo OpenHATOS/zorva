@@ -231,7 +231,12 @@ sys.exit(1)
         if [[ "$3" == 1 ]]; then
           echo 'Diagnostic read from the agent mount namespace:'
           nsenter -t "$service_pid" -m -- ls -l "/proc/$parent/comm" "/proc/$parent/stat" || true
-          sed -n '/^Cap\(Inh\|Prm\|Eff\|Bnd\|Amb\):/p' "/proc/$service_pid/status" || true
+          echo 'Agent credentials and process mount:'
+          sed -n '/^\(Uid\|Gid\|Groups\|CapInh\|CapPrm\|CapEff\|CapBnd\|CapAmb\|NoNewPrivs\):/p' "/proc/$service_pid/status" || true
+          awk '$5 == "/proc" {print}' "/proc/$service_pid/mountinfo" || true
+          echo 'Agent and missing parent user namespaces:'
+          readlink "/proc/$service_pid/ns/user" "/proc/$parent/ns/user" || true
+          sed -n '/^\(Uid\|Gid\):/p' "/proc/$parent/status" || true
         fi
       fi
       break
