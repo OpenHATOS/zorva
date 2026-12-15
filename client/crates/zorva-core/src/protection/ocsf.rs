@@ -185,7 +185,17 @@ struct OcsfAttack {
 #[derive(Serialize)]
 struct OcsfObservable {
     name: &'static str,
+    type_id: u32,
+    #[serde(rename = "type")]
+    type_name: &'static str,
     value: String,
+}
+
+#[derive(Serialize)]
+struct OcsfUnmapped {
+    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -217,6 +227,7 @@ pub struct OcsfEvent {
     message: String,
     finding_info: OcsfFindingInfo,
     observables: Vec<OcsfObservable>,
+    unmapped: OcsfUnmapped,
     #[serde(skip_serializing_if = "Option::is_none")]
     actor: Option<OcsfActor>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -239,12 +250,16 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         None => (None, None),
     };
     let mut observables = vec![OcsfObservable {
-        name: "target",
+        name: "unmapped.target",
+        type_id: 99,
+        type_name: "Zorva target",
         value: event.target.clone(),
     }];
     if let Some(rule) = &event.rule_name {
         observables.push(OcsfObservable {
-            name: "rule",
+            name: "unmapped.rule",
+            type_id: 99,
+            type_name: "Zorva rule",
             value: rule.clone(),
         });
     }
@@ -295,6 +310,10 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
                 .map(|process| process.lineage.clone()),
         },
         observables,
+        unmapped: OcsfUnmapped {
+            target: event.target.clone(),
+            rule: event.rule_name.clone(),
+        },
         actor,
         attacks: event
             .techniques()
@@ -357,6 +376,26 @@ mod tests {
 
     fn json(event: &SecurityEvent) -> serde_json::Value {
         serde_json::to_value(project(event)).expect("serialize")
+    }
+
+    #[test]
+    fn observables_have_types_and_reference_present_values() {
+        let mut sample = event(EventKind::FileMalicious, AlertSeverity::High);
+        for include_rule in [true, false] {
+            if !include_rule {
+                sample.rule_name = None;
+            }
+            let value = json(&sample);
+            let observables = value["observables"].as_array().unwrap();
+            assert_eq!(observables.len(), if include_rule { 2 } else { 1 });
+            for observable in observables {
+                assert_eq!(observable["type_id"], 99);
+                assert!(observable["type"].as_str().is_some_and(|s| !s.is_empty()));
+                let name = observable["name"].as_str().unwrap();
+                let pointer = format!("/{}", name.replace('.', "/"));
+                assert_eq!(value.pointer(&pointer), Some(&observable["value"]));
+            }
+        }
     }
 
     #[test]

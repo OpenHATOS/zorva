@@ -1260,7 +1260,10 @@ acknowledges each stored batch. Administrators can read the recent reports
 from `GET /api/v1/devices/{id}/protection/events`. For a SIEM, read the recent
 events of the whole fleet as newline-delimited OCSF JSON from
 `GET /api/v1/protection/events/ocsf?limit=1000`, which includes a `device_id`
-field in each line.
+field in each line. The OCSF `unmapped` object contains the Zorva target and,
+when available, the matching rule. Observables refer to `unmapped.target` and
+`unmapped.rule` with type ID 99 (Other). Update consumers that previously
+selected observables by the names `target` or `rule`.
 
 The server publishes an OpenAPI document at `GET /api/v1/openapi.json`
 on its main listener. It describes the health and readiness checks, the device

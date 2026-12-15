@@ -269,6 +269,9 @@ mod tests {
         );
         assert_eq!(ocsf["device_id"], device_id.to_string());
         assert!(ocsf.get("class_uid").is_some());
+        assert_eq!(ocsf["observables"][0]["type_id"], 99);
+        assert_eq!(ocsf["observables"][0]["name"], "unmapped.target");
+        assert_eq!(ocsf["unmapped"]["target"], "/tmp/fixture");
         let native: serde_json::Value = serde_json::from_slice(
             &webhook_payload(WebhookFormat::Native, device_id, &event).unwrap(),
         )
