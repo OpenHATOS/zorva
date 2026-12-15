@@ -79,6 +79,8 @@ pub enum PolkitAction {
     ChecksConfirm,
     /// Read detailed protection events, quarantine entries, and custom rules.
     ProtectionRead,
+    /// Change the local USB reporting policy.
+    ManageUsbPolicy,
 }
 
 impl PolkitAction {
@@ -92,6 +94,7 @@ impl PolkitAction {
             Self::ChecksRun => "org.openhatos.zorva.checks.run",
             Self::ChecksConfirm => "org.openhatos.zorva.checks.confirm",
             Self::ProtectionRead => "org.openhatos.zorva.protection.read",
+            Self::ManageUsbPolicy => "org.openhatos.zorva.protection.usb-policy",
         }
     }
 }

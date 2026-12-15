@@ -33,6 +33,44 @@ pub struct Store {
 }
 
 impl Store {
+    /// Loads the locally configured USB reporting policy, if one was saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the database or stored policy cannot be read.
+    pub fn load_usb_policy(
+        &self,
+    ) -> Result<Option<zorva_core::protection::UsbPolicyUpdate>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT config_json FROM usb_policy_config WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|text| {
+            serde_json::from_str(&text)
+                .map_err(|error| StoreError::CorruptRecord(error.to_string()))
+        })
+        .transpose()
+    }
+
+    /// Saves the local USB reporting policy atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the policy cannot be serialized or saved.
+    pub fn save_usb_policy(
+        &self,
+        policy: &zorva_core::protection::UsbPolicyUpdate,
+    ) -> Result<(), StoreError> {
+        let raw = serde_json::to_string(policy)
+            .map_err(|error| StoreError::CorruptRecord(error.to_string()))?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute("INSERT INTO usb_policy_config (singleton, config_json) VALUES (1, ?1) ON CONFLICT(singleton) DO UPDATE SET config_json = excluded.config_json", [raw])?;
+        Ok(())
+    }
     /// Opens or creates the SQLite database at `path` and runs schema initialization.
     ///
     /// # Errors
@@ -131,6 +169,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS agent_state (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 snapshot TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS usb_policy_config (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                config_json TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS events (
@@ -889,6 +932,21 @@ fn parse_persistence_vector(raw: &str) -> Result<PersistenceVector, StoreError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_policy_survives_database_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let policy = zorva_core::protection::UsbPolicyUpdate {
+            mode: "allowlist".into(),
+            allowlist: vec!["1234:5678".into()],
+        };
+        let store = Store::open(&path).unwrap();
+        store.save_usb_policy(&policy).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.load_usb_policy().unwrap(), Some(policy));
+    }
 
     #[test]
     fn fim_baseline_round_trips_and_replaces() {

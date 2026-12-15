@@ -61,6 +61,15 @@ impl From<CliRuleKind> for RuleKind {
 /// Supported CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Configure USB reporting decisions (not enforcement).
+    Usb {
+        /// Reporting mode: off, audit, allowlist, or `read_only`.
+        #[arg(long)]
+        mode: String,
+        /// Allowed VID:PID pair; repeat to add entries. Omit to clear the list.
+        #[arg(long = "allow")]
+        allowlist: Vec<String>,
+    },
     /// Show protection posture, active engines, and threat feed stats.
     Status,
     /// Collect a local incident triage archive.
@@ -449,14 +458,13 @@ pub async fn execute(cli: &Cli) -> Result<String, CliError> {
             return print_events(&client, *limit, *format, cli.json).await;
         }
         Command::Status => format_status(&client.status().await?, cli.json),
+        Command::Usb { mode, allowlist } => {
+            return execute_usb(&client, mode, allowlist, cli.json).await;
+        }
         #[cfg(target_os = "linux")]
         Command::Triage { output } => Ok(collect_triage(&client, output, cli.json).await?),
         Command::Scan { path, quarantine } => {
-            let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            let report = client
-                .scan_path(&abs.display().to_string(), *quarantine)
-                .await?;
-            format_scan(&report, cli.json)
+            execute_scan(&client, path, *quarantine, cli.json).await?
         }
         Command::Quarantine { action } => match action {
             QuarantineCommand::List => {
@@ -542,6 +550,38 @@ pub async fn execute(cli: &Cli) -> Result<String, CliError> {
     };
 
     Ok(formatted.unwrap_or_else(|err| format!("format error: {err}")))
+}
+
+async fn execute_usb(
+    client: &LocalServiceClient,
+    mode: &str,
+    allowlist: &[String],
+    json: bool,
+) -> Result<String, CliError> {
+    let policy = client
+        .set_usb_policy(&zorva_core::protection::UsbPolicyUpdate {
+            mode: mode.to_owned(),
+            allowlist: allowlist.to_vec(),
+        })
+        .await?;
+    if json {
+        Ok(serde_json::to_string_pretty(&policy)?)
+    } else {
+        Ok(policy.summary())
+    }
+}
+
+async fn execute_scan(
+    client: &LocalServiceClient,
+    path: &std::path::Path,
+    quarantine: bool,
+    json: bool,
+) -> Result<Result<String, serde_json::Error>, CliError> {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let report = client
+        .scan_path(&abs.display().to_string(), quarantine)
+        .await?;
+    Ok(format_scan(&report, json))
 }
 
 #[cfg(target_os = "linux")]

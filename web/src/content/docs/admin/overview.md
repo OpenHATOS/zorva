@@ -656,9 +656,9 @@ fails, the agent retains the previous baseline and retries on a later scan.
 
 ### USB device monitoring
 
-Set `ZORVA_PROTECTION_USB_MODE` to `audit`, `allowlist` or `read_only` and
+Set `ZORVA_PROTECTION_USB_MODE` to `off`, `audit`, `allowlist` or `read_only` and
 `ZORVA_PROTECTION_USB_ALLOWLIST` to the permitted `VID:PID` values, separated by
-commas. The agent polls `/sys/bus/usb/devices` every
+commas. When reporting is enabled, the agent polls `/sys/bus/usb/devices` every
 `ZORVA_PROTECTION_USB_INTERVAL_SECS` seconds (default 5) and writes a
 `usb_device_attached` event for each new device with its serial, device class
 and decision (`observe`, `allow`, `block` or `read_only`). Events identify the
@@ -673,6 +673,21 @@ service uses `EEP_USB_MODE`, `EEP_USB_ALLOWLIST` and `EEP_USB_INTERVAL_SECS`.
 These USB decisions are recorded, not enforced: nothing is ejected, unmounted
 or remounted read-only. Use the events to review devices and to build an
 allowlist before you rely on the policy.
+
+To change the local reporting policy without restarting, run as root:
+
+```sh
+sudo zorva-cli protect usb --mode allowlist --allow 1234:5678 --allow abcd:0001
+```
+
+Repeat `--allow` for each permitted `VID:PID`. Omitting it clears the list.
+Use `--mode off` to stop USB reporting.
+The agent validates and saves the policy locally, then reevaluates connected
+devices. The saved policy takes precedence over the service environment on
+later starts. This command changes reporting decisions only; it does not
+enforce access to USB devices.
+For the standalone protection service, use the equivalent `eep-cli usb`
+command with the same options.
 
 ## Apply a signed threat feed
 

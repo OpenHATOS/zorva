@@ -136,6 +136,53 @@ impl UsbPolicy {
     }
 }
 
+/// Validates and normalizes a USB reporting policy update.
+///
+/// # Errors
+///
+/// Returns a message if the mode or a VID:PID entry is invalid.
+pub fn normalize_policy(
+    update: &zorva_core::protection::UsbPolicyUpdate,
+) -> Result<zorva_core::protection::UsbPolicyUpdate, String> {
+    let mode = if update.mode.trim().eq_ignore_ascii_case("off") {
+        "off"
+    } else {
+        UsbMode::parse(&update.mode)
+            .ok_or_else(|| "USB mode must be off, audit, allowlist, or read_only".to_owned())?
+            .as_str()
+    };
+    if update.allowlist.len() > 256 {
+        return Err("USB allowlist cannot contain more than 256 entries".to_owned());
+    }
+    let mut allowlist = std::collections::BTreeSet::new();
+    for entry in &update.allowlist {
+        let (vid, pid) = entry
+            .trim()
+            .split_once(':')
+            .ok_or_else(|| "USB allowlist entries must have the form VID:PID".to_owned())?;
+        if vid.len() != 4
+            || pid.len() != 4
+            || !vid
+                .bytes()
+                .chain(pid.bytes())
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(
+                "USB allowlist entries must contain two four-digit hexadecimal IDs".to_owned(),
+            );
+        }
+        allowlist.insert(format!(
+            "{}:{}",
+            vid.to_ascii_lowercase(),
+            pid.to_ascii_lowercase()
+        ));
+    }
+    Ok(zorva_core::protection::UsbPolicyUpdate {
+        mode: mode.to_owned(),
+        allowlist: allowlist.into_iter().collect(),
+    })
+}
+
 fn read_attr(dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(name))
         .ok()

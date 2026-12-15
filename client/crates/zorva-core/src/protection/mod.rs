@@ -168,6 +168,16 @@ pub struct UsbPolicyStatus {
     pub enforcement_active: bool,
 }
 
+/// A request to configure local USB policy reporting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPolicyUpdate {
+    /// Reporting mode: `off`, `audit`, `allowlist`, or `read_only`.
+    pub mode: String,
+    /// Permitted VID:PID pairs for allowlist mode.
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+}
+
 impl UsbPolicyStatus {
     /// Summarizes the configured policy without implying that it is enforced.
     #[must_use]
@@ -182,7 +192,9 @@ impl UsbPolicyStatus {
         } else {
             self.allowlist.join(", ")
         };
-        let enforcement = if self.enforcement_active {
+        let enforcement = if !self.valid_mode || self.mode.trim().eq_ignore_ascii_case("off") {
+            "inactive; USB reporting is disabled"
+        } else if self.enforcement_active {
             "active"
         } else {
             "inactive; decisions are logged only"

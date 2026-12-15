@@ -180,6 +180,25 @@ impl LocalServiceClient {
         Ok(response.json().await?)
     }
 
+    /// Updates the local USB reporting policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if authorization, validation, or the request fails.
+    pub async fn set_usb_policy(
+        &self,
+        policy: &zorva_core::protection::UsbPolicyUpdate,
+    ) -> Result<zorva_core::protection::UsbPolicyStatus, ClientError> {
+        let response = self
+            .http
+            .post(self.endpoint("api/v1/usb-policy")?)
+            .timeout(std::time::Duration::from_secs(60))
+            .json(policy)
+            .send()
+            .await?;
+        Ok(check_status(response).await?.json().await?)
+    }
+
     /// Requests the local service to immediately synchronize with the configured upstream API.
     ///
     /// # Errors

@@ -74,4 +74,13 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
+  <action id="org.openhatos.zorva.protection.usb-policy">
+    <description>Change USB reporting policy</description>
+    <message>Authentication is required to change USB reporting policy.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

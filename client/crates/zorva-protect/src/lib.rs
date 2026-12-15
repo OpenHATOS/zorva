@@ -327,7 +327,8 @@ pub struct ServiceState {
     automatic_isolation: Option<Arc<dyn AutomaticIsolation>>,
     local_dns_answers: Option<Arc<dyn dns::LocalDnsAnswers>>,
     online_feeds_enabled: bool,
-    usb_policy: Option<zorva_core::protection::UsbPolicyStatus>,
+    usb_policy: watch::Sender<Option<zorva_core::protection::UsbPolicyStatus>>,
+    usb_policy_update_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "standalone")]
     api_client: Option<ApiClient>,
     api_url: Option<String>,
@@ -495,6 +496,8 @@ impl ServiceState {
             ..EngineHealth::default()
         };
 
+        let (usb_policy, _) = watch::channel(initial_usb_policy(config, &store)?);
+
         Ok(Self {
             inner: Arc::new(RwLock::new(InnerState {
                 endpoint_id: Uuid::new_v4(),
@@ -523,14 +526,8 @@ impl ServiceState {
             automatic_isolation: None,
             local_dns_answers: None,
             online_feeds_enabled: config.enable_online_feeds,
-            usb_policy: config.usb_mode.as_ref().map(|mode| {
-                zorva_core::protection::UsbPolicyStatus {
-                    mode: mode.clone(),
-                    valid_mode: crate::usb::UsbMode::parse(mode).is_some(),
-                    allowlist: config.usb_allowlist.clone(),
-                    enforcement_active: false,
-                }
-            }),
+            usb_policy,
+            usb_policy_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(feature = "standalone")]
             api_client: None,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
@@ -571,8 +568,38 @@ impl ServiceState {
             api_url: self.api_url.clone(),
             last_sync_at: guard.last_sync_at,
             active_alerts: Vec::new(),
-            usb_policy: self.usb_policy.clone(),
+            usb_policy: self.usb_policy.borrow().clone(),
         }
+    }
+
+    /// Persists and applies a validated USB reporting policy.
+    ///
+    /// The caller must authorize the requesting local administrator before
+    /// calling this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation or persistence fails.
+    pub async fn update_usb_policy(
+        &self,
+        update: zorva_core::protection::UsbPolicyUpdate,
+    ) -> Result<zorva_core::protection::UsbPolicyStatus, ServiceError> {
+        let update = crate::usb::normalize_policy(&update).map_err(ServiceError::BadRequest)?;
+        let _guard = self.usb_policy_update_lock.lock().await;
+        self.store
+            .save_usb_policy(&update)
+            .map_err(|error| ServiceError::Internal(error.to_string()))?;
+        let status = zorva_core::protection::UsbPolicyStatus {
+            mode: update.mode,
+            valid_mode: true,
+            allowlist: update.allowlist,
+            enforcement_active: false,
+        };
+        let changed = { self.usb_policy.borrow().as_ref() != Some(&status) };
+        if changed {
+            self.usb_policy.send_replace(Some(status.clone()));
+        }
+        Ok(status)
     }
 
     /// Reads one page of unacknowledged events for a management server.
@@ -951,6 +978,7 @@ fn protection_routes() -> Router<ServiceState> {
         .route("/quarantine/{id}", delete(delete_quarantine))
         .route("/scan", post(post_scan))
         .route("/rules", post(post_rule))
+        .route("/usb-policy", post(post_usb_policy))
         .route("/rules/{id}", delete(delete_rule))
         .route("/feeds/update", post(post_feeds_update))
         .route("/feeds/bundle", post(post_feed_bundle))
@@ -968,6 +996,46 @@ async fn healthz() -> &'static str {
 
 async fn get_status(State(state): State<ServiceState>) -> Json<ServiceStatus> {
     Json(state.status().await)
+}
+
+fn initial_usb_policy(
+    config: &ServiceConfig,
+    store: &Store,
+) -> Result<Option<zorva_core::protection::UsbPolicyStatus>, Box<dyn std::error::Error>> {
+    if let Some(saved) = store.load_usb_policy()? {
+        let saved = crate::usb::normalize_policy(&saved).map_err(std::io::Error::other)?;
+        Ok(Some(zorva_core::protection::UsbPolicyStatus {
+            mode: saved.mode,
+            valid_mode: true,
+            allowlist: saved.allowlist,
+            enforcement_active: false,
+        }))
+    } else {
+        Ok(config
+            .usb_mode
+            .as_ref()
+            .map(|mode| zorva_core::protection::UsbPolicyStatus {
+                mode: mode.clone(),
+                valid_mode: mode.trim().eq_ignore_ascii_case("off")
+                    || crate::usb::UsbMode::parse(mode).is_some(),
+                allowlist: config.usb_allowlist.clone(),
+                enforcement_active: false,
+            }))
+    }
+}
+
+async fn post_usb_policy(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+    Json(update): Json<zorva_core::protection::UsbPolicyUpdate>,
+) -> Result<Json<zorva_core::protection::UsbPolicyStatus>, ServiceError> {
+    if creds.is_none() {
+        return Err(ServiceError::Forbidden(
+            "USB policy changes require a Unix socket connection".to_owned(),
+        ));
+    }
+    state.authorize(PolkitAction::ManagePolicy, creds).await?;
+    state.update_usb_policy(update).await.map(Json)
 }
 
 #[cfg(feature = "standalone")]
@@ -1736,28 +1804,22 @@ fn start_usb_monitor(
     shutdown_rx: &tokio::sync::watch::Receiver<bool>,
     bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) {
-    let Some(mode) = config
-        .usb_mode
-        .as_deref()
-        .and_then(crate::usb::UsbMode::parse)
-    else {
-        if config.usb_mode.is_some() {
-            tracing::warn!(mode = ?config.usb_mode, "unknown USB policy mode; monitor inactive");
-        }
-        return;
-    };
-    let policy = crate::usb::UsbPolicy {
-        mode,
-        allowlist: config.usb_allowlist.clone(),
-    };
-    tracing::info!(mode = policy.mode.as_str(), "USB device monitor active");
+    if let Some(policy) = state
+        .usb_policy
+        .borrow()
+        .as_ref()
+        .filter(|policy| !policy.valid_mode)
+    {
+        tracing::warn!(mode = %policy.mode, "unknown USB policy mode; monitor inactive");
+    }
     let store = state.store.clone();
     let interval = std::time::Duration::from_secs(config.usb_interval_secs.max(1));
     let rx = shutdown_rx.clone();
+    let policy_updates = state.usb_policy.subscribe();
     bg_tasks.push(tokio::spawn(async move {
         detection::usb::run_usb_monitor(
             store,
-            policy,
+            policy_updates,
             PathBuf::from("/sys/bus/usb/devices"),
             interval,
             rx,
@@ -1899,6 +1961,84 @@ mod tests {
         config.usb_mode = Some("invalid".into());
         let state = ServiceState::with_store(&config, Store::open_in_memory().unwrap()).unwrap();
         assert!(!state.status().await.usb_policy.unwrap().valid_mode);
+    }
+
+    #[tokio::test]
+    async fn usb_policy_updates_are_authorized_validated_and_persisted() {
+        let dir = tempdir().unwrap();
+        let mut config = test_config(dir.path().to_path_buf());
+        config.enforce_polkit = true;
+        let store = Store::open_in_memory().unwrap();
+        let state = ServiceState::with_store(&config, store.clone()).unwrap();
+        let app = build_router(state.clone());
+        let request = |uid, body: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/usb-policy")
+                .extension(ConnectInfo(PeerCreds {
+                    uid,
+                    gid: uid,
+                    pid: None,
+                }))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let valid = r#"{"mode":"allowlist","allowlist":["ABCD:1234","abcd:1234"]}"#;
+        let no_peer = Request::post("/api/v1/usb-policy")
+            .header("content-type", "application/json")
+            .body(Body::from(valid))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(no_peer).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(request(1000, valid))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(store.load_usb_policy().unwrap().is_none());
+        assert_eq!(
+            app.clone()
+                .oneshot(request(0, r#"{"mode":"allowlist","allowlist":["wrong"]}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(store.load_usb_policy().unwrap().is_none());
+        assert_eq!(
+            app.oneshot(request(0, valid)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let current = state.status().await.usb_policy.unwrap();
+        assert_eq!(current.allowlist, ["abcd:1234"]);
+        assert!(!current.enforcement_active);
+        let restarted = ServiceState::with_store(&config, store).unwrap();
+        assert_eq!(restarted.status().await.usb_policy.unwrap(), current);
+        let changes = restarted.usb_policy.subscribe();
+        restarted
+            .update_usb_policy(zorva_core::protection::UsbPolicyUpdate {
+                mode: "allowlist".into(),
+                allowlist: vec!["abcd:1234".into()],
+            })
+            .await
+            .unwrap();
+        assert!(!changes.has_changed().unwrap());
+        let disabled = restarted
+            .update_usb_policy(zorva_core::protection::UsbPolicyUpdate {
+                mode: "off".into(),
+                allowlist: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(disabled.mode, "off");
+        assert!(disabled.summary().contains("USB reporting is disabled"));
+        assert!(changes.has_changed().unwrap());
     }
 
     fn test_config(data_dir: PathBuf) -> ServiceConfig {

@@ -35,20 +35,34 @@ fn device_instance(device: &UsbDevice) -> DeviceInstance {
 /// Scans sysfs and records an event for each newly attached device.
 pub async fn run_usb_monitor(
     store: Store,
-    policy: UsbPolicy,
+    mut policy_updates: watch::Receiver<Option<zorva_core::protection::UsbPolicyStatus>>,
     sysfs_root: PathBuf,
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut known = BTreeSet::new();
-    if let Ok(devices) = scan_sysfs(&sysfs_root) {
+    if policy_updates
+        .borrow()
+        .as_ref()
+        .is_some_and(|policy| policy.valid_mode && !policy.mode.trim().eq_ignore_ascii_case("off"))
+        && let Ok(devices) = scan_sysfs(&sysfs_root)
+    {
         known.extend(devices.iter().map(device_instance));
     }
     let mut ticker = tokio::time::interval(interval);
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
+            changed = policy_updates.changed() => {
+                if changed.is_err() { break; }
+                // Reevaluate connected devices after a policy update.
+                known.clear();
+            }
             _ = ticker.tick() => {
+                let policy = policy_updates.borrow().as_ref().and_then(|status| {
+                    crate::usb::UsbMode::parse(&status.mode).map(|mode| UsbPolicy { mode, allowlist: status.allowlist.clone() })
+                });
+                let Some(policy) = policy else { continue; };
                 let root = sysfs_root.clone();
                 let scanned = tokio::task::spawn_blocking(move || scan_sysfs(&root)).await;
                 let devices = match scanned {
@@ -192,6 +206,53 @@ mod tests {
         );
         drop(conn);
         drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn changing_policy_reevaluates_connected_devices() {
+        let dir = std::env::temp_dir().join(format!("zorva-usb-update-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        make_device(&dir, "1-1");
+        let store = Store::open_in_memory().unwrap();
+        let initial = zorva_core::protection::UsbPolicyStatus {
+            mode: "audit".into(),
+            valid_mode: true,
+            allowlist: vec![],
+            enforcement_active: false,
+        };
+        let (policy, receiver) = watch::channel(Some(initial));
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(run_usb_monitor(
+            store.clone(),
+            receiver,
+            dir.clone(),
+            Duration::from_millis(20),
+            shutdown_rx,
+        ));
+        policy.send_replace(Some(zorva_core::protection::UsbPolicyStatus {
+            mode: "allowlist".into(),
+            valid_mode: true,
+            allowlist: vec![],
+            enforcement_active: false,
+        }));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store
+                    .list_events(10)
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.summary.contains("decision block"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

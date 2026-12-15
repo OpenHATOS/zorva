@@ -974,6 +974,7 @@ pub fn build_router(state: ServiceState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/status", get(get_status))
+        .route("/v1/usb-policy", post(update_usb_policy))
         .route("/v1/mesh/status", get(get_mesh_status))
         .route("/v1/mesh/certs", post(mesh_runtime::issue_certificate))
         .route("/v1/cert/status", get(get_device_certificate_status))
@@ -1700,6 +1701,41 @@ async fn run_local_checks(
     authorize_mutation(&state, connect_info, PolkitAction::ChecksRun).await?;
     let _ = state.reconcile_now().await;
     Ok(Json(build_local_checks_response(&state).await))
+}
+
+async fn update_usb_policy(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+    Json(update): Json<zorva_core::protection::UsbPolicyUpdate>,
+) -> Result<Json<zorva_core::protection::UsbPolicyStatus>, axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    if peer
+        .as_ref()
+        .is_none_or(|Extension(ConnectInfo(info))| info.peer.is_none())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ProblemDetails::new(
+                "https://openhatos.org/problems/forbidden",
+                "Forbidden",
+                StatusCode::FORBIDDEN.as_u16(),
+                "USB policy changes require a Unix socket connection.",
+            )),
+        )
+            .into_response());
+    }
+    authorize_mutation(&state, peer, PolkitAction::ManageUsbPolicy)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let protection = state
+        .protection
+        .as_ref()
+        .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    protection
+        .update_usb_policy(update)
+        .await
+        .map(Json)
+        .map_err(IntoResponse::into_response)
 }
 
 async fn authorize_mutation(
@@ -2450,6 +2486,64 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn usb_policy_changes_require_unix_peer_and_authorization() {
+        let dir = std::env::temp_dir().join(format!("zorva-usb-auth-{}", uuid::Uuid::new_v4()));
+        let config = embedded_protection_config(&ServiceConfig::default(), &dir);
+        let store = zorva_protect::store::Store::open_in_memory().unwrap();
+        let protection = zorva_protect::ServiceState::with_store(&config, store.clone()).unwrap();
+        let mut state = ServiceState::new(&ServiceConfig::default());
+        state.protection = Some(protection);
+        let allowed = build_router(
+            state
+                .clone()
+                .with_authorizer(Arc::new(auth::AllowAllAuthorizer)),
+        );
+        let denied = build_router(state.with_authorizer(Arc::new(auth::DenyAllAuthorizer)));
+        let peer = ConnectInfo(PeerConnectInfo {
+            peer: Some(PeerCredentials {
+                uid: 1000,
+                gid: 1000,
+                pid: Some(123),
+                start_time: Some(456),
+            }),
+        });
+        let request = |with_peer: bool| {
+            let mut request =
+                Request::post("/v1/usb-policy").header("content-type", "application/json");
+            if with_peer {
+                request = request.extension(peer);
+            }
+            request
+                .body(Body::from(
+                    r#"{"mode":"allowlist","allowlist":["1234:5678"]}"#,
+                ))
+                .unwrap()
+        };
+        assert_eq!(
+            allowed
+                .clone()
+                .oneshot(request(false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            denied.oneshot(request(true)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(store.load_usb_policy().unwrap().is_none());
+        assert_eq!(
+            allowed.oneshot(request(true)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            store.load_usb_policy().unwrap().unwrap().allowlist,
+            ["1234:5678"]
+        );
+    }
+
+    #[tokio::test]
     async fn protection_reads_require_authorization_and_do_not_grant_mutations() {
         let dir = std::env::temp_dir().join(format!("zorva-protection-{}", uuid::Uuid::new_v4()));
         let config = embedded_protection_config(&ServiceConfig::default(), &dir);
@@ -2497,6 +2591,20 @@ mod tests {
             .unwrap();
         assert_eq!(
             allowed.clone().oneshot(mutation).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let usb_mutation = Request::post("/usb-policy")
+            .extension(peer)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"mode":"audit","allowlist":[]}"#))
+            .unwrap();
+        assert_eq!(
+            allowed
+                .clone()
+                .oneshot(usb_mutation)
+                .await
+                .unwrap()
+                .status(),
             StatusCode::FORBIDDEN
         );
         let no_peer = Request::get("/events").body(Body::empty()).unwrap();

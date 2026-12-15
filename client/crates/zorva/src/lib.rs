@@ -27,6 +27,25 @@ impl std::fmt::Debug for EnrollmentCodeInput {
     }
 }
 
+#[derive(Debug, Clone)]
+struct UsbPolicyForm {
+    mode: String,
+    allowlist: String,
+    dirty: bool,
+    saving: bool,
+}
+
+impl Default for UsbPolicyForm {
+    fn default() -> Self {
+        Self {
+            mode: "audit".to_owned(),
+            allowlist: String::new(),
+            dirty: false,
+            saving: false,
+        }
+    }
+}
+
 /// Top-level GUI state model.
 #[derive(Debug, Clone)]
 pub struct App {
@@ -40,6 +59,7 @@ pub struct App {
     vulnerabilities: Option<Result<LocalVulnerabilities, String>>,
     protection: Option<Result<zorva_core::protection::ServiceStatus, String>>,
     protection_details: ProtectionDetails,
+    usb_form: UsbPolicyForm,
     banner: String,
     busy: bool,
 }
@@ -53,6 +73,14 @@ pub enum Message {
     StatusLoaded(Result<Box<LocalServiceStatus>, String>),
     /// Local endpoint protection status loaded.
     ProtectionLoaded(Result<Box<zorva_core::protection::ServiceStatus>, String>),
+    /// Update the USB reporting mode field.
+    UsbModeChanged(String),
+    /// Update the comma-separated USB allowlist field.
+    UsbAllowlistChanged(String),
+    /// Save USB reporting policy after administrator authorization.
+    SaveUsbPolicy,
+    /// USB policy update completed.
+    UsbPolicySaved(Result<Box<zorva_core::protection::UsbPolicyStatus>, String>),
     /// Open a protection detail view.
     OpenProtection(ProtectionView),
     /// Protection details loaded or authorization failed.
@@ -97,6 +125,7 @@ impl App {
             vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
+            usb_form: UsbPolicyForm::default(),
             banner: "Connecting to local zorvad...".to_owned(),
             busy: true,
         };
@@ -118,10 +147,11 @@ impl App {
                 "Refreshing status...".clone_into(&mut self.banner);
                 self.refresh()
             }
-            Message::ProtectionLoaded(status) => {
-                self.protection = Some(status.map(|status| *status));
-                Task::none()
-            }
+            Message::ProtectionLoaded(status) => self.set_protection(status),
+            Message::UsbModeChanged(value) => self.set_usb_input(value, true),
+            Message::UsbAllowlistChanged(value) => self.set_usb_input(value, false),
+            Message::SaveUsbPolicy => self.save_usb_policy(),
+            Message::UsbPolicySaved(result) => self.finish_usb_policy(result),
             Message::VulnerabilitiesLoaded(result) => self.set_vulnerabilities(result),
             Message::OpenProtection(view) => {
                 self.protection_details = ProtectionDetails::Loading(view);
@@ -274,6 +304,97 @@ impl App {
                 Message::PackageAdvisoriesLoaded,
             ),
         ])
+    }
+
+    fn set_protection(
+        &mut self,
+        status: Result<Box<zorva_core::protection::ServiceStatus>, String>,
+    ) -> Task<Message> {
+        if !self.usb_form.dirty
+            && let Ok(value) = &status
+            && let Some(policy) = &value.usb_policy
+        {
+            self.usb_form.mode.clone_from(&policy.mode);
+            self.usb_form.allowlist = policy.allowlist.join(", ");
+        }
+        self.protection = Some(status.map(|value| *value));
+        Task::none()
+    }
+
+    fn set_usb_input(&mut self, value: String, mode: bool) -> Task<Message> {
+        if mode {
+            self.usb_form.mode = value;
+        } else {
+            self.usb_form.allowlist = value;
+        }
+        self.usb_form.dirty = true;
+        Task::none()
+    }
+
+    fn save_usb_policy(&mut self) -> Task<Message> {
+        if self.usb_form.saving {
+            return Task::none();
+        }
+        let policy = zorva_core::protection::UsbPolicyUpdate {
+            mode: self.usb_form.mode.trim().to_owned(),
+            allowlist: self
+                .usb_form
+                .allowlist
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        };
+        self.usb_form.saving = true;
+        "Authorizing USB reporting policy change…".clone_into(&mut self.banner);
+        Task::perform(
+            set_usb_policy(self.service_url.clone(), policy),
+            Message::UsbPolicySaved,
+        )
+    }
+
+    fn finish_usb_policy(
+        &mut self,
+        result: Result<Box<zorva_core::protection::UsbPolicyStatus>, String>,
+    ) -> Task<Message> {
+        self.usb_form.saving = false;
+        match result {
+            Ok(policy) => {
+                self.usb_form.mode.clone_from(&policy.mode);
+                self.usb_form.allowlist = policy.allowlist.join(", ");
+                self.usb_form.dirty = false;
+                "USB reporting policy saved; USB access is not enforced."
+                    .clone_into(&mut self.banner);
+                Task::perform(
+                    fetch_protection(self.service_url.clone()),
+                    Message::ProtectionLoaded,
+                )
+            }
+            Err(error) => {
+                self.banner = format!("USB policy update failed: {error}");
+                Task::none()
+            }
+        }
+    }
+
+    fn usb_policy_controls(&self) -> iced::widget::Column<'_, Message> {
+        column![
+            text("USB reporting policy (decisions are not enforced)"),
+            text_input(
+                "Mode: off, audit, allowlist, or read_only",
+                &self.usb_form.mode
+            )
+            .on_input_maybe((!self.usb_form.saving).then_some(Message::UsbModeChanged)),
+            text_input(
+                "Allowed VID:PID pairs, separated by commas",
+                &self.usb_form.allowlist
+            )
+            .on_input_maybe((!self.usb_form.saving).then_some(Message::UsbAllowlistChanged)),
+            button("Save USB reporting policy")
+                .on_press_maybe((!self.usb_form.saving).then_some(Message::SaveUsbPolicy)),
+        ]
+        .spacing(6)
     }
 
     fn package_advisory_view(&self) -> iced::widget::Column<'_, Message> {
@@ -516,6 +637,7 @@ impl App {
             self.device_summary(),
             text(protection_summary),
             text(usb_policy_summary(self.protection.as_ref())),
+            self.usb_policy_controls(),
             self.protection_details.view(),
             health_summary,
             self.package_advisory_view(),
@@ -606,6 +728,18 @@ async fn fetch_vulnerabilities(service_url: String) -> Result<Box<LocalVulnerabi
         .await
         .map(Box::new)
         .map_err(|err| err.to_string())
+}
+
+async fn set_usb_policy(
+    service_url: String,
+    policy: zorva_core::protection::UsbPolicyUpdate,
+) -> Result<Box<zorva_core::protection::UsbPolicyStatus>, String> {
+    let client = LocalServiceClient::new(service_url).map_err(|error| error.to_string())?;
+    client
+        .set_usb_policy(&policy)
+        .await
+        .map(Box::new)
+        .map_err(|error| error.to_string())
 }
 
 fn usb_policy_summary(
@@ -720,6 +854,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usb_policy_form_preserves_edits_after_failed_save() {
+        let (mut app, _) = App::new(DEFAULT_SERVICE_URL.to_owned());
+        let _ = app.update(Message::UsbModeChanged("allowlist".to_owned()));
+        let _ = app.update(Message::UsbAllowlistChanged("1234:5678".to_owned()));
+        let _ = app.update(Message::UsbPolicySaved(Err("denied".to_owned())));
+        assert_eq!(app.usb_form.mode, "allowlist");
+        assert_eq!(app.usb_form.allowlist, "1234:5678");
+        assert!(app.usb_form.dirty);
+        assert!(!app.usb_form.saving);
+        assert!(app.banner.contains("denied"));
+    }
+
+    #[test]
     fn package_advisories_show_details_and_do_not_hide_unavailable_data() {
         let advisory = zorva_core::SecurityAdvisory {
             id: "FEDORA-2026-test".into(),
@@ -784,6 +931,7 @@ mod tests {
             vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
+            usb_form: UsbPolicyForm::default(),
             banner: String::new(),
             busy: false,
         };
@@ -807,6 +955,7 @@ mod tests {
             vulnerabilities: None,
             protection: None,
             protection_details: ProtectionDetails::default(),
+            usb_form: UsbPolicyForm::default(),
             banner: String::new(),
             busy: true,
         };

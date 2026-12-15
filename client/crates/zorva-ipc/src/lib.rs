@@ -280,6 +280,26 @@ impl LocalServiceClient {
         parse_json_response(self.http.get(url).send().await?).await
     }
 
+    /// Updates the local USB reporting policy through the protected control API.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if authorization, validation, or the request fails.
+    pub async fn set_usb_policy(
+        &self,
+        policy: &zorva_core::protection::UsbPolicyUpdate,
+    ) -> Result<zorva_core::protection::UsbPolicyStatus, IpcError> {
+        let url = format!("{}/v1/usb-policy", self.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .timeout(CHECK_OPERATION_TIMEOUT)
+            .json(policy)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
     /// Changes DNS bypass protection through the local agent.
     ///
     /// # Errors

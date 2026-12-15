@@ -215,6 +215,15 @@ pub enum ChecksAction {
 pub enum ProtectionCommand {
     /// Show local protection status.
     Status,
+    /// Configure USB reporting decisions (not enforcement).
+    Usb {
+        /// Reporting mode: off, audit, allowlist, or `read_only`.
+        #[arg(long)]
+        mode: String,
+        /// Allowed VID:PID pair; repeat to add entries. Omit to clear the list.
+        #[arg(long = "allow")]
+        allowlist: Vec<String>,
+    },
     /// Enable host network isolation. Use a local console.
     Isolate,
     /// Release host network isolation.
@@ -443,6 +452,16 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                         status.protection_status,
                         format_usb_policy(status.usb_policy.as_ref())
                     ))
+                }
+            }
+            ProtectionCommand::Usb { mode, allowlist } => {
+                let policy = client
+                    .set_usb_policy(&zorva_core::protection::UsbPolicyUpdate { mode, allowlist })
+                    .await?;
+                if cli.json {
+                    Ok(serde_json::to_string_pretty(&policy)?)
+                } else {
+                    Ok(policy.summary())
                 }
             }
             action @ (ProtectionCommand::Isolate | ProtectionCommand::Unisolate) => {
@@ -1503,6 +1522,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_usb_reporting_policy_update() {
+        let cli = Cli::try_parse_from([
+            "zorva-cli",
+            "protect",
+            "usb",
+            "--mode",
+            "allowlist",
+            "--allow",
+            "1234:5678",
+            "--allow",
+            "abcd:0001",
+        ])
+        .unwrap();
+        let Command::Protect {
+            action: ProtectionCommand::Usb { mode, allowlist },
+        } = cli.command
+        else {
+            panic!("expected USB policy command");
+        };
+        assert_eq!(mode, "allowlist");
+        assert_eq!(allowlist, ["1234:5678", "abcd:0001"]);
+    }
+
+    #[test]
     fn usb_status_discloses_configuration_and_inactive_enforcement() {
         let mut policy = zorva_core::protection::UsbPolicyStatus {
             mode: "allowlist".into(),
@@ -1516,6 +1559,9 @@ mod tests {
         assert!(output.contains("inactive; decisions are logged only"));
         policy.valid_mode = false;
         assert!(format_usb_policy(Some(&policy)).contains("monitor inactive"));
+        policy.mode = "off".into();
+        policy.valid_mode = true;
+        assert!(format_usb_policy(Some(&policy)).contains("USB reporting is disabled"));
         assert!(format_usb_policy(None).contains("not reported"));
     }
 
