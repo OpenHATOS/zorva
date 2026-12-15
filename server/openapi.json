@@ -863,6 +863,13 @@
               "integer",
               "null"
             ]
+          },
+          "prefer_public_origin": {
+            "description": "Use the configured public origin when available, with `api_url` as fallback.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "type": "object"

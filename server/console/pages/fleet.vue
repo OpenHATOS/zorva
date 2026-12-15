@@ -149,6 +149,7 @@ async function onCreateEnrollmentCode() {
     expires_in_hours: enrollHours.value,
     default_pack_id: enrollPack.value || null,
     api_url: new URL(baseUrl || '/', window.location.origin).origin,
+    prefer_public_origin: true,
   })
   latestCompactCode.value = created.compact_code || ''
   latestCodeId.value = created.code_id

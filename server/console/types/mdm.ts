@@ -468,6 +468,7 @@ export interface CreateEnrollmentCodeRequest {
   expires_in_hours?: number
   default_pack_id?: string | null
   api_url?: string | null
+  prefer_public_origin?: boolean | null
 }
 
 export interface EnrollmentCodeView {

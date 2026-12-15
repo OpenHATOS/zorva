@@ -30,6 +30,8 @@ struct CreateEnrollmentCodeSchema {
     default_pack_id: Option<String>,
     /// Optional public API URL embedded in the code.
     api_url: Option<String>,
+    /// Use the configured public origin when available, with `api_url` as fallback.
+    prefer_public_origin: Option<bool>,
 }
 
 #[derive(utoipa::ToSchema)]
@@ -142,11 +144,14 @@ pub(crate) async fn create_enrollment_code(
         guard.iter().map(|k| k.public_key()).collect()
     };
     let ca_fingerprint_sha256 = sha256_fingerprint_hex(state.device_ca.ca_cert_der());
-    let api_url = req
-        .api_url
-        .filter(|u| !u.trim().is_empty())
-        .or_else(|| state.public_enroll().map(|config| config.origin.clone()))
-        .unwrap_or_else(|| "https://mdm.example.com".to_owned());
+    let supplied_url = req.api_url.filter(|u| !u.trim().is_empty());
+    let public_url = state.public_enroll().map(|config| config.origin.clone());
+    let api_url = if req.prefer_public_origin.unwrap_or(false) {
+        public_url.or(supplied_url)
+    } else {
+        supplied_url.or(public_url)
+    }
+    .unwrap_or_else(|| "https://mdm.example.com".to_owned());
     let bundle = EnrollmentCodeBundle {
         api_url,
         ca_fingerprint_sha256,
@@ -1126,6 +1131,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn code_origin_prefers_public_only_when_requested() {
+        async fn create(state: AppState, prefer: Option<bool>) -> EnrollmentCodeBundle {
+            let (cookie, csrf) =
+                crate::tests::create_test_admin_session(&state, AdminRole::Owner).await;
+            let request = CreateEnrollmentCodeRequest {
+                max_uses: Some(1),
+                expires_in_hours: Some(1),
+                default_pack_id: None,
+                api_url: Some("https://private.example".to_owned()),
+                prefer_public_origin: prefer,
+            };
+            let response = build_router(state, &[])
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/enrollment-codes")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::COOKIE, cookie)
+                        .header("x-csrf-token", csrf)
+                        .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let view: EnrollmentCodeView = serde_json::from_slice(&body).unwrap();
+            EnrollmentCodeBundle::decode_compact(view.compact_code.as_deref().unwrap()).unwrap()
+        }
+        assert_eq!(
+            create(public_enroll_state(), Some(true)).await.api_url,
+            "https://zorva.example"
+        );
+        assert_eq!(
+            create(public_enroll_state(), None).await.api_url,
+            "https://private.example"
+        );
+        assert_eq!(
+            create(AppState::default(), Some(true)).await.api_url,
+            "https://private.example"
+        );
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "Exercises public authentication, key validation, code consumption and route isolation together"
@@ -1267,6 +1318,7 @@ mod tests {
             expires_in_hours: Some(24),
             default_pack_id: Some("recommended".to_owned()),
             api_url: Some("https://mdm.home.arpa".to_owned()),
+            prefer_public_origin: None,
         };
         let resp = app
             .clone()

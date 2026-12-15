@@ -66,6 +66,9 @@ pub struct CreateEnrollmentCodeRequest {
     /// Optional explicit public API URL embedded in `compact_code`.
     #[serde(default)]
     pub api_url: Option<String>,
+    /// Prefer the server's public enrollment origin over `api_url` when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_public_origin: Option<bool>,
 }
 
 /// Public view of an enrollment code (raw `compact_code` is only returned on creation).

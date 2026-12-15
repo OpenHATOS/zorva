@@ -3273,6 +3273,7 @@ mod tests {
             expires_in_hours: Some(24),
             default_pack_id: Some("pack".into()),
             api_url: Some("https://example.test".into()),
+            prefer_public_origin: Some(true),
         };
         let response = zorva_core::EnrollmentCodeView {
             code_id: "example".into(),

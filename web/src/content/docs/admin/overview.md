@@ -1019,6 +1019,12 @@ Open the public TCP port for HTTPS and the WireGuard UDP port on the host
 firewall. Keep the administrator console, the management API and the database
 on private addresses.
 
+When the public listener is configured, codes created in the console contain
+its public origin. Otherwise they use the console's management origin. API
+callers can set `prefer_public_origin` to use the configured public origin
+with `api_url` as a fallback. Without that option, an explicit `api_url`
+continues to take precedence.
+
 An agent that has `wireguard-tools` and a state path generates its WireGuard
 key locally and sends the public key with the enrollment request. The server
 signs a bootstrap payload with its active policy signing key. The payload
