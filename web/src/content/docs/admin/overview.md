@@ -1039,8 +1039,9 @@ session and CSRF requirements, and device certificate enrollment and renewal.
 Other API routes are not yet listed.
 The OCSF export returns the `application/x-ndjson` content type.
 
-Set `ZORVA_WEBHOOK_URL` and `ZORVA_WEBHOOK_SECRET` on the server to push every
-synced protection event as JSON. Each request carries
+Set `ZORVA_WEBHOOK_URL` and a non-empty `ZORVA_WEBHOOK_SECRET` on the server to
+push every synced protection event as JSON. An invalid URL or empty secret
+disables webhook delivery. Each request carries
 `X-Zorva-Signature: sha256=<hex HMAC-SHA256 of the body>`, times out after
 `ZORVA_WEBHOOK_TIMEOUT_SECS` (default 5, maximum 30), and retries twice before
 the server records a dead letter. Redirects are treated as delivery failures;

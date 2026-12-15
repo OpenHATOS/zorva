@@ -65,8 +65,10 @@ impl WebhookConfig {
     pub(crate) fn from_env() -> Option<Self> {
         let url = std::env::var("ZORVA_WEBHOOK_URL").ok()?;
         let secret = std::env::var("ZORVA_WEBHOOK_SECRET").ok()?;
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            tracing::warn!(%url, "webhook URL must use HTTP or HTTPS; delivery disabled");
+        if !valid_destination_and_secret(&url, &secret) {
+            tracing::warn!(
+                "webhook requires a valid HTTP or HTTPS URL and a non-empty signing secret; delivery disabled"
+            );
             return None;
         }
         let timeout = std::env::var("ZORVA_WEBHOOK_TIMEOUT_SECS")
@@ -82,6 +84,13 @@ impl WebhookConfig {
         config.format = format;
         Some(config)
     }
+}
+
+fn valid_destination_and_secret(url: &str, secret: &str) -> bool {
+    !secret.is_empty()
+        && reqwest::Url::parse(url).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some()
+        })
 }
 
 /// Delay schedule between attempts.
@@ -199,6 +208,27 @@ mod tests {
         assert_eq!(header.len(), "sha256=".len() + 64);
         assert_ne!(header, signature_header("other", b"{\"a\":1}"));
         assert_ne!(header, signature_header("secret", b"{\"a\":2}"));
+    }
+
+    #[test]
+    fn rejects_empty_secrets_and_invalid_destinations() {
+        assert!(super::valid_destination_and_secret(
+            "https://example.test/hook",
+            "secret"
+        ));
+        assert!(super::valid_destination_and_secret(
+            "http://localhost:8080/hook",
+            "secret"
+        ));
+        assert!(!super::valid_destination_and_secret(
+            "https://example.test/hook",
+            ""
+        ));
+        assert!(!super::valid_destination_and_secret("https://", "secret"));
+        assert!(!super::valid_destination_and_secret(
+            "file:///tmp/hook",
+            "secret"
+        ));
     }
 
     #[test]
