@@ -1288,6 +1288,11 @@ New blocked DNS query events also include the observed source in
 OCSF validation because the network endpoint is missing.
 File system activity includes the target path in `file` when available, with
 the recorded SHA-256 hash when present. The file type is reported as unknown.
+Quarantine and restore events identify the Zorva protection service as the
+actor and use the custom activity names `Quarantine` and `Restore` with
+activity ID 99. They do not identify the user who requested an operation.
+Consumers that selected these events as Rename (activity ID 5) must update
+their filters.
 Events with ATT&CK technique data declare the `security_control` profile;
 detection findings also include those techniques in `finding_info.attacks`.
 Suspicious process-chain and persistence-change alerts use the Detection

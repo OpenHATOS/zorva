@@ -83,6 +83,11 @@ const fn activity_name(class: OcsfClass, activity_id: u32, kind: EventKind) -> &
             EventKind::FeedRollback => "Feed Rollback",
             _ => "Other",
         },
+        (OcsfClass::FileSystem, 99) => match kind {
+            EventKind::FileQuarantined => "Quarantine",
+            EventKind::FileRestored => "Restore",
+            _ => "Other",
+        },
         (OcsfClass::FileSystem | OcsfClass::Api, 3) => "Update",
         (OcsfClass::FileSystem, 5) => "Rename",
         (OcsfClass::Process, 1) => "Launch",
@@ -96,7 +101,7 @@ const fn class_and_activity(kind: EventKind) -> (OcsfClass, u32) {
     match kind {
         EventKind::NetworkIpBlocked => (OcsfClass::Network, 6),
         EventKind::NetworkFqdnBlocked => (OcsfClass::Dns, 1),
-        EventKind::FileQuarantined | EventKind::FileRestored => (OcsfClass::FileSystem, 5),
+        EventKind::FileQuarantined | EventKind::FileRestored => (OcsfClass::FileSystem, 99),
         EventKind::FeedUpdated | EventKind::FeedRollback => (OcsfClass::Base, 99),
         EventKind::RansomwareCanaryTripped
         | EventKind::RansomwareEntropyBurst
@@ -202,7 +207,7 @@ struct OcsfProcess {
 
 #[derive(Serialize)]
 struct OcsfActor {
-    process: OcsfProcess,
+    app_name: &'static str,
 }
 
 #[derive(Serialize)]
@@ -385,13 +390,9 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             .as_deref()
             .and_then(|exe| file(exe, process.process.sha256.as_deref())),
     });
-    let actor = matches!(
-        class,
-        OcsfClass::FileSystem | OcsfClass::Process | OcsfClass::Api
-    )
-    .then(|| process.clone().map(|process| OcsfActor { process }))
-    .flatten();
-    let unmapped_process = actor.is_none().then_some(process).flatten();
+    let actor = (class == OcsfClass::FileSystem).then_some(OcsfActor {
+        app_name: "Zorva protection service",
+    });
     OcsfEvent {
         class_uid: class.uid(),
         class_name: class.name(),
@@ -438,7 +439,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             target: event.target.clone(),
             rule: event.rule_name.clone(),
             file_sha256: event.file_sha256.clone(),
-            process: unmapped_process,
+            process,
         },
         actor,
         file: target_file,
@@ -694,6 +695,16 @@ mod tests {
             sample.target = "/tmp/sample".to_owned();
             sample.file_sha256 = Some("ab".repeat(32));
             let value = json(&sample);
+            assert_eq!(value["actor"]["app_name"], "Zorva protection service");
+            assert_eq!(value["activity_id"], 99);
+            assert_eq!(
+                value["activity_name"],
+                if kind == EventKind::FileQuarantined {
+                    "Quarantine"
+                } else {
+                    "Restore"
+                }
+            );
             assert_eq!(value["file"]["path"], "/tmp/sample");
             assert_eq!(value["file"]["name"], "sample");
             assert_eq!(value["file"]["type_id"], 0);
