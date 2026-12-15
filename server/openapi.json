@@ -1517,6 +1517,51 @@
         ],
         "type": "string"
       },
+      "SyncAvailableUpdateSchema": {
+        "properties": {
+          "advisory_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "arch": {
+            "type": "string"
+          },
+          "available_version": {
+            "type": "string"
+          },
+          "current_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "severity": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncAdvisorySeveritySchema"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "available_version",
+          "arch",
+          "repository"
+        ],
+        "type": "object"
+      },
       "SyncDeviceSpecSchema": {
         "description": "Desired device policy returned by sync.",
         "properties": {
@@ -1622,10 +1667,26 @@
             "type": "object"
           },
           "firmware_summary": {
-            "description": "Firmware summary; detailed schema is not yet included."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncFirmwareSummarySchema",
+                "description": "Firmware summary."
+              }
+            ]
           },
           "flatpak_summary": {
-            "description": "Flatpak summary; detailed schema is not yet included."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncFlatpakSummarySchema",
+                "description": "Flatpak summary."
+              }
+            ]
           },
           "last_seen": {
             "format": "date-time",
@@ -1705,6 +1766,183 @@
         ],
         "type": "string"
       },
+      "SyncFirmwareDeviceSchema": {
+        "properties": {
+          "available_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_version": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "embargoed": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "security_update": {
+            "type": "boolean"
+          },
+          "vendor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "name",
+          "vendor",
+          "current_version",
+          "security_update",
+          "embargoed"
+        ],
+        "type": "object"
+      },
+      "SyncFirmwareInventorySchema": {
+        "properties": {
+          "collected_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/SyncFirmwareDeviceSchema"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/SyncFirmwareSummarySchema"
+          }
+        },
+        "required": [
+          "collected_at",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "SyncFirmwareSummarySchema": {
+        "properties": {
+          "device_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hsi_level": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_security_updates": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_updates": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device_count",
+          "pending_updates",
+          "pending_security_updates"
+        ],
+        "type": "object"
+      },
+      "SyncFlatpakAppSchema": {
+        "properties": {
+          "app_id": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "installation": {
+            "$ref": "#/components/schemas/SyncFlatpakInstallationSchema"
+          },
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "runtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "app_id",
+          "name",
+          "version",
+          "branch",
+          "origin",
+          "installation"
+        ],
+        "type": "object"
+      },
+      "SyncFlatpakInstallationSchema": {
+        "enum": [
+          "system",
+          "user"
+        ],
+        "type": "string"
+      },
+      "SyncFlatpakInventorySchema": {
+        "properties": {
+          "apps": {
+            "items": {
+              "$ref": "#/components/schemas/SyncFlatpakAppSchema"
+            },
+            "type": "array"
+          },
+          "apps_collected": {
+            "type": "boolean"
+          },
+          "collected_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "remotes": {
+            "items": {
+              "$ref": "#/components/schemas/SyncFlatpakRemoteSchema"
+            },
+            "type": "array"
+          },
+          "runtimes": {
+            "items": {
+              "$ref": "#/components/schemas/SyncFlatpakRuntimeSchema"
+            },
+            "type": "array"
+          },
+          "runtimes_collected": {
+            "type": "boolean"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/SyncFlatpakSummarySchema"
+          },
+          "updates": {
+            "items": {
+              "$ref": "#/components/schemas/SyncFlatpakUpdateSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "collected_at",
+          "summary"
+        ],
+        "type": "object"
+      },
       "SyncFlatpakPolicySchema": {
         "properties": {
           "allowed_remotes": {
@@ -1734,6 +1972,113 @@
         },
         "type": "object"
       },
+      "SyncFlatpakRemoteSchema": {
+        "properties": {
+          "disabled": {
+            "type": "boolean"
+          },
+          "filtered": {
+            "type": "boolean"
+          },
+          "installation": {
+            "$ref": "#/components/schemas/SyncFlatpakInstallationSchema"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "url",
+          "installation",
+          "filtered",
+          "disabled"
+        ],
+        "type": "object"
+      },
+      "SyncFlatpakRuntimeSchema": {
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "installation": {
+            "$ref": "#/components/schemas/SyncFlatpakInstallationSchema"
+          },
+          "name": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "runtime_id",
+          "name",
+          "branch",
+          "origin",
+          "installation"
+        ],
+        "type": "object"
+      },
+      "SyncFlatpakSummarySchema": {
+        "properties": {
+          "installed_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remotes_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updates_available_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installed_count",
+          "remotes_count",
+          "updates_available_count"
+        ],
+        "type": "object"
+      },
+      "SyncFlatpakUpdateSchema": {
+        "properties": {
+          "app_id": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "app_id",
+          "branch",
+          "origin"
+        ],
+        "type": "object"
+      },
       "SyncFormFactorSchema": {
         "enum": [
           "mobile",
@@ -1742,6 +2087,35 @@
           "server"
         ],
         "type": "string"
+      },
+      "SyncInstalledPackageSchema": {
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "epoch": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "release": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "epoch",
+          "version",
+          "release",
+          "arch"
+        ],
+        "type": "object"
       },
       "SyncIsolationSchema": {
         "properties": {
@@ -1835,6 +2209,40 @@
           "unknown"
         ],
         "type": "string"
+      },
+      "SyncPackageInventorySchema": {
+        "properties": {
+          "collected_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "installed": {
+            "items": {
+              "$ref": "#/components/schemas/SyncInstalledPackageSchema"
+            },
+            "type": "array"
+          },
+          "security_advisories": {
+            "items": {
+              "$ref": "#/components/schemas/SyncSecurityAdvisorySchema"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/SyncPackageSummarySchema"
+          },
+          "updates": {
+            "items": {
+              "$ref": "#/components/schemas/SyncAvailableUpdateSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "collected_at",
+          "summary"
+        ],
+        "type": "object"
       },
       "SyncPackageSummarySchema": {
         "properties": {
@@ -2006,10 +2414,26 @@
             "type": "string"
           },
           "firmware": {
-            "description": "Firmware inventory; detailed schema is not yet included."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncFirmwareInventorySchema",
+                "description": "Firmware inventory."
+              }
+            ]
           },
           "flatpak": {
-            "description": "Flatpak inventory; detailed schema is not yet included."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncFlatpakInventorySchema",
+                "description": "Flatpak inventory."
+              }
+            ]
           },
           "form_factor": {
             "$ref": "#/components/schemas/SyncFormFactorSchema",
@@ -2019,7 +2443,15 @@
             "type": "string"
           },
           "packages": {
-            "description": "Full package inventory; detailed schema is not yet included."
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncPackageInventorySchema",
+                "description": "Full package inventory."
+              }
+            ]
           },
           "platform": {
             "$ref": "#/components/schemas/SyncPlatformSchema",
@@ -2098,6 +2530,44 @@
           "enrollment",
           "spec",
           "synced_at"
+        ],
+        "type": "object"
+      },
+      "SyncSecurityAdvisorySchema": {
+        "properties": {
+          "cves": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "issued_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "packages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/SyncAdvisorySeveritySchema"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "severity"
         ],
         "type": "object"
       },

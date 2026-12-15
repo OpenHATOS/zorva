@@ -591,15 +591,15 @@ pub(crate) struct SyncRequestSchema {
     status: SyncDeviceStatusSchema,
     #[serde(default)]
     check_catalog: Vec<CheckDefinitionSchema>,
-    /// Full package inventory; detailed schema is not yet included.
-    packages: Option<serde_json::Value>,
+    /// Full package inventory.
+    packages: Option<SyncPackageInventorySchema>,
     /// Tamper event records.
     #[serde(default)]
     tamper_events: Vec<SyncTamperEventSchema>,
-    /// Flatpak inventory; detailed schema is not yet included.
-    flatpak: Option<serde_json::Value>,
-    /// Firmware inventory; detailed schema is not yet included.
-    firmware: Option<serde_json::Value>,
+    /// Flatpak inventory.
+    flatpak: Option<SyncFlatpakInventorySchema>,
+    /// Firmware inventory.
+    firmware: Option<SyncFirmwareInventorySchema>,
     protection_events: Option<SyncProtectionEventPageSchema>,
 }
 
@@ -751,10 +751,10 @@ pub(crate) struct SyncDeviceStatusSchema {
     reboot_required: bool,
     /// Repository audit report; detailed schema is not yet included.
     repo_audit: Option<serde_json::Value>,
-    /// Flatpak summary; detailed schema is not yet included.
-    flatpak_summary: Option<serde_json::Value>,
-    /// Firmware summary; detailed schema is not yet included.
-    firmware_summary: Option<serde_json::Value>,
+    /// Flatpak summary.
+    flatpak_summary: Option<SyncFlatpakSummarySchema>,
+    /// Firmware summary.
+    firmware_summary: Option<SyncFirmwareSummarySchema>,
     /// Disk encryption posture; detailed schema is not yet included.
     disk_encryption: Option<serde_json::Value>,
     #[serde(default)]
@@ -829,4 +829,167 @@ pub(crate) struct SyncDeviceSpecSchema {
     checks: Vec<ResolvedCheckSchema>,
     protection: Option<SyncProtectionPolicySchema>,
     host_isolation: Option<SyncIsolationSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes RPM package inventory")]
+pub(crate) struct SyncInstalledPackageSchema {
+    name: String,
+    epoch: u32,
+    version: String,
+    release: String,
+    arch: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes RPM package inventory")]
+pub(crate) struct SyncAvailableUpdateSchema {
+    name: String,
+    current_version: Option<String>,
+    available_version: String,
+    arch: String,
+    repository: String,
+    advisory_id: Option<String>,
+    severity: Option<SyncAdvisorySeveritySchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes RPM package inventory")]
+pub(crate) struct SyncSecurityAdvisorySchema {
+    id: String,
+    title: String,
+    severity: SyncAdvisorySeveritySchema,
+    #[serde(default)]
+    cves: Vec<String>,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[schema(format = DateTime)]
+    issued_at: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes RPM package inventory")]
+pub(crate) struct SyncPackageInventorySchema {
+    #[schema(format = DateTime)]
+    collected_at: String,
+    summary: SyncPackageSummarySchema,
+    #[serde(default)]
+    installed: Vec<SyncInstalledPackageSchema>,
+    #[serde(default)]
+    updates: Vec<SyncAvailableUpdateSchema>,
+    #[serde(default)]
+    security_advisories: Vec<SyncSecurityAdvisorySchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+#[expect(dead_code, reason = "describes Flatpak inventory")]
+pub(crate) enum SyncFlatpakInstallationSchema {
+    System,
+    User,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes Flatpak inventory")]
+pub(crate) struct SyncFlatpakAppSchema {
+    app_id: String,
+    name: String,
+    version: String,
+    branch: String,
+    origin: String,
+    installation: SyncFlatpakInstallationSchema,
+    runtime: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes Flatpak inventory")]
+pub(crate) struct SyncFlatpakRuntimeSchema {
+    runtime_id: String,
+    name: String,
+    version: Option<String>,
+    branch: String,
+    origin: String,
+    installation: SyncFlatpakInstallationSchema,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes Flatpak inventory")]
+pub(crate) struct SyncFlatpakRemoteSchema {
+    name: String,
+    url: String,
+    installation: SyncFlatpakInstallationSchema,
+    filtered: bool,
+    disabled: bool,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes Flatpak inventory")]
+pub(crate) struct SyncFlatpakUpdateSchema {
+    app_id: String,
+    branch: String,
+    origin: String,
+    version: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes Flatpak inventory")]
+#[expect(
+    clippy::struct_field_names,
+    reason = "matches shared protocol field names"
+)]
+pub(crate) struct SyncFlatpakSummarySchema {
+    installed_count: usize,
+    remotes_count: usize,
+    updates_available_count: usize,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes Flatpak inventory")]
+pub(crate) struct SyncFlatpakInventorySchema {
+    #[schema(format = DateTime)]
+    collected_at: String,
+    summary: SyncFlatpakSummarySchema,
+    #[serde(default)]
+    apps: Vec<SyncFlatpakAppSchema>,
+    #[serde(default)]
+    apps_collected: bool,
+    #[serde(default)]
+    runtimes: Vec<SyncFlatpakRuntimeSchema>,
+    #[serde(default)]
+    runtimes_collected: bool,
+    #[serde(default)]
+    remotes: Vec<SyncFlatpakRemoteSchema>,
+    #[serde(default)]
+    updates: Vec<SyncFlatpakUpdateSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes firmware inventory")]
+pub(crate) struct SyncFirmwareDeviceSchema {
+    device_id: String,
+    name: String,
+    vendor: String,
+    current_version: String,
+    available_version: Option<String>,
+    security_update: bool,
+    embargoed: bool,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes firmware inventory")]
+pub(crate) struct SyncFirmwareSummarySchema {
+    hsi_level: Option<String>,
+    device_count: usize,
+    pending_updates: usize,
+    pending_security_updates: usize,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes firmware inventory")]
+pub(crate) struct SyncFirmwareInventorySchema {
+    #[schema(format = DateTime)]
+    collected_at: String,
+    summary: SyncFirmwareSummarySchema,
+    #[serde(default)]
+    devices: Vec<SyncFirmwareDeviceSchema>,
 }

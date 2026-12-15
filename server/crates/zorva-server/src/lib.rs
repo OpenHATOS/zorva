@@ -3563,6 +3563,126 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compares each sync inventory schema with shared wire types"
+    )]
+    fn sync_inventory_schemas_match_shared_wire_types() {
+        fn wire<T: serde::de::DeserializeOwned + serde::Serialize>(
+            value: serde_json::Value,
+        ) -> serde_json::Value {
+            serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
+        }
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let summary = serde_json::json!({"installed_count":1,"updates_available_count":1,"security_updates_count":1,"highest_severity":"critical","updates_status":"available","security_advisories_status":"unknown"});
+        let flatpak_summary =
+            serde_json::json!({"installed_count":1,"remotes_count":1,"updates_available_count":1});
+        let firmware_summary = serde_json::json!({"hsi_level":"HSI:2","device_count":1,"pending_updates":1,"pending_security_updates":1});
+        let cases = [
+            (
+                "SyncInstalledPackageSchema",
+                wire::<zorva_core::InstalledPackage>(
+                    serde_json::json!({"name":"n","epoch":0,"version":"1","release":"2","arch":"x86_64"}),
+                ),
+            ),
+            (
+                "SyncAvailableUpdateSchema",
+                wire::<zorva_core::AvailableUpdate>(
+                    serde_json::json!({"name":"n","current_version":"1","available_version":"2","arch":"x86_64","repository":"repo","advisory_id":"id","severity":"critical"}),
+                ),
+            ),
+            (
+                "SyncSecurityAdvisorySchema",
+                wire::<zorva_core::SecurityAdvisory>(
+                    serde_json::json!({"id":"id","title":"title","severity":"critical","cves":["CVE-1"],"packages":["n"],"issued_at":"2026-01-01T00:00:00Z"}),
+                ),
+            ),
+            (
+                "SyncPackageInventorySchema",
+                wire::<zorva_core::PackageInventory>(
+                    serde_json::json!({"collected_at":"2026-01-01T00:00:00Z","summary":summary,"installed":[],"updates":[],"security_advisories":[]}),
+                ),
+            ),
+            (
+                "SyncFlatpakAppSchema",
+                wire::<zorva_core::FlatpakApp>(
+                    serde_json::json!({"app_id":"app","name":"n","version":"1","branch":"stable","origin":"repo","installation":"system","runtime":"runtime"}),
+                ),
+            ),
+            (
+                "SyncFlatpakRuntimeSchema",
+                wire::<zorva_core::FlatpakRuntime>(
+                    serde_json::json!({"runtime_id":"runtime","name":"n","version":"1","branch":"stable","origin":"repo","installation":"user"}),
+                ),
+            ),
+            (
+                "SyncFlatpakRemoteSchema",
+                wire::<zorva_core::FlatpakRemote>(
+                    serde_json::json!({"name":"n","url":"https://example.test","installation":"system","filtered":true,"disabled":false}),
+                ),
+            ),
+            (
+                "SyncFlatpakUpdateSchema",
+                wire::<zorva_core::FlatpakUpdate>(
+                    serde_json::json!({"app_id":"app","branch":"stable","origin":"repo","version":"1"}),
+                ),
+            ),
+            (
+                "SyncFlatpakSummarySchema",
+                wire::<zorva_core::FlatpakSummary>(flatpak_summary.clone()),
+            ),
+            (
+                "SyncFlatpakInventorySchema",
+                wire::<zorva_core::FlatpakInventory>(
+                    serde_json::json!({"collected_at":"2026-01-01T00:00:00Z","summary":flatpak_summary,"apps":[],"apps_collected":true,"runtimes":[],"runtimes_collected":false,"remotes":[],"updates":[]}),
+                ),
+            ),
+            (
+                "SyncFirmwareDeviceSchema",
+                wire::<zorva_core::FirmwareDevice>(
+                    serde_json::json!({"device_id":"id","name":"n","vendor":"vendor","current_version":"1","available_version":"2","security_update":true,"embargoed":false}),
+                ),
+            ),
+            (
+                "SyncFirmwareSummarySchema",
+                wire::<zorva_core::FirmwareSummary>(firmware_summary.clone()),
+            ),
+            (
+                "SyncFirmwareInventorySchema",
+                wire::<zorva_core::FirmwareInventory>(
+                    serde_json::json!({"collected_at":"2026-01-01T00:00:00Z","summary":firmware_summary,"devices":[]}),
+                ),
+            ),
+        ];
+        for (name, wire) in cases {
+            let properties = spec["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["SyncFlatpakInstallationSchema"]["enum"],
+            serde_json::to_value([
+                zorva_core::FlatpakInstallation::System,
+                zorva_core::FlatpakInstallation::User
+            ])
+            .unwrap()
+        );
+        for key in ["apps_collected", "runtimes_collected"] {
+            assert!(
+                !spec["components"]["schemas"]["SyncFlatpakInventorySchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!(key))
+            );
+        }
+    }
+
+    #[test]
     fn openapi_document_matches_committed_snapshot() {
         let actual = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let expected: serde_json::Value =
