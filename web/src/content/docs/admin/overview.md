@@ -1193,8 +1193,14 @@ and `inventory_reported: false`. That time does not mean a scan succeeded.
 `inventory_reported: true` means the device sent an inventory; check the
 individual collection-status fields for query failures. The console displays
 missing or unverified inventory as unknown. Other API routes are not yet listed.
-Fleet audit webhook sinks use best-effort delivery. The fleet audit API accepts
-`rfc5425_syslog` sink configurations, but the server does not dispatch them.
+Fleet audit webhook and syslog sinks use best-effort delivery. For a syslog
+sink, register a `tls://hostname:6514` target and configure the server with
+`ZORVA_AUDIT_SYSLOG_CA_PATH`, `ZORVA_AUDIT_SYSLOG_CERT_PATH`, and
+`ZORVA_AUDIT_SYSLOG_KEY_PATH`. These files contain the receiver CA, client
+certificate chain, and client private key in PEM format. The server verifies
+the receiver certificate and presents the client certificate. Restart the
+server after changing the files or paths. Delivery failures are logged; events
+are not queued or retried, and a concurrency limit can drop events.
 These fleet audit sinks are separate from the signed protection-event webhooks
 described below.
 

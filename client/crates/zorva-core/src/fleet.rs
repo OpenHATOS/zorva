@@ -190,6 +190,21 @@ pub struct CreateAuditSinkRequest {
     pub target_url: String,
 }
 
+fn escape_syslog_parameter(value: &str) -> String {
+    let mut escaped = String::new();
+    for ch in value.chars() {
+        match ch {
+            '\"' | '\\' | ']' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            ch if ch.is_control() => escaped.push(' '),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 /// Formats a [`FleetAuditEvent`] as an RFC 5424/5425 syslog structured-data line.
 #[must_use]
 pub fn format_rfc5425_syslog(event: &FleetAuditEvent) -> String {
@@ -200,8 +215,8 @@ pub fn format_rfc5425_syslog(event: &FleetAuditEvent) -> String {
         "<134>1 {} mdm-api - {} - [mdm@5425 category=\"{}\" actor=\"{}\" device_id=\"{}\"] {}",
         event.occurred_at.to_rfc3339(),
         event.event_id,
-        event.category,
-        event.actor,
+        escape_syslog_parameter(&event.category),
+        escape_syslog_parameter(&event.actor),
         dev,
         event.summary
     )
@@ -477,6 +492,20 @@ mod tests {
             ..ring
         };
         assert!(!should_halt_rollout(&equal));
+    }
+
+    #[test]
+    fn escapes_syslog_structured_data() {
+        let ev = FleetAuditEvent {
+            event_id: "ev-1".to_owned(),
+            device_id: None,
+            category: "change".to_owned(),
+            actor: "admin\" ]\\name\nnext".to_owned(),
+            summary: "updated".to_owned(),
+            occurred_at: Utc::now(),
+        };
+        let line = format_rfc5425_syslog(&ev);
+        assert!(line.contains(r#"actor="admin\" \]\\name next""#));
     }
 
     #[test]

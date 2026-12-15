@@ -9,6 +9,7 @@ mod alert_digest;
 mod alert_schedule;
 mod alerts;
 mod api_schema;
+mod audit_syslog;
 pub mod backup;
 mod checks_store;
 mod commands;
@@ -4131,7 +4132,7 @@ mod tests {
             create["responses"]["201"]["description"]
                 .as_str()
                 .unwrap()
-                .contains("not dispatched")
+                .contains("best-effort")
         );
     }
 

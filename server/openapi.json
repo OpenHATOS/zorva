@@ -3812,7 +3812,7 @@
                 }
               }
             },
-            "description": "Configured audit sinks; syslog sinks are stored but not dispatched"
+            "description": "Configured audit sinks"
           },
           "401": {
             "description": "Missing administrator session"
@@ -3867,10 +3867,10 @@
                 }
               }
             },
-            "description": "Sink registered. Audit webhooks are best-effort; syslog sinks are stored but not dispatched"
+            "description": "Sink registered. Audit sink delivery is best-effort"
           },
           "400": {
-            "description": "Empty target URL"
+            "description": "Empty target URL or invalid syslog target"
           },
           "401": {
             "description": "Missing administrator session"

@@ -24,8 +24,7 @@ pub(crate) struct MemoryFleetState {
     pub audit_sinks: HashMap<String, AuditSinkConfig>,
 }
 
-/// Records a fleet audit event and sends best-effort webhook notifications.
-/// Syslog sink configurations are stored but are not dispatched.
+/// Records a fleet audit event and sends best-effort sink notifications.
 pub(crate) async fn record_fleet_audit(
     store: &DeviceStore,
     device_id: Option<DeviceId>,
@@ -106,7 +105,9 @@ pub(crate) async fn record_fleet_audit(
     };
 
     for sink in sinks {
-        if sink.kind == AuditSinkKind::Webhook {
+        if sink.kind == AuditSinkKind::Rfc5425Syslog {
+            crate::audit_syslog::dispatch(sink.target_url, rfc5425_line.clone());
+        } else {
             let ev_clone = event.clone();
             let url = sink.target_url.clone();
             tokio::spawn(async move {
@@ -789,8 +790,8 @@ pub(crate) async fn list_audit_events(
     params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
     request_body = crate::api_schema::FleetAuditSinkCreateSchema,
     responses(
-        (status = 201, description = "Sink registered. Audit webhooks are best-effort; syslog sinks are stored but not dispatched", body = crate::api_schema::FleetAuditSinkSchema),
-        (status = 400, description = "Empty target URL"),
+        (status = 201, description = "Sink registered. Audit sink delivery is best-effort", body = crate::api_schema::FleetAuditSinkSchema),
+        (status = 400, description = "Empty target URL or invalid syslog target"),
         (status = 401, description = "Missing administrator session"),
         (status = 403, description = "Insufficient role or invalid CSRF token"),
         (status = 500, description = "Device store failure")
@@ -805,6 +806,10 @@ pub(crate) async fn create_audit_sink(
         return Err(ApiError::BadRequest(
             "audit sink target_url cannot be empty".to_owned(),
         ));
+    }
+    if req.kind == AuditSinkKind::Rfc5425Syslog {
+        crate::audit_syslog::validate_target(req.target_url.trim())
+            .map_err(ApiError::BadRequest)?;
     }
     let sink = AuditSinkConfig {
         sink_id: Uuid::new_v4().to_string(),
@@ -860,7 +865,7 @@ pub(crate) async fn create_audit_sink(
 #[utoipa::path(
     get, path = "/api/v1/audit/sinks", security(("admin_session" = [])),
     responses(
-        (status = 200, description = "Configured audit sinks; syslog sinks are stored but not dispatched", body = [crate::api_schema::FleetAuditSinkSchema]),
+        (status = 200, description = "Configured audit sinks", body = [crate::api_schema::FleetAuditSinkSchema]),
         (status = 401, description = "Missing administrator session"),
         (status = 403, description = "Insufficient role"),
         (status = 500, description = "Device store failure")
