@@ -14,6 +14,7 @@ const DELIVERY_LIMIT: usize = 20;
 pub(crate) struct ScheduledAlert {
     event_key: String,
     source_id: String,
+    // Stale warnings use this field for the last-seen revision, not an expiry.
     source_expires_at: DateTime<Utc>,
     payload: AlertPayload,
     next_attempt_at: DateTime<Utc>,
@@ -75,13 +76,68 @@ fn enrollment_code_alert(id: String, expires: DateTime<Utc>, now: DateTime<Utc>)
     }
 }
 
+fn stale_key(device_id: zorva_core::DeviceId, last_seen: DateTime<Utc>) -> String {
+    format!("stale:{device_id}:{}", last_seen.timestamp_micros())
+}
+
+fn stale_alert(
+    device_id: zorva_core::DeviceId,
+    hostname: &str,
+    last_seen: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> ScheduledAlert {
+    let key = stale_key(device_id, last_seen);
+    // PostgreSQL timestamps have microsecond precision; normalize memory the same way.
+    let last_seen = DateTime::from_timestamp_micros(last_seen.timestamp_micros())
+        .expect("valid last-seen timestamp");
+    ScheduledAlert {
+        event_key: key.clone(),
+        source_id: device_id.to_string(),
+        source_expires_at: last_seen,
+        payload: AlertPayload {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: AlertEventKind::DeviceNonCompliantOrStale,
+            title: "Device has stopped checking in".into(),
+            message: format!(
+                "Device {hostname} ({device_id}) last checked in at {}",
+                last_seen.to_rfc3339()
+            ),
+            device_id: Some(device_id),
+            dedup_key: key,
+            occurred_at: now,
+        },
+        next_attempt_at: now,
+        lease_id: None,
+        lease_until: None,
+        completed_at: None,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "discovers bounded warnings for each source in both stores"
+)]
 async fn discover(store: &DeviceStore, now: DateTime<Utc>) -> Result<(), String> {
     let horizon = now + Duration::days(7);
     match store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
-            guard.alerts.scheduled.retain(|_, item| {
-                item.completed_at.is_none() || item.source_expires_at > now - Duration::days(30)
+            let current_stale_keys: std::collections::BTreeSet<_> = guard
+                .devices
+                .values()
+                .filter(|device| device.record.enrollment == zorva_core::EnrollmentState::Enrolled)
+                .map(|device| stale_key(device.record.id, device.record.status.last_seen))
+                .collect();
+            guard.alerts.scheduled.retain(|key, item| {
+                item.completed_at.is_none()
+                    || if key.starts_with("stale:") {
+                        current_stale_keys.contains(key)
+                            || item
+                                .completed_at
+                                .is_some_and(|at| at > now - Duration::days(30))
+                    } else {
+                        item.source_expires_at > now - Duration::days(30)
+                    }
             });
             let mut candidates = std::collections::BTreeMap::new();
             for item in guard.exceptions.exceptions.values().filter(|item| {
@@ -130,10 +186,32 @@ async fn discover(store: &DeviceStore, now: DateTime<Utc>) -> Result<(), String>
                 let item = enrollment_code_alert(id, expires, now);
                 guard.alerts.scheduled.insert(item.event_key.clone(), item);
             }
+            let mut stale = std::collections::BTreeMap::new();
+            for device in guard.devices.values().filter(|device| {
+                device.record.enrollment == zorva_core::EnrollmentState::Enrolled
+                    && device.record.status.last_seen
+                        < now - Duration::days(crate::checks_store::DEFAULT_STALE_DEVICE_DAYS)
+                    && !guard
+                        .alerts
+                        .scheduled
+                        .contains_key(&stale_key(device.record.id, device.record.status.last_seen))
+            }) {
+                stale.insert(
+                    (device.record.status.last_seen, device.record.id.as_uuid()),
+                    device.record.hostname.clone(),
+                );
+                if stale.len() > DISCOVERY_LIMIT {
+                    stale.pop_last();
+                }
+            }
+            for ((seen, id), hostname) in stale {
+                let item = stale_alert(zorva_core::DeviceId::from_uuid(id), &hostname, seen, now);
+                guard.alerts.scheduled.insert(item.event_key.clone(), item);
+            }
         }
         DeviceStore::Postgres(pool) => {
-            sqlx::query("DELETE FROM scheduled_alerts WHERE event_key IN (SELECT event_key FROM scheduled_alerts WHERE completed_at IS NOT NULL AND source_expires_at <= $1 - interval '30 days' ORDER BY source_expires_at, event_key LIMIT 100)")
-                .bind(now).execute(pool).await.map_err(|e| format!("failed to prune scheduled alerts: {e}"))?;
+            sqlx::query("DELETE FROM scheduled_alerts WHERE event_key IN (SELECT s.event_key FROM scheduled_alerts s WHERE s.completed_at IS NOT NULL AND ((s.event_key NOT LIKE 'stale:%' AND s.source_expires_at <= $1 - interval '30 days') OR (s.event_key LIKE 'stale:%' AND s.completed_at <= $1 - interval '30 days' AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.id::text = s.source_id AND d.enrollment = $2 AND COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at) = s.source_expires_at))) ORDER BY s.completed_at, s.event_key LIMIT 100)")
+                .bind(now).bind(serde_json::to_string(&zorva_core::EnrollmentState::Enrolled).map_err(|e| e.to_string())?).execute(pool).await.map_err(|e| format!("failed to prune scheduled alerts: {e}"))?;
             let rows = sqlx::query("SELECT e.exception_id, e.check_id, e.expires_at FROM check_exceptions e WHERE e.expires_at > $1 AND e.expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM scheduled_alerts s WHERE s.event_key = 'exception:' || e.exception_id) ORDER BY e.expires_at, e.exception_id LIMIT $3")
                 .bind(now).bind(horizon).bind(i64::try_from(DISCOVERY_LIMIT).expect("limit fits in i64"))
                 .fetch_all(pool).await.map_err(|e| format!("failed to find expiring exceptions: {e}"))?;
@@ -164,6 +242,22 @@ async fn discover(store: &DeviceStore, now: DateTime<Utc>) -> Result<(), String>
                     .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
                     .execute(pool).await.map_err(|e| format!("failed to schedule enrollment alert: {e}"))?;
             }
+            let stale = sqlx::query("SELECT d.id, d.hostname, COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at) AS last_seen FROM devices d WHERE d.enrollment = $2 AND COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at) < $1 AND NOT EXISTS (SELECT 1 FROM scheduled_alerts s WHERE s.event_key LIKE 'stale:%' AND s.source_id = d.id::text AND s.source_expires_at = COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at)) ORDER BY last_seen, d.id LIMIT $3")
+                .bind(now - Duration::days(crate::checks_store::DEFAULT_STALE_DEVICE_DAYS)).bind(serde_json::to_string(&zorva_core::EnrollmentState::Enrolled).map_err(|e| e.to_string())?).bind(i64::try_from(DISCOVERY_LIMIT).expect("limit fits in i64"))
+                .fetch_all(pool).await.map_err(|e| format!("failed to find stale devices: {e}"))?;
+            for row in stale {
+                let id: Uuid = row.try_get("id").map_err(|e| e.to_string())?;
+                let hostname: String = row.try_get("hostname").map_err(|e| e.to_string())?;
+                let item = stale_alert(
+                    zorva_core::DeviceId::from_uuid(id),
+                    &hostname,
+                    row.try_get("last_seen").map_err(|e| e.to_string())?,
+                    now,
+                );
+                sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
+                    .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
+                    .execute(pool).await.map_err(|e| format!("failed to schedule stale device alert: {e}"))?;
+            }
         }
     }
     Ok(())
@@ -174,6 +268,15 @@ async fn claim(
     now: DateTime<Utc>,
     lease: Uuid,
 ) -> Result<Option<ScheduledAlert>, String> {
+    claim_filtered(store, now, lease, None).await
+}
+
+async fn claim_filtered(
+    store: &DeviceStore,
+    now: DateTime<Utc>,
+    lease: Uuid,
+    only_key: Option<&str>,
+) -> Result<Option<ScheduledAlert>, String> {
     let until = now + Duration::seconds(120);
     match store {
         DeviceStore::Memory(mem) => {
@@ -183,7 +286,8 @@ async fn claim(
                 .scheduled
                 .values_mut()
                 .filter(|item| {
-                    item.completed_at.is_none()
+                    only_key.is_none_or(|key| item.event_key == key)
+                        && item.completed_at.is_none()
                         && item.next_attempt_at <= now
                         && item.lease_until.is_none_or(|until| until <= now)
                 })
@@ -197,8 +301,19 @@ async fn claim(
             }))
         }
         DeviceStore::Postgres(pool) => {
-            let row = sqlx::query("WITH candidate AS (SELECT event_key FROM scheduled_alerts WHERE completed_at IS NULL AND next_attempt_at <= $1 AND (lease_until IS NULL OR lease_until <= $1) ORDER BY next_attempt_at, event_key FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE scheduled_alerts s SET lease_id = $2, lease_until = $3 FROM candidate WHERE s.event_key = candidate.event_key RETURNING s.event_key, s.source_id, s.source_expires_at, s.payload, s.next_attempt_at")
-                .bind(now).bind(lease).bind(until).fetch_optional(pool).await.map_err(|e| format!("failed to claim scheduled alert: {e}"))?;
+            let query = if only_key.is_some() {
+                "WITH candidate AS (SELECT event_key FROM scheduled_alerts WHERE completed_at IS NULL AND next_attempt_at <= $1 AND (lease_until IS NULL OR lease_until <= $1) AND event_key = $4 ORDER BY next_attempt_at, event_key FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE scheduled_alerts s SET lease_id = $2, lease_until = $3 FROM candidate WHERE s.event_key = candidate.event_key RETURNING s.event_key, s.source_id, s.source_expires_at, s.payload, s.next_attempt_at"
+            } else {
+                "WITH candidate AS (SELECT event_key FROM scheduled_alerts WHERE completed_at IS NULL AND next_attempt_at <= $1 AND (lease_until IS NULL OR lease_until <= $1) ORDER BY next_attempt_at, event_key FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE scheduled_alerts s SET lease_id = $2, lease_until = $3 FROM candidate WHERE s.event_key = candidate.event_key RETURNING s.event_key, s.source_id, s.source_expires_at, s.payload, s.next_attempt_at"
+            };
+            let mut query = sqlx::query(query).bind(now).bind(lease).bind(until);
+            if let Some(key) = only_key {
+                query = query.bind(key);
+            }
+            let row = query
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| format!("failed to claim scheduled alert: {e}"))?;
             row.map(|row| {
                 let payload: sqlx::types::Json<AlertPayload> = row
                     .try_get("payload")
@@ -243,6 +358,28 @@ pub(crate) async fn scheduled_source_current(
             }),
             DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM enrollment_codes WHERE code_id = $1 AND revoked_at IS NULL AND used_count < max_uses AND expires_at > $2 AND ($3::timestamptz IS NULL OR expires_at = $3))")
                 .bind(id).bind(now).bind(deadline).fetch_one(pool).await.map_err(|e| format!("failed to check enrollment code: {e}"))?,
+        };
+        Ok(Some(active))
+    } else if let Some(raw) = key.strip_prefix("stale:") {
+        let (id, micros) = raw
+            .rsplit_once(':')
+            .ok_or_else(|| "invalid stale alert key".to_owned())?;
+        let id = Uuid::parse_str(id).map_err(|e| format!("invalid stale device ID: {e}"))?;
+        let micros = micros
+            .parse::<i64>()
+            .map_err(|e| format!("invalid stale timestamp: {e}"))?;
+        let seen = DateTime::<Utc>::from_timestamp_micros(micros)
+            .ok_or_else(|| "invalid stale timestamp".to_owned())?;
+        if deadline.is_some_and(|value| value != seen) {
+            return Ok(Some(false));
+        }
+        let active = match store {
+            DeviceStore::Memory(mem) => mem.read().await.devices.get(&zorva_core::DeviceId::from_uuid(id)).is_some_and(|d| {
+                d.record.enrollment == zorva_core::EnrollmentState::Enrolled && d.record.status.last_seen.timestamp_micros() == micros
+                    && d.record.status.last_seen < now - Duration::days(crate::checks_store::DEFAULT_STALE_DEVICE_DAYS)
+            }),
+            DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM devices d WHERE d.id = $1 AND d.enrollment = $2 AND COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at) = $3 AND COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at) < $4)")
+                .bind(id).bind(serde_json::to_string(&zorva_core::EnrollmentState::Enrolled).map_err(|e| e.to_string())?).bind(seen).bind(now - Duration::days(crate::checks_store::DEFAULT_STALE_DEVICE_DAYS)).fetch_one(pool).await.map_err(|e| format!("failed to check stale device: {e}"))?,
         };
         Ok(Some(active))
     } else {
@@ -318,7 +455,8 @@ pub(crate) async fn run_once(
                 .ok_or_else(|| "invalid digest date".to_owned())?
                 .and_utc();
             // Do not defer a warning past its expiry to the next daily digest.
-            let force_individual = item.source_expires_at <= next_digest;
+            let force_individual =
+                !item.event_key.starts_with("stale:") && item.source_expires_at <= next_digest;
             match tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 alerts::dispatch_alert_detailed(store, master_key, &item.payload, force_individual),
@@ -380,6 +518,135 @@ mod tests {
             created_at: Utc::now(),
             expires_at: expires,
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers stale detection, reconnection, retention, and a new stale period"
+    )]
+    async fn stale_device_alerts_once_per_checkin_and_rearms_after_reconnection() {
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let app = crate::build_router(state.clone(), &[]);
+        let device = zorva_core::DeviceId::new();
+        crate::tests::register_test_device(&app, device, "stale-fixture").await;
+        let now = Utc::now();
+        let seen = now - Duration::days(8);
+        mem.write()
+            .await
+            .devices
+            .get_mut(&device)
+            .unwrap()
+            .record
+            .status
+            .last_seen = seen;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AlertPayload>(4);
+        let mock = Router::new().route(
+            "/",
+            post(move |axum::Json(payload): axum::Json<AlertPayload>| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(payload).await.unwrap();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        let channel_id = Uuid::new_v4().to_string();
+        mem.write().await.alerts.channels.insert(
+            channel_id.clone(),
+            StoredAlertChannel {
+                view: AlertChannelView {
+                    channel_id: channel_id.clone(),
+                    name: "fixture".into(),
+                    kind: AlertChannelKind::Webhook,
+                    target: format!("http://{address}/"),
+                    recipient: None,
+                    has_secret: false,
+                    event_filters: vec![AlertEventKind::DeviceNonCompliantOrStale],
+                    daily_digest: false,
+                    quiet_start_hour: None,
+                    quiet_end_hour: None,
+                    dedup_window_secs: 0,
+                    enabled: true,
+                    created_at: now,
+                },
+                sealed_secret: None,
+            },
+        );
+        run_once(&state.store, &state.escrow_master_key, now)
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.dedup_key, stale_key(device, seen));
+        // More than 30 days offline must not reset the one-warning state.
+        let later = now + Duration::days(31);
+        run_once(&state.store, &state.escrow_master_key, later)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), receiver.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            scheduled_source_current(&state.store, &first.dedup_key, None, later)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        // Reconnection cancels any queued digest for the old stale period.
+        crate::alert_digest::enqueue(
+            &state.store,
+            &channel_id,
+            &first,
+            now - Duration::days(2),
+            0,
+        )
+        .await
+        .unwrap();
+        mem.write()
+            .await
+            .devices
+            .get_mut(&device)
+            .unwrap()
+            .record
+            .status
+            .last_seen = later;
+        assert_eq!(
+            scheduled_source_current(&state.store, &first.dedup_key, None, later)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        crate::alert_digest::flush(&state.store, &state.escrow_master_key, later)
+            .await
+            .unwrap();
+        assert_eq!(mem.read().await.alerts.digests.len(), 0);
+        // A later stale period produces a new warning.
+        run_once(
+            &state.store,
+            &state.escrow_master_key,
+            later + Duration::days(8),
+        )
+        .await
+        .unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.dedup_key, second.dedup_key);
+        task.abort();
     }
 
     #[tokio::test]
@@ -863,10 +1130,131 @@ mod tests {
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
     #[expect(
         clippy::too_many_lines,
+        reason = "covers PostgreSQL stale discovery, retention, reconnection and rearming"
+    )]
+    async fn postgres_stale_alert_rearms_after_reconnection() {
+        use sqlx::Connection as _;
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let mut test_lock = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(784632902)")
+            .execute(&mut test_lock)
+            .await
+            .unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            unreachable!()
+        };
+        let app = crate::build_router(state.clone(), &[]);
+        let device = zorva_core::DeviceId::new();
+        crate::tests::register_test_device(&app, device, "stale-pg-fixture").await;
+        let now = Utc::now();
+        let set_seen = |seen: DateTime<Utc>| {
+            sqlx::query("UPDATE devices SET status = jsonb_set(status, '{last_seen}', to_jsonb($2::text)) WHERE id = $1")
+            .bind(device.as_uuid()).bind(seen.to_rfc3339())
+        };
+        set_seen(now - Duration::days(8))
+            .execute(pool)
+            .await
+            .unwrap();
+        let actual: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT (status->>'last_seen')::timestamptz FROM devices WHERE id = $1",
+        )
+        .bind(device.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let key = stale_key(device, actual);
+        discover(&state.store, now).await.unwrap();
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_alerts WHERE event_key = $1)",
+        )
+        .bind(&key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(exists);
+        sqlx::query("UPDATE scheduled_alerts SET completed_at = $2 WHERE event_key = $1")
+            .bind(&key)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+        discover(&state.store, now + Duration::days(31))
+            .await
+            .unwrap();
+        let retained: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_alerts WHERE event_key = $1)",
+        )
+        .bind(&key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            retained,
+            "a continuously stale device must not re-alert after retention cleanup"
+        );
+        assert_eq!(
+            scheduled_source_current(&state.store, &key, Some(actual), now)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        set_seen(now).execute(pool).await.unwrap();
+        assert_eq!(
+            scheduled_source_current(&state.store, &key, None, now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        discover(&state.store, now + Duration::days(8))
+            .await
+            .unwrap();
+        let new_seen: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT (status->>'last_seen')::timestamptz FROM devices WHERE id = $1",
+        )
+        .bind(device.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let new_key = stale_key(device, new_seen);
+        let rearmed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_alerts WHERE event_key = $1)",
+        )
+        .bind(&new_key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(rearmed);
+        assert_ne!(key, new_key);
+        sqlx::query("DELETE FROM scheduled_alerts WHERE event_key = $1 OR event_key = $2")
+            .bind(key)
+            .bind(new_key)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(device.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
         reason = "covers PostgreSQL discovery, leases, reconnect and enrollment code state"
     )]
     async fn postgres_scheduled_alert_leases_survive_reconnect() {
+        use sqlx::Connection as _;
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let mut test_lock = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(784632902)")
+            .execute(&mut test_lock)
+            .await
+            .unwrap();
         let state = AppState::connect_postgres(&url, None, None, None)
             .await
             .unwrap();
@@ -887,22 +1275,26 @@ mod tests {
         sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5)")
             .bind(&item.event_key).bind(&id).bind(expires).bind(sqlx::types::Json(&item.payload)).bind(now).execute(pool).await.unwrap();
         let lease = Uuid::new_v4();
-        let claimed = claim(&state.store, now, lease).await.unwrap().unwrap();
+        let claimed = claim_filtered(&state.store, now, lease, Some(&item.event_key))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(claimed.event_key, item.event_key);
         let restarted = AppState::connect_postgres(&url, None, None, None)
             .await
             .unwrap();
         assert!(
-            claim(&restarted.store, now, Uuid::new_v4())
+            claim_filtered(&restarted.store, now, Uuid::new_v4(), Some(&item.event_key))
                 .await
                 .unwrap()
                 .is_none()
         );
         let recovered_lease = Uuid::new_v4();
-        let recovered = claim(
+        let recovered = claim_filtered(
             &restarted.store,
             now + Duration::seconds(121),
             recovered_lease,
+            Some(&item.event_key),
         )
         .await
         .unwrap()
@@ -916,10 +1308,15 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            claim(&state.store, now + Duration::seconds(121), Uuid::new_v4())
-                .await
-                .unwrap()
-                .is_none()
+            claim_filtered(
+                &state.store,
+                now + Duration::seconds(121),
+                Uuid::new_v4(),
+                Some(&item.event_key)
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         finish(
             &restarted.store,

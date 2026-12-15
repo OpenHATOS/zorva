@@ -220,6 +220,7 @@ async fn retain_current_sources(
             item.payload.event_kind,
             zorva_core::AlertEventKind::ExceptionExpiringSoon
                 | zorva_core::AlertEventKind::CertOrTokenExpiring
+                | zorva_core::AlertEventKind::DeviceNonCompliantOrStale
         ) {
             crate::alert_schedule::scheduled_source_current(
                 store,
