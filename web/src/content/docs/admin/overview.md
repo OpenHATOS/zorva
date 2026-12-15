@@ -987,7 +987,8 @@ field in each line.
 The server publishes a partial OpenAPI document at `GET /api/v1/openapi.json`
 on its main listener. It describes the health and readiness checks, the device
 CA certificate, the fleet OCSF export, and the webhook dead-letter endpoints.
-Other API routes are not yet listed.
+It also describes the administrator enrollment-code endpoints, including their
+session and CSRF requirements. Other API routes are not yet listed.
 The OCSF export returns the `application/x-ndjson` content type.
 
 Set `ZORVA_WEBHOOK_URL` and `ZORVA_WEBHOOK_SECRET` on the server to push every

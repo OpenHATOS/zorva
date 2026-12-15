@@ -1075,6 +1075,9 @@ async fn healthz() -> &'static str {
     readyz,
     get_ca_pem,
     protection_events::export_ocsf,
+    enrollment::list_enrollment_codes,
+    enrollment::create_enrollment_code,
+    enrollment::revoke_enrollment_code,
     webhook_outbox::list_dead,
     webhook_outbox::retry_dead
 ), modifiers(&AdminSessionSecurity))]
@@ -2667,6 +2670,9 @@ mod tests {
             ("/api/v1/protection/events/ocsf", "get"),
             ("/api/v1/protection/webhook-dead-letters", "get"),
             ("/api/v1/protection/webhook-dead-letters/{id}/retry", "post"),
+            ("/api/v1/enrollment-codes", "get"),
+            ("/api/v1/enrollment-codes", "post"),
+            ("/api/v1/enrollment-codes/{code_id}", "delete"),
         ] {
             assert_eq!(
                 spec["paths"][path][method]["security"][0]["admin_session"],
@@ -2674,6 +2680,59 @@ mod tests {
             );
         }
         assert!(spec["paths"]["/healthz"]["get"].get("security").is_none());
+    }
+
+    #[test]
+    fn enrollment_openapi_matches_wire_fields_and_csrf_requirements() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let request = zorva_core::CreateEnrollmentCodeRequest {
+            max_uses: Some(2),
+            expires_in_hours: Some(24),
+            default_pack_id: Some("pack".into()),
+            api_url: Some("https://example.test".into()),
+        };
+        let response = zorva_core::EnrollmentCodeView {
+            code_id: "example".into(),
+            max_uses: 2,
+            used_count: 0,
+            default_pack_id: None,
+            created_by: "admin".into(),
+            created_at: Utc::now(),
+            expires_at: Utc::now(),
+            revoked_at: None,
+            compact_code: Some("secret".into()),
+        };
+        for (schema, wire) in [
+            (
+                "CreateEnrollmentCodeSchema",
+                serde_json::to_value(request).unwrap(),
+            ),
+            (
+                "EnrollmentCodeSchema",
+                serde_json::to_value(response).unwrap(),
+            ),
+        ] {
+            let properties = spec["components"]["schemas"][schema]["properties"]
+                .as_object()
+                .unwrap();
+            let fields = wire.as_object().unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                fields.keys().collect::<Vec<_>>()
+            );
+        }
+        for (path, method) in [
+            ("/api/v1/enrollment-codes", "post"),
+            ("/api/v1/enrollment-codes/{code_id}", "delete"),
+        ] {
+            assert!(
+                spec["paths"][path][method]["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+            );
+        }
     }
 
     #[tokio::test]

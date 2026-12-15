@@ -1,6 +1,42 @@
 {
   "components": {
     "schemas": {
+      "CreateEnrollmentCodeSchema": {
+        "properties": {
+          "api_url": {
+            "description": "Optional public API URL embedded in the code.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_pack_id": {
+            "description": "Check pack assigned to enrolled devices, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_in_hours": {
+            "description": "Validity in hours, from 1 through 720; defaults to 24.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_uses": {
+            "description": "Maximum redemptions; defaults to one and must be at least one.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "DeadDelivery": {
         "properties": {
           "attempts": {
@@ -35,6 +71,63 @@
           "event_id",
           "attempts",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "EnrollmentCodeSchema": {
+        "properties": {
+          "code_id": {
+            "type": "string"
+          },
+          "compact_code": {
+            "description": "Secret enrollment bundle, returned only when the code is created.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "default_pack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "max_uses": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "used_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code_id",
+          "max_uses",
+          "used_count",
+          "created_by",
+          "created_at",
+          "expires_at"
         ],
         "type": "object"
       }
@@ -78,6 +171,155 @@
         },
         "summary": "Returns the device certificate authority certificate in PEM format.",
         "tags": []
+      }
+    },
+    "/api/v1/enrollment-codes": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if persistence lookup fails.",
+        "operationId": "list_enrollment_codes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/EnrollmentCodeSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Enrollment codes; secret bundles are omitted"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists admin-issued enrollment codes (admin-only).",
+        "tags": [
+          "enrollment"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if validation or persistence fails.",
+        "operationId": "create_enrollment_code",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEnrollmentCodeSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentCodeSchema"
+                }
+              }
+            },
+            "description": "Code created; the response contains its secret bundle"
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Creates a time-bounded single- or multi-use enrollment code bundling URL, CA fingerprint, and policy keys.",
+        "tags": [
+          "enrollment"
+        ]
+      }
+    },
+    "/api/v1/enrollment-codes/{code_id}": {
+      "delete": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the code is not found or persistence fails.",
+        "operationId": "revoke_enrollment_code",
+        "parameters": [
+          {
+            "description": "Enrollment code identifier",
+            "in": "path",
+            "name": "code_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Code revoked"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Code not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Revokes an existing enrollment code immediately (admin-only).",
+        "tags": [
+          "enrollment"
+        ]
       }
     },
     "/api/v1/protection/events/ocsf": {

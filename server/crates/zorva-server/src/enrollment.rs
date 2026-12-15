@@ -16,6 +16,39 @@ use zorva_core::{
     sign_wireguard_bootstrap, validate_hostname, verify_ca_pin_sha256,
 };
 
+// These schema-only types describe the permissively licensed wire types without
+// making the client depend on the server's OpenAPI tooling.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI request schema")]
+struct CreateEnrollmentCodeSchema {
+    /// Maximum redemptions; defaults to one and must be at least one.
+    max_uses: Option<u32>,
+    /// Validity in hours, from 1 through 720; defaults to 24.
+    expires_in_hours: Option<i64>,
+    /// Check pack assigned to enrolled devices, if any.
+    default_pack_id: Option<String>,
+    /// Optional public API URL embedded in the code.
+    api_url: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to generate the OpenAPI response schema")]
+struct EnrollmentCodeSchema {
+    code_id: String,
+    max_uses: u32,
+    used_count: u32,
+    default_pack_id: Option<String>,
+    created_by: String,
+    #[schema(format = DateTime)]
+    created_at: String,
+    #[schema(format = DateTime)]
+    expires_at: String,
+    #[schema(format = DateTime)]
+    revoked_at: Option<String>,
+    /// Secret enrollment bundle, returned only when the code is created.
+    compact_code: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StoredEnrollmentCode {
     pub code_hash: String,
@@ -32,6 +65,15 @@ pub(crate) struct MemoryEnrollmentState {
 /// # Errors
 ///
 /// Returns [`ApiError`] if persistence lookup fails.
+#[utoipa::path(
+    get, path = "/api/v1/enrollment-codes", security(("admin_session" = [])),
+    responses(
+        (status = 200, description = "Enrollment codes; secret bundles are omitted", body = [EnrollmentCodeSchema]),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn list_enrollment_codes(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -46,6 +88,18 @@ pub(crate) async fn list_enrollment_codes(
 /// # Errors
 ///
 /// Returns [`ApiError`] if validation or persistence fails.
+#[utoipa::path(
+    post, path = "/api/v1/enrollment-codes", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = CreateEnrollmentCodeSchema,
+    responses(
+        (status = 201, description = "Code created; the response contains its secret bundle", body = EnrollmentCodeSchema),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn create_enrollment_code(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -152,6 +206,17 @@ pub(crate) async fn create_enrollment_code(
 /// # Errors
 ///
 /// Returns [`ApiError`] if the code is not found or persistence fails.
+#[utoipa::path(
+    delete, path = "/api/v1/enrollment-codes/{code_id}", security(("admin_session" = [])),
+    params(("code_id" = String, Path, description = "Enrollment code identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses(
+        (status = 204, description = "Code revoked"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Code not found"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn revoke_enrollment_code(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
