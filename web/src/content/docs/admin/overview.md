@@ -1289,6 +1289,10 @@ File system activity includes the target path in `file` when available, with
 the recorded SHA-256 hash when present. The file type is reported as unknown.
 Events with ATT&CK technique data declare the `security_control` profile;
 detection findings also include those techniques in `finding_info.attacks`.
+Suspicious process-chain and persistence-change alerts use the Detection
+Finding class (`class_uid` 2004). Consumers that previously selected these
+alerts as system activity must update their class filters. The target remains
+in `unmapped.target`; available process details are in `unmapped.process`.
 Some activity events lack required OCSF actor, process, API, or network endpoint
 details, so strict OCSF validators can reject them.
 When a file hash is available, `unmapped.file_sha256` carries it. File activity

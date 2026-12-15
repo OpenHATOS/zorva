@@ -87,14 +87,14 @@ const fn class_and_activity(kind: EventKind) -> (OcsfClass, u32) {
         EventKind::NetworkFqdnBlocked => (OcsfClass::Dns, 1),
         EventKind::FileQuarantined | EventKind::FileRestored => (OcsfClass::FileSystem, 5),
         EventKind::FeedUpdated | EventKind::FeedRollback => (OcsfClass::Api, 3),
-        EventKind::SuspiciousProcessChain => (OcsfClass::Process, 1),
         EventKind::RansomwareCanaryTripped
         | EventKind::RansomwareEntropyBurst
         | EventKind::ExecutionBlocked
         | EventKind::FileMalicious
         | EventKind::IntegrityChanged
-        | EventKind::UsbDeviceAttached => (OcsfClass::DetectionFinding, 1),
-        EventKind::PersistenceChanged => (OcsfClass::FileSystem, 3),
+        | EventKind::UsbDeviceAttached
+        | EventKind::SuspiciousProcessChain
+        | EventKind::PersistenceChanged => (OcsfClass::DetectionFinding, 1),
     }
 }
 
@@ -122,16 +122,16 @@ const fn status(kind: EventKind) -> Option<(u32, &'static str)> {
         EventKind::NetworkIpBlocked | EventKind::NetworkFqdnBlocked | EventKind::FeedRollback => {
             Some((2, "Failure"))
         }
-        EventKind::FileQuarantined
-        | EventKind::FileRestored
-        | EventKind::FeedUpdated
-        | EventKind::PersistenceChanged => Some((1, "Success")),
+        EventKind::FileQuarantined | EventKind::FileRestored | EventKind::FeedUpdated => {
+            Some((1, "Success"))
+        }
         EventKind::SuspiciousProcessChain
         | EventKind::RansomwareCanaryTripped
         | EventKind::RansomwareEntropyBurst
         | EventKind::FileMalicious
         | EventKind::IntegrityChanged
         | EventKind::UsbDeviceAttached
+        | EventKind::PersistenceChanged
         | EventKind::ExecutionBlocked => None,
     }
 }
@@ -151,7 +151,7 @@ struct OcsfProduct {
     vendor_name: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct OcsfFile {
     name: String,
     path: String,
@@ -160,7 +160,7 @@ struct OcsfFile {
     hashes: Vec<OcsfHash>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct OcsfHash {
     algorithm_id: u32,
     value: String,
@@ -182,7 +182,7 @@ fn file(path: &str, sha256: Option<&str>) -> Option<OcsfFile> {
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct OcsfProcess {
     pid: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,6 +267,8 @@ struct OcsfUnmapped {
     rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process: Option<OcsfProcess>,
 }
 
 #[derive(Serialize)]
@@ -363,16 +365,21 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         .flatten();
     let query = dns_query(event);
     let observables = observables(target_file.as_ref(), query.as_ref());
-    let actor = event.process.as_ref().map(|process| OcsfActor {
-        process: OcsfProcess {
-            pid: process.process.pid,
-            file: process
-                .process
-                .exe
-                .as_deref()
-                .and_then(|exe| file(exe, process.process.sha256.as_deref())),
-        },
+    let process = event.process.as_ref().map(|process| OcsfProcess {
+        pid: process.process.pid,
+        file: process
+            .process
+            .exe
+            .as_deref()
+            .and_then(|exe| file(exe, process.process.sha256.as_deref())),
     });
+    let actor = matches!(
+        class,
+        OcsfClass::FileSystem | OcsfClass::Process | OcsfClass::Api
+    )
+    .then(|| process.clone().map(|process| OcsfActor { process }))
+    .flatten();
+    let unmapped_process = actor.is_none().then_some(process).flatten();
     OcsfEvent {
         class_uid: class.uid(),
         class_name: class.name(),
@@ -418,6 +425,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             target: event.target.clone(),
             rule: event.rule_name.clone(),
             file_sha256: event.file_sha256.clone(),
+            process: unmapped_process,
         },
         actor,
         file: target_file,
@@ -565,14 +573,17 @@ mod tests {
         assert_eq!(value["status_id"], 2);
         assert_eq!(value["time"], 1_700_000_000_000_i64);
         assert_eq!(value["metadata"]["version"], OCSF_VERSION);
-        assert_eq!(value["actor"]["process"]["pid"], 4242);
+        assert_eq!(value["unmapped"]["process"]["pid"], 4242);
         assert_eq!(
-            value["actor"]["process"]["file"]["hashes"][0]["algorithm_id"],
+            value["unmapped"]["process"]["file"]["hashes"][0]["algorithm_id"],
             3
         );
-        assert_eq!(value["actor"]["process"]["file"]["path"], "/usr/bin/curl");
-        assert_eq!(value["actor"]["process"]["file"]["name"], "curl");
-        assert_eq!(value["actor"]["process"]["file"]["type_id"], 0);
+        assert_eq!(
+            value["unmapped"]["process"]["file"]["path"],
+            "/usr/bin/curl"
+        );
+        assert_eq!(value["unmapped"]["process"]["file"]["name"], "curl");
+        assert_eq!(value["unmapped"]["process"]["file"]["type_id"], 0);
     }
 
     #[test]
@@ -647,11 +658,7 @@ mod tests {
 
     #[test]
     fn file_activity_uses_recorded_path_and_hash() {
-        for kind in [
-            EventKind::FileQuarantined,
-            EventKind::FileRestored,
-            EventKind::PersistenceChanged,
-        ] {
+        for kind in [EventKind::FileQuarantined, EventKind::FileRestored] {
             let mut sample = event(kind, AlertSeverity::High);
             sample.target = "/tmp/sample".to_owned();
             sample.file_sha256 = Some("ab".repeat(32));
@@ -671,6 +678,27 @@ mod tests {
                 .get("file")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn process_and_persistence_alerts_are_findings_without_invented_actors() {
+        for kind in [
+            EventKind::SuspiciousProcessChain,
+            EventKind::PersistenceChanged,
+        ] {
+            let mut sample = event(kind, AlertSeverity::High);
+            for include_process in [true, false] {
+                if !include_process {
+                    sample.process = None;
+                }
+                let value = json(&sample);
+                assert_eq!(value["class_uid"], 2004);
+                assert_eq!(value["finding_info"]["uid"], value["metadata"]["uid"]);
+                assert!(value.get("status_id").is_none());
+                assert!(value.get("actor").is_none());
+                assert_eq!(value["unmapped"].get("process").is_some(), include_process);
+            }
+        }
     }
 
     #[test]
