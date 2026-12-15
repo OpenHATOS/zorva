@@ -318,6 +318,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("zorva-usb-complete-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         make_device(&root, "1-1");
+        std::fs::write(root.join("1-1/bDeviceClass"), "00").unwrap();
         std::fs::write(root.join("1-1/bNumInterfaces"), "2").unwrap();
         let first = root.join("1-1:1.0");
         std::fs::create_dir(&first).unwrap();
