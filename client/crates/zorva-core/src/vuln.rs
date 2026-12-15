@@ -142,6 +142,26 @@ pub fn rpm_vercmp(left: &str, right: &str) -> Ordering {
     }
 }
 
+fn split_epoch(value: &str) -> (u64, &str) {
+    value.split_once(':').map_or_else(
+        || (0, value),
+        |(epoch, rest)| (epoch.trim().parse().unwrap_or(0), rest),
+    )
+}
+
+/// Compares RPM `[epoch:]version-release` strings, treating a missing epoch as zero.
+#[must_use]
+pub fn rpm_evr_cmp(left: &str, right: &str) -> Ordering {
+    let (left_epoch, left_rest) = split_epoch(left);
+    let (right_epoch, right_rest) = split_epoch(right);
+    let (left_version, left_release) = left_rest.rsplit_once('-').unwrap_or((left_rest, ""));
+    let (right_version, right_release) = right_rest.rsplit_once('-').unwrap_or((right_rest, ""));
+    left_epoch
+        .cmp(&right_epoch)
+        .then_with(|| rpm_vercmp(left_version, right_version))
+        .then_with(|| rpm_vercmp(left_release, right_release))
+}
+
 const fn is_boundary(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'~' || byte == b'^'
 }
@@ -153,9 +173,7 @@ fn trim_zeros(digits: &[u8]) -> &[u8] {
 
 /// Returns the installed packages that an advisory affects.
 ///
-/// An advisory with no known fix matches only the exact installed version
-/// that it names in `fixed_evr` is not possible, so it matches every installed
-/// version of that package.
+/// An advisory with no known fix matches every installed version of its package.
 #[must_use]
 pub fn matches<'p, 'a>(
     installed: &'p [InstalledPackage],
@@ -170,7 +188,7 @@ pub fn matches<'p, 'a>(
             let affected = advisory
                 .fixed_evr
                 .as_ref()
-                .is_none_or(|fixed| rpm_vercmp(&package.evr, fixed) == Ordering::Less);
+                .is_none_or(|fixed| rpm_evr_cmp(&package.evr, fixed) == Ordering::Less);
             if affected {
                 found.push(VulnerabilityMatch { package, advisory });
             }
@@ -232,6 +250,20 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|hit| hit.advisory.id.as_str()).collect();
         assert_eq!(ids, vec!["A-1", "A-3"]);
         assert_eq!(found[0].package.name, "openssl");
+    }
+
+    #[test]
+    fn matches_epochs_even_when_zero_is_implicit() {
+        assert_eq!(rpm_evr_cmp("999.0-1", "1:1.0-1"), Ordering::Less);
+        assert_eq!(rpm_evr_cmp("1:1.0-1", "999.0-1"), Ordering::Greater);
+        assert_eq!(rpm_evr_cmp("0:1.0-1", "1.0-1"), Ordering::Equal);
+        assert_eq!(rpm_evr_cmp("1.0-10", "1.0-9"), Ordering::Greater);
+        let installed = [package("pkg", "999.0-1")];
+        let fixed = [advisory("A", "pkg", Some("1:1.0-1"))];
+        assert_eq!(matches(&installed, &fixed).len(), 1);
+        let installed = [package("pkg", "1:1.0-1")];
+        let fixed = [advisory("B", "pkg", Some("999.0-1"))];
+        assert_eq!(matches(&installed, &fixed).len(), 0);
     }
 
     #[test]

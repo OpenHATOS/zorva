@@ -182,24 +182,10 @@ pub fn rpmvercmp(left: &str, right: &str) -> Ordering {
     crate::vuln::rpm_vercmp(left, right)
 }
 
-fn split_epoch(value: &str) -> (u64, &str) {
-    value.split_once(':').map_or_else(
-        || (0, value),
-        |(epoch, rest)| (epoch.trim().parse().unwrap_or(0), rest),
-    )
-}
-
 /// Compares two `[epoch:]version-release` strings.
 #[must_use]
 pub fn evr_cmp(left: &str, right: &str) -> Ordering {
-    let (left_epoch, left_rest) = split_epoch(left);
-    let (right_epoch, right_rest) = split_epoch(right);
-    let (left_version, left_release) = left_rest.rsplit_once('-').unwrap_or((left_rest, ""));
-    let (right_version, right_release) = right_rest.rsplit_once('-').unwrap_or((right_rest, ""));
-    left_epoch
-        .cmp(&right_epoch)
-        .then_with(|| rpmvercmp(left_version, right_version))
-        .then_with(|| rpmvercmp(left_release, right_release))
+    crate::vuln::rpm_evr_cmp(left, right)
 }
 
 const ARCHITECTURES: [&str; 9] = [

@@ -1021,8 +1021,9 @@ To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The desktop and the local
 `zorva-cli inventory vulns` report flag package advisory CVEs found in this
-catalog. Both report when exploitation status is unknown because the catalog
-is unavailable; the desktop also shows its update time. OSV advisories that
+catalog. RPM advisory matching compares epoch, version and release, and treats
+a missing epoch as zero. Both report when exploitation status is unknown
+because the catalog is unavailable; the desktop also shows its update time. OSV advisories that
 apply to every package in an ecosystem match only packages in that ecosystem.
 A wildcard advisory without an ecosystem is ignored.
 Use `systemctl status zorva-advisory-refresh.timer` and
