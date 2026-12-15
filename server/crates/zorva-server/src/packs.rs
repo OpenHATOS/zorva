@@ -601,13 +601,10 @@ pub(crate) async fn assign_device_pack(
 
             if let Some(stored) = guard.devices.get_mut(&device_id) {
                 stored.record.spec.checks.clone_from(&resolved);
-                if let Some(ref window) = req.maintenance_window_utc {
-                    stored
-                        .record
-                        .spec
-                        .policies
-                        .insert("patches.maintenance_window_utc".to_owned(), window.clone());
-                }
+                set_assignment_window(
+                    &mut stored.record.spec,
+                    req.maintenance_window_utc.as_deref(),
+                );
             }
             let assignment = DeviceAssignment {
                 device_id,
@@ -638,6 +635,15 @@ pub(crate) async fn assign_device_pack(
     Ok(Json(assignment))
 }
 
+fn set_assignment_window(spec: &mut DeviceSpec, window: Option<&str>) {
+    const KEY: &str = "patches.maintenance_window_utc";
+    if let Some(window) = window {
+        spec.policies.insert(KEY.to_owned(), window.to_owned());
+    } else {
+        spec.policies.remove(KEY);
+    }
+}
+
 async fn assign_postgres_pack(
     pool: &sqlx::PgPool,
     device_id: DeviceId,
@@ -661,10 +667,7 @@ pub(crate) async fn assign_postgres_pack_on(
     let catalog = checks_store::postgres_device_catalog(connection, device_id).await?;
     let resolved = resolve_checks(&pack, &request.overrides, &catalog)?;
     spec.checks.clone_from(&resolved);
-    if let Some(window) = &request.maintenance_window_utc {
-        spec.policies
-            .insert("patches.maintenance_window_utc".to_owned(), window.clone());
-    }
+    set_assignment_window(&mut spec, request.maintenance_window_utc.as_deref());
     save_device_spec(connection, device_id, spec).await?;
     sqlx::query(
         "INSERT INTO device_assignments (device_id, pack_id, pack_version, overrides_json, maintenance_window_utc, updated_at)
@@ -938,6 +941,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignment_clears_the_previous_maintenance_window() {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "window-fixture").await;
+        let session = owner_session(Utc::now());
+        for window in [Some("02:00-04:00"), None] {
+            let Json(assignment) = assign_device_pack(
+                State(state.clone()),
+                Extension(session.clone()),
+                Path(device.to_string()),
+                Json(DeviceAssignmentRequest {
+                    pack_id: "recommended".into(),
+                    overrides: vec![],
+                    maintenance_window_utc: window.map(str::to_owned),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(assignment.maintenance_window_utc.as_deref(), window);
+            let DeviceStore::Memory(mem) = &state.store else {
+                panic!("memory store required")
+            };
+            let guard = mem.read().await;
+            let policies = &guard.devices[&device].record.spec.policies;
+            assert_eq!(
+                policies
+                    .get("patches.maintenance_window_utc")
+                    .map(String::as_str),
+                window
+            );
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
     async fn postgres_pack_assignment_and_confirmation() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
@@ -985,6 +1023,26 @@ mod tests {
             assert_eq!(stored, pack_id);
             tx.commit().await.expect("release device lock");
         }
+
+        let Json(cleared) = assign_device_pack(
+            State(state.clone()),
+            Extension(session.clone()),
+            Path(device.to_string()),
+            Json(DeviceAssignmentRequest {
+                pack_id: "recommended".into(),
+                overrides: vec![],
+                maintenance_window_utc: None,
+            }),
+        )
+        .await
+        .expect("clear maintenance window");
+        assert_eq!(cleared.maintenance_window_utc, None);
+        let mut tx = pool.begin().await.expect("read transaction");
+        let spec = lock_device_spec(&mut tx, device)
+            .await
+            .expect("device spec");
+        assert!(!spec.policies.contains_key("patches.maintenance_window_utc"));
+        tx.commit().await.expect("release device lock");
 
         let check = "firewall.enabled";
         let Json(confirmed) = confirm_enforcement(

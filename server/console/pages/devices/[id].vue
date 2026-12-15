@@ -455,7 +455,10 @@ const { data: checkCatalog } = await useAsyncData(
 
 const { data: packs } = await useAsyncData('check-packs', () => listPacks())
 const selectedPackId = ref('recommended')
-const maintenanceWindow = ref('')
+const maintenanceWindow = ref(device.value?.spec.policies['patches.maintenance_window_utc'] ?? '')
+watch(device, value => {
+  maintenanceWindow.value = value?.spec.policies['patches.maintenance_window_utc'] ?? ''
+})
 const modeOverrides = reactive<Record<string, 'off' | 'report' | 'enforce'>>({})
 const savingAssignment = ref(false)
 const assignMessage = ref<string | null>(null)

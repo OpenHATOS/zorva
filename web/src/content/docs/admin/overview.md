@@ -800,7 +800,9 @@ opt-in for the current settings.
 
 On a managed device, assign a built-in pack through
 `PUT /api/v1/devices/{id}/assignment` with an administrator session.
-Use `essentials`, `recommended`, or `strict` as the `pack_id`.
+Use `essentials`, `recommended`, or `strict` as the `pack_id`. The console
+shows the device's current maintenance window. Clear that field and save the
+assignment to remove the window from the device policy on its next sync.
 
 Create a custom pack with `POST /api/v1/packs`. Send the pack metadata and
 either the check entries or `copy_from` with the ID of a source pack.
