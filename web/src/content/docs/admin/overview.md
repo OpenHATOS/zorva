@@ -1251,8 +1251,9 @@ Set `ZORVA_SYNC_PROTECTION_EVENTS=true` on a managed device to send local
 protection events over authenticated HTTPS sync. Reports include event
 descriptions, rule names, and targets such as file paths. Process command
 lines and lineage stay on the device.
-Malicious results from on-demand file scans create detection events, even when
-the file is not quarantined. Download scans also record detections before
+Malicious file scan events include the scanned file's SHA-256 hash. Malicious
+results from on-demand file scans create detection events, even when the file is
+not quarantined. Download scans also record detections before
 attempting quarantine. Clean scan results do not create events.
 
 The agent keeps queued events when the connection fails. The server
@@ -1264,6 +1265,8 @@ field in each line. The OCSF `unmapped` object contains the Zorva target and,
 when available, the matching rule. Observables refer to `unmapped.target` and
 `unmapped.rule` with type ID 99 (Other). Update consumers that previously
 selected observables by the names `target` or `rule`.
+When a file hash is available, `unmapped.file_sha256` carries it, with an
+observable of type ID 8 (File Hash). Older events may not contain a hash.
 
 The server publishes an OpenAPI document at `GET /api/v1/openapi.json`
 on its main listener. It describes the health and readiness checks, the device

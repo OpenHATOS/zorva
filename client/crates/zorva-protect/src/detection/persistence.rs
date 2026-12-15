@@ -270,6 +270,7 @@ pub fn audit_once(store: &Store, roots: &PersistenceRoots) -> usize {
                 PersistenceChangeKind::Modified => "modified",
             };
             SecurityEvent {
+                file_sha256: None,
                 execution_outcome: None,
                 id: Uuid::new_v4(),
                 kind: EventKind::PersistenceChanged,

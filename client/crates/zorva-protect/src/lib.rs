@@ -1192,6 +1192,7 @@ async fn post_rollback_restore(
         .map_err(ServiceError::BadRequest)?;
 
     let event = SecurityEvent {
+        file_sha256: None,
         execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FileRestored,
@@ -1404,6 +1405,7 @@ async fn post_feeds_update(
     state.sync_nftables().await;
 
     let event = SecurityEvent {
+        file_sha256: None,
         execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FeedUpdated,
@@ -1456,6 +1458,7 @@ async fn post_feed_bundle(
     state.policy_generation.fetch_add(1, Ordering::Relaxed);
 
     let event = SecurityEvent {
+        file_sha256: None,
         execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FeedUpdated,
@@ -2158,13 +2161,20 @@ mod tests {
         assert_eq!(events[0].kind, EventKind::FileMalicious);
         assert_eq!(events[0].target, file.to_string_lossy());
         assert!(events[0].rule_name.is_some());
+        assert_eq!(events[0].file_sha256.as_ref().unwrap().len(), 64);
         let pending = state
             .pending_event_page("https://management.example", 10)
             .unwrap();
         assert_eq!(pending.events.len(), 1);
         assert_eq!(pending.events[0].id, events[0].id);
+        assert_eq!(pending.events[0].file_sha256, events[0].file_sha256);
         let projected = zorva_core::protection::ocsf::project(&events[0]);
-        assert_eq!(serde_json::to_value(projected).unwrap()["class_uid"], 2004);
+        let projected = serde_json::to_value(projected).unwrap();
+        assert_eq!(projected["class_uid"], 2004);
+        assert_eq!(
+            projected["unmapped"]["file_sha256"],
+            events[0].file_sha256.as_ref().unwrap().as_str()
+        );
 
         let clean = dir.path().join("clean");
         std::fs::write(&clean, b"ordinary file").unwrap();

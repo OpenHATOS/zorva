@@ -147,6 +147,7 @@ fn record_observations(
         let serial = device.serial.as_deref().unwrap_or("-");
         let class = device.class.as_deref().unwrap_or("-");
         let event = SecurityEvent {
+            file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::UsbDeviceAttached,

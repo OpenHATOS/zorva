@@ -452,6 +452,9 @@ pub struct SecurityEvent {
     /// Execution policy outcome, when recorded by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_outcome: Option<ExecutionOutcome>,
+    /// SHA-256 of the detected file, when the scanner computed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sha256: Option<String>,
     /// Unique event identifier.
     pub id: Uuid,
     /// Event category.

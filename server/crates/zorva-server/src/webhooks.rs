@@ -256,6 +256,7 @@ mod tests {
                 "summary": "fixture",
                 "target": "/tmp/fixture",
                 "rule_name": null,
+                "file_sha256": "ab".repeat(32),
                 "occurred_at": "2026-12-01T00:00:00Z"
             }))
             .unwrap();
@@ -272,12 +273,15 @@ mod tests {
         assert_eq!(ocsf["observables"][0]["type_id"], 99);
         assert_eq!(ocsf["observables"][0]["name"], "unmapped.target");
         assert_eq!(ocsf["unmapped"]["target"], "/tmp/fixture");
+        assert_eq!(ocsf["unmapped"]["file_sha256"], "ab".repeat(32));
+        assert_eq!(ocsf["observables"][1]["type_id"], 8);
         let native: serde_json::Value = serde_json::from_slice(
             &webhook_payload(WebhookFormat::Native, device_id, &event).unwrap(),
         )
         .unwrap();
         assert_eq!(native["device_id"], device_id.to_string());
         assert_eq!(native["event"]["summary"], "fixture");
+        assert_eq!(native["event"]["file_sha256"], "ab".repeat(32));
         assert_eq!(WebhookFormat::parse("ocsf"), Some(WebhookFormat::Ocsf));
         assert_eq!(WebhookFormat::parse("invalid"), None);
     }

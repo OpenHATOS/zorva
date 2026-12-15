@@ -186,7 +186,8 @@ impl Store {
                 occurred_at TEXT NOT NULL,
                 process_json TEXT,
                 mitre_techniques TEXT NOT NULL DEFAULT '[]',
-                execution_outcome TEXT
+                execution_outcome TEXT,
+                file_sha256 TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC);
 
@@ -240,6 +241,12 @@ impl Store {
             );
             ",
         )?;
+        Self::migrate_event_schema(&conn)?;
+        Self::migrate_fim_schema(&conn)?;
+        Ok(())
+    }
+
+    fn migrate_event_schema(conn: &Connection) -> Result<(), StoreError> {
         let mut stmt = conn.prepare("PRAGMA table_info(events)")?;
         let has_process_json = stmt
             .query_map([], |row| row.get::<_, String>(1))?
@@ -268,7 +275,14 @@ impl Store {
         if !has_execution_outcome {
             conn.execute("ALTER TABLE events ADD COLUMN execution_outcome TEXT", [])?;
         }
-        Self::migrate_fim_schema(&conn)?;
+        let has_file_sha256 = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "file_sha256");
+        if !has_file_sha256 {
+            conn.execute("ALTER TABLE events ADD COLUMN file_sha256 TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -304,7 +318,7 @@ impl Store {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "maps 9 SQLite event columns directly into SecurityEvent"
+        reason = "maps SQLite event columns directly into SecurityEvent"
     )]
     fn decode_event_row(
         id_str: &str,
@@ -317,6 +331,7 @@ impl Store {
         process_json: Option<&str>,
         techniques_json: Option<&str>,
         outcome_json: Option<&str>,
+        file_sha256: Option<String>,
     ) -> Result<SecurityEvent, StoreError> {
         let id = Uuid::parse_str(id_str).map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         let kind: EventKind =
@@ -341,6 +356,7 @@ impl Store {
             .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
         Ok(SecurityEvent {
             execution_outcome,
+            file_sha256,
             id,
             kind,
             severity,
@@ -362,7 +378,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome
+            "SELECT id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256
              FROM events
              ORDER BY occurred_at DESC
              LIMIT ?1",
@@ -378,6 +394,7 @@ impl Store {
             let process_json: Option<String> = row.get(7)?;
             let techniques_json: Option<String> = row.get(8)?;
             let outcome_json: Option<String> = row.get(9)?;
+            let file_sha256: Option<String> = row.get(10)?;
             Ok((
                 id_str,
                 kind_str,
@@ -389,6 +406,7 @@ impl Store {
                 process_json,
                 techniques_json,
                 outcome_json,
+                file_sha256,
             ))
         })?;
 
@@ -405,6 +423,7 @@ impl Store {
                 process_json,
                 techniques_json,
                 outcome_json,
+                file_sha256,
             ) = row?;
             out.push(Self::decode_event_row(
                 &id_str,
@@ -417,6 +436,7 @@ impl Store {
                 process_json.as_deref(),
                 techniques_json.as_deref(),
                 outcome_json.as_deref(),
+                file_sha256,
             )?);
         }
         Ok(out)
@@ -475,7 +495,7 @@ impl Store {
         let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
         let limit_i64 = i64::try_from(limit.clamp(1, 1000)).unwrap_or(100);
         let mut stmt = conn.prepare(
-            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome
+            "SELECT rowid, id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256
              FROM events
              WHERE rowid > ?1
              ORDER BY rowid ASC
@@ -493,6 +513,7 @@ impl Store {
             let process_json: Option<String> = row.get(8)?;
             let techniques_json: Option<String> = row.get(9)?;
             let outcome_json: Option<String> = row.get(10)?;
+            let file_sha256: Option<String> = row.get(11)?;
             Ok((
                 seq,
                 id_str,
@@ -505,6 +526,7 @@ impl Store {
                 process_json,
                 techniques_json,
                 outcome_json,
+                file_sha256,
             ))
         })?;
 
@@ -523,6 +545,7 @@ impl Store {
                 process_json,
                 techniques_json,
                 outcome_json,
+                file_sha256,
             ) = row?;
             let seq_u64 = u64::try_from(seq).unwrap_or(next_cursor);
             next_cursor = next_cursor.max(seq_u64);
@@ -537,6 +560,7 @@ impl Store {
                 process_json.as_deref(),
                 techniques_json.as_deref(),
                 outcome_json.as_deref(),
+                file_sha256,
             )?);
         }
         Ok(EventPage {
@@ -933,8 +957,8 @@ fn insert_event_conn(conn: &Connection, event: &SecurityEvent) -> Result<(), Sto
         .transpose()
         .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
     conn.execute(
-        "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO events (id, kind, severity, summary, target, rule_name, occurred_at, process_json, mitre_techniques, execution_outcome, file_sha256)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             event.id.to_string(),
             kind,
@@ -946,6 +970,7 @@ fn insert_event_conn(conn: &Connection, event: &SecurityEvent) -> Result<(), Sto
             process_json,
             techniques_json,
             outcome_json,
+            event.file_sha256,
         ],
     )?;
     Ok(())
@@ -1064,6 +1089,7 @@ mod tests {
             },
         );
         let event = SecurityEvent {
+            file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::IntegrityChanged,
@@ -1160,8 +1186,34 @@ mod tests {
         assert_eq!(events[0].target, "/tmp/old");
         assert_eq!(events[0].mitre_techniques.len(), 0);
         assert_eq!(events[0].execution_outcome, None);
+        assert_eq!(events[0].file_sha256, None);
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn event_file_hash_survives_database_reopen_and_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = Store::open(&path).unwrap();
+        let event = SecurityEvent {
+            file_sha256: Some("ab".repeat(32)),
+            execution_outcome: None,
+            id: Uuid::new_v4(),
+            kind: EventKind::FileMalicious,
+            severity: AlertSeverity::High,
+            summary: "detected".into(),
+            target: "/tmp/sample".into(),
+            rule_name: Some("test".into()),
+            occurred_at: Timestamp::now(),
+            process: None,
+            mitre_techniques: vec![],
+        };
+        store.insert_event(&event).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.list_events(10).unwrap()[0], event);
+        assert_eq!(reopened.list_events_after(0, 10).unwrap().events[0], event);
     }
 
     #[test]
@@ -1173,6 +1225,7 @@ mod tests {
             zorva_core::protection::ExecutionOutcome::Unconfirmed,
         ] {
             let event = SecurityEvent {
+                file_sha256: None,
                 execution_outcome: Some(outcome),
                 id: Uuid::new_v4(),
                 kind: EventKind::ExecutionBlocked,
@@ -1211,6 +1264,7 @@ mod tests {
         let store = Store::open_in_memory().expect("in-memory sqlite");
 
         let event = SecurityEvent {
+            file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::NetworkFqdnBlocked,
@@ -1257,6 +1311,7 @@ mod tests {
         let timestamps = [ts_same, ts_same, ts_same, ts_earlier];
         for (idx, occurred_at) in timestamps.into_iter().enumerate() {
             let event = SecurityEvent {
+                file_sha256: None,
                 execution_outcome: None,
                 id: Uuid::new_v4(),
                 kind: EventKind::NetworkFqdnBlocked,
@@ -1326,6 +1381,7 @@ mod tests {
             lineage: "firefox (1000) -> bash (4242)".to_owned(),
         };
         let event = SecurityEvent {
+            file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::SuspiciousProcessChain,
@@ -1385,6 +1441,7 @@ mod tests {
         assert_eq!(reloaded, updated);
 
         let audit_event = SecurityEvent {
+            file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::PersistenceChanged,

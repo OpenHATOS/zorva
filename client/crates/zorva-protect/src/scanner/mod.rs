@@ -19,6 +19,7 @@ pub(super) fn record_detection(
     source: &str,
 ) -> Result<(), StoreError> {
     store.insert_event(&SecurityEvent {
+        file_sha256: Some(report.sha256.clone()),
         execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FileMalicious,

@@ -2374,6 +2374,12 @@
               }
             ]
           },
+          "file_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"

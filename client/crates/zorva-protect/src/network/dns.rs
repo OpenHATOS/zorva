@@ -363,6 +363,7 @@ async fn handle_dns_packet(
             let _ = socket.send_to(&reply, peer).await;
         }
         let event = SecurityEvent {
+            file_sha256: None,
             execution_outcome: None,
             id: Uuid::new_v4(),
             kind: EventKind::NetworkFqdnBlocked,

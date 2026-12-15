@@ -482,6 +482,7 @@ fn build_index_from_bundle(bundle: &FeedBundle, custom_rules: &[PolicyRule]) -> 
 
 fn record_rollback_event(store: &Store, summary: &str, source: &str) {
     let event = SecurityEvent {
+        file_sha256: None,
         execution_outcome: None,
         id: Uuid::new_v4(),
         kind: EventKind::FeedRollback,

@@ -196,6 +196,8 @@ struct OcsfUnmapped {
     target: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -263,6 +265,14 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             value: rule.clone(),
         });
     }
+    if let Some(hash) = &event.file_sha256 {
+        observables.push(OcsfObservable {
+            name: "unmapped.file_sha256",
+            type_id: 8,
+            type_name: "File Hash",
+            value: hash.clone(),
+        });
+    }
     let actor = event.process.as_ref().map(|process| OcsfActor {
         process: OcsfProcess {
             pid: process.process.pid,
@@ -313,6 +323,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
         unmapped: OcsfUnmapped {
             target: event.target.clone(),
             rule: event.rule_name.clone(),
+            file_sha256: event.file_sha256.clone(),
         },
         actor,
         attacks: event
@@ -348,6 +359,7 @@ mod tests {
 
     fn event(kind: EventKind, severity: AlertSeverity) -> SecurityEvent {
         SecurityEvent {
+            file_sha256: None,
             execution_outcome: None,
             id: Uuid::from_u128(7),
             kind,
@@ -396,6 +408,22 @@ mod tests {
                 assert_eq!(value.pointer(&pointer), Some(&observable["value"]));
             }
         }
+    }
+
+    #[test]
+    fn file_hash_is_an_ocsf_observable_when_present() {
+        let mut sample = event(EventKind::FileMalicious, AlertSeverity::High);
+        sample.file_sha256 = Some("ab".repeat(32));
+        let value = json(&sample);
+        let hash = value["observables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "unmapped.file_sha256")
+            .unwrap();
+        assert_eq!(hash["type_id"], 8);
+        assert_eq!(hash["value"], value["unmapped"]["file_sha256"]);
+        assert_eq!(hash["value"], "ab".repeat(32));
     }
 
     #[test]

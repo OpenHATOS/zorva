@@ -205,7 +205,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let report = ScanReport {
             path: file.display().to_string(),
-            sha256: "example".into(),
+            sha256: "ab".repeat(32),
             file_size: 6,
             verdict: ScanVerdict::Malicious,
             rule_name: Some("test-rule".into()),
@@ -221,5 +221,9 @@ mod tests {
         );
         assert_eq!(events[0].target, report.path);
         assert_eq!(events[0].rule_name.as_deref(), Some("test-rule"));
+        assert_eq!(
+            events[0].file_sha256.as_deref(),
+            Some(report.sha256.as_str())
+        );
     }
 }

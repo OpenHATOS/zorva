@@ -95,8 +95,8 @@ The app and the status commands work without a server.
 
 When an administrator configures download directories,
 the agent scans files as their downloads complete and quarantines files
-that match a blocking rule. A detection event records the file path and matching
-rule even if quarantine fails. If protection event sync is enabled, the event
+that match a blocking rule. A detection event records the file path, SHA-256
+hash, and matching rule even if quarantine fails. If protection event sync is enabled, the event
 can also be sent to the management server.
 
 ## Enrol your device
@@ -113,7 +113,7 @@ the terminal.
 
 To quarantine the file if the scan finds a threat, add `--quarantine`.
 When an on-demand scan detects a malicious file, the agent records a protection
-event with the file path and matching rule. If protection event sync is enabled,
+event with the file path, SHA-256 hash, and matching rule. If protection event sync is enabled,
 the event can also be sent to the management server.
 
 ## View protection details

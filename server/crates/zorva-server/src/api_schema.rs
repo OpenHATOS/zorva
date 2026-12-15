@@ -262,6 +262,7 @@ pub(crate) struct ProtectionEventSchema {
     process: Option<ProcessContextSchema>,
     mitre_techniques: Option<Vec<String>>,
     execution_outcome: Option<ExecutionOutcomeSchema>,
+    file_sha256: Option<String>,
 }
 
 #[derive(utoipa::ToSchema)]
