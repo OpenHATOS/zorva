@@ -707,9 +707,10 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     kev_url,
                 },
         } => {
-            if kev_url.is_some() && output.file_name().is_some_and(|name| name == "kev.json") {
+            if output.file_name().is_some_and(|name| name == "kev.json") {
                 return Err(CliError::InvalidArgs(
-                    "OSV cache cannot be named kev.json when a KEV URL is configured".to_owned(),
+                    "OSV cache cannot be named kev.json; that name is reserved for the KEV catalog"
+                        .to_owned(),
                 ));
             }
             let text = fetch_feed(&osv_url).await?;
@@ -2279,20 +2280,32 @@ mod tests {
 
     #[tokio::test]
     async fn advisory_refresh_rejects_overlapping_cache_files() {
-        let cli = Cli::try_parse_from([
-            "zorva-cli",
-            "inventory",
-            "refresh-vulns",
-            "--osv-url",
-            "https://example.test/osv",
-            "--kev-url",
-            "https://example.test/kev",
-            "--output",
-            "/tmp/kev.json",
-        ])
-        .unwrap();
-        let error = super::run(cli).await.unwrap_err().to_string();
-        assert!(error.contains("cannot be named kev.json"));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("kev.json");
+        std::fs::write(&path, "existing KEV catalog").unwrap();
+        for kev_url in [None, Some("https://example.test/kev")] {
+            let mut args = vec![
+                "zorva-cli",
+                "inventory",
+                "refresh-vulns",
+                "--osv-url",
+                "https://example.test/osv",
+                "--output",
+                path.to_str().unwrap(),
+            ];
+            if let Some(url) = kev_url {
+                args.extend(["--kev-url", url]);
+            }
+            let error = super::run(Cli::try_parse_from(args).unwrap())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("cannot be named kev.json"));
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "existing KEV catalog"
+            );
+        }
     }
 
     #[test]

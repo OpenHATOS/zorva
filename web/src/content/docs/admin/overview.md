@@ -1110,6 +1110,8 @@ To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The refresh rejects invalid CVE
 identifiers and catalogs whose declared count does not match their entries.
+The OSV output file cannot be named `kev.json`; that name is reserved for the
+known-exploited catalog, even when no KEV URL is configured for a refresh.
 If the stored catalog is invalid, reports mark exploitation status as unknown.
 Local vulnerability reports warn when the OSV cache file, KEV cache file, or
 Fedora advisory inventory is more than 48 hours old. A timestamp more than five
