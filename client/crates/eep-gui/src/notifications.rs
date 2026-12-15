@@ -61,7 +61,7 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         EventKind::RansomwareCanaryTripped => ("Ransomware Canary Tripped", "dialog-error"),
         EventKind::RansomwareEntropyBurst => ("Ransomware Entropy Burst", "dialog-error"),
         EventKind::PersistenceChanged => ("Persistence Foothold Detected", "dialog-warning"),
-        EventKind::ExecutionBlocked => ("Malicious Execution Blocked", "dialog-error"),
+        EventKind::ExecutionBlocked => ("Execution Policy Event", "dialog-error"),
         EventKind::IntegrityChanged => ("System File Integrity Changed", "dialog-warning"),
         EventKind::UsbDeviceAttached => ("USB Device Attached", "drive-removable-media"),
     };
@@ -343,6 +343,22 @@ mod tests {
             "{}",
             notification.body
         );
+    }
+
+    #[test]
+    fn execution_policy_notification_does_not_claim_an_audit_was_blocked() {
+        let mut event = sample_event(
+            EventKind::ExecutionBlocked,
+            AlertSeverity::Critical,
+            "/tmp/example",
+        );
+        event.summary = "Observed execution request that would be blocked by policy (audit)".into();
+        let notification = map_event_to_notification(&event);
+        assert_eq!(
+            notification.summary,
+            "OpenHATOS EEP: Execution Policy Event"
+        );
+        assert!(notification.body.contains("would be blocked"));
     }
 
     use jiff::Timestamp;

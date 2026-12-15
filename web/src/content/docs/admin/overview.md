@@ -586,6 +586,9 @@ permission to use them.
 Set `ZORVA_PROTECTION_AUDIT_ONLY=true` to record blocked verdicts without
 denying execution. This is the audit mode for a trial: the agent writes the
 same `execution_blocked` event with an `audit` marker and permits the run.
+The event summary distinguishes an audit observation from a confirmed block.
+If the guard cannot send a response to the kernel, the summary says the outcome
+is unconfirmed. A policy block does not by itself mean a file is malicious.
 
 Set `ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true` with
 `ZORVA_PROTECTION_EXEC_TIMEOUT_MS` to allow execution in the watched

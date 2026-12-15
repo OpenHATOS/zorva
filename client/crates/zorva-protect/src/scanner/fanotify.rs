@@ -755,6 +755,23 @@ mod linux_impl {
         matches!(decision, FanotifyDecision::Deny { .. }) && !audit_only
     }
 
+    pub(crate) fn execution_summary(
+        target: &str,
+        rule: &str,
+        audit_only: bool,
+        response_written: bool,
+    ) -> String {
+        if !response_written {
+            format!("Could not confirm execution policy response for `{target}` ({rule})")
+        } else if audit_only {
+            format!(
+                "Observed execution request that would be blocked by policy for `{target}` ({rule}, audit)"
+            )
+        } else {
+            format!("Blocked execution by policy for `{target}` ({rule})")
+        }
+    }
+
     fn respond_and_record(
         fanotify: &Fanotify,
         event: &FanotifyEvent,
@@ -788,9 +805,13 @@ mod linux_impl {
         } else {
             Response::FAN_ALLOW
         };
-        if let Err(err) = fanotify.write_response(FanotifyResponse::new(fd, response)) {
-            warn!(error = %err, path = %resolved_path.display(), "failed to write fanotify response");
-        }
+        let response_written = match fanotify.write_response(FanotifyResponse::new(fd, response)) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(error = %err, path = %resolved_path.display(), "failed to write fanotify response");
+                false
+            }
+        };
         if let FanotifyDecision::Deny { rule_name, .. } = decision {
             let target = resolved_path.display().to_string();
             let rule_label = rule_name
@@ -803,13 +824,7 @@ mod linux_impl {
                     EventKind::ExecutionBlocked,
                 ),
                 severity: AlertSeverity::Critical,
-                summary: if audit_only {
-                    format!(
-                        "Observed execution of malicious binary `{target}` ({rule_label}, audit)"
-                    )
-                } else {
-                    format!("Blocked execution of malicious binary `{target}` ({rule_label})")
-                },
+                summary: execution_summary(&target, &rule_label, audit_only, response_written),
                 target,
                 rule_name: Some(rule_label),
                 occurred_at: Timestamp::now(),
@@ -818,7 +833,7 @@ mod linux_impl {
             if let Err(err) = audit_tx.try_send(security_event) {
                 warn!(error = %err, path = %resolved_path.display(), "dropping fanotify execution_blocked audit event");
             }
-            debug!(pid = event.pid(), path = %resolved_path.display(), "denied execution via fanotify");
+            debug!(pid = event.pid(), path = %resolved_path.display(), audit_only, response_written, "recorded execution policy verdict");
         }
     }
 }
@@ -922,6 +937,23 @@ mod tests {
             evaluate_timed_scan(Some(Ok(clean_report)), &fail_closed, &|_| false);
         assert_eq!(decision_clean, FanotifyDecision::Allow);
         assert!(cacheable_clean);
+    }
+
+    #[test]
+    fn execution_summaries_distinguish_audit_block_and_response_failure() {
+        use super::linux_impl::execution_summary;
+        let audit = execution_summary("/tmp/example", "Fanotify.Allowlist", true, true);
+        assert!(audit.contains("would be blocked"));
+        assert!(audit.contains("audit"));
+        assert!(!audit.contains("malicious"));
+        let denied = execution_summary("/tmp/example", "Fanotify.Allowlist", false, true);
+        assert!(denied.starts_with("Blocked execution by policy"));
+        assert!(!denied.contains("malicious"));
+        for audit_only in [false, true] {
+            let failed = execution_summary("/tmp/example", "Fanotify.Allowlist", audit_only, false);
+            assert!(failed.contains("Could not confirm"));
+            assert!(!failed.starts_with("Blocked"));
+        }
     }
 
     #[test]

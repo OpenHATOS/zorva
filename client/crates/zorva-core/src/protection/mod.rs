@@ -287,7 +287,7 @@ pub enum EventKind {
     IntegrityChanged,
     /// A USB device was attached and evaluated against the device policy.
     UsbDeviceAttached,
-    /// A malicious binary execution attempt was denied synchronously via `fanotify`.
+    /// An execution policy matched; the event summary records whether it was blocked or audited.
     ExecutionBlocked,
 }
 
