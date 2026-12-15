@@ -4,6 +4,63 @@
 //! need to depend on `OpenAPI` tooling. Tests compare their fields to wire types.
 
 #[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes recovery key escrow")]
+pub(crate) struct EscrowRecoveryKeyRequestSchema {
+    key_id: String,
+    volume_path: String,
+    backend: SyncEncryptionBackendSchema,
+    #[schema(format = Password)]
+    recovery_key: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes recovery key escrow")]
+pub(crate) struct EscrowRecoveryKeyResponseSchema {
+    escrow_id: String,
+    #[schema(format = "uuid")]
+    device_id: String,
+    key_id: String,
+    volume_path: String,
+    backend: SyncEncryptionBackendSchema,
+    #[schema(format = DateTime)]
+    created_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes recovery key reveal")]
+pub(crate) struct RevealRecoveryKeyRequestSchema {
+    /// Legacy field; the audit identity comes from the authenticated session.
+    actor: String,
+    reason: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes recovery key reveal")]
+pub(crate) struct RevealRecoveryKeyResponseSchema {
+    escrow_id: String,
+    #[schema(format = "uuid")]
+    device_id: String,
+    key_id: String,
+    #[schema(format = Password)]
+    recovery_key: String,
+    #[schema(format = DateTime)]
+    revealed_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes recovery key audit events")]
+pub(crate) struct RecoveryKeyAuditEventSchema {
+    event_id: String,
+    escrow_id: String,
+    #[schema(format = "uuid")]
+    device_id: String,
+    actor: String,
+    reason: String,
+    #[schema(format = DateTime)]
+    revealed_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "used to describe the device enrollment API")]
 pub(crate) struct DeviceCsrSchema {
     #[schema(format = "uuid")]

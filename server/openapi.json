@@ -1372,6 +1372,63 @@
         ],
         "type": "object"
       },
+      "EscrowRecoveryKeyRequestSchema": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/SyncEncryptionBackendSchema"
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "recovery_key": {
+            "format": "password",
+            "type": "string"
+          },
+          "volume_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "volume_path",
+          "backend",
+          "recovery_key"
+        ],
+        "type": "object"
+      },
+      "EscrowRecoveryKeyResponseSchema": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/SyncEncryptionBackendSchema"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "escrow_id": {
+            "type": "string"
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "volume_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "escrow_id",
+          "device_id",
+          "key_id",
+          "volume_path",
+          "backend",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "ExceptionScopeSchema": {
         "enum": [
           "fleet",
@@ -2073,6 +2130,39 @@
         ],
         "type": "object"
       },
+      "RecoveryKeyAuditEventSchema": {
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "escrow_id": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "revealed_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "escrow_id",
+          "device_id",
+          "actor",
+          "reason",
+          "revealed_at"
+        ],
+        "type": "object"
+      },
       "RemediationKindSchema": {
         "enum": [
           "automatic",
@@ -2195,6 +2285,52 @@
           "auto_confirm",
           "confirmed",
           "opt_in_fix"
+        ],
+        "type": "object"
+      },
+      "RevealRecoveryKeyRequestSchema": {
+        "properties": {
+          "actor": {
+            "description": "Legacy field; the audit identity comes from the authenticated session.",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actor",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RevealRecoveryKeyResponseSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "escrow_id": {
+            "type": "string"
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "recovery_key": {
+            "format": "password",
+            "type": "string"
+          },
+          "revealed_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "escrow_id",
+          "device_id",
+          "key_id",
+          "recovery_key",
+          "revealed_at"
         ],
         "type": "object"
       },
@@ -5631,6 +5767,200 @@
         "tags": [
           "protection_events"
         ]
+      }
+    },
+    "/api/v1/devices/{id}/recovery-keys": {
+      "post": {
+        "operationId": "escrow_recovery_key",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EscrowRecoveryKeyRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EscrowRecoveryKeyResponseSchema"
+                }
+              }
+            },
+            "description": "Recovery key escrowed"
+          },
+          "400": {
+            "description": "Invalid device UUID or missing key details"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Encryption or store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/recovery-keys/audit": {
+      "get": {
+        "operationId": "get_recovery_key_audit",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RecoveryKeyAuditEventSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Recovery key reveal audit events"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "404": {
+            "description": "Device not found in the in-memory store"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/recovery-keys/{escrow_id}/reveal": {
+      "post": {
+        "operationId": "reveal_recovery_key",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Escrow ID",
+            "in": "path",
+            "name": "escrow_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevealRecoveryKeyRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevealRecoveryKeyResponseSchema"
+                }
+              }
+            },
+            "description": "Recovery key revealed and audit event recorded"
+          },
+          "400": {
+            "description": "Invalid device UUID or missing reason"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Escrow not found"
+          },
+          "500": {
+            "description": "Decryption or store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": []
       }
     },
     "/api/v1/devices/{id}/spec": {

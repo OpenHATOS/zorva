@@ -1096,6 +1096,9 @@ async fn healthz() -> &'static str {
     commands::enqueue_device_command,
     commands::list_device_commands,
     commands::report_command_result,
+    escrow_recovery_key,
+    reveal_recovery_key,
+    get_recovery_key_audit,
     readyz,
     get_ca_pem,
     get_policy_keys,
@@ -1586,6 +1589,16 @@ fn backend_as_str(backend: EncryptionBackend) -> &'static str {
     }
 }
 
+#[utoipa::path(post, path = "/api/v1/devices/{id}/recovery-keys", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = api_schema::EscrowRecoveryKeyRequestSchema,
+    responses((status = 201, description = "Recovery key escrowed", body = api_schema::EscrowRecoveryKeyResponseSchema),
+              (status = 400, description = "Invalid device UUID or missing key details"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Encryption or store failure")))]
 async fn escrow_recovery_key(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1671,6 +1684,17 @@ async fn escrow_recovery_key(
     ))
 }
 
+#[utoipa::path(post, path = "/api/v1/devices/{id}/recovery-keys/{escrow_id}/reveal", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("escrow_id" = String, Path, description = "Escrow ID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = api_schema::RevealRecoveryKeyRequestSchema,
+    responses((status = 200, description = "Recovery key revealed and audit event recorded", body = api_schema::RevealRecoveryKeyResponseSchema),
+              (status = 400, description = "Invalid device UUID or missing reason"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Escrow not found"),
+              (status = 500, description = "Decryption or store failure")))]
 async fn reveal_recovery_key(
     State(state): State<AppState>,
     Extension(session): Extension<zorva_core::AdminSessionInfo>,
@@ -1769,6 +1793,13 @@ async fn reveal_recovery_key(
     }))
 }
 
+#[utoipa::path(get, path = "/api/v1/devices/{id}/recovery-keys/audit", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID")),
+    responses((status = 200, description = "Recovery key reveal audit events", body = [api_schema::RecoveryKeyAuditEventSchema]),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 404, description = "Device not found in the in-memory store"),
+              (status = 500, description = "Store failure")))]
 async fn get_recovery_key_audit(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3070,6 +3101,105 @@ mod tests {
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
             );
         }
+    }
+
+    #[test]
+    fn recovery_key_openapi_matches_wire_types_and_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let now = Utc::now();
+        let device_id = DeviceId::new();
+        let escrow_request = EscrowRecoveryKeyRequest {
+            key_id: "key".into(),
+            volume_path: "/dev/test".into(),
+            backend: EncryptionBackend::Luks2,
+            recovery_key: "test".into(),
+        };
+        let escrow_response = EscrowRecoveryKeyResponse {
+            escrow_id: "escrow".into(),
+            device_id,
+            key_id: "key".into(),
+            volume_path: "/dev/test".into(),
+            backend: EncryptionBackend::Luks2,
+            created_at: now,
+        };
+        let reveal_request = RevealRecoveryKeyRequest {
+            actor: "legacy".into(),
+            reason: "incident".into(),
+        };
+        let reveal_response = RevealRecoveryKeyResponse {
+            escrow_id: "escrow".into(),
+            device_id,
+            key_id: "key".into(),
+            recovery_key: "test".into(),
+            revealed_at: now,
+        };
+        let audit = RecoveryKeyAuditEvent {
+            event_id: "event".into(),
+            escrow_id: "escrow".into(),
+            device_id,
+            actor: "admin".into(),
+            reason: "incident".into(),
+            revealed_at: now,
+        };
+        for (schema, wire) in [
+            (
+                "EscrowRecoveryKeyRequestSchema",
+                serde_json::to_value(escrow_request).unwrap(),
+            ),
+            (
+                "EscrowRecoveryKeyResponseSchema",
+                serde_json::to_value(escrow_response).unwrap(),
+            ),
+            (
+                "RevealRecoveryKeyRequestSchema",
+                serde_json::to_value(reveal_request).unwrap(),
+            ),
+            (
+                "RevealRecoveryKeyResponseSchema",
+                serde_json::to_value(reveal_response).unwrap(),
+            ),
+            (
+                "RecoveryKeyAuditEventSchema",
+                serde_json::to_value(audit).unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][schema]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        for (path, method) in [
+            ("/api/v1/devices/{id}/recovery-keys", "post"),
+            (
+                "/api/v1/devices/{id}/recovery-keys/{escrow_id}/reveal",
+                "post",
+            ),
+            ("/api/v1/devices/{id}/recovery-keys/audit", "get"),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert_eq!(
+                operation["security"][0]["admin_session"],
+                serde_json::json!([])
+            );
+            if method == "post" {
+                assert!(
+                    operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+                );
+            }
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["RevealRecoveryKeyResponseSchema"]["properties"]["recovery_key"]
+                ["format"],
+            "password"
+        );
     }
 
     #[test]
