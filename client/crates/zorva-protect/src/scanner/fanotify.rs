@@ -709,6 +709,7 @@ mod linux_impl {
             uid,
             comm,
             exe,
+            executable_unlinked: None,
             cmdline,
             sha256: None,
             started_at: Timestamp::now(),

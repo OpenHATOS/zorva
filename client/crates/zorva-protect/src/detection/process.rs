@@ -177,6 +177,7 @@ impl ProcessLineageCache {
             uid: existing_uid,
             comm: child_comm,
             exe: None,
+            executable_unlinked: None,
             cmdline: None,
             sha256: None,
             started_at: Timestamp::now(),
@@ -217,6 +218,7 @@ impl ProcessLineageCache {
                     uid: existing.as_ref().and_then(|n| n.uid),
                     comm: fallback_comm.clone(),
                     exe: filename.map(ToOwned::to_owned),
+                    executable_unlinked: None,
                     cmdline: None,
                     sha256: filename.and_then(|path| self.hash_executable(path)),
                     started_at: Timestamp::now(),
@@ -230,6 +232,7 @@ impl ProcessLineageCache {
             uid: existing.as_ref().and_then(|n| n.uid),
             comm: fallback_comm,
             exe: filename.map(ToOwned::to_owned),
+            executable_unlinked: None,
             cmdline: None,
             sha256: filename.and_then(|path| self.hash_executable(path)),
             started_at: Timestamp::now(),
@@ -404,6 +407,8 @@ fn read_proc_node(
     fallback_comm: Option<&str>,
     cache: &mut ProcessLineageCache,
 ) -> Option<ProcessNode> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let proc_dir = format!("/proc/{pid}");
     let status = std::fs::read_to_string(format!("{proc_dir}/status")).ok()?;
     let mut parent_pid = 0_u32;
@@ -446,6 +451,9 @@ fn read_proc_node(
         .filter(|s| !s.is_empty());
 
     let proc_exe_path = format!("{proc_dir}/exe");
+    let executable_unlinked = std::fs::metadata(&proc_exe_path)
+        .ok()
+        .map(|metadata| metadata.nlink() == 0);
     let sha256 = cache
         .hash_executable(&proc_exe_path)
         .or_else(|| exe.as_deref().and_then(|p| cache.hash_executable(p)));
@@ -456,6 +464,7 @@ fn read_proc_node(
         uid,
         comm,
         exe,
+        executable_unlinked,
         cmdline,
         sha256,
         started_at: Timestamp::now(),
@@ -588,6 +597,17 @@ pub fn detect_suspicious_chain(
             "memfd_execution",
             AlertSeverity::Critical,
             format!("Fileless memfd execution detected: {}", ctx.lineage),
+        ));
+    }
+
+    if child.executable_unlinked == Some(true) {
+        return Some((
+            "unlinked_executable",
+            AlertSeverity::High,
+            format!(
+                "Executable had no filesystem links when observed: {}",
+                ctx.lineage
+            ),
         ));
     }
 
@@ -839,10 +859,42 @@ mod tests {
             uid: Some(1000),
             comm: comm.to_owned(),
             exe: exe.map(ToOwned::to_owned),
+            executable_unlinked: None,
             cmdline: cmdline.map(ToOwned::to_owned),
             sha256: None,
             started_at: Timestamp::now(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observes_unlinked_executable_without_changing_its_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("sleep");
+        std::fs::copy("/usr/bin/sleep", &binary).unwrap();
+        let mut child = std::process::Command::new(&binary)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut cache = ProcessLineageCache::new();
+        let before = read_proc_node(child.id(), None, None, &mut cache).unwrap();
+        std::fs::remove_file(&binary).unwrap();
+        let after = read_proc_node(child.id(), None, None, &mut cache).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(before.executable_unlinked, Some(false));
+        assert_eq!(after.executable_unlinked, Some(true));
+        assert_eq!(after.exe.as_deref(), binary.to_str());
+        let ctx = ProcessContext {
+            process: after,
+            ancestors: Vec::new(),
+            lineage: "sleep".to_owned(),
+        };
+        assert_eq!(
+            detect_suspicious_chain(&ctx).map(|rule| rule.0),
+            Some("unlinked_executable")
+        );
     }
 
     #[test]

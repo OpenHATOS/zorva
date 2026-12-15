@@ -525,6 +525,7 @@ mod tests {
                     uid: Some(1000),
                     comm: "curl".to_owned(),
                     exe: Some("/usr/bin/curl".to_owned()),
+                    executable_unlinked: None,
                     cmdline: None,
                     sha256: Some("ab".repeat(32)),
                     started_at: Timestamp::from_millisecond(1_700_000_000_000).expect("time"),

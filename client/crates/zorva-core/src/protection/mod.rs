@@ -400,6 +400,10 @@ pub struct ProcessNode {
     /// Resolved executable path (e.g., `/usr/bin/bash`), if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe: Option<String>,
+    /// Whether the observed executable inode had no remaining filesystem links.
+    /// Absent when the monitor could not inspect the executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_unlinked: Option<bool>,
     /// Command-line invocation string, if captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmdline: Option<String>,

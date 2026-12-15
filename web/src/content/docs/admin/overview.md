@@ -532,6 +532,13 @@ chains. Root can read recent events and tracked processes through
 When protection event sync is enabled, the management server receives the
 suspicious process alert. Process arguments and lineage stay local.
 
+When the monitor inspects an execution, it reports an executable with no
+remaining filesystem links as a high-severity observation. This depends on
+access to `/proc/<pid>/exe` while the process is present. The monitor does not
+periodically recheck running executables, so deleting a file after its execution
+event can go undetected. An unlinked executable is not proof of malicious
+activity. The process record includes `executable_unlinked` when known.
+
 ### Enable Btrfs rollback
 
 Set `ZORVA_PROTECTION_SNAPSHOT_SOURCE` to the absolute path of the

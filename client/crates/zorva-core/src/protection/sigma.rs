@@ -643,6 +643,7 @@ mod tests {
                     uid: Some(0),
                     comm: "bash".to_owned(),
                     exe: Some("/usr/bin/bash".to_owned()),
+                    executable_unlinked: None,
                     cmdline: Some(cmdline.to_owned()),
                     sha256: None,
                     started_at: Timestamp::now(),
