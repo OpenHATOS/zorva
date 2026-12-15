@@ -22,6 +22,9 @@ const NOTIFICATION_DEBOUNCE: Duration = Duration::from_secs(1);
 fn watch_targets(roots: &[PathBuf]) -> BTreeMap<PathBuf, bool> {
     let mut targets = BTreeMap::new();
     for root in roots {
+        if fim::validate_root(root).is_err() {
+            continue;
+        }
         if std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
             targets.insert(root.clone(), true);
         }
@@ -174,6 +177,8 @@ pub async fn run_fim_monitor(
                 }
                 let targets = watch_targets(&roots);
                 if watcher.is_none() || targets != watched_targets {
+                    // Do not retain a stale watch on a path that is no longer valid.
+                    watcher = None;
                     match start_watcher(&roots, &targets, notifications.clone(), Arc::clone(&needs_restart)) {
                         Ok(replacement) => {
                             watcher = Some(replacement);
@@ -334,6 +339,18 @@ mod tests {
         let targets = watch_targets(&[link]);
         assert_eq!(targets.get(&dir), Some(&false));
         assert_eq!(targets.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_skips_roots_with_a_symbolic_link_in_the_parent_path() {
+        let dir = std::env::temp_dir().join(format!("zorva-fim-parent-link-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("target/child")).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
+        assert!(watch_targets(&[link.join("child")]).is_empty());
+        assert!(watch_targets(&[link.join("missing")]).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
