@@ -15,45 +15,29 @@ use std::process::{Command, Stdio};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-/// Access rules applied to the folder and everything under it, in `icacls` syntax.
-///
-/// Principals are given by SID, so the rules work in every Windows language.
-/// SYSTEM is `S-1-5-18`, Administrators is `S-1-5-32-544` and LocalService is `S-1-5-19`.
-const PRIVATE_GRANTS: [&str; 3] = [
-    "*S-1-5-18:(OI)(CI)F",
-    "*S-1-5-32-544:(OI)(CI)F",
-    "*S-1-5-19:(OI)(CI)M",
-];
-
-// Compare SIDs, independent of the computer's display language.
+// SYSTEM, Administrators and LocalService, independent of the display language.
 const ALLOWED_PRINCIPALS: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", "S-1-5-19"];
 
-/// Restricts `root` and everything under it to [`PRIVATE_GRANTS`].
-///
-/// The folder must not contain reparse points or explicit grants to other
-/// principals. Inherited access from the parent folder is removed.
+/// Create a protected directory or validate a previous installation.
 ///
 /// # Errors
 ///
-/// Returns an [`io::Error`] if the folder fails the checks, or if `icacls`
-/// cannot run or refuses the change.
-pub fn restrict_directory(root: &Path) -> io::Result<()> {
-    reject_reparse_points(root)?;
-    reject_foreign_grants(root, false)?;
-    let mut command = Command::new(icacls_path());
-    command
-        .arg(root)
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .args(PRIVATE_GRANTS)
-        .arg("/T");
-    let output = command.stdin(Stdio::null()).output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "icacls could not restrict {}: {}",
-            root.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+/// Reject an existing untrusted directory without changing its permissions.
+pub fn prepare_directory(root: &Path) -> io::Result<()> {
+    // Use a protected DACL at creation. No inherited creator-owner grant or
+    // interval of wider access. LocalService has Modify, the other two FullControl.
+    const CREATE: &str = r"
+$ErrorActionPreference = 'Stop'
+$security = [System.Security.AccessControl.DirectorySecurity]::new()
+$security.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)')
+[void][IO.Directory]::CreateDirectory($env:ZORVA_ACL_TARGET, $security)
+";
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            run_acl_script(root, CREATE)?;
+        }
+        Err(e) => return Err(e),
     }
     verify_private_folder(root)
 }
@@ -69,12 +53,12 @@ pub fn restrict_directory(root: &Path) -> io::Result<()> {
 /// Returns an [`io::Error`] describing the first failed check.
 pub fn verify_private_folder(root: &Path) -> io::Result<()> {
     reject_reparse_points(root)?;
-    reject_foreign_grants(root, true)?;
+    reject_foreign_grants(root)?;
     let explicit = grants(root)?;
     for required in ALLOWED_PRINCIPALS {
         if !explicit
             .iter()
-            .any(|grant| grant.principal.eq_ignore_ascii_case(required))
+            .any(|grant| !grant.inherited && grant.principal == required)
         {
             return Err(io::Error::other(format!(
                 "{} has no explicit access for {required}",
@@ -106,20 +90,9 @@ pub fn reject_reparse_points(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Rejects grants to principals outside [`ALLOWED_PRINCIPALS`] on `root` and everything under it.
-///
-/// Inherited grants are checked only when `include_inherited` is `true`.
-/// Installation removes inherited grants, so it checks explicit grants only.
-///
-/// # Errors
-///
-/// Returns an [`io::Error`] for the first foreign grant found.
-pub fn reject_foreign_grants(root: &Path, include_inherited: bool) -> io::Result<()> {
+fn reject_foreign_grants(root: &Path) -> io::Result<()> {
     for path in collect_tree(root)? {
         for grant in grants(&path)? {
-            if grant.inherited && !include_inherited {
-                continue;
-            }
             if !ALLOWED_PRINCIPALS
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(&grant.principal))
@@ -165,6 +138,21 @@ foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
     }
 }
 ";
+    let output = run_acl_script(path, READ_RULES)?;
+    let mut entries = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((principal, inherited @ ("0" | "1"))) = line.split_once(' ') else {
+            return Err(io::Error::other("invalid access rule"));
+        };
+        entries.push(Grant {
+            principal: principal.to_owned(),
+            inherited: inherited == "1",
+        });
+    }
+    Ok(entries)
+}
+
+fn run_acl_script(path: &Path, script: &str) -> io::Result<std::process::Output> {
     let shell = icacls_path()
         .with_file_name("WindowsPowerShell")
         .join("v1.0")
@@ -175,7 +163,7 @@ foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            READ_RULES,
+            script,
         ])
         .env_remove("PSModulePath")
         .env("ZORVA_ACL_TARGET", path)
@@ -188,17 +176,7 @@ foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let mut entries = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((principal, inherited @ ("0" | "1"))) = line.split_once(' ') else {
-            return Err(io::Error::other("invalid access rule"));
-        };
-        entries.push(Grant {
-            principal: principal.to_owned(),
-            inherited: inherited == "1",
-        });
-    }
-    Ok(entries)
+    Ok(output)
 }
 
 /// Returns `root` and every path under it. Reparse points are not followed.
@@ -263,7 +241,7 @@ mod tests {
             .expect("run icacls for the test");
         assert!(status.success(), "test setup could not grant Users read");
 
-        let error = reject_foreign_grants(&dir, false).expect_err("Users grant must be rejected");
+        let error = prepare_directory(&dir).expect_err("Users grant must be rejected");
 
         assert!(
             error
@@ -275,10 +253,11 @@ mod tests {
 
     #[test]
     fn restricted_folder_gives_no_access_to_users_and_passes_verification() {
-        let dir = scratch_folder("restrict");
+        let dir = std::env::temp_dir().join(format!("zorva-private-{}", uuid::Uuid::new_v4()));
+        prepare_directory(&dir).expect("create protected folder");
         std::fs::write(dir.join("state.json"), "{}").expect("create child file");
 
-        restrict_directory(&dir).expect("restrict folder");
+        prepare_directory(&dir).expect("validate existing folder");
 
         verify_private_folder(&dir).expect("restricted folder verifies");
         let remaining = grants(&dir).expect("read access");

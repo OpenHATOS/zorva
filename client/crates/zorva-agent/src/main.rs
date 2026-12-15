@@ -455,14 +455,7 @@ fn run_windows_service() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(windows)]
 fn install_windows_service() -> Result<(), Box<dyn std::error::Error>> {
     let folder = zorva_agent::windows_host::program_data_dir();
-    match std::fs::create_dir(&folder) {
-        Ok(()) => (),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            zorva_agent::windows_acl::verify_private_folder(&folder)?;
-        }
-        Err(err) => return Err(err.into()),
-    }
-    zorva_agent::windows_acl::restrict_directory(&folder)?;
+    zorva_agent::windows_acl::prepare_directory(&folder)?;
     zorva_agent::windows_host::install(&std::env::current_exe()?)?;
     println!(
         "Registered the Zorva agent service. Data folder: {}",
