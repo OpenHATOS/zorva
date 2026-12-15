@@ -326,7 +326,7 @@ mod tests {
         let (cookie, csrf) =
             crate::tests::create_test_admin_session(&state, AdminRole::Owner).await;
         let device_id = DeviceId::new();
-        crate::tests::register_test_device(&app, device_id, "exc-host-01").await;
+        let peer = crate::tests::register_test_device(&app, device_id, "exc-host-01").await;
 
         let check_id = CheckId::parse("boot.secure_boot").expect("id");
         if let DeviceStore::Memory(mem) = &state.store {
@@ -378,6 +378,17 @@ mod tests {
                 },
             );
         }
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let result = mem.read().await.checks.latest[&(device_id, check_id.clone())].clone();
+        let mut request = crate::tests::build_test_sync_req(device_id, "exc-host-01");
+        request.status.check_results = vec![result];
+        crate::tests::assign_test_result_policy(&state, &mut request).await;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer, &request).await.status(),
+            StatusCode::OK
+        );
 
         // Rejects > 365 day exception.
         let too_long = CreateExceptionRequest {

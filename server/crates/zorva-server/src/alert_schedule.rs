@@ -737,6 +737,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers the complete alert and recovery lifecycle"
+    )]
     async fn exercise_pending_checks_do_not_cancel_noncompliance(state: &AppState) {
         use zorva_core::{
             CheckDefinition, CheckMode, CheckResult, CheckStatus, EnforcementOutcome,
@@ -773,6 +777,7 @@ mod tests {
             duration_ms: 0,
         }];
         request.status.check_results_complete = Some(true);
+        crate::tests::assign_test_result_policy(state, &mut request).await;
         assert_eq!(
             crate::tests::test_sync(&app, peer.clone(), &request)
                 .await
@@ -798,6 +803,7 @@ mod tests {
         );
         let mut resumed = crate::tests::build_test_sync_req(device, "pending-check-fixture");
         resumed.check_catalog = request.check_catalog;
+        resumed.status.check_policy_fingerprint = request.status.check_policy_fingerprint;
         resumed.status.check_results_complete = Some(true);
         resumed.status.check_results = vec![CheckResult {
             check_id: CheckId::parse("fixture.pending_check").unwrap(),

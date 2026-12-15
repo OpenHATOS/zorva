@@ -475,7 +475,7 @@ pub(crate) async fn get_device_checks(
                 .filter(|((did, _), _)| *did == device_id)
                 .map(|(_, r)| r.clone())
                 .collect();
-            let effective = if results.is_empty() {
+            let effective = if policy_current || results.is_empty() {
                 &rec.record.status.check_results
             } else {
                 &results
@@ -547,6 +547,9 @@ pub(crate) async fn get_device_checks(
                         .map_err(|_| ApiError::Internal)?,
                     duration_ms: u64::try_from(duration_i64).unwrap_or(0),
                 });
+            }
+            if policy_current {
+                results.clone_from(&device.status.check_results);
             }
             let (mut dev_state, score) = score_device_results(
                 device_id,
@@ -716,12 +719,16 @@ pub(crate) async fn build_compliance_report_input(
         .map(|device| {
             (
                 device.id,
-                device.status.check_results_complete != Some(false),
+                (device.status.check_results_complete != Some(false))
+                    .then_some(device.status.check_results),
             )
         })
         .collect();
     let mut devices = Vec::new();
-    let mut add_device = |device: FleetInput| {
+    let mut add_device = |mut device: FleetInput| {
+        if let Some(Some(snapshot)) = current_policies.get(&DeviceId::from_uuid(device.id)) {
+            device.results.0.clone_from(snapshot);
+        }
         let id = DeviceId::from_uuid(device.id);
         let active_exceptions: Vec<_> = exceptions
             .iter()
@@ -759,7 +766,7 @@ pub(crate) async fn build_compliance_report_input(
             device.last_seen,
             now,
         );
-        if !device.checks_complete || !current_policies.get(&id).copied().unwrap_or(false) {
+        if !device.checks_complete || !current_policies.get(&id).is_some_and(Option::is_some) {
             device_state = DeviceState::Stale;
         }
         devices.push(ComplianceReportDeviceRow {
@@ -919,6 +926,7 @@ mod catalog_tests {
                 evaluated_at: Utc::now(),
                 duration_ms: 0,
             }];
+            crate::tests::assign_test_result_policy(state, &mut request).await;
             let response = crate::tests::test_sync(&app, peer.clone(), &request).await;
             assert_eq!(response.status(), axum::http::StatusCode::OK);
             let Json(first_record) = crate::get_device(State(state.clone()), Path(id.to_string()))
@@ -1066,6 +1074,10 @@ mod catalog_tests {
             }],
             ..Default::default()
         };
+        let mut disabled = spec.checks[0].clone();
+        disabled.check_id = CheckId::parse("fixture.disabled").unwrap();
+        disabled.mode = CheckMode::Off;
+        spec.checks.push(disabled);
         set_spec(state, device, &spec).await;
         let mut request = crate::tests::build_test_sync_req(device, "policy-fingerprint-fixture");
         request.status.check_results_complete = Some(true);
@@ -1079,7 +1091,7 @@ mod catalog_tests {
             summary: "pass".into(),
             details: None,
             remediation_hint: None,
-            evaluated_at: Utc::now(),
+            evaluated_at: DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap(),
             duration_ms: 0,
         }];
         assert_eq!(
@@ -1092,6 +1104,68 @@ mod catalog_tests {
             .await
             .unwrap();
         assert_eq!(before.status.state, DeviceState::Compliant);
+        let good_result = request.status.check_results[0].clone();
+        let mut lagging = good_result.clone();
+        lagging.status = CheckStatus::Fail;
+        persist_check_results(&state.store, device, &[lagging], Utc::now())
+            .await
+            .unwrap();
+        let Json(check_view) = get_device_checks(State(state.clone()), Path(device.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(check_view.results, vec![good_result.clone()]);
+        let (fleet_report, _) = build_compliance_report_input(state).await.unwrap();
+        assert_eq!(
+            fleet_report
+                .devices
+                .iter()
+                .find(|row| row.device_id == device)
+                .unwrap()
+                .check_results,
+            vec![good_result.clone()]
+        );
+        assert_eq!(
+            crate::tests::test_sync(&app, peer.clone(), &request)
+                .await
+                .status(),
+            axum::http::StatusCode::OK
+        );
+        let mut wrong_mode = good_result.clone();
+        wrong_mode.mode = CheckMode::Off;
+        let mut extra = good_result.clone();
+        extra.check_id = CheckId::parse("fixture.unassigned").unwrap();
+        for results in [
+            vec![],
+            vec![good_result.clone(), good_result.clone()],
+            vec![wrong_mode],
+            vec![good_result.clone(), extra],
+        ] {
+            let mut invalid = request.clone();
+            invalid.status.check_results = results;
+            assert_eq!(
+                crate::tests::test_sync(&app, peer.clone(), &invalid)
+                    .await
+                    .status(),
+                axum::http::StatusCode::OK
+            );
+            let Json(device_view) =
+                crate::get_device(State(state.clone()), Path(device.to_string()))
+                    .await
+                    .unwrap();
+            assert_eq!(device_view.status.state, DeviceState::Stale);
+            let Json(check_view) =
+                get_device_checks(State(state.clone()), Path(device.to_string()))
+                    .await
+                    .unwrap();
+            assert_eq!(check_view.state, DeviceState::Stale);
+            assert_eq!(check_view.results, vec![good_result.clone()]);
+            assert_eq!(
+                crate::tests::test_sync(&app, peer.clone(), &request)
+                    .await
+                    .status(),
+                axum::http::StatusCode::OK
+            );
+        }
         spec.checks[0]
             .params
             .insert("limit".into(), zorva_core::ParamValue::Int(2));
@@ -1282,6 +1356,7 @@ mod catalog_tests {
         let removed = result("fixture.removed", CheckStatus::Fail);
         request.status.check_results = vec![first.clone(), removed];
         request.status.check_results_complete = Some(true);
+        crate::tests::assign_test_result_policy(state, &mut request).await;
         assert_eq!(
             crate::tests::test_sync(&app, peer.clone(), &request)
                 .await
@@ -1317,6 +1392,7 @@ mod catalog_tests {
         );
         request.status.check_results_complete = Some(true);
         request.status.check_results = vec![first];
+        crate::tests::assign_test_result_policy(state, &mut request).await;
         assert_eq!(
             crate::tests::test_sync(&app, peer.clone(), &request)
                 .await
@@ -1342,6 +1418,7 @@ mod catalog_tests {
         assert_eq!(checks.state, DeviceState::Stale);
         assert_eq!(checks.results.len(), 1);
         request.status.check_results_complete = Some(true);
+        crate::tests::assign_test_result_policy(state, &mut request).await;
         assert_eq!(
             crate::tests::test_sync(&app, peer, &request).await.status(),
             axum::http::StatusCode::OK
@@ -1398,6 +1475,7 @@ mod catalog_tests {
         let mut first_sync = crate::tests::build_test_sync_req(device, "error-age-fixture");
         first_sync.status.check_results = vec![result.clone()];
         first_sync.status.check_results_complete = Some(true);
+        crate::tests::assign_test_result_policy(state, &mut first_sync).await;
         assert_eq!(
             crate::tests::test_sync(&app, peer.clone(), &first_sync)
                 .await
@@ -1421,6 +1499,10 @@ mod catalog_tests {
         );
         let mut request = crate::tests::build_test_sync_req(device, "error-age-fixture");
         request.status.check_results = vec![result.clone()];
+        request
+            .status
+            .check_policy_fingerprint
+            .clone_from(&first_sync.status.check_policy_fingerprint);
         assert_eq!(
             crate::tests::test_sync(&app, peer, &request).await.status(),
             axum::http::StatusCode::OK

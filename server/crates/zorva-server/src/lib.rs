@@ -1388,6 +1388,31 @@ pub(crate) async fn raw_device(
     })
 }
 
+/// A complete snapshot contains exactly one result for each enabled check,
+/// with the mode that was assigned. Disabled checks produce no result.
+pub(crate) fn check_results_match_policy(
+    checks: &[zorva_core::ResolvedCheck],
+    results: &[zorva_core::CheckResult],
+) -> bool {
+    let mut expected = std::collections::BTreeMap::new();
+    for check in checks {
+        if check.mode != zorva_core::CheckMode::Off
+            && expected.insert(&check.check_id, check.mode).is_some()
+        {
+            return false;
+        }
+    }
+    if expected.len() != results.len() {
+        return false;
+    }
+    for result in results {
+        if expected.remove(&result.check_id) != Some(result.mode) {
+            return false;
+        }
+    }
+    expected.is_empty()
+}
+
 pub(crate) async fn project_check_freshness(
     store: &DeviceStore,
     record: &mut DeviceRecord,
@@ -1418,7 +1443,9 @@ pub(crate) async fn project_check_freshness(
     };
     let expected =
         zorva_core::check_policy_fingerprint(&desired.checks).map_err(|_| ApiError::Internal)?;
-    if observed != expected {
+    if observed != expected
+        || !check_results_match_policy(&desired.checks, &record.status.check_results)
+    {
         record.status.check_results_complete = Some(false);
         record.status.state = zorva_core::DeviceState::Stale;
         record.status.compliant = false;
@@ -1459,6 +1486,7 @@ pub(crate) async fn project_check_freshness_for_many(
             .map_err(|_| ApiError::Internal)?;
         if record.status.check_results_complete != Some(true)
             || record.status.check_policy_fingerprint.as_deref() != Some(expected.as_str())
+            || !check_results_match_policy(&record.spec.checks, &record.status.check_results)
         {
             record.status.check_results_complete = Some(false);
             record.status.state = zorva_core::DeviceState::Stale;
@@ -2015,6 +2043,7 @@ async fn sync_device(
             let expected = zorva_core::check_policy_fingerprint(&desired.checks)
                 .map_err(|_| ApiError::Internal)?;
             observed == expected
+                && check_results_match_policy(&desired.checks, &status.check_results)
         } else {
             false
         }
@@ -5947,6 +5976,47 @@ mod tests {
         post_json_with_peer(app, "/api/v1/sync", req, Some(peer)).await
     }
 
+    /// Assigns a test policy matching the supplied results before a sync.
+    pub(crate) async fn assign_test_result_policy(state: &AppState, req: &mut SyncRequest) {
+        let mut spec = raw_device(&state.store, req.device_id).await.unwrap().spec;
+        spec.checks = req
+            .status
+            .check_results
+            .iter()
+            .map(|result| zorva_core::ResolvedCheck {
+                check_id: result.check_id.clone(),
+                mode: result.mode,
+                params: std::collections::BTreeMap::new(),
+                auto_confirm: false,
+                confirmed: false,
+                opt_in_fix: false,
+                settings_key: None,
+                excepted_until: None,
+            })
+            .collect();
+        req.status.check_policy_fingerprint =
+            Some(zorva_core::check_policy_fingerprint(&spec.checks).unwrap());
+        match &state.store {
+            DeviceStore::Memory(mem) => {
+                mem.write()
+                    .await
+                    .devices
+                    .get_mut(&req.device_id)
+                    .unwrap()
+                    .record
+                    .spec = spec;
+            }
+            DeviceStore::Postgres(pool) => {
+                sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
+                    .bind(req.device_id.as_uuid())
+                    .bind(sqlx::types::Json(&spec))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
     pub(crate) async fn register_test_device(
         app: &Router,
         device_id: DeviceId,
@@ -7395,6 +7465,7 @@ mod tests {
                 evaluated_at: Utc::now(),
                 duration_ms: 1,
             }];
+            assign_test_result_policy(&state, &mut sync_req).await;
             let resp = test_sync(&app, peer.clone(), &sync_req).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
@@ -7478,6 +7549,7 @@ mod tests {
                 })
                 .collect();
             let peer = enroll_test_peer(&app, device_id, &sync_req.hostname).await;
+            assign_test_result_policy(&state, &mut sync_req).await;
             let resp = test_sync(&app, peer, &sync_req).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }

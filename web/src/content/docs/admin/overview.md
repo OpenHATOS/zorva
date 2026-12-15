@@ -1263,7 +1263,9 @@ report different severities for the same check ID. If a device has not yet
 evaluated its current policy, the server keeps its previous check results and
 reports the check state as stale. A complete evaluation replaces the current
 results only when its check settings match the current effective policy, including
-group assignments. This also applies when the policy contains no checks. Older
+group assignments. Each enabled check must have exactly one result with its assigned
+mode. Missing, duplicate, extra, or wrong-mode results make the snapshot stale and
+the server retains the previous results. This also applies when the policy contains no checks. Older
 agents do not report the settings fingerprint, so their check state remains
 stale until they are upgraded. Check history is retained. While the evaluation is
 pending or unverified, new mesh maps omit grants that require compliance state

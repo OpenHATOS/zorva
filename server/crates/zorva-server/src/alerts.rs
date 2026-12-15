@@ -971,6 +971,7 @@ mod tests {
             evaluated_at: Utc::now(),
             duration_ms: 0,
         }];
+        crate::tests::assign_test_result_policy(&state, &mut request).await;
         assert_eq!(
             crate::tests::test_sync(&app, peer.clone(), &request)
                 .await
@@ -1086,6 +1087,7 @@ mod tests {
             evaluated_at: Utc::now(),
             duration_ms: 0,
         }];
+        crate::tests::assign_test_result_policy(&state, &mut request).await;
         assert_eq!(
             crate::tests::test_sync(&app, peer.clone(), &request)
                 .await

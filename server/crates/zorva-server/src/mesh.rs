@@ -420,6 +420,9 @@ fn memory_posture(
     let mut dev_status = dev_rec.record.status.clone();
     let current = fleet::memory_policy_without_exceptions(guard, device_id, &dev_rec.record.spec)
         .ok()
+        .filter(|policy| {
+            crate::check_results_match_policy(&policy.checks, &dev_status.check_results)
+        })
         .and_then(|policy| zorva_core::check_policy_fingerprint(&policy.checks).ok());
     if dev_status.check_results_complete != Some(true)
         || current.as_deref() != dev_status.check_policy_fingerprint.as_deref()
@@ -429,17 +432,6 @@ fn memory_posture(
         dev_status.state = zorva_core::DeviceState::Stale;
         dev_status.compliant = false;
     }
-    let latest_results: Vec<zorva_core::CheckResult> = guard
-        .checks
-        .latest
-        .iter()
-        .filter(|((did, _), _)| *did == device_id)
-        .map(|(_, r)| r.clone())
-        .collect();
-    if !latest_results.is_empty() {
-        dev_status.check_results = latest_results;
-    }
-
     let all_exceptions: Vec<zorva_core::CheckException> =
         guard.exceptions.exceptions.values().cloned().collect();
     let group_ids: Vec<String> = guard
@@ -1384,6 +1376,7 @@ mod tests {
                 evaluated_at: now,
                 duration_ms: 0,
             }];
+            crate::tests::assign_test_result_policy(&state, &mut sync).await;
             let response = crate::tests::test_sync(&app, peer.clone(), &sync).await;
             assert_eq!(response.status(), StatusCode::OK);
             let map = compile_postgres_network_map(&state.store, pool, first, now)
@@ -1691,29 +1684,35 @@ mod tests {
             .expect("call");
         assert_eq!(g_resp.status(), StatusCode::CREATED);
 
-        // Give ws a passing disk.root_encrypted check + Compliant state.
+        // Give ws an assigned, passing disk check and a matching snapshot.
         if let DeviceStore::Memory(mem) = &state.store {
             let mut guard = mem.write().await;
-            if let Some(d) = guard.devices.get_mut(&ws) {
-                d.record.status.state = DeviceState::Compliant;
-                d.record.status.check_results_complete = Some(true);
-                d.record.status.check_policy_fingerprint =
-                    Some(zorva_core::check_policy_fingerprint(&[]).unwrap());
-            }
-            guard.checks.latest.insert(
-                (ws, disk_id.clone()),
-                CheckResult {
-                    check_id: disk_id.clone(),
-                    status: CheckStatus::Pass,
-                    mode: CheckMode::Enforce,
-                    enforcement: EnforcementOutcome::NotAttempted,
-                    summary: "LUKS2 encrypted".to_owned(),
-                    details: None,
-                    remediation_hint: None,
-                    evaluated_at: Utc::now(),
-                    duration_ms: 3,
-                },
-            );
+            let device = guard.devices.get_mut(&ws).unwrap();
+            device.record.spec.checks = vec![zorva_core::ResolvedCheck {
+                check_id: disk_id.clone(),
+                mode: CheckMode::Enforce,
+                params: std::collections::BTreeMap::new(),
+                auto_confirm: false,
+                confirmed: false,
+                opt_in_fix: false,
+                settings_key: None,
+                excepted_until: None,
+            }];
+            device.record.status.state = DeviceState::Compliant;
+            device.record.status.check_results_complete = Some(true);
+            device.record.status.check_policy_fingerprint =
+                Some(zorva_core::check_policy_fingerprint(&device.record.spec.checks).unwrap());
+            device.record.status.check_results = vec![CheckResult {
+                check_id: disk_id.clone(),
+                status: CheckStatus::Pass,
+                mode: CheckMode::Enforce,
+                enforcement: EnforcementOutcome::NotAttempted,
+                summary: "LUKS2 encrypted".to_owned(),
+                details: None,
+                remediation_hint: None,
+                evaluated_at: Utc::now(),
+                duration_ms: 3,
+            }];
         }
 
         // Compliant ws receives db peer + packet rule + valid signature.
@@ -1790,7 +1789,7 @@ mod tests {
                 .record
                 .spec
                 .checks
-                .clear();
+                .pop();
         }
 
         if let DeviceStore::Memory(mem) = &state.store {
@@ -1835,9 +1834,14 @@ mod tests {
         // Flip disk.root_encrypted to Fail -> instant posture revocation!
         if let DeviceStore::Memory(mem) = &state.store {
             let mut guard = mem.write().await;
-            if let Some(r) = guard.checks.latest.get_mut(&(ws, disk_id)) {
-                r.status = CheckStatus::Fail;
-            }
+            guard
+                .devices
+                .get_mut(&ws)
+                .unwrap()
+                .record
+                .status
+                .check_results[0]
+                .status = CheckStatus::Fail;
         }
         let revoked_resp = app
             .oneshot(
