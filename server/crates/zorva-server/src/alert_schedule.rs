@@ -76,6 +76,42 @@ fn enrollment_code_alert(id: String, expires: DateTime<Utc>, now: DateTime<Utc>)
     }
 }
 
+fn certificate_key(fingerprint: &str, since: DateTime<Utc>) -> String {
+    format!("certificate:{fingerprint}:{}", since.timestamp_micros())
+}
+
+fn certificate_alert(
+    fingerprint: String,
+    since: DateTime<Utc>,
+    device: zorva_core::DeviceId,
+    hostname: &str,
+    expires: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> ScheduledAlert {
+    let key = certificate_key(&fingerprint, since);
+    ScheduledAlert {
+        event_key: key.clone(),
+        source_id: fingerprint,
+        source_expires_at: expires,
+        payload: AlertPayload {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: AlertEventKind::CertOrTokenExpiring,
+            title: "Device certificate expiring".into(),
+            message: format!(
+                "The certificate last used by device {hostname} ({device}) expires at {}",
+                expires.to_rfc3339()
+            ),
+            device_id: Some(device),
+            dedup_key: key,
+            occurred_at: now,
+        },
+        next_attempt_at: now,
+        lease_id: None,
+        lease_until: None,
+        completed_at: None,
+    }
+}
+
 fn stale_key(device_id: zorva_core::DeviceId, last_seen: DateTime<Utc>) -> String {
     format!("stale:{device_id}:{}", last_seen.timestamp_micros())
 }
@@ -208,6 +244,38 @@ async fn discover(store: &DeviceStore, now: DateTime<Utc>) -> Result<(), String>
                 let item = stale_alert(zorva_core::DeviceId::from_uuid(id), &hostname, seen, now);
                 guard.alerts.scheduled.insert(item.event_key.clone(), item);
             }
+            let mut certificates = std::collections::BTreeMap::new();
+            for (device_id, (fingerprint, _, since)) in &guard.certificate_usage {
+                let Some(device) = guard.devices.get(device_id) else {
+                    continue;
+                };
+                let Some(cert) = guard.certificates.get(fingerprint) else {
+                    continue;
+                };
+                if device.record.enrollment != zorva_core::EnrollmentState::Enrolled
+                    || cert.device_id != *device_id
+                    || cert.revoked_at.is_some()
+                    || cert.not_after <= now
+                    || cert.not_after > now + Duration::hours(1)
+                    || guard
+                        .alerts
+                        .scheduled
+                        .contains_key(&certificate_key(fingerprint, *since))
+                {
+                    continue;
+                }
+                certificates.insert(
+                    (cert.not_after, fingerprint.clone()),
+                    (*device_id, device.record.hostname.clone(), *since),
+                );
+                if certificates.len() > DISCOVERY_LIMIT {
+                    certificates.pop_last();
+                }
+            }
+            for ((expires, fingerprint), (device, hostname, since)) in certificates {
+                let item = certificate_alert(fingerprint, since, device, &hostname, expires, now);
+                guard.alerts.scheduled.insert(item.event_key.clone(), item);
+            }
         }
         DeviceStore::Postgres(pool) => {
             sqlx::query("DELETE FROM scheduled_alerts WHERE event_key IN (SELECT s.event_key FROM scheduled_alerts s WHERE s.completed_at IS NOT NULL AND ((s.event_key NOT LIKE 'stale:%' AND s.source_expires_at <= $1 - interval '30 days') OR (s.event_key LIKE 'stale:%' AND s.completed_at <= $1 - interval '30 days' AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.id::text = s.source_id AND d.enrollment = $2 AND COALESCE((d.status->>'last_seen')::timestamptz, d.updated_at) = s.source_expires_at))) ORDER BY s.completed_at, s.event_key LIMIT 100)")
@@ -257,6 +325,26 @@ async fn discover(store: &DeviceStore, now: DateTime<Utc>) -> Result<(), String>
                 sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
                     .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
                     .execute(pool).await.map_err(|e| format!("failed to schedule stale device alert: {e}"))?;
+            }
+            let certificates = sqlx::query("SELECT c.fingerprint_sha256, c.device_id, c.not_after, d.hostname, u.fingerprint_since FROM device_certificate_usage u JOIN device_certificates c ON c.device_id = u.device_id AND c.fingerprint_sha256 = u.fingerprint_sha256 JOIN devices d ON d.id = u.device_id WHERE d.enrollment = $2 AND c.revoked_at IS NULL AND c.not_after > $1 AND c.not_after <= $1 + interval '1 hour' AND NOT EXISTS (SELECT 1 FROM scheduled_alerts s WHERE s.event_key = 'certificate:' || c.fingerprint_sha256 || ':' || ((extract(epoch FROM u.fingerprint_since) * 1000000)::bigint)::text) ORDER BY c.not_after, c.fingerprint_sha256 LIMIT $3")
+                .bind(now).bind(serde_json::to_string(&zorva_core::EnrollmentState::Enrolled).map_err(|e| e.to_string())?).bind(i64::try_from(DISCOVERY_LIMIT).expect("limit fits in i64"))
+                .fetch_all(pool).await.map_err(|e| format!("failed to find expiring device certificates: {e}"))?;
+            for row in certificates {
+                let id: Uuid = row.try_get("device_id").map_err(|e| e.to_string())?;
+                let hostname: String = row.try_get("hostname").map_err(|e| e.to_string())?;
+                let item = certificate_alert(
+                    row.try_get("fingerprint_sha256")
+                        .map_err(|e| e.to_string())?,
+                    row.try_get("fingerprint_since")
+                        .map_err(|e| e.to_string())?,
+                    zorva_core::DeviceId::from_uuid(id),
+                    &hostname,
+                    row.try_get("not_after").map_err(|e| e.to_string())?,
+                    now,
+                );
+                sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
+                    .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
+                    .execute(pool).await.map_err(|e| format!("failed to schedule certificate alert: {e}"))?;
             }
         }
     }
@@ -358,6 +446,29 @@ pub(crate) async fn scheduled_source_current(
             }),
             DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM enrollment_codes WHERE code_id = $1 AND revoked_at IS NULL AND used_count < max_uses AND expires_at > $2 AND ($3::timestamptz IS NULL OR expires_at = $3))")
                 .bind(id).bind(now).bind(deadline).fetch_one(pool).await.map_err(|e| format!("failed to check enrollment code: {e}"))?,
+        };
+        Ok(Some(active))
+    } else if let Some(raw) = key.strip_prefix("certificate:") {
+        let (fingerprint, micros) = raw
+            .rsplit_once(':')
+            .ok_or_else(|| "invalid certificate alert key".to_owned())?;
+        let micros = micros
+            .parse::<i64>()
+            .map_err(|e| format!("invalid certificate period: {e}"))?;
+        let since = DateTime::<Utc>::from_timestamp_micros(micros)
+            .ok_or_else(|| "invalid certificate period".to_owned())?;
+        let active = match store {
+            DeviceStore::Memory(mem) => {
+                let guard = mem.read().await;
+                guard.certificates.get(fingerprint).is_some_and(|cert| {
+                    cert.revoked_at.is_none() && cert.not_after > now && deadline.is_none_or(|d| d == cert.not_after)
+                        && guard.certificate_usage.get(&cert.device_id).is_some_and(|(used, _, started)| used == fingerprint && *started == since)
+                        && guard.devices.get(&cert.device_id).is_some_and(|device| device.record.enrollment == zorva_core::EnrollmentState::Enrolled)
+                })
+            }
+            DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM device_certificates c JOIN device_certificate_usage u ON u.device_id = c.device_id AND u.fingerprint_sha256 = c.fingerprint_sha256 JOIN devices d ON d.id = c.device_id WHERE c.fingerprint_sha256 = $1 AND c.revoked_at IS NULL AND c.not_after > $2 AND ($3::timestamptz IS NULL OR c.not_after = $3) AND d.enrollment = $4 AND u.fingerprint_since = $5)")
+                .bind(fingerprint).bind(now).bind(deadline).bind(serde_json::to_string(&zorva_core::EnrollmentState::Enrolled).map_err(|e| e.to_string())?).bind(since)
+                .fetch_one(pool).await.map_err(|e| format!("failed to check device certificate: {e}"))?,
         };
         Ok(Some(active))
     } else if let Some(raw) = key.strip_prefix("stale:") {
@@ -518,6 +629,236 @@ mod tests {
             created_at: Utc::now(),
             expires_at: expires,
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers authenticated certificate use, renewal, reuse and digest cancellation"
+    )]
+    async fn certificate_warning_follows_last_authenticated_sync() {
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let app = crate::build_router(state.clone(), &[]);
+        let device = zorva_core::DeviceId::new();
+        let peer = crate::tests::register_test_device(&app, device, "cert-fixture").await;
+        let first = peer.0.fingerprint.unwrap();
+        let second = format!("fixture-{}", Uuid::new_v4());
+        let now = Utc::now();
+        {
+            let mut guard = mem.write().await;
+            assert_eq!(guard.certificate_usage[&device].0, first);
+            guard.certificates.get_mut(&first).unwrap().not_after = now + Duration::minutes(30);
+            guard.certificates.insert(
+                second.clone(),
+                crate::StoredDeviceCert {
+                    device_id: device,
+                    fingerprint_sha256: second.clone(),
+                    not_after: now + Duration::minutes(40),
+                    revoked_at: None,
+                },
+            );
+        }
+        discover(&state.store, now).await.unwrap();
+        let old_since = mem.read().await.certificate_usage[&device].2;
+        let old_key = certificate_key(&first, old_since);
+        assert!(mem.read().await.alerts.scheduled.contains_key(&old_key));
+        assert!(
+            !mem.read()
+                .await
+                .alerts
+                .scheduled
+                .keys()
+                .any(|key| key.starts_with(&format!("certificate:{second}:")))
+        );
+        let channel_id = Uuid::new_v4().to_string();
+        let old_payload = {
+            let mut guard = mem.write().await;
+            let payload = guard.alerts.scheduled[&old_key].payload.clone();
+            guard.alerts.channels.insert(
+                channel_id.clone(),
+                StoredAlertChannel {
+                    view: AlertChannelView {
+                        channel_id: channel_id.clone(),
+                        name: "fixture".into(),
+                        kind: AlertChannelKind::Webhook,
+                        target: "http://127.0.0.1:1".into(),
+                        recipient: None,
+                        has_secret: false,
+                        event_filters: vec![],
+                        daily_digest: true,
+                        quiet_start_hour: None,
+                        quiet_end_hour: None,
+                        dedup_window_secs: 0,
+                        enabled: true,
+                        created_at: now,
+                    },
+                    sealed_secret: None,
+                },
+            );
+            payload
+        };
+        crate::alert_digest::enqueue(
+            &state.store,
+            &channel_id,
+            &old_payload,
+            now - Duration::days(2),
+            0,
+        )
+        .await
+        .unwrap();
+        let second_peer = axum::extract::ConnectInfo(crate::tls::TlsPeer {
+            fingerprint: Some(second.clone()),
+        });
+        let request = crate::tests::build_test_sync_req(device, "cert-fixture");
+        assert_eq!(
+            crate::tests::test_sync(&app, second_peer, &request)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let new_since = mem.read().await.certificate_usage[&device].2;
+        let new_key = certificate_key(&second, new_since);
+        crate::record_certificate_usage(&state.store, device, &first, now - Duration::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(mem.read().await.certificate_usage[&device].0, second);
+        crate::alert_digest::flush(&state.store, &state.escrow_master_key, now)
+            .await
+            .unwrap();
+        assert_eq!(mem.read().await.alerts.digests.len(), 0);
+        assert_eq!(mem.read().await.alerts.deliveries.len(), 0);
+        assert_eq!(
+            scheduled_source_current(&state.store, &old_key, None, now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        discover(&state.store, now).await.unwrap();
+        assert!(mem.read().await.alerts.scheduled.contains_key(&new_key));
+        // An old warning that was canceled must not suppress a later reuse.
+        mem.write()
+            .await
+            .alerts
+            .scheduled
+            .get_mut(&old_key)
+            .unwrap()
+            .completed_at = Some(now);
+        crate::record_certificate_usage(&state.store, device, &first, now + Duration::seconds(3))
+            .await
+            .unwrap();
+        crate::record_certificate_usage(&state.store, device, &first, now + Duration::seconds(4))
+            .await
+            .unwrap();
+        let reused_key = certificate_key(&first, now + Duration::seconds(3));
+        discover(&state.store, now).await.unwrap();
+        assert!(mem.read().await.alerts.scheduled.contains_key(&reused_key));
+        assert_eq!(
+            scheduled_source_current(&state.store, &old_key, None, now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            scheduled_source_current(&state.store, &reused_key, None, now)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        mem.write()
+            .await
+            .certificates
+            .get_mut(&first)
+            .unwrap()
+            .revoked_at = Some(now);
+        assert_eq!(
+            scheduled_source_current(&state.store, &reused_key, None, now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn expiring_used_certificate_reaches_webhook_once() {
+        let state = AppState::default();
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let app = crate::build_router(state.clone(), &[]);
+        let device = zorva_core::DeviceId::new();
+        let peer = crate::tests::register_test_device(&app, device, "cert-alert-fixture").await;
+        let fingerprint = peer.0.fingerprint.unwrap();
+        let now = Utc::now();
+        mem.write()
+            .await
+            .certificates
+            .get_mut(&fingerprint)
+            .unwrap()
+            .not_after = now + Duration::minutes(30);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AlertPayload>(2);
+        let mock = Router::new().route(
+            "/",
+            post(move |axum::Json(payload): axum::Json<AlertPayload>| {
+                let sender = sender.clone();
+                async move {
+                    sender.send(payload).await.unwrap();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        let channel_id = Uuid::new_v4().to_string();
+        mem.write().await.alerts.channels.insert(
+            channel_id.clone(),
+            StoredAlertChannel {
+                view: AlertChannelView {
+                    channel_id,
+                    name: "fixture".into(),
+                    kind: AlertChannelKind::Webhook,
+                    target: format!("http://{address}/"),
+                    recipient: None,
+                    has_secret: false,
+                    event_filters: vec![AlertEventKind::CertOrTokenExpiring],
+                    daily_digest: false,
+                    quiet_start_hour: None,
+                    quiet_end_hour: None,
+                    dedup_window_secs: 0,
+                    enabled: true,
+                    created_at: now,
+                },
+                sealed_secret: None,
+            },
+        );
+        run_once(&state.store, &state.escrow_master_key, now)
+            .await
+            .unwrap();
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.event_kind, AlertEventKind::CertOrTokenExpiring);
+        assert_eq!(payload.device_id, Some(device));
+        assert!(
+            payload
+                .dedup_key
+                .starts_with(&format!("certificate:{fingerprint}:"))
+        );
+        run_once(&state.store, &state.escrow_master_key, Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), receiver.recv())
+                .await
+                .is_err()
+        );
+        task.abort();
     }
 
     #[tokio::test]
@@ -1124,6 +1465,162 @@ mod tests {
         let guard = mem.read().await;
         assert_eq!(guard.alerts.digests.len(), 0);
         assert_eq!(guard.alerts.deliveries.len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers PostgreSQL certificate observation, rotation, reuse and revocation"
+    )]
+    async fn postgres_certificate_warning_follows_observed_certificate() {
+        use sqlx::Connection as _;
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let mut test_lock = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(784632902)")
+            .execute(&mut test_lock)
+            .await
+            .unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            unreachable!()
+        };
+        let app = crate::build_router(state.clone(), &[]);
+        let device = zorva_core::DeviceId::new();
+        let peer = crate::tests::register_test_device(&app, device, "cert-pg-fixture").await;
+        let first = peer.0.fingerprint.unwrap();
+        let second = format!("fixture-{}", Uuid::new_v4());
+        let now = Utc::now();
+        let observed: String = sqlx::query_scalar(
+            "SELECT fingerprint_sha256 FROM device_certificate_usage WHERE device_id = $1",
+        )
+        .bind(device.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(observed, first);
+        sqlx::query("UPDATE device_certificates SET not_after = $2 WHERE fingerprint_sha256 = $1")
+            .bind(&first)
+            .bind(now + Duration::minutes(30))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after) VALUES ($1, $2, $1, $3, $4)")
+            .bind(&second).bind(device.as_uuid()).bind(now).bind(now + Duration::minutes(40)).execute(pool).await.unwrap();
+        discover(&state.store, now).await.unwrap();
+        let old_since: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT fingerprint_since FROM device_certificate_usage WHERE device_id = $1",
+        )
+        .bind(device.as_uuid())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let old_key = certificate_key(&first, old_since);
+        let new_key = certificate_key(&second, now + Duration::seconds(1));
+        let old_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_alerts WHERE event_key = $1)",
+        )
+        .bind(&old_key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let new_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_alerts WHERE event_key = $1)",
+        )
+        .bind(&new_key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(old_exists && !new_exists);
+        crate::record_certificate_usage(&state.store, device, &second, now + Duration::seconds(1))
+            .await
+            .unwrap();
+        crate::record_certificate_usage(&state.store, device, &first, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            scheduled_source_current(&state.store, &old_key, None, now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        discover(&state.store, now).await.unwrap();
+        assert_eq!(
+            scheduled_source_current(&state.store, &new_key, None, now)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        let new_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_alerts WHERE event_key = $1)",
+        )
+        .bind(&new_key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(new_exists);
+        sqlx::query("UPDATE scheduled_alerts SET completed_at = $2 WHERE event_key = $1")
+            .bind(&old_key)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+        crate::record_certificate_usage(&state.store, device, &first, now + Duration::seconds(3))
+            .await
+            .unwrap();
+        crate::record_certificate_usage(&state.store, device, &first, now + Duration::seconds(4))
+            .await
+            .unwrap();
+        let reused_key = certificate_key(&first, now + Duration::seconds(3));
+        discover(&state.store, now).await.unwrap();
+        assert_eq!(
+            scheduled_source_current(&state.store, &old_key, None, now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            scheduled_source_current(&state.store, &reused_key, None, now)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        let reused: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scheduled_alerts WHERE event_key = $1)",
+        )
+        .bind(&reused_key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(reused);
+        sqlx::query("UPDATE device_certificates SET revoked_at = $2 WHERE fingerprint_sha256 = $1")
+            .bind(&first)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            scheduled_source_current(&state.store, &reused_key, None, now)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        sqlx::query(
+            "DELETE FROM scheduled_alerts WHERE event_key = $1 OR event_key = $2 OR event_key = $3",
+        )
+        .bind(old_key)
+        .bind(new_key)
+        .bind(reused_key)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(device.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

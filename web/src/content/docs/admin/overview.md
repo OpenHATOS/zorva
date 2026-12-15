@@ -1041,8 +1041,7 @@ When enforcement for an active check changes to suspended, it sends an
 `enforcement_circuit_breaker_tripped` alert. These alerts are sent individually,
 subject to the channel's filters, deduplication and quiet hours. An unknown
 check severity does not generate a critical or high failure alert. The server
-also reports tamper events and non-compliant device syncs. It does not yet
-generate alerts for expiring device certificates.
+also reports tamper events and non-compliant device syncs.
 
 The server schedules one warning per check exception during the seven days
 before it expires. It checks for new warnings every minute and processes up to
@@ -1071,6 +1070,15 @@ warning. If a code is revoked or fully used before delivery, the scheduler and
 digest worker discard its queued warning. Delivery retries and retention follow
 the same rules as exception warnings. The alert includes the code ID, not its
 secret.
+
+The server warns one hour before the client certificate last presented by an
+enrolled device during sync expires. It records the fingerprint after an
+authenticated sync; it does not assume that a newly issued certificate was
+installed. A later sync with a different certificate cancels the old pending
+warning, as does revocation. After upgrading, a device must sync once before the
+server can identify its certificate for this warning. Already-expired
+certificates do not generate an expiry warning. The alert follows the same
+retry and digest rules as the enrollment-code warning.
 
 Alert channels with `daily_digest` enabled batch device noncompliance and stale
 state, expiring exceptions, and expiring certificates or tokens if those event

@@ -160,6 +160,8 @@ struct MemoryStore {
     protection_events: HashMap<DeviceId, Vec<zorva_core::ProtectionEvent>>,
     webhook_outbox: HashMap<Uuid, webhook_outbox::MemoryDelivery>,
     certificates: HashMap<String, StoredDeviceCert>,
+    // fingerprint, last observed time, and start of the current fingerprint period
+    certificate_usage: HashMap<DeviceId, (String, DateTime<Utc>, DateTime<Utc>)>,
     recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
     recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
     admin_auth: admin_auth::AdminAuthMemory,
@@ -1695,6 +1697,9 @@ async fn sync_device(
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, ApiError> {
+    let presented_fingerprint = peer
+        .as_ref()
+        .and_then(|Extension(ConnectInfo(peer))| peer.fingerprint.clone());
     require_device_tls_identity(&state.store, req.device_id, peer).await?;
     protection_events::validate_page(req.protection_events.as_ref())?;
 
@@ -1753,6 +1758,11 @@ async fn sync_device(
         synced_at,
     )
     .await?;
+
+    // The fingerprint was authenticated above; record actual use, not merely issuance.
+    if let Some(fingerprint) = presented_fingerprint {
+        record_certificate_usage(&state.store, req.device_id, &fingerprint, synced_at).await?;
+    }
 
     let (protection_events_ack, _) = protection_events::record_page(
         &state.store,
@@ -2576,6 +2586,37 @@ async fn ensure_device_not_revoked(
         return Err(ApiError::Forbidden(format!(
             "device {device_id} enrollment has been revoked"
         )));
+    }
+    Ok(())
+}
+
+async fn record_certificate_usage(
+    store: &DeviceStore,
+    device_id: DeviceId,
+    fingerprint: &str,
+    observed_at: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    let observed_at = DateTime::from_timestamp_micros(observed_at.timestamp_micros())
+        .ok_or(ApiError::Internal)?;
+    match store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let entry = guard
+                .certificate_usage
+                .entry(device_id)
+                .or_insert_with(|| (fingerprint.to_owned(), observed_at, observed_at));
+            if observed_at > entry.1 {
+                if entry.0 != fingerprint {
+                    fingerprint.clone_into(&mut entry.0);
+                    entry.2 = observed_at;
+                }
+                entry.1 = observed_at;
+            }
+        }
+        DeviceStore::Postgres(pool) => {
+            sqlx::query("INSERT INTO device_certificate_usage (device_id, fingerprint_sha256, observed_at, fingerprint_since) VALUES ($1, $2, $3, $3) ON CONFLICT (device_id) DO UPDATE SET fingerprint_since = CASE WHEN device_certificate_usage.fingerprint_sha256 <> EXCLUDED.fingerprint_sha256 THEN EXCLUDED.observed_at ELSE device_certificate_usage.fingerprint_since END, fingerprint_sha256 = EXCLUDED.fingerprint_sha256, observed_at = EXCLUDED.observed_at WHERE device_certificate_usage.observed_at < EXCLUDED.observed_at")
+                .bind(device_id.as_uuid()).bind(fingerprint).bind(observed_at).execute(pool).await.map_err(|_| ApiError::Internal)?;
+        }
     }
     Ok(())
 }
