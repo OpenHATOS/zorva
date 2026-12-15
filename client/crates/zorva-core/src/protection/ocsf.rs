@@ -176,6 +176,19 @@ struct OcsfActor {
 }
 
 #[derive(Serialize)]
+struct OcsfDnsQuery {
+    hostname: String,
+}
+
+fn dns_query(event: &SecurityEvent) -> Option<OcsfDnsQuery> {
+    (event.kind == EventKind::NetworkFqdnBlocked && !event.target.is_empty()).then(|| {
+        OcsfDnsQuery {
+            hostname: event.target.clone(),
+        }
+    })
+}
+
+#[derive(Serialize)]
 struct OcsfTechnique {
     uid: String,
 }
@@ -244,6 +257,8 @@ pub struct OcsfEvent {
     unmapped: OcsfUnmapped,
     #[serde(skip_serializing_if = "Option::is_none")]
     actor: Option<OcsfActor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<OcsfDnsQuery>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attacks: Vec<OcsfAttack>,
 }
@@ -361,6 +376,7 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             file_sha256: event.file_sha256.clone(),
         },
         actor,
+        query: dns_query(event),
         attacks: event
             .techniques()
             .into_iter()
@@ -545,6 +561,18 @@ mod tests {
             AlertSeverity::High,
         ));
         assert!(canary.get("status_id").is_none());
+    }
+
+    #[test]
+    fn dns_query_uses_the_observed_hostname_only_for_dns_events() {
+        let mut sample = event(EventKind::NetworkFqdnBlocked, AlertSeverity::High);
+        sample.target = "blocked.example".to_owned();
+        assert_eq!(json(&sample)["query"]["hostname"], "blocked.example");
+        sample.target.clear();
+        assert!(json(&sample).get("query").is_none());
+        sample.kind = EventKind::NetworkIpBlocked;
+        sample.target = "203.0.113.10".to_owned();
+        assert!(json(&sample).get("query").is_none());
     }
 
     #[test]
