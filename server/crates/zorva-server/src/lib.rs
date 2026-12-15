@@ -5060,6 +5060,88 @@ mod tests {
     }
 
     #[test]
+    fn openapi_references_parameters_and_operation_ids_are_consistent() {
+        fn check_references(root: &serde_json::Value, value: &serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if let Some(reference) = object.get("$ref").and_then(serde_json::Value::as_str)
+                        && let Some(pointer) = reference.strip_prefix('#')
+                    {
+                        assert!(
+                            root.pointer(pointer).is_some(),
+                            "unresolved OpenAPI reference {reference}"
+                        );
+                    }
+                    for child in object.values() {
+                        check_references(root, child);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for child in items {
+                        check_references(root, child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        check_references(&spec, &spec);
+        let mut operation_ids = std::collections::BTreeSet::new();
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            let mut expected = std::collections::BTreeSet::new();
+            let mut rest = path.as_str();
+            while let Some((_, suffix)) = rest.split_once('{') {
+                let (parameter, remaining) =
+                    suffix.split_once('}').expect("unclosed path parameter");
+                assert!(!parameter.is_empty(), "empty path parameter in {path}");
+                expected.insert(parameter.to_owned());
+                rest = remaining;
+            }
+            for method in [
+                "get", "post", "put", "patch", "delete", "head", "options", "trace",
+            ] {
+                let Some(operation) = item.get(method) else {
+                    continue;
+                };
+                let id = operation["operationId"].as_str().expect("operation ID");
+                assert!(
+                    !id.is_empty() && operation_ids.insert(id.to_owned()),
+                    "duplicate or empty operation ID: {id}"
+                );
+                let parameters = item
+                    .get("parameters")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        operation
+                            .get("parameters")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten(),
+                    );
+                let actual: std::collections::BTreeSet<String> = parameters
+                    .filter(|parameter| parameter["in"] == "path" && parameter["required"] == true)
+                    .map(|parameter| {
+                        parameter["name"]
+                            .as_str()
+                            .expect("path parameter name")
+                            .to_owned()
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "path parameters for {method} {path}");
+                assert!(
+                    !operation["responses"]
+                        .as_object()
+                        .expect("responses")
+                        .is_empty(),
+                    "missing responses for {method} {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn openapi_document_matches_committed_snapshot() {
         let actual = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let expected: serde_json::Value =
