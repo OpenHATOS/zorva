@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const CRED_NAME: &str = "mdm-enrollment-token";
+#[cfg(windows)]
+const DPAPI_CRED_FILE_NAME: &str = "enrollment-token.dpapi";
+#[cfg(windows)]
+const DPAPI_ENTROPY: &[u8] = b"zorva-enrollment-token-v1";
 const CRED_FILE_NAME: &str = "enrollment-token.cred";
 const FALLBACK_PREFIX: &str = "mdm-local-cred-v1:";
 
@@ -192,5 +196,123 @@ mod tests {
         store.store_enrollment_token(None).expect("clear token");
         assert!(!store.cred_path().exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Stores the daemon enrollment token sealed with DPAPI at user scope.
+///
+/// The service runs as `LocalService`, so only that account can unseal the
+/// token. There is no plaintext fallback. If DPAPI fails, the store fails.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct DpapiSecretStore {
+    cred_path: PathBuf,
+}
+
+#[cfg(windows)]
+impl DpapiSecretStore {
+    /// Creates a [`DpapiSecretStore`] rooted next to `state_path`.
+    #[must_use]
+    pub fn from_state_path(state_path: &Path) -> Self {
+        let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
+        Self {
+            cred_path: parent.join(DPAPI_CRED_FILE_NAME),
+        }
+    }
+
+    /// Returns the path of the sealed credential file.
+    #[must_use]
+    pub fn cred_path(&self) -> &Path {
+        &self.cred_path
+    }
+}
+
+#[cfg(windows)]
+impl DaemonSecretStore for DpapiSecretStore {
+    fn store_enrollment_token(&self, token: Option<&str>) -> std::io::Result<()> {
+        let Some(token) = token else {
+            return match std::fs::remove_file(&self.cred_path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+        };
+        let sealed = windows_dpapi::encrypt_data(
+            token.as_bytes(),
+            windows_dpapi::Scope::User,
+            Some(DPAPI_ENTROPY),
+        )
+        .map_err(|error| std::io::Error::other(format!("DPAPI seal failed: {error}")))?;
+        write_atomically(&self.cred_path, &sealed)
+    }
+
+    fn load_enrollment_token(&self) -> std::io::Result<Option<String>> {
+        let sealed = match std::fs::read(&self.cred_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let plain =
+            windows_dpapi::decrypt_data(&sealed, windows_dpapi::Scope::User, Some(DPAPI_ENTROPY))
+                .map_err(|error| std::io::Error::other(format!("DPAPI unseal failed: {error}")))?;
+        String::from_utf8(plain)
+            .map(Some)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "token is not UTF-8"))
+    }
+}
+
+/// Writes `bytes` to `path` through a temporary file and an atomic rename.
+#[cfg(windows)]
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod dpapi_tests {
+    use super::*;
+
+    fn scratch_store(name: &str) -> DpapiSecretStore {
+        let dir = std::env::temp_dir().join(format!("zorva-{name}-{}", uuid::Uuid::new_v4()));
+        DpapiSecretStore::from_state_path(&dir.join("state.json"))
+    }
+
+    #[test]
+    fn enrollment_token_round_trips_and_is_not_plaintext_on_disk() {
+        let store = scratch_store("dpapi-token");
+        store
+            .store_enrollment_token(Some("enrol-secret-value"))
+            .expect("seal token");
+
+        let on_disk = std::fs::read(store.cred_path()).expect("sealed file");
+        assert!(!String::from_utf8_lossy(&on_disk).contains("enrol-secret-value"));
+        assert_eq!(
+            store
+                .load_enrollment_token()
+                .expect("unseal token")
+                .as_deref(),
+            Some("enrol-secret-value")
+        );
+
+        store.store_enrollment_token(None).expect("remove token");
+        assert_eq!(store.load_enrollment_token().expect("no token"), None);
+    }
+
+    #[test]
+    fn plaintext_token_file_is_rejected_instead_of_trusted() {
+        let store = scratch_store("dpapi-plaintext");
+        std::fs::create_dir_all(store.cred_path().parent().expect("parent")).expect("dir");
+        std::fs::write(store.cred_path(), "enrol-planted").expect("plant plaintext");
+
+        assert!(store.load_enrollment_token().is_err());
     }
 }

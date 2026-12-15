@@ -8,12 +8,35 @@ sidebar:
 The agent applies local policy and provides endpoint protection on Fedora. Install
 the server to enrol devices and view their status in the administrator console.
 
-:::note[Windows development builds]
+:::note[Windows builds]
 The agent reads the Windows computer name from `COMPUTERNAME`.
 It uses `zorva-device` if the name is absent or invalid.
 Windows builds have no Windows protection checks or USB policy preview yet.
 An empty list of checks gives no evidence that the computer complies with policy.
 :::
+
+## Run the Windows development build as a service
+
+1. Put `zorvad.exe` in an administrator-controlled folder such as `C:\Program Files\Zorva`.
+2. Open Command Prompt as an administrator.
+3. Go to the folder that contains `zorvad.exe`.
+4. Run `zorvad.exe --install-service` to register the service.
+5. Save your [local policy](#standalone-device-policy) in `%PROGRAMDATA%\Zorva\agent-policy.json`.
+6. Run `sc.exe start ZorvaAgent`.
+7. Run `sc.exe query ZorvaAgent` to check the service status.
+
+Windows starts the service at boot under the built-in `LocalService` account.
+The agent uses Windows DPAPI to protect the device key and enrolment token for that account.
+The service can load local policy without a server or a network connection.
+
+The service keeps its state in this folder. It rejects `MDM_STATE_PATH` values outside `%PROGRAMDATA%\Zorva`.
+The agent checks access to `%PROGRAMDATA%\Zorva`. Only SYSTEM, Administrators and LocalService need access.
+If the folder contains a junction, symbolic link or unexpected access grant, inspect the folder before you retry.
+If the agent cannot read the state or device key, it stops. Restore the affected file from a trusted backup.
+
+To stop the service, run `sc.exe stop ZorvaAgent`.
+To remove the service registration, run `zorvad.exe --uninstall-service`.
+The data folder and device key stay on the computer.
 
 ## Install release RPMs
 
@@ -893,8 +916,10 @@ after enrolment. It retains its last verified policy while offline.
 Save the device spec as JSON. Use the default path for your system.
 
 - On Fedora, use `/etc/zorva/agent-policy.json`.
-- On Windows development builds, use `%PROGRAMDATA%\Zorva\agent-policy.json`.
+- On Windows, use `%PROGRAMDATA%\Zorva\agent-policy.json`.
   If `PROGRAMDATA` is absent or empty, the agent uses `C:\ProgramData\Zorva\agent-policy.json`.
+  The folder gives access only to SYSTEM, Administrators and the agent service account.
+  Users do not read the policy file. They see the applied policy through the local status interface.
 
 If you keep the policy elsewhere, set `ZORVA_LOCAL_POLICY_PATH` to its path.
 Without this override, the agent starts without local policy if the default file is absent.

@@ -1,0 +1,284 @@
+//! Protects the machine-wide Zorva data folder on Windows.
+//!
+//! State and key files are readable and writable only by SYSTEM, Administrators
+//! and the `LocalService` account that runs the agent. No other principal gets
+//! access, including `Users`. Users see the applied policy through the local
+//! status interface, not by reading the files.
+//!
+//! Before the folder is changed, installation rejects symbolic links and
+//! junctions in it, and it rejects explicit access grants to any other principal.
+
+use std::io;
+use std::os::windows::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+// SYSTEM, Administrators and LocalService, independent of the display language.
+const ALLOWED_PRINCIPALS: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", "S-1-5-19"];
+
+/// Create a protected directory or validate a previous installation.
+///
+/// # Errors
+///
+/// Reject an existing untrusted directory without changing its permissions.
+pub fn prepare_directory(root: &Path) -> io::Result<()> {
+    // Use a protected DACL at creation. No inherited creator-owner grant or
+    // interval of wider access. LocalService has Modify, the other two FullControl.
+    const CREATE: &str = r"
+$ErrorActionPreference = 'Stop'
+$security = [System.Security.AccessControl.DirectorySecurity]::new()
+$security.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)')
+[void][IO.Directory]::CreateDirectory($env:ZORVA_ACL_TARGET, $security)
+";
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            run_acl_script(root, CREATE)?;
+        }
+        Err(e) => return Err(e),
+    }
+    verify_private_folder(root)
+}
+
+/// Checks that `root` is still private. The agent runs this at startup.
+///
+/// The check fails on reparse points, on any inherited or explicit grant to a
+/// principal outside the allowed set, and when a required principal has no
+/// explicit grant on `root`.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] describing the first failed check.
+pub fn verify_private_folder(root: &Path) -> io::Result<()> {
+    reject_reparse_points(root)?;
+    reject_foreign_grants(root)?;
+    let explicit = grants(root)?;
+    for required in ALLOWED_PRINCIPALS {
+        if !explicit
+            .iter()
+            .any(|grant| !grant.inherited && grant.principal == required)
+        {
+            return Err(io::Error::other(format!(
+                "{} has no explicit access for {required}",
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects symbolic links and junctions in `root`, including `root` itself.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] for the first reparse point found, or if a
+/// directory cannot be read.
+pub fn reject_reparse_points(root: &Path) -> io::Result<()> {
+    for path in collect_tree(root)? {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(io::Error::other(format!(
+                "{} is a symbolic link or junction; refusing to use the data folder",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reject_foreign_grants(root: &Path) -> io::Result<()> {
+    for path in collect_tree(root)? {
+        for grant in grants(&path)? {
+            if !ALLOWED_PRINCIPALS
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&grant.principal))
+            {
+                return Err(io::Error::other(format!(
+                    "{} grants access to {}; remove that access before installing",
+                    path.display(),
+                    grant.principal
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Grant {
+    principal: String,
+    inherited: bool,
+}
+
+/// Read security identifiers directly, without localized account names.
+/// Pass the path as data so it cannot become part of the command text.
+fn grants(path: &Path) -> io::Result<Vec<Grant>> {
+    const READ_RULES: &str = r"
+$ErrorActionPreference = 'Stop'
+$target = $env:ZORVA_ACL_TARGET
+$acl = if ([IO.Directory]::Exists($target)) {
+    [IO.Directory]::GetAccessControl($target)
+} else {
+    [IO.File]::GetAccessControl($target)
+}
+$sid = [System.Security.Principal.SecurityIdentifier]
+# Owners retain the right to change the DACL. Check them independently.
+$owner = $acl.GetOwner($sid).Value
+if ($owner -notin @('S-1-5-18', 'S-1-5-19', 'S-1-5-32-544')) {
+    $admins = Get-LocalGroupMember -SID 'S-1-5-32-544'
+    if ($owner -notin $admins.SID.Value) { throw 'Unexpected owner of the Zorva data' }
+}
+foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+    if ($rule.AccessControlType -eq 'Allow') {
+        [Console]::WriteLine(('{0} {1}' -f $rule.IdentityReference.Value, [int]$rule.IsInherited))
+    }
+}
+";
+    let output = run_acl_script(path, READ_RULES)?;
+    let mut entries = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((principal, inherited @ ("0" | "1"))) = line.split_once(' ') else {
+            return Err(io::Error::other("invalid access rule"));
+        };
+        entries.push(Grant {
+            principal: principal.to_owned(),
+            inherited: inherited == "1",
+        });
+    }
+    Ok(entries)
+}
+
+fn run_acl_script(path: &Path, script: &str) -> io::Result<std::process::Output> {
+    let shell = icacls_path()
+        .with_file_name("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let output = Command::new(shell)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .env_remove("PSModulePath")
+        .env("ZORVA_ACL_TARGET", path)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "cannot verify ownership and access rules for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output)
+}
+
+/// Returns `root` and every path under it. Reparse points are not followed.
+fn collect_tree(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let is_reparse = metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        found.push(path.clone());
+        if metadata.is_dir() && !is_reparse {
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn icacls_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("System32")
+        .join("icacls.exe")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn scratch_folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zorva-acl-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch folder");
+        dir
+    }
+
+    #[test]
+    fn symbolic_link_inside_the_folder_is_rejected() {
+        let dir = scratch_folder("link");
+        let target = scratch_folder("link-target");
+        std::os::windows::fs::symlink_dir(&target, dir.join("linked"))
+            .expect("create symbolic link for the test");
+
+        let error = reject_reparse_points(&dir).expect_err("reparse point must be rejected");
+
+        assert!(error.to_string().contains("symbolic link or junction"));
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(target).ok();
+    }
+
+    #[test]
+    fn explicit_grant_to_users_blocks_installation() {
+        let dir = scratch_folder("foreign");
+        let status = Command::new(icacls_path())
+            .arg(&dir)
+            .arg("/grant")
+            .arg("*S-1-5-32-545:(OI)(CI)(R)")
+            .stdin(Stdio::null())
+            .status()
+            .expect("run icacls for the test");
+        assert!(status.success(), "test setup could not grant Users read");
+
+        let error = prepare_directory(&dir).expect_err("Users grant must be rejected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("remove that access before installing")
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn restricted_folder_gives_no_access_to_users_and_passes_verification() {
+        let dir = std::env::temp_dir().join(format!("zorva-private-{}", uuid::Uuid::new_v4()));
+        prepare_directory(&dir).expect("create protected folder");
+        std::fs::write(dir.join("state.json"), "{}").expect("create child file");
+
+        prepare_directory(&dir).expect("validate existing folder");
+
+        verify_private_folder(&dir).expect("restricted folder verifies");
+        let remaining = grants(&dir).expect("read access");
+        assert!(
+            !remaining
+                .iter()
+                .any(|grant| grant.principal == "S-1-5-32-545"),
+            "Users must have no access: {remaining:?}"
+        );
+        for child in collect_tree(&dir).expect("tree") {
+            for grant in grants(&child).expect("child access") {
+                assert!(
+                    ALLOWED_PRINCIPALS
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(&grant.principal)),
+                    "{} grants {}",
+                    child.display(),
+                    grant.principal
+                );
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

@@ -1,16 +1,25 @@
 //! TPM 2.0-backed (with software fallback) device identity and mTLS certificate storage.
 
+#[cfg(windows)]
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use zorva_core::{ClientCertBundle, DeviceIdentityKey, MtlsError};
 
 const KEY_CRED_FILE: &str = "device-identity.cred";
 const CERT_FILE: &str = "client-cert.json";
+#[cfg(not(windows))]
 const TPM_FALLBACK_PREFIX: &str = "mdm-sw-key-v1:";
+#[cfg(not(windows))]
 const TPM_CRED_NAME: &str = "mdm-device-identity";
+#[cfg(windows)]
+const WINDOWS_KEY_PREFIX: &str = "mdm-dpapi-v1:";
+#[cfg(windows)]
+const WINDOWS_KEY_ENTROPY: &[u8] = b"zorva-device-identity-key-v1";
 
 /// Manages the device's [`DeviceIdentityKey`] and [`ClientCertBundle`] outside `state.json`.
 #[derive(Debug, Clone)]
@@ -46,16 +55,39 @@ impl DeviceIdentityStore {
     ///
     /// Returns [`MtlsError`] if key generation or deserialization fails.
     pub fn load_or_create_key(&self) -> Result<DeviceIdentityKey, MtlsError> {
-        if self.key_path.exists()
-            && let Some(key) = self.try_load_key()
+        if self
+            .key_path
+            .try_exists()
+            .map_err(|e| MtlsError::InvalidKey(e.to_string()))?
         {
-            return Ok(key);
+            if let Some(key) = self.try_load_key() {
+                return Ok(key);
+            }
+            if cfg!(windows) {
+                // On Windows a present key is never replaced. Replacing it would change the device identity.
+                return Err(MtlsError::InvalidKey(format!(
+                    "device identity key {} exists but cannot be read or unsealed; it was not replaced",
+                    self.key_path.display()
+                )));
+            }
         }
 
         let tpm_available = Self::has_tpm2_device();
         let key = DeviceIdentityKey::generate(tpm_available)?;
-        let _ = self.save_key(&key);
+        if cfg!(windows) {
+            self.save_key(&key).map_err(|error| {
+                MtlsError::InvalidKey(format!("cannot store device identity key: {error}"))
+            })?;
+        } else {
+            let _ = self.save_key(&key);
+        }
         Ok(key)
+    }
+
+    /// Path of the sealed device identity key file.
+    #[must_use]
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
     }
 
     /// Checks that the active identity can be recovered from local storage.
@@ -95,7 +127,19 @@ impl DeviceIdentityStore {
 
     fn try_load_key(&self) -> Option<DeviceIdentityKey> {
         let raw = std::fs::read(&self.key_path).ok()?;
-        if let Ok(text) = std::str::from_utf8(&raw)
+        self.key_from_file(&raw)
+    }
+
+    #[cfg(windows)]
+    fn key_from_file(&self, raw: &[u8]) -> Option<DeviceIdentityKey> {
+        // Reject unsealed data without replacing the identity.
+        let seed_b64 = open_windows_sealed_key(raw)?;
+        DeviceIdentityKey::from_seed_base64(&seed_b64, false).ok()
+    }
+
+    #[cfg(not(windows))]
+    fn key_from_file(&self, raw: &[u8]) -> Option<DeviceIdentityKey> {
+        if let Ok(text) = std::str::from_utf8(raw)
             && let Some(seed_b64) = decode_sw_key_envelope(text)
         {
             return DeviceIdentityKey::from_seed_base64(&seed_b64, false).ok();
@@ -109,17 +153,30 @@ impl DeviceIdentityStore {
             std::fs::create_dir_all(parent)?;
         }
         let seed_b64 = key.seed_base64();
-        if key.is_tpm_backed() && try_tpm2_encrypt(&seed_b64, &self.key_path)? {
+        self.write_key_file(&seed_b64, key.is_tpm_backed())
+    }
+
+    #[cfg(windows)]
+    fn write_key_file(&self, seed_b64: &str, _tpm_backed: bool) -> std::io::Result<()> {
+        // Windows has no software fallback. The seed is sealed with DPAPI or not written.
+        let sealed = seal_windows_key(seed_b64)?;
+        crate::secrets::write_atomically(&self.key_path, sealed.as_bytes())
+    }
+
+    #[cfg(not(windows))]
+    fn write_key_file(&self, seed_b64: &str, tpm_backed: bool) -> std::io::Result<()> {
+        if tpm_backed && try_tpm2_encrypt(seed_b64, &self.key_path)? {
             set_mode_600(&self.key_path)?;
             return Ok(());
         }
-        let encoded = encode_sw_key_envelope(&seed_b64);
+        let encoded = encode_sw_key_envelope(seed_b64);
         std::fs::write(&self.key_path, encoded)?;
         set_mode_600(&self.key_path)?;
         Ok(())
     }
 }
 
+#[cfg(not(windows))]
 fn try_tpm2_encrypt(seed_b64: &str, dest: &Path) -> std::io::Result<bool> {
     let mut child = match Command::new("systemd-creds")
         .args(["encrypt", "--with-key=tpm2", "--name", TPM_CRED_NAME, "-"])
@@ -140,6 +197,7 @@ fn try_tpm2_encrypt(seed_b64: &str, dest: &Path) -> std::io::Result<bool> {
     Ok(status.success())
 }
 
+#[cfg(not(windows))]
 fn try_tpm2_decrypt(src: &Path) -> Option<String> {
     let output = Command::new("systemd-creds")
         .args(["decrypt", "--name", TPM_CRED_NAME])
@@ -152,6 +210,7 @@ fn try_tpm2_decrypt(src: &Path) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+#[cfg(not(windows))]
 fn set_mode_600(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -164,6 +223,34 @@ fn set_mode_600(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Seals the seed with DPAPI at user scope (the `LocalService` account on Windows).
+#[cfg(windows)]
+fn seal_windows_key(seed_b64: &str) -> std::io::Result<String> {
+    let sealed = windows_dpapi::encrypt_data(
+        seed_b64.as_bytes(),
+        windows_dpapi::Scope::User,
+        Some(WINDOWS_KEY_ENTROPY),
+    )
+    .map_err(|error| std::io::Error::other(format!("DPAPI seal failed: {error}")))?;
+    Ok(format!("{WINDOWS_KEY_PREFIX}{}", STANDARD.encode(sealed)))
+}
+
+/// Unseals a DPAPI-sealed seed. Returns `None` for any other content.
+#[cfg(windows)]
+fn open_windows_sealed_key(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    let encoded = text.strip_prefix(WINDOWS_KEY_PREFIX)?;
+    let sealed = STANDARD.decode(encoded).ok()?;
+    let plain = windows_dpapi::decrypt_data(
+        &sealed,
+        windows_dpapi::Scope::User,
+        Some(WINDOWS_KEY_ENTROPY),
+    )
+    .ok()?;
+    String::from_utf8(plain).ok()
+}
+
+#[cfg(not(windows))]
 fn encode_sw_key_envelope(seed_b64: &str) -> String {
     let mut hex = String::with_capacity(TPM_FALLBACK_PREFIX.len() + seed_b64.len() * 2);
     hex.push_str(TPM_FALLBACK_PREFIX);
@@ -174,6 +261,7 @@ fn encode_sw_key_envelope(seed_b64: &str) -> String {
     hex
 }
 
+#[cfg(not(windows))]
 fn decode_sw_key_envelope(raw: &str) -> Option<String> {
     let hex = raw.trim().strip_prefix(TPM_FALLBACK_PREFIX)?;
     if !hex.len().is_multiple_of(2) {
@@ -213,5 +301,63 @@ mod tests {
         let loaded = store.load_cert().expect("load cert");
         assert_eq!(loaded.serial_hex, cert.serial_hex);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod key_replacement_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_key_file_is_preserved_and_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("zorva-key-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        let store = DeviceIdentityStore::from_state_path(&dir.join("state.json"));
+        std::fs::write(store.key_path(), "not-a-sealed-key").expect("corrupt key file");
+
+        let error = store
+            .load_or_create_key()
+            .expect_err("a present but unreadable key must stop loading");
+
+        assert!(error.to_string().contains("was not replaced"));
+        assert_eq!(
+            std::fs::read_to_string(store.key_path()).expect("key file kept"),
+            "not-a-sealed-key"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_key_protection_tests {
+    use super::*;
+
+    fn scratch_store(name: &str) -> DeviceIdentityStore {
+        let dir = std::env::temp_dir().join(format!("zorva-{name}-{}", uuid::Uuid::new_v4()));
+        DeviceIdentityStore::from_state_path(&dir.join("state.json"))
+    }
+
+    #[test]
+    fn identity_seed_is_dpapi_sealed_and_survives_a_restart() {
+        let store = scratch_store("identity-dpapi");
+        let key = store.load_or_create_key().expect("create key");
+        let seed = key.seed_base64();
+
+        let on_disk = std::fs::read(&store.key_path).expect("sealed key file");
+        assert!(!String::from_utf8_lossy(&on_disk).contains(&seed));
+
+        let reloaded = DeviceIdentityStore::from_state_path(&store.key_path)
+            .load_or_create_key()
+            .expect("reload key");
+        assert_eq!(reloaded.seed_base64(), seed);
+    }
+
+    #[test]
+    fn plaintext_seed_on_disk_is_never_accepted_as_the_identity() {
+        let store = scratch_store("identity-plaintext");
+        let key = store.load_or_create_key().expect("create key");
+        std::fs::write(&store.key_path, key.seed_base64()).expect("plant plaintext seed");
+
+        assert!(store.try_load_key().is_none());
     }
 }

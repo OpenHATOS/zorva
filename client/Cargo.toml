@@ -84,6 +84,10 @@ url = { version = "2.5", features = ["serde"] }
 
 zbus = { version = "6.0", default-features = false, features = ["service", "tokio"] }
 
+# Windows service host and DPAPI key protection (built only for Windows targets)
+windows-dpapi = "0.2.0"
+windows-service = "0.8.1"
+
 [profile.release]
 overflow-checks = true
 lto = "thin"
