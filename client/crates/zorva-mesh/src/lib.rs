@@ -649,6 +649,142 @@ mod tests {
         assert_eq!(interface_alias().unwrap().trim(), OWNER);
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires disposable user, mount, and network namespaces with namespace-local sysfs, ip, wg, and WireGuard"]
+    fn bootstrap_recovery_preserves_conflicting_routes_and_creates_wireguard() {
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        let dir = std::env::temp_dir().join(format!("zorva-wg-recovery-{}", DeviceId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let key = dir.join("private-key");
+        std::fs::write(&key, run(Command::new("wg").arg("genkey")).unwrap()).unwrap();
+        let server_key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        ip(&["link", "add", "recovery-dummy", "type", "dummy"]).unwrap();
+        ip(&["link", "set", "dev", "recovery-dummy", "up"]).unwrap();
+        ip(&["route", "add", "100.64.0.0/10", "dev", "recovery-dummy"]).unwrap();
+        let error = restore_bootstrap_peer(&key, "100.64.0.2/32", server_key, "127.0.0.1:51820")
+            .unwrap_err();
+        assert!(error.contains("File exists"), "unexpected failure: {error}");
+        assert!(interface_alias().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound));
+        let routes = run(Command::new("ip").args(["route", "show", "100.64.0.0/10"])).unwrap();
+        assert!(String::from_utf8_lossy(&routes).contains("recovery-dummy"));
+        ip(&["route", "del", "100.64.0.0/10", "dev", "recovery-dummy"]).unwrap();
+        assert!(
+            restore_bootstrap_peer(&key, "100.64.0.2/32", server_key, "127.0.0.1:51820").unwrap()
+        );
+        let peers = run(Command::new("wg").args(["show", MESH_INTERFACE_NAME, "peers"])).unwrap();
+        assert_eq!(String::from_utf8_lossy(&peers).trim(), server_key);
+        let routes = run(Command::new("ip").args(["route", "show", "100.64.0.0/10"])).unwrap();
+        assert!(String::from_utf8_lossy(&routes).contains(MESH_INTERFACE_NAME));
+        ip(&["link", "delete", "dev", MESH_INTERFACE_NAME]).unwrap();
+        std::fs::remove_file(key).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires disposable user, mount, and network namespaces, nsenter, ip, wg, ping, veth, and WireGuard"]
+    fn bootstrap_recovery_restores_tunnel_traffic_in_namespaces() {
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        let current_netns = std::fs::read_link("/proc/self/ns/net").unwrap();
+        assert_ne!(std::path::PathBuf::from(parent), current_netns);
+        let child = ChildGuard(
+            Command::new("unshare")
+                .args(["--net", "sleep", "60"])
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id().to_string();
+        let path = format!("/proc/{pid}/ns/net");
+        let mut entered = false;
+        for _ in 0..100 {
+            if std::fs::read_link(&path).is_ok_and(|ns| ns != current_netns) {
+                entered = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(entered, "server namespace did not start");
+        let server = |program: &str, args: &[&str]| {
+            run(Command::new("nsenter")
+                .args(["-t", &pid, "-n", program])
+                .args(args))
+            .unwrap();
+        };
+        let dir = std::env::temp_dir().join(format!("zorva-wg-traffic-{}", DeviceId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let client_key = dir.join("client.key");
+        let server_key = dir.join("server.key");
+        for key in [&client_key, &server_key] {
+            std::fs::write(key, run(Command::new("wg").arg("genkey")).unwrap()).unwrap();
+        }
+        let client_public = wireguard_existing_public_key(&client_key).unwrap();
+        let server_public = wireguard_existing_public_key(&server_key).unwrap();
+        ip(&[
+            "link",
+            "add",
+            "rec-veth0",
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "rec-veth1",
+        ])
+        .unwrap();
+        ip(&["link", "set", "rec-veth1", "netns", &pid]).unwrap();
+        ip(&["addr", "add", "10.254.47.1/30", "dev", "rec-veth0"]).unwrap();
+        ip(&["link", "set", "rec-veth0", "up"]).unwrap();
+        server("ip", &["addr", "add", "10.254.47.2/30", "dev", "rec-veth1"]);
+        server("ip", &["link", "set", "rec-veth1", "up"]);
+        server("ip", &["link", "set", "lo", "up"]);
+        server("ip", &["link", "add", "wg-server", "type", "wireguard"]);
+        server(
+            "wg",
+            &[
+                "set",
+                "wg-server",
+                "listen-port",
+                "51820",
+                "private-key",
+                server_key.to_str().unwrap(),
+                "peer",
+                &client_public,
+                "allowed-ips",
+                "100.64.0.2/32",
+            ],
+        );
+        server("ip", &["addr", "add", "100.64.0.1/32", "dev", "wg-server"]);
+        server("ip", &["link", "set", "wg-server", "up"]);
+        server("ip", &["route", "add", "100.64.0.2/32", "dev", "wg-server"]);
+        for _ in 0..2 {
+            assert!(
+                restore_bootstrap_peer(
+                    &client_key,
+                    "100.64.0.2/32",
+                    &server_public,
+                    "10.254.47.2:51820"
+                )
+                .unwrap()
+            );
+            run(Command::new("ping").args(["-c", "1", "-W", "5", "100.64.0.1"])).unwrap();
+            ip(&["link", "delete", "dev", MESH_INTERFACE_NAME]).unwrap();
+        }
+        std::fs::remove_file(client_key).unwrap();
+        std::fs::remove_file(server_key).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[derive(Default)]
     struct MockMeshExec {
         wg_confs: Mutex<Vec<String>>,
