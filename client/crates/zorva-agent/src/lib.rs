@@ -1973,7 +1973,11 @@ async fn preview_usb_policy(
         )
             .into_response());
     }
+    // A preview includes USB serials, which are also present in protected events.
     authorize_mutation(&state, peer, PolkitAction::ManageUsbPolicy)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    authorize_mutation(&state, peer, PolkitAction::ProtectionRead)
         .await
         .map_err(IntoResponse::into_response)?;
     let protection = state
@@ -3017,6 +3021,21 @@ mod tests {
 
     #[tokio::test]
     async fn usb_preview_requires_authorization_and_does_not_save_policy() {
+        #[derive(Debug)]
+        struct DenyAction(PolkitAction);
+        impl auth::LocalAuthorizer for DenyAction {
+            fn authorize(
+                &self,
+                _peer: Option<PeerCredentials>,
+                action: PolkitAction,
+            ) -> Result<(), String> {
+                if action == self.0 {
+                    Err("not authorized".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
         let dir = std::env::temp_dir().join(format!("zorva-usb-preview-{}", uuid::Uuid::new_v4()));
         let config = embedded_protection_config(&ServiceConfig::default(), &dir);
         let store = zorva_protect::store::Store::open_in_memory().unwrap();
@@ -3028,7 +3047,18 @@ mod tests {
                 .clone()
                 .with_authorizer(Arc::new(auth::AllowAllAuthorizer)),
         );
-        let denied = build_router(state.with_authorizer(Arc::new(auth::DenyAllAuthorizer)));
+        let denied = build_router(
+            state
+                .clone()
+                .with_authorizer(Arc::new(auth::DenyAllAuthorizer)),
+        );
+        let no_policy = build_router(
+            state
+                .clone()
+                .with_authorizer(Arc::new(DenyAction(PolkitAction::ManageUsbPolicy))),
+        );
+        let no_read =
+            build_router(state.with_authorizer(Arc::new(DenyAction(PolkitAction::ProtectionRead))));
         let peer = ConnectInfo(PeerConnectInfo {
             peer: Some(PeerCredentials {
                 uid: 1000,
@@ -3060,6 +3090,10 @@ mod tests {
             denied.oneshot(request(true)).await.unwrap().status(),
             StatusCode::FORBIDDEN
         );
+        for app in [no_policy, no_read] {
+            let response = app.oneshot(request(true)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
         assert_eq!(
             allowed.oneshot(request(true)).await.unwrap().status(),
             StatusCode::OK
