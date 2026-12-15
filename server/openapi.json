@@ -676,6 +676,32 @@
         ],
         "type": "object"
       },
+      "CommandExecutionResultSchema": {
+        "properties": {
+          "lifecycle": {
+            "$ref": "#/components/schemas/CommandResultLifecycleSchema"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "lifecycle"
+        ],
+        "type": "object"
+      },
+      "CommandResultLifecycleSchema": {
+        "enum": [
+          "running",
+          "succeeded",
+          "failed",
+          "expired"
+        ],
+        "type": "string"
+      },
       "ConfirmEnforcementRequestSchema": {
         "properties": {
           "opt_in_fix": {
@@ -1248,6 +1274,47 @@
           }
         ]
       },
+      "EnqueueCommandSchema": {
+        "properties": {
+          "expires_in_secs": {
+            "description": "Lifetime in seconds, clamped to 30–86400; defaults to 300.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SyncCommandKindSchema"
+          },
+          "wipe_confirm_hostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wipe_passkey_assertion": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PasskeyAssertionSchema"
+              }
+            ]
+          },
+          "wipe_target_device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
       "EnrollmentCodeSchema": {
         "properties": {
           "code_id": {
@@ -1755,6 +1822,30 @@
             "type": "array"
           }
         ]
+      },
+      "PasskeyAssertionSchema": {
+        "properties": {
+          "challenge_id": {
+            "type": "string"
+          },
+          "credential_id": {
+            "type": "string"
+          },
+          "sign_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signature_b64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "credential_id",
+          "signature_b64"
+        ],
+        "type": "object"
       },
       "PolicyKeysSchema": {
         "properties": {
@@ -4978,6 +5069,201 @@
         "summary": "`GET /api/v1/devices/{id}/checks/{check}/history` — returns status transition history.",
         "tags": [
           "checks_store"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}/commands": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the device is missing or persistence fails.",
+        "operationId": "list_device_commands",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SyncSignedCommandSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Signed commands and their lifecycle"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "404": {
+            "description": "Device not found in the in-memory store"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists signed remote commands for a device (admin session required).",
+        "tags": [
+          "commands"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the device does not exist, wipe confirmation/re-auth fails, or persistence fails.",
+        "operationId": "enqueue_device_command",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnqueueCommandSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncSignedCommandSchema"
+                }
+              }
+            },
+            "description": "Signed command queued; device execution is not confirmed"
+          },
+          "400": {
+            "description": "Invalid device UUID, command, or confirmation"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role, invalid CSRF token, or failed re-authentication"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Enqueues a signed remote command for a device (admin session required; wipe requires double-confirm + fresh passkey).",
+        "tags": [
+          "commands"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}/commands/{cmd_id}/result": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the command is not found or persistence fails.",
+        "operationId": "report_command_result",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Command ID",
+            "in": "path",
+            "name": "cmd_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommandExecutionResultSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncSignedCommandSchema"
+                }
+              }
+            },
+            "description": "Command lifecycle recorded"
+          },
+          "400": {
+            "description": "Invalid device UUID or result lifecycle"
+          },
+          "401": {
+            "description": "Missing or invalid device certificate"
+          },
+          "403": {
+            "description": "Device certificate does not match the requested device"
+          },
+          "404": {
+            "description": "Command not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Records execution lifecycle outcome reported by `mdm-serviced` for a remote command.",
+        "tags": [
+          "commands"
         ]
       }
     },

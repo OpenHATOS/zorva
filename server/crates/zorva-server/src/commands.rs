@@ -16,11 +16,59 @@ use zorva_core::{
     sign_remote_command,
 };
 
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe command requests")]
+struct PasskeyAssertionSchema {
+    challenge_id: String,
+    credential_id: String,
+    signature_b64: String,
+    #[serde(default)]
+    sign_count: u32,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe command requests")]
+struct EnqueueCommandSchema {
+    kind: crate::api_schema::SyncCommandKindSchema,
+    /// Lifetime in seconds, clamped to 30–86400; defaults to 300.
+    expires_in_secs: Option<i64>,
+    wipe_confirm_hostname: Option<String>,
+    wipe_target_device: Option<String>,
+    wipe_passkey_assertion: Option<PasskeyAssertionSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe device command results")]
+#[serde(rename_all = "snake_case")]
+enum CommandResultLifecycleSchema {
+    Running,
+    Succeeded,
+    Failed,
+    Expired,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe device command results")]
+struct CommandExecutionResultSchema {
+    lifecycle: CommandResultLifecycleSchema,
+    message: Option<String>,
+}
+
 /// Enqueues a signed remote command for a device (admin session required; wipe requires double-confirm + fresh passkey).
 ///
 /// # Errors
 ///
 /// Returns [`ApiError`] if the device does not exist, wipe confirmation/re-auth fails, or persistence fails.
+#[utoipa::path(post, path = "/api/v1/devices/{id}/commands", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = EnqueueCommandSchema,
+    responses((status = 201, description = "Signed command queued; device execution is not confirmed", body = crate::api_schema::SyncSignedCommandSchema),
+              (status = 400, description = "Invalid device UUID, command, or confirmation"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role, invalid CSRF token, or failed re-authentication"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn enqueue_device_command(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -162,6 +210,13 @@ async fn enqueue_postgres(
 /// # Errors
 ///
 /// Returns [`ApiError`] if the device is missing or persistence fails.
+#[utoipa::path(get, path = "/api/v1/devices/{id}/commands", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID")),
+    responses((status = 200, description = "Signed commands and their lifecycle", body = [crate::api_schema::SyncSignedCommandSchema]),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 404, description = "Device not found in the in-memory store"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn list_device_commands(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -201,6 +256,16 @@ pub(crate) async fn list_device_commands(
 /// # Errors
 ///
 /// Returns [`ApiError`] if the command is not found or persistence fails.
+#[utoipa::path(post, path = "/api/v1/devices/{id}/commands/{cmd_id}/result", security(("device_certificate" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("cmd_id" = String, Path, description = "Command ID")),
+    request_body = CommandExecutionResultSchema,
+    responses((status = 200, description = "Command lifecycle recorded", body = crate::api_schema::SyncSignedCommandSchema),
+              (status = 400, description = "Invalid device UUID or result lifecycle"),
+              (status = 401, description = "Missing or invalid device certificate"),
+              (status = 403, description = "Device certificate does not match the requested device"),
+              (status = 404, description = "Command not found"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn report_command_result(
     State(state): State<AppState>,
     Path((id, cmd_id)): Path<(String, String)>,

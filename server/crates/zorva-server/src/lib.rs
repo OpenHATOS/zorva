@@ -1093,6 +1093,9 @@ async fn healthz() -> &'static str {
     admin_auth::list_admin_users,
     admin_auth::update_admin_role,
     admin_auth::list_admin_audit,
+    commands::enqueue_device_command,
+    commands::list_device_commands,
+    commands::report_command_result,
     readyz,
     get_ca_pem,
     get_policy_keys,
@@ -3066,6 +3069,65 @@ mod tests {
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
             );
         }
+    }
+
+    #[test]
+    fn command_openapi_matches_wire_fields_and_authentication() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let request: zorva_core::EnqueueCommandRequest =
+            serde_json::from_value(serde_json::json!({"kind":"rerun_checks"})).unwrap();
+        let result: zorva_core::CommandExecutionResultRequest =
+            serde_json::from_value(serde_json::json!({"lifecycle":"running"})).unwrap();
+        let assertion: zorva_core::PasskeyAssertionRequest = serde_json::from_value(serde_json::json!({
+            "challenge_id":"challenge", "credential_id":"credential", "signature_b64":"signature"
+        })).unwrap();
+        for (schema, wire) in [
+            (
+                "EnqueueCommandSchema",
+                serde_json::to_value(request).unwrap(),
+            ),
+            (
+                "CommandExecutionResultSchema",
+                serde_json::to_value(result).unwrap(),
+            ),
+            (
+                "PasskeyAssertionSchema",
+                serde_json::to_value(assertion).unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][schema]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["CommandResultLifecycleSchema"]["enum"],
+            serde_json::json!(["running", "succeeded", "failed", "expired"])
+        );
+        let commands = &spec["paths"]["/api/v1/devices/{id}/commands"];
+        assert_eq!(
+            commands["get"]["security"][0]["admin_session"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            commands["post"]["security"][0]["admin_session"],
+            serde_json::json!([])
+        );
+        assert!(
+            commands["post"]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+        );
+        assert_eq!(
+            spec["paths"]["/api/v1/devices/{id}/commands/{cmd_id}/result"]["post"]["security"][0]["device_certificate"],
+            serde_json::json!([])
+        );
     }
 
     #[test]

@@ -1245,7 +1245,7 @@ certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
 audit and sink configuration, administrator session, user, role and audit APIs,
 mesh node, resource and access-grant administration,
-desired host-isolation state endpoints,
+desired host-isolation state endpoints, signed-command queue and result APIs,
 device listing, policy updates and check
 enforcement confirmation, and package, Flatpak,
 and firmware inventory endpoints. If a device has not reported an inventory,
