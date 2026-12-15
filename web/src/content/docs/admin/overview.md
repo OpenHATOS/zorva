@@ -1072,6 +1072,9 @@ the pending handoff before it applies WireGuard and checks readiness. If the
 agent restarts after that save, the handoff remains available for retry. Run the
 enrolment command again with the same code: the agent retries only the
 WireGuard apply and readiness check and does not redeem the code a second time.
+After a successful handoff, the agent keeps the signed management bootstrap
+in its local state. After a restart, the status reports that the saved peer has
+not yet been revalidated; this does not mean the management tunnel is active.
 
 ## Retry an unenrolment
 
