@@ -3171,6 +3171,71 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn openapi_methods_match_router_allow_headers() {
+        let state = AppState::default();
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Admin).await;
+        let app = build_router(state, &[]);
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for (path, operations) in spec["paths"].as_object().unwrap() {
+            let mut uri = String::new();
+            let mut parameter = false;
+            for ch in path.chars() {
+                match ch {
+                    '{' => {
+                        parameter = true;
+                        uri.push_str("00000000-0000-4000-8000-000000000001");
+                    }
+                    '}' => parameter = false,
+                    _ if !parameter => uri.push(ch),
+                    _ => {}
+                }
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("TRACE")
+                        .uri(&uri)
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "route {path}"
+            );
+            let actual: std::collections::BTreeSet<_> = response
+                .headers()
+                .get(header::ALLOW)
+                .expect("405 response has Allow header")
+                .to_str()
+                .unwrap()
+                .split(',')
+                .map(str::trim)
+                .filter(|method| *method != "HEAD")
+                .map(str::to_ascii_lowercase)
+                .collect();
+            let expected: std::collections::BTreeSet<_> = operations
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|key| {
+                    matches!(
+                        key.as_str(),
+                        "get" | "post" | "put" | "delete" | "patch" | "options" | "trace"
+                    )
+                })
+                .cloned()
+                .collect();
+            assert_eq!(actual, expected, "methods for {path}");
+        }
+    }
+
     #[test]
     fn authentication_openapi_matches_wire_types_and_access() {
         let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
