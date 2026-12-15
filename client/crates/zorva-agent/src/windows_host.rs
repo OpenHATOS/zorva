@@ -131,8 +131,8 @@ fn service_main(_arguments: Vec<OsString>) {
             loop {
                 match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(Event::Finished(code)) => break if next.is_none() { 1 } else { code },
-                    Ok(_) => continue,
-                    Err(_) => break 1,
+                    Ok(_) if Instant::now() < deadline => continue,
+                    Ok(_) | Err(_) => break 1,
                 }
             }
         }

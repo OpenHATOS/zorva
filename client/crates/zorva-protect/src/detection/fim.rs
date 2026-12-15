@@ -567,7 +567,7 @@ mod tests {
         // Allow the notification debounce and multiple periodic scan attempts.
         tokio::time::sleep(NOTIFICATION_DEBOUNCE + Duration::from_millis(300)).await;
         assert_eq!(store.load_fim_baseline().unwrap(), baseline);
-        assert!(store.list_events(10).unwrap().is_empty());
+        assert_eq!(store.list_events(10).unwrap(), []);
         std::fs::remove_file(&parent).unwrap();
         std::fs::rename(&saved_parent, &parent).unwrap();
         std::fs::write(&file, b"changed").unwrap();
