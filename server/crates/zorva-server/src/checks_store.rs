@@ -235,6 +235,12 @@ pub(crate) fn score_device_results(
 }
 
 /// `GET /api/v1/checks` — returns the catalog of known check definitions.
+#[utoipa::path(get, path = "/api/v1/checks", security(("admin_session" = [])), responses(
+    (status = 200, description = "Known check definitions", body = [crate::api_schema::CheckDefinitionSchema]),
+    (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn list_check_catalog(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<CheckDefinition>>, ApiError> {
@@ -278,6 +284,13 @@ pub(crate) async fn list_check_catalog(
     clippy::too_many_lines,
     reason = "Handles both memory and Postgres check retrieval with active exception evaluation"
 )]
+#[utoipa::path(get, path = "/api/v1/devices/{id}/checks", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID")), responses(
+    (status = 200, description = "Device compliance and latest check results", body = crate::api_schema::DeviceChecksSchema),
+    (status = 400, description = "Invalid device ID"), (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role"), (status = 404, description = "Device not found"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn get_device_checks(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
@@ -389,6 +402,12 @@ pub(crate) async fn get_device_checks(
 }
 
 /// `GET /api/v1/devices/{id}/checks/{check}/history` — returns status transition history.
+#[utoipa::path(get, path = "/api/v1/devices/{id}/checks/{check}/history", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"), ("check" = String, Path, description = "Check ID")), responses(
+    (status = 200, description = "Recorded transitions in chronological order", body = [crate::api_schema::CheckHistorySchema]),
+    (status = 400, description = "Invalid device or check ID"), (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role"), (status = 500, description = "Database failure")
+))]
 pub(crate) async fn get_device_check_history(
     State(state): State<AppState>,
     Path((raw_id, raw_check)): Path<(String, String)>,
@@ -442,6 +461,11 @@ pub(crate) async fn get_device_check_history(
 }
 
 /// `GET /api/v1/fleet/compliance` — returns fleet score, state counts, and top 5 failing checks.
+#[utoipa::path(get, path = "/api/v1/fleet/compliance", security(("admin_session" = [])), responses(
+    (status = 200, description = "Fleet scores and failing checks", body = crate::api_schema::FleetComplianceSchema),
+    (status = 401, description = "Missing administrator session"), (status = 403, description = "Insufficient role"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn get_fleet_compliance(
     State(state): State<AppState>,
 ) -> Result<Json<FleetComplianceReport>, ApiError> {

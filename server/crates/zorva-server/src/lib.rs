@@ -1104,7 +1104,11 @@ async fn healthz() -> &'static str {
     alerts::list_channels,
     alerts::create_channel,
     alerts::delete_channel,
-    alerts::test_channel
+    alerts::test_channel,
+    checks_store::list_check_catalog,
+    checks_store::get_device_checks,
+    checks_store::get_device_check_history,
+    checks_store::get_fleet_compliance
 ), modifiers(&AdminSessionSecurity))]
 struct ApiDoc;
 
@@ -3231,6 +3235,69 @@ mod tests {
                 .get("secret")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn check_and_fleet_openapi_matches_wire_data() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let definition: zorva_core::CheckDefinition = serde_json::from_value(serde_json::json!({
+            "id":"disk.test", "title":"Test", "description":"Check", "area":"disk", "severity":"high",
+            "default_mode":"report", "remediation_kind":"manual", "remediation_hint":"Fix",
+            "requires_confirmation":false, "reboot_required":false, "params":[], "references":[]
+        })).unwrap();
+        let result: zorva_core::CheckResult = serde_json::from_value(serde_json::json!({
+            "check_id":"disk.test", "status":"fail", "mode":"report", "enforcement":{"previewed":{"changes":["change"]}},
+            "summary":"Failed", "details":"detail", "remediation_hint":"fix", "evaluated_at":"2026-12-01T00:00:00Z", "duration_ms":1
+        })).unwrap();
+        let history: zorva_core::CheckHistoryEntry = serde_json::from_value(serde_json::json!({
+            "check_id":"disk.test", "previous_status":"pass", "new_status":"fail", "summary":"Failed", "changed_at":"2026-12-01T00:00:00Z"
+        })).unwrap();
+        let checks: zorva_core::DeviceChecksResponse = serde_json::from_value(serde_json::json!({
+            "device_id":"00000000-0000-0000-0000-000000000001", "state":"non_compliant", "score":0,
+            "results":[serde_json::to_value(&result).unwrap()], "excepted_checks":[]
+        }))
+        .unwrap();
+        let fleet: zorva_core::FleetComplianceReport = serde_json::from_value(serde_json::json!({
+            "fleet_score":0, "total_devices":1, "counts_by_state":{"compliant":0,"at_risk":0,"non_compliant":1,"stale":0},
+            "top_failing_checks":[{"check_id":"disk.test","title":"Test","severity":"high","failing_devices":1}]
+        })).unwrap();
+        let fleet = serde_json::to_value(fleet).unwrap();
+        for (name, wire) in [
+            (
+                "CheckDefinitionSchema",
+                serde_json::to_value(definition).unwrap(),
+            ),
+            ("CheckResultSchema", serde_json::to_value(result).unwrap()),
+            ("CheckHistorySchema", serde_json::to_value(history).unwrap()),
+            ("DeviceChecksSchema", serde_json::to_value(checks).unwrap()),
+            ("FleetComplianceSchema", fleet.clone()),
+            ("FleetStateCountsSchema", fleet["counts_by_state"].clone()),
+            ("FailingCheckSchema", fleet["top_failing_checks"][0].clone()),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][name]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        let schema = &spec["components"]["schemas"]["EnforcementOutcomeSchema"];
+        assert!(schema.to_string().contains("previewed"));
+        for path in [
+            "/api/v1/checks",
+            "/api/v1/devices/{id}/checks",
+            "/api/v1/devices/{id}/checks/{check}/history",
+            "/api/v1/fleet/compliance",
+        ] {
+            assert!(
+                spec["paths"][path]["get"]["security"][0]
+                    .get("admin_session")
+                    .is_some()
+            );
+        }
     }
 
     #[test]

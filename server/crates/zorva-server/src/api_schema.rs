@@ -378,3 +378,160 @@ pub(crate) struct AlertTestResultSchema {
     channel_id: String,
     event_id: String,
 }
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes check catalog remediation")]
+pub(crate) enum RemediationKindSchema {
+    Automatic,
+    AutomaticOptIn,
+    Manual,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes check catalog parameters")]
+pub(crate) enum ParamTypeSchema {
+    Bool,
+    Int,
+    String,
+    List,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes check catalog parameters")]
+pub(crate) struct ParamSpecSchema {
+    name: String,
+    description: String,
+    kind: ParamTypeSchema,
+    default: ParamValueSchema,
+    min: Option<i64>,
+    max: Option<i64>,
+    #[serde(default)]
+    allowed_values: Vec<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes check catalog references")]
+pub(crate) struct CheckReferenceSchema {
+    framework: String,
+    id: String,
+    title: Option<String>,
+    url: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes check catalog definitions")]
+pub(crate) struct CheckDefinitionSchema {
+    id: String,
+    title: String,
+    description: String,
+    area: String,
+    severity: CheckSeveritySchema,
+    default_mode: CheckModeSchema,
+    remediation_kind: RemediationKindSchema,
+    remediation_hint: String,
+    requires_confirmation: bool,
+    reboot_required: bool,
+    params: Vec<ParamSpecSchema>,
+    references: Vec<CheckReferenceSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes check results and history")]
+pub(crate) enum CheckStatusSchema {
+    Pass,
+    Fail,
+    Error,
+    NotApplicable,
+    Unknown,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes check enforcement outcomes")]
+pub(crate) enum EnforcementOutcomeSchema {
+    NotAttempted,
+    Previewed { changes: Vec<String> },
+    Applied,
+    Fixed,
+    DryRun,
+    Blocked,
+    Suspended,
+    Failed,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes device compliance states")]
+pub(crate) enum DeviceStateSchema {
+    Compliant,
+    AtRisk,
+    NonCompliant,
+    Stale,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device check results")]
+pub(crate) struct CheckResultSchema {
+    check_id: String,
+    status: CheckStatusSchema,
+    mode: CheckModeSchema,
+    enforcement: EnforcementOutcomeSchema,
+    summary: String,
+    details: Option<String>,
+    remediation_hint: Option<String>,
+    #[schema(format = DateTime)]
+    evaluated_at: String,
+    duration_ms: u64,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device check summaries")]
+pub(crate) struct DeviceChecksSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    state: DeviceStateSchema,
+    score: u8,
+    results: Vec<CheckResultSchema>,
+    excepted_checks: Vec<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device check history")]
+pub(crate) struct CheckHistorySchema {
+    check_id: String,
+    previous_status: Option<CheckStatusSchema>,
+    new_status: CheckStatusSchema,
+    summary: String,
+    #[schema(format = DateTime)]
+    changed_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes fleet compliance counts")]
+pub(crate) struct FleetStateCountsSchema {
+    compliant: usize,
+    at_risk: usize,
+    non_compliant: usize,
+    stale: usize,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes fleet failing checks")]
+pub(crate) struct FailingCheckSchema {
+    check_id: String,
+    title: String,
+    severity: CheckSeveritySchema,
+    failing_devices: usize,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes fleet compliance")]
+pub(crate) struct FleetComplianceSchema {
+    fleet_score: u8,
+    total_devices: usize,
+    counts_by_state: FleetStateCountsSchema,
+    top_failing_checks: Vec<FailingCheckSchema>,
+}

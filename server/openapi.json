@@ -173,6 +173,67 @@
         ],
         "type": "object"
       },
+      "CheckDefinitionSchema": {
+        "properties": {
+          "area": {
+            "type": "string"
+          },
+          "default_mode": {
+            "$ref": "#/components/schemas/CheckModeSchema"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "params": {
+            "items": {
+              "$ref": "#/components/schemas/ParamSpecSchema"
+            },
+            "type": "array"
+          },
+          "reboot_required": {
+            "type": "boolean"
+          },
+          "references": {
+            "items": {
+              "$ref": "#/components/schemas/CheckReferenceSchema"
+            },
+            "type": "array"
+          },
+          "remediation_hint": {
+            "type": "string"
+          },
+          "remediation_kind": {
+            "$ref": "#/components/schemas/RemediationKindSchema"
+          },
+          "requires_confirmation": {
+            "type": "boolean"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/CheckSeveritySchema"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description",
+          "area",
+          "severity",
+          "default_mode",
+          "remediation_kind",
+          "remediation_hint",
+          "requires_confirmation",
+          "reboot_required",
+          "params",
+          "references"
+        ],
+        "type": "object"
+      },
       "CheckExceptionSchema": {
         "properties": {
           "check_id": {
@@ -213,6 +274,40 @@
           "created_by",
           "created_at",
           "expires_at"
+        ],
+        "type": "object"
+      },
+      "CheckHistorySchema": {
+        "properties": {
+          "changed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "check_id": {
+            "type": "string"
+          },
+          "new_status": {
+            "$ref": "#/components/schemas/CheckStatusSchema"
+          },
+          "previous_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CheckStatusSchema"
+              }
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "check_id",
+          "new_status",
+          "summary",
+          "changed_at"
         ],
         "type": "object"
       },
@@ -264,12 +359,99 @@
         ],
         "type": "object"
       },
+      "CheckReferenceSchema": {
+        "properties": {
+          "framework": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "framework",
+          "id"
+        ],
+        "type": "object"
+      },
+      "CheckResultSchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "details": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "enforcement": {
+            "$ref": "#/components/schemas/EnforcementOutcomeSchema"
+          },
+          "evaluated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/CheckModeSchema"
+          },
+          "remediation_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/CheckStatusSchema"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "check_id",
+          "status",
+          "mode",
+          "enforcement",
+          "summary",
+          "evaluated_at",
+          "duration_ms"
+        ],
+        "type": "object"
+      },
       "CheckSeveritySchema": {
         "enum": [
           "critical",
           "high",
           "medium",
           "low"
+        ],
+        "type": "string"
+      },
+      "CheckStatusSchema": {
+        "enum": [
+          "pass",
+          "fail",
+          "error",
+          "not_applicable",
+          "unknown"
         ],
         "type": "string"
       },
@@ -598,6 +780,42 @@
         ],
         "type": "object"
       },
+      "DeviceChecksSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "excepted_checks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/CheckResultSchema"
+            },
+            "type": "array"
+          },
+          "score": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeviceStateSchema"
+          }
+        },
+        "required": [
+          "device_id",
+          "state",
+          "score",
+          "results",
+          "excepted_checks"
+        ],
+        "type": "object"
+      },
       "DeviceCsrSchema": {
         "properties": {
           "device_id": {
@@ -621,6 +839,83 @@
           "signature_b64"
         ],
         "type": "object"
+      },
+      "DeviceStateSchema": {
+        "enum": [
+          "compliant",
+          "at_risk",
+          "non_compliant",
+          "stale"
+        ],
+        "type": "string"
+      },
+      "EnforcementOutcomeSchema": {
+        "oneOf": [
+          {
+            "enum": [
+              "not_attempted"
+            ],
+            "type": "string"
+          },
+          {
+            "properties": {
+              "previewed": {
+                "properties": {
+                  "changes": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "changes"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "previewed"
+            ],
+            "type": "object"
+          },
+          {
+            "enum": [
+              "applied"
+            ],
+            "type": "string"
+          },
+          {
+            "enum": [
+              "fixed"
+            ],
+            "type": "string"
+          },
+          {
+            "enum": [
+              "dry_run"
+            ],
+            "type": "string"
+          },
+          {
+            "enum": [
+              "blocked"
+            ],
+            "type": "string"
+          },
+          {
+            "enum": [
+              "suspended"
+            ],
+            "type": "string"
+          },
+          {
+            "enum": [
+              "failed"
+            ],
+            "type": "string"
+          }
+        ]
       },
       "EnrollmentCodeSchema": {
         "properties": {
@@ -694,6 +989,86 @@
           "unconfirmed"
         ],
         "type": "string"
+      },
+      "FailingCheckSchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "failing_devices": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/CheckSeveritySchema"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "check_id",
+          "title",
+          "severity",
+          "failing_devices"
+        ],
+        "type": "object"
+      },
+      "FleetComplianceSchema": {
+        "properties": {
+          "counts_by_state": {
+            "$ref": "#/components/schemas/FleetStateCountsSchema"
+          },
+          "fleet_score": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "top_failing_checks": {
+            "items": {
+              "$ref": "#/components/schemas/FailingCheckSchema"
+            },
+            "type": "array"
+          },
+          "total_devices": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fleet_score",
+          "total_devices",
+          "counts_by_state",
+          "top_failing_checks"
+        ],
+        "type": "object"
+      },
+      "FleetStateCountsSchema": {
+        "properties": {
+          "at_risk": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "compliant": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "non_compliant": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stale": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "compliant",
+          "at_risk",
+          "non_compliant",
+          "stale"
+        ],
+        "type": "object"
       },
       "InsuranceAnswerSchema": {
         "enum": [
@@ -769,6 +1144,58 @@
           "mode"
         ],
         "type": "object"
+      },
+      "ParamSpecSchema": {
+        "properties": {
+          "allowed_values": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default": {
+            "$ref": "#/components/schemas/ParamValueSchema"
+          },
+          "description": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ParamTypeSchema"
+          },
+          "max": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "kind",
+          "default"
+        ],
+        "type": "object"
+      },
+      "ParamTypeSchema": {
+        "enum": [
+          "bool",
+          "int",
+          "string",
+          "list"
+        ],
+        "type": "string"
       },
       "ParamValueSchema": {
         "oneOf": [
@@ -947,6 +1374,14 @@
           "occurred_at"
         ],
         "type": "object"
+      },
+      "RemediationKindSchema": {
+        "enum": [
+          "automatic",
+          "automatic_opt_in",
+          "manual"
+        ],
+        "type": "string"
       },
       "ResolvedCheckSchema": {
         "properties": {
@@ -1436,6 +1871,44 @@
         "tags": []
       }
     },
+    "/api/v1/checks": {
+      "get": {
+        "operationId": "list_check_catalog",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CheckDefinitionSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Known check definitions"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/checks` — returns the catalog of known check definitions.",
+        "tags": [
+          "checks_store"
+        ]
+      }
+    },
     "/api/v1/devices/{id}/assignment": {
       "get": {
         "operationId": "get_device_assignment",
@@ -1566,6 +2039,119 @@
         "summary": "`PUT /api/v1/devices/{id}/assignment`",
         "tags": [
           "packs"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}/checks": {
+      "get": {
+        "operationId": "get_device_checks",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceChecksSchema"
+                }
+              }
+            },
+            "description": "Device compliance and latest check results"
+          },
+          "400": {
+            "description": "Invalid device ID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/devices/{id}/checks` — returns latest check results, computed state, and score.",
+        "tags": [
+          "checks_store"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}/checks/{check}/history": {
+      "get": {
+        "operationId": "get_device_check_history",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Check ID",
+            "in": "path",
+            "name": "check",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CheckHistorySchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Recorded transitions in chronological order"
+          },
+          "400": {
+            "description": "Invalid device or check ID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/devices/{id}/checks/{check}/history` — returns status transition history.",
+        "tags": [
+          "checks_store"
         ]
       }
     },
@@ -2072,6 +2658,41 @@
         "summary": "Deletes a check exception (admin-only) and writes an audit event.",
         "tags": [
           "exceptions"
+        ]
+      }
+    },
+    "/api/v1/fleet/compliance": {
+      "get": {
+        "operationId": "get_fleet_compliance",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetComplianceSchema"
+                }
+              }
+            },
+            "description": "Fleet scores and failing checks"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/fleet/compliance` — returns fleet score, state counts, and top 5 failing checks.",
+        "tags": [
+          "checks_store"
         ]
       }
     },
