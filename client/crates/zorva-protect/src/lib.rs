@@ -316,6 +316,7 @@ pub struct ServiceState {
     yara_rules: Arc<YaraRuleSet>,
     policy_generation: Arc<AtomicU64>,
     fanotify_active: Arc<AtomicBool>,
+    fanotify_coverage_degraded: Arc<AtomicBool>,
     nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     auth: AuthPolicy,
     feed_store: Option<FeedStore>,
@@ -515,6 +516,7 @@ impl ServiceState {
             yara_rules,
             policy_generation: Arc::new(AtomicU64::new(1)),
             fanotify_active: Arc::new(AtomicBool::new(false)),
+            fanotify_coverage_degraded: Arc::new(AtomicBool::new(false)),
             nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             auth,
             feed_store,
@@ -554,6 +556,9 @@ impl ServiceState {
 
         let mut engine_health = guard.engine_health.clone();
         engine_health.fanotify_active = self.fanotify_active.load(Ordering::Relaxed);
+        engine_health.fanotify_coverage_degraded = engine_health
+            .fanotify_active
+            .then(|| self.fanotify_coverage_degraded.load(Ordering::Relaxed));
 
         ServiceStatus {
             endpoint_id: guard.endpoint_id,
@@ -1767,6 +1772,7 @@ fn start_fanotify_guard(
         state.store.clone(),
         Arc::clone(&state.policy_generation),
         &state.fanotify_active,
+        &state.fanotify_coverage_degraded,
         tokio::runtime::Handle::current(),
     ) {
         Ok(handle) => Some(handle),
@@ -1996,6 +2002,41 @@ mod tests {
 
     use super::*;
     use crate::scanner::engine::EICAR_SIGNATURE;
+
+    #[tokio::test]
+    async fn status_reports_fanotify_coverage_only_when_active() {
+        let dir = tempdir().unwrap();
+        let config = test_config(dir.path().to_path_buf());
+        let state = ServiceState::with_store(&config, Store::open_in_memory().unwrap()).unwrap();
+        assert_eq!(
+            state
+                .status()
+                .await
+                .engine_health
+                .fanotify_coverage_degraded,
+            None
+        );
+        state.fanotify_active.store(true, Ordering::Relaxed);
+        assert_eq!(
+            state
+                .status()
+                .await
+                .engine_health
+                .fanotify_coverage_degraded,
+            Some(false)
+        );
+        state
+            .fanotify_coverage_degraded
+            .store(true, Ordering::Relaxed);
+        assert_eq!(
+            state
+                .status()
+                .await
+                .engine_health
+                .fanotify_coverage_degraded,
+            Some(true)
+        );
+    }
 
     #[tokio::test]
     async fn status_reports_usb_configuration_without_claiming_enforcement() {

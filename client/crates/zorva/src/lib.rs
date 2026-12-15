@@ -762,7 +762,7 @@ impl App {
                 if status.engine_health.download_watcher_active
                     || status.engine_health.fanotify_active =>
             {
-                format!("Protection: {:?}", status.protection_status)
+                protection_with_guard(status)
             }
             Some(Ok(status)) if status.engine_health.persistence_auditor_active => {
                 "Protection: startup configuration auditing and on-demand scans".to_owned()
@@ -882,6 +882,14 @@ async fn set_usb_policy(
         .await
         .map(Box::new)
         .map_err(|error| error.to_string())
+}
+
+fn protection_with_guard(status: &zorva_core::protection::ServiceStatus) -> String {
+    format!(
+        "Protection: {:?}; execution guard: {}",
+        status.protection_status,
+        status.engine_health.execution_guard_summary()
+    )
 }
 
 fn usb_policy_summary(

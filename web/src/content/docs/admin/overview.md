@@ -652,6 +652,10 @@ every configured directory and subdirectory is covered. The guard skips
 inaccessible paths and paths that traverse symbolic links. Check the agent
 journal with `sudo journalctl -u zorvad` for skipped watch directories or
 subdirectories, and correct the sandbox or filesystem permissions.
+The local status reports a degraded execution guard when it detects a coverage
+gap. A restart resets the warning and checks the configured directories again.
+No reported gap is not a guarantee of complete coverage. Older agents report
+coverage as unknown.
 
 The guard watches each configured directory and its subdirectories.
 After a directory is created or moved into a watched tree, the guard

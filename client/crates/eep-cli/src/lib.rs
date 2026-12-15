@@ -260,6 +260,7 @@ pub fn format_status(status: &ServiceStatus, as_json: bool) -> Result<String, se
          DNS Filter      : {}\n\
          DNS Bypass Block: {}\n\
          Download Watch  : {} ({})\n\
+         Execution Guard : {}\n\
          Threat Feeds    : {} IPs, {} FQDNs, {} hashes\n\
          Quarantined     : {}\n{}",
         status.endpoint_id,
@@ -292,6 +293,7 @@ pub fn format_status(status: &ServiceStatus, as_json: bool) -> Result<String, se
         } else {
             status.engine_health.watched_dirs.join(", ")
         },
+        status.engine_health.execution_guard_summary(),
         status.feed_stats.blocked_ips,
         status.feed_stats.blocked_fqdns,
         status.feed_stats.blocked_hashes,
@@ -791,6 +793,7 @@ mod tests {
                 btrfs_rollback_available: true,
                 persistence_auditor_active: true,
                 fanotify_active: true,
+                fanotify_coverage_degraded: Some(false),
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

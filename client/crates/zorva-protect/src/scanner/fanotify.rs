@@ -296,6 +296,7 @@ mod linux_impl {
         store: Store,
         policy_gen: Arc<AtomicU64>,
         active_flag: &Arc<AtomicBool>,
+        coverage_degraded: &Arc<AtomicBool>,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<FanotifyHandle, FanotifyError> {
         let fanotify = Fanotify::init(
@@ -305,7 +306,8 @@ mod linux_impl {
         .map_err(|err| FanotifyError::InitFailed(err.to_string()))?;
 
         let fanotify = Arc::new(fanotify);
-        let canonical_dirs = canonical_watch_directories(watch_dirs);
+        coverage_degraded.store(false, Ordering::Relaxed);
+        let canonical_dirs = canonical_watch_directories(watch_dirs, coverage_degraded);
 
         if canonical_dirs.is_empty() {
             return Err(FanotifyError::InitFailed(
@@ -313,7 +315,7 @@ mod linux_impl {
             ));
         }
 
-        let watcher = watch_new_directories(&fanotify, &canonical_dirs)?;
+        let watcher = watch_new_directories(&fanotify, &canonical_dirs, coverage_degraded)?;
 
         let (audit_tx, audit_rx) =
             std::sync::mpsc::sync_channel::<SecurityEvent>(MAX_PENDING_AUDIT_EVENTS);
@@ -395,19 +397,25 @@ mod linux_impl {
         false
     }
 
-    fn canonical_watch_directories(watch_dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    fn canonical_watch_directories(
+        watch_dirs: Vec<PathBuf>,
+        degraded: &AtomicBool,
+    ) -> Vec<PathBuf> {
         let mut canonical_dirs = Vec::new();
         for dir in watch_dirs {
             if contains_symlink_component(&dir) {
+                degraded.store(true, Ordering::Relaxed);
                 warn!(dir = %dir.display(), "skipping watch directory whose path traverses symlinks");
                 continue;
             }
             match dir.canonicalize() {
                 Ok(canon) if canon.is_dir() => canonical_dirs.push(canon),
                 Ok(_) => {
+                    degraded.store(true, Ordering::Relaxed);
                     warn!(dir = %dir.display(), "skipping fanotify watch path because it is not a directory");
                 }
                 Err(error) => {
+                    degraded.store(true, Ordering::Relaxed);
                     warn!(dir = %dir.display(), %error, "skipping inaccessible fanotify watch directory");
                 }
             }
@@ -418,9 +426,11 @@ mod linux_impl {
     fn watch_new_directories(
         fanotify: &Arc<Fanotify>,
         roots: &[PathBuf],
+        degraded: &Arc<AtomicBool>,
     ) -> Result<notify::RecommendedWatcher, FanotifyError> {
         let monitor = Arc::clone(fanotify);
         let watch_roots = roots.to_vec();
+        let watcher_degraded = Arc::clone(degraded);
         let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             match result {
                 Ok(event) if matches!(event.kind, NotifyEventKind::Create(_) | NotifyEventKind::Modify(notify::event::ModifyKind::Name(_))) => {
@@ -428,13 +438,17 @@ mod linux_impl {
                         if is_within_watched_dirs(&path, &watch_roots)
                             && !contains_symlink_component(&path)
                             && path.is_dir()
-                            && let Err(error) = mark_directory_tree(&monitor, &path)
+                            && let Err(error) = mark_directory_tree(&monitor, &path, &watcher_degraded)
                         {
+                            watcher_degraded.store(true, Ordering::Relaxed);
                             warn!(%error, "could not extend fanotify monitoring to a new directory");
                         }
                     }
                 }
-                Err(error) => warn!(%error, "fanotify directory discovery failed"),
+                Err(error) => {
+                    watcher_degraded.store(true, Ordering::Relaxed);
+                    warn!(%error, "fanotify directory discovery failed");
+                }
                 Ok(_) => {}
             }
         })
@@ -444,13 +458,17 @@ mod linux_impl {
             watcher
                 .watch(root, RecursiveMode::Recursive)
                 .map_err(|error| FanotifyError::InitFailed(error.to_string()))?;
-            mark_directory_tree(fanotify, root)?;
+            mark_directory_tree(fanotify, root, degraded)?;
             info!(dir = %root.display(), "fanotify FAN_OPEN_EXEC_PERM enabled");
         }
         Ok(watcher)
     }
 
-    fn mark_directory_tree(fanotify: &Fanotify, root: &Path) -> Result<(), FanotifyError> {
+    fn mark_directory_tree(
+        fanotify: &Fanotify,
+        root: &Path,
+        degraded: &AtomicBool,
+    ) -> Result<(), FanotifyError> {
         let mut pending = vec![root.to_path_buf()];
         while let Some(dir) = pending.pop() {
             if contains_symlink_component(&dir) {
@@ -473,6 +491,7 @@ mod linux_impl {
                 }
                 // A confined domain can be denied on a nested directory; keep
                 // the root and the accessible siblings watched.
+                degraded.store(true, Ordering::Relaxed);
                 warn!(path = %dir.display(), error = %error, "skipping a fanotify subdirectory");
                 continue;
             }
@@ -485,15 +504,27 @@ mod linux_impl {
                     });
                 }
                 Err(error) => {
+                    degraded.store(true, Ordering::Relaxed);
                     warn!(path = %dir.display(), error = %error, "skipping an unreadable fanotify subdirectory");
                     continue;
                 }
             };
-            pending.extend(
-                entries
-                    .flatten()
-                    .filter_map(|entry| entry.file_type().ok()?.is_dir().then(|| entry.path())),
-            );
+            for entry in entries {
+                match entry {
+                    Ok(entry) => match entry.file_type() {
+                        Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                        Ok(_) => {}
+                        Err(error) => {
+                            degraded.store(true, Ordering::Relaxed);
+                            warn!(path = %entry.path().display(), %error, "could not inspect a fanotify directory entry");
+                        }
+                    },
+                    Err(error) => {
+                        degraded.store(true, Ordering::Relaxed);
+                        warn!(path = %dir.display(), %error, "could not read a fanotify directory entry");
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -850,6 +881,22 @@ mod linux_impl {
             debug!(pid = event.pid(), path = %resolved_path.display(), audit_only, response_written, "recorded execution policy verdict");
         }
     }
+    #[cfg(test)]
+    mod coverage_tests {
+        use super::*;
+
+        #[test]
+        fn skipped_root_marks_coverage_degraded_without_stopping_valid_root() {
+            let directory = tempfile::tempdir().unwrap();
+            let valid = directory.path().join("watched");
+            std::fs::create_dir(&valid).unwrap();
+            let missing = directory.path().join("missing");
+            let degraded = AtomicBool::new(false);
+            let roots = canonical_watch_directories(vec![valid.clone(), missing], &degraded);
+            assert_eq!(roots, vec![valid.canonicalize().unwrap()]);
+            assert!(degraded.load(Ordering::Relaxed));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -869,6 +916,7 @@ pub fn start_fanotify_monitor(
     _store: crate::store::Store,
     _policy_gen: Arc<std::sync::atomic::AtomicU64>,
     _active_flag: &Arc<AtomicBool>,
+    _coverage_degraded: &Arc<AtomicBool>,
     _runtime_handle: tokio::runtime::Handle,
 ) -> Result<FanotifyHandle, FanotifyError> {
     Err(FanotifyError::UnsupportedPlatform)

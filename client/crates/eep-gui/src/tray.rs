@@ -243,6 +243,7 @@ mod tests {
                 btrfs_rollback_available: healthy,
                 persistence_auditor_active: healthy,
                 fanotify_active: healthy,
+                fanotify_coverage_degraded: Some(false),
                 watched_dirs: Vec::new(),
             },
             feed_stats: FeedStats::default(),

@@ -85,8 +85,28 @@ pub struct EngineHealth {
     /// Whether `fanotify` synchronous on-access execution blocking is active.
     #[serde(default)]
     pub fanotify_active: bool,
+    /// Whether the running execution guard has observed a coverage gap.
+    /// Absent when the guard is inactive or the agent predates this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fanotify_coverage_degraded: Option<bool>,
     /// Directories currently watched for downloaded files.
     pub watched_dirs: Vec<String>,
+}
+
+impl EngineHealth {
+    /// Human-readable execution guard state; no observed gap is not a coverage guarantee.
+    #[must_use]
+    pub fn execution_guard_summary(&self) -> &'static str {
+        if self.fanotify_active {
+            match self.fanotify_coverage_degraded {
+                Some(true) => "active; coverage degraded (check agent journal)",
+                Some(false) => "active; no coverage gap reported",
+                None => "active; coverage unknown",
+            }
+        } else {
+            "inactive"
+        }
+    }
 }
 
 /// Summary statistics for loaded threat intelligence indicators.
@@ -796,6 +816,7 @@ mod tests {
                 btrfs_rollback_available: true,
                 persistence_auditor_active: true,
                 fanotify_active: true,
+                fanotify_coverage_degraded: Some(false),
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {
@@ -817,10 +838,15 @@ mod tests {
         let decoded: ServiceStatus =
             serde_json::from_str(&encoded).expect("deserialize ServiceStatus");
         assert_eq!(status, decoded);
-        let old_wire = serde_json::to_value(&status).unwrap();
+        let mut old_wire = serde_json::to_value(&status).unwrap();
+        old_wire["engine_health"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fanotify_coverage_degraded");
         assert!(old_wire.get("usb_policy").is_none());
         let old_status: ServiceStatus = serde_json::from_value(old_wire).unwrap();
         assert!(old_status.usb_policy.is_none());
+        assert_eq!(old_status.engine_health.fanotify_coverage_degraded, None);
     }
 
     #[test]

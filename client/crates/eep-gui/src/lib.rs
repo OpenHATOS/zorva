@@ -601,6 +601,10 @@ impl AppModel {
                     }
                 )),
                 text(format!(
+                    "Execution Guard: {}",
+                    status.engine_health.execution_guard_summary()
+                )),
+                text(format!(
                     "Threat Feeds: {} IPs | {} FQDNs | {} SHA-256 hashes",
                     status.feed_stats.blocked_ips,
                     status.feed_stats.blocked_fqdns,

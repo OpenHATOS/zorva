@@ -451,8 +451,9 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                     Ok(serde_json::to_string_pretty(&status)?)
                 } else {
                     Ok(format!(
-                        "Protection: {:?}\n{}",
+                        "Protection: {:?}\nExecution guard: {}\n{}",
                         status.protection_status,
+                        status.engine_health.execution_guard_summary(),
                         format_usb_policy(status.usb_policy.as_ref())
                     ))
                 }
