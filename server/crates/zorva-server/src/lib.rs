@@ -1101,6 +1101,8 @@ async fn healthz() -> &'static str {
     mesh::list_grants,
     mesh::upsert_grant,
     mesh::delete_grant,
+    isolation::isolate_device,
+    isolation::release_isolation,
     renew_cert,
     sync_device,
     list_devices,
@@ -3057,6 +3059,60 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+            );
+        }
+    }
+
+    #[test]
+    fn isolation_openapi_matches_wire_types_and_admin_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let request: zorva_core::HostIsolationRequest =
+            serde_json::from_value(serde_json::json!({"reason": "incident"})).unwrap();
+        let response = zorva_core::FirewallIsolationState::default();
+        for (schema, wire) in [
+            (
+                "HostIsolationRequestSchema",
+                serde_json::to_value(request).unwrap(),
+            ),
+            (
+                "SyncIsolationSchema",
+                serde_json::to_value(response).unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][schema]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["HostIsolationRequestSchema"]["required"],
+            serde_json::json!(["reason"])
+        );
+        for path in [
+            "/api/v1/devices/{id}/isolate",
+            "/api/v1/devices/{id}/isolate/release",
+        ] {
+            let operation = &spec["paths"][path]["post"];
+            assert_eq!(
+                operation["security"][0]["admin_session"],
+                serde_json::json!([])
+            );
+            assert!(
+                operation["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+            );
+            assert!(
+                operation["responses"]["200"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not confirmed")
             );
         }
     }

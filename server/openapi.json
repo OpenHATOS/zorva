@@ -1438,6 +1438,31 @@
         ],
         "type": "object"
       },
+      "HostIsolationRequestSchema": {
+        "properties": {
+          "control_plane_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "control_plane_port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
       "InsuranceAnswerSchema": {
         "enum": [
           "yes",
@@ -4751,6 +4776,148 @@
         ],
         "summary": "Returns the last reported Flatpak inventory.",
         "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/isolate": {
+      "post": {
+        "operationId": "isolate_device",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostIsolationRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncIsolationSchema"
+                }
+              }
+            },
+            "description": "Desired isolation state saved; device application is not confirmed"
+          },
+          "400": {
+            "description": "Invalid device UUID or empty reason"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Saves a desired host isolation state (Admin/Owner).",
+        "tags": [
+          "isolation"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}/isolate/release": {
+      "post": {
+        "operationId": "release_isolation",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostIsolationRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncIsolationSchema"
+                }
+              }
+            },
+            "description": "Desired release state saved; device application is not confirmed"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Saves a desired host isolation release state (Admin/Owner).",
+        "tags": [
+          "isolation"
+        ]
       }
     },
     "/api/v1/devices/{id}/packages": {

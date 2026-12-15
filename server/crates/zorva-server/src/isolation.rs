@@ -16,7 +16,25 @@ pub(crate) struct MemoryIsolationState {
     pub(crate) events: HashMap<DeviceId, Vec<HostIsolationAuditEvent>>,
 }
 
-/// `POST /api/v1/devices/{id}/isolate` — triggers emergency Network Host Isolation (Admin/Owner).
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the isolation request")]
+struct HostIsolationRequestSchema {
+    reason: String,
+    control_plane_host: Option<String>,
+    control_plane_port: Option<u16>,
+}
+
+/// Saves a desired host isolation state (Admin/Owner).
+#[utoipa::path(post, path = "/api/v1/devices/{id}/isolate", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = HostIsolationRequestSchema,
+    responses((status = 200, description = "Desired isolation state saved; device application is not confirmed", body = crate::api_schema::SyncIsolationSchema),
+              (status = 400, description = "Invalid device UUID or empty reason"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn isolate_device(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -115,7 +133,17 @@ pub(crate) async fn isolate_device(
     Ok(Json(isolation))
 }
 
-/// `POST /api/v1/devices/{id}/isolate/release` — releases Network Host Isolation (Admin/Owner).
+/// Saves a desired host isolation release state (Admin/Owner).
+#[utoipa::path(post, path = "/api/v1/devices/{id}/isolate/release", security(("admin_session" = [])),
+    params(("id" = String, Path, description = "Device UUID"),
+           ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = HostIsolationRequestSchema,
+    responses((status = 200, description = "Desired release state saved; device application is not confirmed", body = crate::api_schema::SyncIsolationSchema),
+              (status = 400, description = "Invalid device UUID"),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 404, description = "Device not found"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn release_isolation(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,

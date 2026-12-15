@@ -373,6 +373,11 @@ agent cannot report a saved result and receives the command again, it retries
 the report. A local root operator can also release isolation with the command
 above if the management server is unreachable.
 
+The separate `/api/v1/devices/{id}/isolate` and `/isolate/release` endpoints
+save a desired state in the device specification. The current agent does not
+apply that field. A successful response from those endpoints does not mean the
+device is isolated or released. Use the signed commands above for remote action.
+
 ### Register a mesh node
 
 To enable the agent’s mesh, set `ZORVA_MESH_ENDPOINT` in the systemd
@@ -1230,6 +1235,7 @@ record; it does not issue a device certificate. The sync entry describes its top
 certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
 audit and sink configuration, mesh node, resource and access-grant administration,
+desired host-isolation state endpoints,
 device listing, policy updates and check
 enforcement confirmation, and package, Flatpak,
 and firmware inventory endpoints. If a device has not reported an inventory,
