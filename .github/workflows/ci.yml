@@ -187,7 +187,8 @@ jobs:
 
       - name: Check pack assignment, mesh registration, and posture on PostgreSQL
         if: steps.detect.outputs.present == 'true' && matrix.workspace == 'server'
-        run: cargo test --manifest-path server/Cargo.toml --locked -p zorva-server --lib postgres_ -- --ignored
+        # These tests share one database. Parallel alert dispatch can reach another test’s channels.
+        run: cargo test --manifest-path server/Cargo.toml --locked -p zorva-server --lib postgres_ -- --ignored --test-threads=1
         env:
           ZORVA_TEST_DATABASE_URL: postgres://zorva_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/zorva_test
 
