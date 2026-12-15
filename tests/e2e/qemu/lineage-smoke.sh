@@ -10,10 +10,14 @@ fi
 # Set ZORVA_LINEAGE_DIAGNOSTICS=1 to expose SELinux dontaudit denials in the guest.
 # Set ZORVA_LINEAGE_AGENT_OVERRIDE to test a replacement binary in the RPM guest.
 # Set ZORVA_LINEAGE_FIM=1 to run the confined FIM check and exit before lineage.
+# Set ZORVA_LINEAGE_WORK_DIR to an existing directory for disposable guest files.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-python3 "$root/tests/e2e/qemu/check-host-capacity.py" "$root/target"
+work_base="${ZORVA_LINEAGE_WORK_DIR:-$root/target}"
+[[ -d "$work_base" ]] || { echo 'Guest work directory does not exist' >&2; exit 1; }
+work_base="$(realpath "$work_base")"
+python3 "$root/tests/e2e/qemu/check-host-capacity.py" "$work_base"
 base="$root/target/qemu-cache/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
-run_dir=$(mktemp -d "$root/target/lineage-vm-XXXXXX")
+run_dir=$(mktemp -d "$work_base/lineage-vm-XXXXXX")
 vm_pid=
 cleanup() {
     result=$?
