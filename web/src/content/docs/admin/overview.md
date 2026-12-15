@@ -742,17 +742,28 @@ directories or files. The existing colon separator also works. Paths in this
 setting cannot contain commas or colons. The agent records file SHA-256 and the
 mode, owner and group of files and directories in its SQLite store. It rescans
 every `ZORVA_PROTECTION_FIM_INTERVAL_SECS`
-seconds (default 60, minimum 1). Each scan reports `integrity_changed` events
-with rule name `fim`; the summary names the change as `Added`, `Modified` or
+seconds (default 60, minimum 1) and also scans after relevant file-system
+notifications. When a scan detects a difference from the previous baseline,
+it reports an `integrity_changed` event with rule name `fim`; the summary names
+the change as `Added`, `Modified` or
 `Removed`, and a mode, owner or group change without a hash change is marked as
 a permission change. Files larger than 8 MiB are recorded without a digest, and
 symbolic links are skipped. If a configured path has a symbolic link in a
 parent directory, the agent does not watch that path, and the scan fails and
 keeps the previous baseline. Use a path without symbolic links and check the
-agent log for the error. Paths containing
-non-UTF-8 bytes appear in event
+agent log for the error. On Linux, scans use open file descriptors and require
+`/proc/self/fd` to be available. Paths containing non-UTF-8 bytes appear in event
 targets as `nonutf8-hex:` followed by the hex-encoded absolute path bytes.
 Existing such files appear as added on the first scan after this upgrade.
+
+Package installations and updates can change monitored files and generate FIM
+alerts. The monitor does not suppress alerts for `dnf` or `rpm` transactions.
+Review the alert against the package operation to determine whether the change
+was expected. After it records the events, the agent replaces the baseline with
+the new snapshot; it does not wait for approval. The monitor compares snapshots,
+so a change that is reversed before a scan can be missed. It is not a complete
+record of every file operation.
+
 The standalone service uses `EEP_FIM_PATHS` and
 `EEP_FIM_INTERVAL_SECS`.
 

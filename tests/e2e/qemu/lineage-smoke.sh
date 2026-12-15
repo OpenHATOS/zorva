@@ -9,7 +9,9 @@ fi
 # Set ZORVA_LINEAGE_SELINUX=1 with an RPM to build and test the current policy.
 # Set ZORVA_LINEAGE_DIAGNOSTICS=1 to expose SELinux dontaudit denials in the guest.
 # Set ZORVA_LINEAGE_AGENT_OVERRIDE to test a replacement binary in the RPM guest.
+# Set ZORVA_LINEAGE_FIM=1 to run the confined FIM check and exit before lineage.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+python3 "$root/tests/e2e/qemu/check-host-capacity.py" "$root/target"
 base="$root/target/qemu-cache/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
 run_dir=$(mktemp -d "$root/target/lineage-vm-XXXXXX")
 vm_pid=
@@ -31,6 +33,9 @@ rpm_path="${ZORVA_LINEAGE_AGENT_RPM:-}"
 selinux="${ZORVA_LINEAGE_SELINUX:-0}"
 diagnostics="${ZORVA_LINEAGE_DIAGNOSTICS:-0}"
 override="${ZORVA_LINEAGE_AGENT_OVERRIDE:-}"
+fim_check="${ZORVA_LINEAGE_FIM:-0}"
+[[ "$fim_check" == 0 || "$fim_check" == 1 ]] || { echo 'ZORVA_LINEAGE_FIM must be 0 or 1' >&2; exit 1; }
+[[ "$fim_check" == 0 || "$diagnostics" == 1 ]] || { echo 'FIM check requires diagnostics mode' >&2; exit 1; }
 [[ -z "$override" || "$diagnostics" == 1 ]] || { echo "Agent override requires diagnostics mode" >&2; exit 1; }
 if [[ -n "$override" ]]; then test -f "$override"; override="$(realpath "$override")"; sha256sum "$override"; fi
 [[ "$diagnostics" == 0 || "$diagnostics" == 1 ]] || { echo 'ZORVA_LINEAGE_DIAGNOSTICS must be 0 or 1' >&2; exit 1; }
@@ -98,7 +103,7 @@ if [[ -n "$rpm_path" ]]; then
 else
     scp -q "${ssh_opts[@]}" -P "$port" "$root/client/target/debug/zorvad" "$root/client/target/debug/zorva-cli" fedora@127.0.0.1:/tmp/
 fi
-ssh "${ssh_opts[@]}" -p "$port" fedora@127.0.0.1 "sudo bash -s -- $mode $selinux $diagnostics $([[ -n "$override" ]] && echo 1 || echo 0)" <<'GUEST'
+ssh "${ssh_opts[@]}" -p "$port" fedora@127.0.0.1 "sudo bash -s -- $mode $selinux $diagnostics $([[ -n "$override" ]] && echo 1 || echo 0) $fim_check" <<'GUEST'
 set -euo pipefail
 trap 'journalctl -u zorvad -u auditd -n 80 --no-pager || true; if command -v ausearch >/dev/null; then ausearch -m AVC,USER_AVC -ts boot 2>/dev/null | grep -F mdm_serviced_t | tail -50 || true; auditctl -s || true; fi' ERR
 install -d /run/zorva /var/lib/zorva /tmp/zorva-lineage-watch
@@ -144,7 +149,13 @@ Environment=ZORVA_PROTECTION_EXEC_TIMEOUT_MS=5000
 Environment=ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true
 UNIT
   if [[ "$3" == 1 ]]; then
-    echo 'Environment=RUST_LOG=zorva_protect::scanner::fanotify=debug' >> /etc/systemd/system/zorvad.service.d/lineage-test.conf
+    echo 'Environment=RUST_LOG=info,zorva_protect::scanner::fanotify=debug' >> /etc/systemd/system/zorvad.service.d/lineage-test.conf
+  fi
+  if [[ "$5" == 1 ]]; then
+    cat >> /etc/systemd/system/zorvad.service.d/lineage-test.conf <<'UNIT'
+Environment=ZORVA_PROTECTION_FIM_PATHS=/etc/sudoers.d
+Environment=ZORVA_PROTECTION_FIM_INTERVAL_SECS=2
+UNIT
   fi
   systemctl daemon-reload
   systemctl start "$service"
@@ -188,6 +199,27 @@ for _ in $(seq 1 45); do
     sleep 2
 done
 if [[ "$ready" != true ]]; then journalctl -u "$service" -n 80 --no-pager; exit 1; fi
+if [[ "$5" == 1 ]]; then
+  baseline_ready=false
+  for _ in $(seq 1 45); do
+    if journalctl -u "$service" --no-pager | grep -q 'recorded the file integrity baseline'; then baseline_ready=true; break; fi
+    sleep 1
+  done
+  [[ "$baseline_ready" == true ]] || { echo 'error: FIM baseline was not initialized' >&2; exit 1; }
+  fim_fixture=/etc/sudoers.d/zorva-fim-fixture
+  printf '# FIM guest fixture\n' > "$fim_fixture"
+  for kind in Added Modified; do
+    if [[ "$kind" == Modified ]]; then printf '# changed\n' >> "$fim_fixture"; fi
+    observed=false
+    for _ in $(seq 1 30); do
+      if "$cli" protect events --json | python3 -c 'import json,sys; events=json.load(sys.stdin); sys.exit(not any(e.get("kind") == "integrity_changed" and e.get("target") == sys.argv[1] and sys.argv[2] in e.get("summary", "") for e in events))' "$fim_fixture" "$kind"; then observed=true; break; fi
+      sleep 1
+    done
+    [[ "$observed" == true ]] || { echo "error: FIM $kind event not observed" >&2; exit 1; }
+  done
+  echo 'PASS: enforcing FIM baseline, added event, and modified event.'
+  exit 0
+fi
 cp /usr/bin/true /tmp/zorva-lineage-watch/fixture
 chmod 0755 /tmp/zorva-lineage-watch/fixture
 python3 - <<'PY'
@@ -234,6 +266,14 @@ sys.exit(1)
           echo 'Agent credentials and process mount:'
           sed -n '/^\(Uid\|Gid\|Groups\|CapInh\|CapPrm\|CapEff\|CapBnd\|CapAmb\|NoNewPrivs\):/p' "/proc/$service_pid/status" || true
           awk '$5 == "/proc" {print}' "/proc/$service_pid/mountinfo" || true
+          echo 'Agent thread credentials and SELinux contexts:'
+          for task in /proc/"$service_pid"/task/[0-9]*; do
+            [[ -d "$task" ]] || continue
+            printf 'Thread %s\n' "${task##*/}"
+            sed -n '/^\(Uid\|Gid\|CapEff\|NoNewPrivs\):/p' "$task/status" || true
+            cat "$task/attr/current" 2>/dev/null || true
+            printf '\n'
+          done
           echo 'Agent and missing parent user namespaces:'
           readlink "/proc/$service_pid/ns/user" "/proc/$parent/ns/user" || true
           sed -n '/^\(Uid\|Gid\):/p' "/proc/$parent/status" || true

@@ -14,7 +14,7 @@ use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -122,7 +122,7 @@ fn hash_bounded(reader: &mut impl io::Read) -> io::Result<String> {
 }
 
 /// Hashes one regular file.
-#[cfg(unix)]
+#[cfg(any(all(unix, not(target_os = "linux")), all(test, target_os = "linux")))]
 fn digest(path: &Path, metadata: &fs::Metadata) -> io::Result<String> {
     if metadata.len() > MAX_HASH_BYTES {
         if !same_snapshot(metadata, &fs::symlink_metadata(path)?) {
@@ -155,7 +155,7 @@ fn path_key(path: &Path) -> String {
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
@@ -244,7 +244,7 @@ pub(crate) fn validate_root(root: &Path) -> io::Result<()> {
 /// creation can be reported. Symbolic links and
 /// non-regular files are skipped, and files beyond [`MAX_HASH_BYTES`] are
 /// recorded without a digest. Non-UTF-8 paths use a reversible hex key.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
     let mut baseline = FimBaseline::new();
     for root in roots {
@@ -259,6 +259,20 @@ pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
         }
     }
     Ok(baseline)
+}
+
+#[cfg(target_os = "linux")]
+#[path = "fim_linux.rs"]
+mod linux;
+
+/// Captures a Linux baseline with descriptor-relative, no-follow traversal.
+///
+/// # Errors
+///
+/// Returns an error if a root cannot be captured safely or changes during capture.
+#[cfg(target_os = "linux")]
+pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
+    linux::capture(roots)
 }
 
 /// Captures the baseline for the configured roots.

@@ -716,14 +716,14 @@ mod linux_impl {
         let base = PathBuf::from(format!("/proc/{pid}"));
         let comm = std::fs::read_to_string(base.join("comm"))
             .map_err(
-                |error| debug!(pid, %error, "could not read process comm for execution lineage"),
+                |error| debug!(pid, reader_tid = %nix::unistd::gettid(), %error, "could not read process comm for execution lineage"),
             )
             .ok()?
             .trim()
             .to_owned();
         let stat = std::fs::read_to_string(base.join("stat"))
             .map_err(
-                |error| debug!(pid, %error, "could not read process stat for execution lineage"),
+                |error| debug!(pid, reader_tid = %nix::unistd::gettid(), %error, "could not read process stat for execution lineage"),
             )
             .ok()?;
         let parent_pid: u32 = stat
