@@ -81,6 +81,10 @@ const fn activity_name(class: OcsfClass, activity_id: u32, kind: EventKind) -> &
         (OcsfClass::Base, 99) => match kind {
             EventKind::FeedUpdated => "Feed Updated",
             EventKind::FeedRollback => "Feed Rollback",
+            EventKind::NetworkIpBlocked => "IP Blocked",
+            EventKind::NetworkFqdnBlocked => "DNS Blocked",
+            EventKind::FileQuarantined => "Quarantine",
+            EventKind::FileRestored => "Restore",
             _ => "Other",
         },
         (OcsfClass::FileSystem, 99) => match kind {
@@ -111,6 +115,21 @@ const fn class_and_activity(kind: EventKind) -> (OcsfClass, u32) {
         | EventKind::UsbDeviceAttached
         | EventKind::SuspiciousProcessChain
         | EventKind::PersistenceChanged => (OcsfClass::DetectionFinding, 1),
+    }
+}
+
+fn representable_class(event: &SecurityEvent) -> (OcsfClass, u32) {
+    let class = class_and_activity(event.kind);
+    let has_required_details = match class.0 {
+        OcsfClass::Network => event.target.parse::<std::net::IpAddr>().is_ok(),
+        OcsfClass::Dns => event.network_src_ip.is_some(),
+        OcsfClass::FileSystem => file(&event.target, None).is_some(),
+        _ => true,
+    };
+    if has_required_details {
+        class
+    } else {
+        (OcsfClass::Base, 99)
     }
 }
 
@@ -338,6 +357,8 @@ pub struct OcsfEvent {
     query: Option<OcsfDnsQuery>,
     #[serde(skip_serializing_if = "Option::is_none")]
     src_endpoint: Option<OcsfNetworkEndpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dst_endpoint: Option<OcsfNetworkEndpoint>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attacks: Vec<OcsfAttack>,
 }
@@ -364,7 +385,7 @@ fn control_outcome(event: &SecurityEvent) -> ControlOutcome {
 /// Projects one local security event into an OCSF event.
 #[must_use]
 pub fn project(event: &SecurityEvent) -> OcsfEvent {
-    let (class, activity_id) = class_and_activity(event.kind);
+    let (class, activity_id) = representable_class(event);
     let (status_id, status) = match status(event.kind) {
         Some((id, name)) => (Some(id), Some(name)),
         None => (None, None),
@@ -380,7 +401,9 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
     let target_file = (class == OcsfClass::FileSystem)
         .then(|| file(&event.target, event.file_sha256.as_deref()))
         .flatten();
-    let query = dns_query(event);
+    let query = (class == OcsfClass::Dns)
+        .then(|| dns_query(event))
+        .flatten();
     let observables = observables(target_file.as_ref(), query.as_ref());
     let process = event.process.as_ref().map(|process| OcsfProcess {
         pid: process.process.pid,
@@ -448,6 +471,15 @@ pub fn project(event: &SecurityEvent) -> OcsfEvent {
             .then_some(event.network_src_ip)
             .flatten()
             .map(|ip| OcsfNetworkEndpoint { ip }),
+        dst_endpoint: (class == OcsfClass::Network)
+            .then(|| {
+                event
+                    .target
+                    .parse()
+                    .ok()
+                    .map(|ip| OcsfNetworkEndpoint { ip })
+            })
+            .flatten(),
         attacks,
     }
 }
@@ -512,6 +544,7 @@ mod tests {
         for kind in [EventKind::NetworkFqdnBlocked, EventKind::FileQuarantined] {
             let mut sample = event(kind, AlertSeverity::High);
             sample.target = "/tmp/sample".to_owned();
+            sample.network_src_ip = Some("192.0.2.20".parse().unwrap());
             let value = json(&sample);
             let observables = value["observables"].as_array().unwrap();
             assert_eq!(observables.len(), 1);
@@ -578,6 +611,7 @@ mod tests {
     fn maps_classes_severities_and_timestamps() {
         let value = json(&event(EventKind::NetworkIpBlocked, AlertSeverity::High));
         assert_eq!(value["class_uid"], 4001);
+        assert_eq!(value["dst_endpoint"]["ip"], "203.0.113.10");
         assert_eq!(value["class_name"], "Network Activity");
         assert_eq!(value["category_uid"], 4);
         assert_eq!(value["activity_id"], 6);
@@ -634,7 +668,9 @@ mod tests {
                 Some(class_uid * 100 + value["activity_id"].as_u64().expect("activity"))
             );
         }
-        let dns = json(&event(EventKind::NetworkFqdnBlocked, AlertSeverity::Medium));
+        let mut dns_event = event(EventKind::NetworkFqdnBlocked, AlertSeverity::Medium);
+        dns_event.network_src_ip = Some("192.0.2.20".parse().unwrap());
+        let dns = json(&dns_event);
         assert_eq!(dns["class_uid"], 4003);
         assert_eq!(dns["activity_id"], 1);
         assert_eq!(dns["activity_name"], "Query");
@@ -674,18 +710,48 @@ mod tests {
     fn dns_query_uses_the_observed_hostname_only_for_dns_events() {
         let mut sample = event(EventKind::NetworkFqdnBlocked, AlertSeverity::High);
         sample.target = "blocked.example".to_owned();
+        sample.network_src_ip = Some("192.0.2.20".parse().unwrap());
         assert_eq!(json(&sample)["query"]["hostname"], "blocked.example");
         for ip in ["192.0.2.20", "2001:db8::20"] {
             sample.network_src_ip = Some(ip.parse().unwrap());
             assert_eq!(json(&sample)["src_endpoint"]["ip"], ip);
         }
         sample.network_src_ip = None;
-        assert!(json(&sample).get("src_endpoint").is_none());
+        let legacy = json(&sample);
+        assert_eq!(legacy["class_uid"], 0);
+        assert_eq!(legacy["unmapped"]["target"], "blocked.example");
+        assert!(legacy.get("src_endpoint").is_none());
+        assert!(legacy.get("query").is_none());
         sample.target.clear();
         assert!(json(&sample).get("query").is_none());
         sample.kind = EventKind::NetworkIpBlocked;
         sample.target = "203.0.113.10".to_owned();
         assert!(json(&sample).get("query").is_none());
+    }
+
+    #[test]
+    fn incomplete_activity_uses_a_base_event_without_losing_its_kind_or_target() {
+        for (kind, target) in [
+            (EventKind::NetworkIpBlocked, "203.0.113.0/24"),
+            (EventKind::NetworkIpBlocked, "not-an-address"),
+            (EventKind::NetworkFqdnBlocked, "legacy.example"),
+            (EventKind::FileQuarantined, ""),
+            (EventKind::FileRestored, "/"),
+        ] {
+            let mut sample = event(kind, AlertSeverity::High);
+            sample.target = target.to_owned();
+            let value = json(&sample);
+            assert_eq!(value["class_uid"], 0, "{kind:?}");
+            assert_eq!(
+                value["unmapped"]["kind"],
+                serde_json::to_value(kind).unwrap()
+            );
+            assert_eq!(value["unmapped"]["target"], target);
+            assert!(value.get("file").is_none());
+            assert!(value.get("actor").is_none());
+            assert!(value.get("query").is_none());
+            assert!(value.get("dst_endpoint").is_none());
+        }
     }
 
     #[test]

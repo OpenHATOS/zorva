@@ -1284,8 +1284,12 @@ include `finding_info`. Consumers of activity events that used
 `finding_info.uid` must use `metadata.uid` instead.
 DNS activity includes the queried domain in `query.hostname` when available.
 New blocked DNS query events also include the observed source in
-`src_endpoint.ip`. Older events do not include this address and can fail strict
-OCSF validation because the network endpoint is missing.
+`src_endpoint.ip`. Older events without this address use the generic Base Event
+class (`class_uid` 0), with their original kind and target in `unmapped`.
+Blocked IP events use Network Activity when the target is an individual IP
+address; CIDR targets use Base Event. File activity with no usable file name
+also uses Base Event. Consumers should use `unmapped.kind` to include these
+events when filtering by kind.
 File system activity includes the target path in `file` when available, with
 the recorded SHA-256 hash when present. The file type is reported as unknown.
 Quarantine and restore events identify the Zorva protection service as the
@@ -1302,8 +1306,6 @@ in `unmapped.target`; available process details are in `unmapped.process`.
 Feed update and rollback events use the generic Base Event class (`class_uid`
 0), because they do not carry API request details. Consumers that selected
 these events as API activity should use `unmapped.kind` instead.
-Some activity events lack required OCSF actor, process, or network endpoint
-details, so strict OCSF validators can reject them.
 When a file hash is available, `unmapped.file_sha256` carries it. File activity
 also includes the hash in `file.hashes`. Older events may not contain a hash.
 
