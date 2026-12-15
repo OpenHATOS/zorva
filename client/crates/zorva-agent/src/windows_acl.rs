@@ -41,10 +41,12 @@ pub fn restrict_directory(root: &Path) -> io::Result<()> {
     reject_reparse_points(root)?;
     reject_foreign_grants(root, false)?;
     let mut command = Command::new(icacls_path());
-    command.arg(root).arg("/inheritance:r").arg("/T");
-    for grant in PRIVATE_GRANTS {
-        command.arg("/grant:r").arg(grant);
-    }
+    command
+        .arg(root)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .args(PRIVATE_GRANTS)
+        .arg("/T");
     let output = command.stdin(Stdio::null()).output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
@@ -144,8 +146,19 @@ struct Grant {
 fn grants(path: &Path) -> io::Result<Vec<Grant>> {
     const READ_RULES: &str = r"
 $ErrorActionPreference = 'Stop'
-$acl = Get-Acl -LiteralPath $env:ZORVA_ACL_TARGET
+$target = $env:ZORVA_ACL_TARGET
+$acl = if ([IO.Directory]::Exists($target)) {
+    [IO.Directory]::GetAccessControl($target)
+} else {
+    [IO.File]::GetAccessControl($target)
+}
 $sid = [System.Security.Principal.SecurityIdentifier]
+# Owners retain the right to change the DACL. Check them independently.
+$owner = $acl.GetOwner($sid).Value
+if ($owner -notin @('S-1-5-18', 'S-1-5-19', 'S-1-5-32-544')) {
+    $admins = Get-LocalGroupMember -SID 'S-1-5-32-544'
+    if ($owner -notin $admins.SID.Value) { throw 'Unexpected owner of the Zorva data' }
+}
 foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
     if ($rule.AccessControlType -eq 'Allow') {
         [Console]::WriteLine(('{0} {1}' -f $rule.IdentityReference.Value, [int]$rule.IsInherited))
@@ -164,13 +177,15 @@ foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
             "-Command",
             READ_RULES,
         ])
+        .env_remove("PSModulePath")
         .env("ZORVA_ACL_TARGET", path)
         .stdin(Stdio::null())
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "cannot read access rules for {}",
-            path.display()
+            "cannot verify ownership and access rules for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
     let mut entries = Vec::new();

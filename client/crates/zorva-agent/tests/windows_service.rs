@@ -60,6 +60,17 @@ async fn assert_offline_policy_is_applied() {
     );
 }
 
+struct Installation(std::path::PathBuf);
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        if windows_host::current_state().is_ok() && windows_host::uninstall().is_err() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test]
 #[ignore = "installs and runs the Windows service; run only by the elevated Windows CI job"]
 async fn service_applies_local_policy_offline_and_after_restart() {
@@ -82,13 +93,18 @@ async fn service_applies_local_policy_offline_and_after_restart() {
     );
 
     run_zorvad("--install-service");
+    let _cleanup = Installation(folder.clone());
     std::fs::write(
         folder.join("agent-policy.json"),
         format!("{{\"policies\":{{\"{POLICY_KEY}\":\"local\"}}}}"),
     )
     .expect("write local policy");
 
-    windows_host::start().expect("service starts within its bounded wait");
+    if let Err(error) = windows_host::start() {
+        let diagnostic =
+            std::fs::read_to_string(folder.join("service-last-error.txt")).unwrap_or_default();
+        panic!("service start failed: {error}, {diagnostic}");
+    }
     assert_offline_policy_is_applied().await;
     windows_host::stop().expect("service stops within its bounded wait");
     assert_eq!(

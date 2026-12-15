@@ -29,6 +29,7 @@ Windows starts the service at boot under the built-in `LocalService` account.
 The agent uses Windows DPAPI to protect the device key and enrolment token for that account.
 The service can load local policy without a server or a network connection.
 
+The service keeps its state in this folder. It rejects `MDM_STATE_PATH` values outside `%PROGRAMDATA%\Zorva`.
 The agent checks access to `%PROGRAMDATA%\Zorva`. Only SYSTEM, Administrators and LocalService need access.
 If the folder contains a junction, symbolic link or unexpected access grant, inspect the folder before you retry.
 If the agent cannot read the state or device key, it stops. Restore the affected file from a trusted backup.

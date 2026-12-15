@@ -413,7 +413,7 @@ fn windows_service_command() -> Option<Result<(), Box<dyn std::error::Error>>> {
 /// Runs the agent under the Service Control Manager until the service is stopped.
 #[cfg(windows)]
 fn run_windows_service() -> Result<(), Box<dyn std::error::Error>> {
-    zorva_agent::windows_host::run_as_service(|stop_requests| {
+    zorva_agent::windows_host::run_as_service(|stop_requests, ready| {
         init_tracing();
         let folder = zorva_agent::windows_host::program_data_dir();
         // Do not write diagnostics to a directory that failed verification.
@@ -428,7 +428,12 @@ fn run_windows_service() -> Result<(), Box<dyn std::error::Error>> {
         }
         .and_then(|runtime| {
             let config = build_config().map_err(|error| error.to_string())?;
+            if config.state_path.as_deref().and_then(Path::parent) != Some(folder.as_path()) {
+                return Err("Service state must stay in the protected Zorva directory".to_owned());
+            }
+            // Axum first polls this future after the listener binds.
             let stop = async move {
+                ready();
                 let _ = stop_requests.await;
             };
             runtime

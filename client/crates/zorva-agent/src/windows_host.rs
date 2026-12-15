@@ -35,7 +35,15 @@ const SERVICE_ACCOUNT: &str = "NT AUTHORITY\\LocalService";
 const STOP_WAIT_HINT: Duration = Duration::from_secs(30);
 const STATE_TIMEOUT: Duration = Duration::from_secs(60);
 
-type Body = Box<dyn FnOnce(Receiver<()>) -> u32 + Send>;
+/// Notify the service manager after the listener is bound.
+pub type Ready = Box<dyn FnOnce() + Send>;
+type Body = Box<dyn FnOnce(Receiver<()>, Ready) -> u32 + Send>;
+
+enum Event {
+    Ready,
+    Stop,
+    Finished(u32),
+}
 static BODY: Mutex<Option<Body>> = Mutex::new(None);
 
 define_windows_service!(ffi_service_main, service_main);
@@ -51,7 +59,7 @@ define_windows_service!(ffi_service_main, service_main);
 /// SCM. Running from a console gives an error here.
 pub fn run_as_service<F>(body: F) -> Result<(), ServiceError>
 where
-    F: FnOnce(Receiver<()>) -> u32 + Send + 'static,
+    F: FnOnce(Receiver<()>, Ready) -> u32 + Send + 'static,
 {
     *BODY.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(body));
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
@@ -62,48 +70,73 @@ fn service_main(_arguments: Vec<OsString>) {
     let Some(body) = body else {
         return;
     };
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let worker_done = stop_tx.clone();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (events, receiver) = mpsc::channel();
+    let stop = events.clone();
     let handle = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            let _ = stop_tx.send(());
+            let _ = stop.send(Event::Stop);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     });
-    let Ok(handle) = handle else {
-        return;
-    };
+    let Ok(handle) = handle else { return };
     let _ = report(
         &handle,
-        ServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        ServiceExitCode::Win32(0),
-        0,
-        Duration::ZERO,
-    );
-
-    let worker = std::thread::spawn(move || {
-        let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(shutdown_rx)))
-            .unwrap_or(1);
-        // The service also ends when the agent fails by itself.
-        let _ = worker_done.send(());
-        code
-    });
-    // Wait for the SCM stop request, or for the agent to end.
-    let _ = stop_rx.recv();
-    let _ = report(
-        &handle,
-        ServiceState::StopPending,
+        ServiceState::StartPending,
         ServiceControlAccept::empty(),
         ServiceExitCode::Win32(0),
         1,
-        STOP_WAIT_HINT,
+        STATE_TIMEOUT,
     );
-    let _ = shutdown_tx.send(());
-    let code = worker.join().unwrap_or(1);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let ready = events.clone();
+    std::thread::spawn(move || {
+        let notify = Box::new(move || {
+            let _ = ready.send(Event::Ready);
+        });
+        let code =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(shutdown_rx, notify)))
+                .unwrap_or(1);
+        let _ = events.send(Event::Finished(code));
+    });
+    let first = receiver.recv_timeout(STATE_TIMEOUT);
+    let next = if matches!(first, Ok(Event::Ready)) {
+        let _ = report(
+            &handle,
+            ServiceState::Running,
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            ServiceExitCode::Win32(0),
+            0,
+            Duration::ZERO,
+        );
+        receiver.recv().ok()
+    } else {
+        first.ok()
+    };
+    let code = match next {
+        Some(Event::Finished(code)) => code,
+        _ => {
+            let _ = report(
+                &handle,
+                ServiceState::StopPending,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::Win32(0),
+                1,
+                STOP_WAIT_HINT,
+            );
+            let _ = shutdown_tx.send(());
+            let deadline = Instant::now() + STOP_WAIT_HINT;
+            loop {
+                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(Event::Finished(code)) => break if next.is_none() { 1 } else { code },
+                    Ok(_) => continue,
+                    Err(_) => break 1,
+                }
+            }
+        }
+    };
     let exit_code = if code == 0 {
         ServiceExitCode::Win32(0)
     } else {
@@ -183,10 +216,7 @@ pub fn uninstall() -> Result<(), ServiceError> {
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
     )?;
-    if service.query_status()?.current_state != ServiceState::Stopped {
-        service.stop()?;
-        wait_for_state(&service, ServiceState::Stopped)?;
-    }
+    stop_if_necessary(&service)?;
     service.delete()
 }
 
@@ -208,8 +238,25 @@ pub fn start() -> Result<(), ServiceError> {
 /// Returns a [`ServiceError`] if the service cannot stop in time.
 pub fn stop() -> Result<(), ServiceError> {
     let service = open_for(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)?;
-    service.stop()?;
-    wait_for_state(&service, ServiceState::Stopped)
+    stop_if_necessary(&service)
+}
+
+fn stop_if_necessary(service: &windows_service::service::Service) -> Result<(), ServiceError> {
+    match service.query_status()?.current_state {
+        ServiceState::Stopped => return Ok(()),
+        ServiceState::StopPending => (),
+        _ => {
+            if let Err(error) = service.stop()
+                && !matches!(
+                    service.query_status()?.current_state,
+                    ServiceState::Stopped | ServiceState::StopPending
+                )
+            {
+                return Err(error);
+            }
+        }
+    }
+    wait_for_state(service, ServiceState::Stopped)
 }
 
 /// Returns the start type that the SCM has recorded for the service.
@@ -248,6 +295,12 @@ fn wait_for_state(
         let status = service.query_status()?;
         if status.current_state == wanted {
             return Ok(());
+        }
+        if wanted == ServiceState::Running && status.current_state == ServiceState::Stopped {
+            return Err(ServiceError::Winapi(std::io::Error::other(format!(
+                "startup failed: {:?}",
+                status.exit_code
+            ))));
         }
         if Instant::now() >= deadline {
             return Err(ServiceError::Winapi(std::io::Error::new(
