@@ -1,6 +1,88 @@
 {
   "components": {
     "schemas": {
+      "AlertChannelKindSchema": {
+        "enum": [
+          "smtp",
+          "ntfy",
+          "webhook"
+        ],
+        "type": "string"
+      },
+      "AlertChannelSchema": {
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "daily_digest": {
+            "type": "boolean"
+          },
+          "dedup_window_secs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "event_filters": {
+            "items": {
+              "$ref": "#/components/schemas/AlertEventKindSchema"
+            },
+            "type": "array"
+          },
+          "has_secret": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AlertChannelKindSchema"
+          },
+          "name": {
+            "type": "string"
+          },
+          "quiet_end_hour": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "quiet_start_hour": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recipient": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel_id",
+          "name",
+          "kind",
+          "target",
+          "has_secret",
+          "event_filters",
+          "daily_digest",
+          "dedup_window_secs",
+          "enabled",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "AlertDeliveryRecord": {
         "properties": {
           "attempts": {
@@ -27,6 +109,37 @@
           "dedup_key",
           "status",
           "attempts"
+        ],
+        "type": "object"
+      },
+      "AlertEventKindSchema": {
+        "enum": [
+          "critical_high_check_failed",
+          "device_non_compliant_or_stale",
+          "tamper_event",
+          "enforcement_circuit_breaker_tripped",
+          "exception_expiring_soon",
+          "cert_or_token_expiring",
+          "test_alert"
+        ],
+        "type": "string"
+      },
+      "AlertTestResultSchema": {
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "channel_id",
+          "event_id"
         ],
         "type": "object"
       },
@@ -190,6 +303,69 @@
           "ca_cert_pem",
           "not_before",
           "not_after"
+        ],
+        "type": "object"
+      },
+      "CreateAlertChannelSchema": {
+        "properties": {
+          "daily_digest": {
+            "type": "boolean"
+          },
+          "dedup_window_secs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "event_filters": {
+            "items": {
+              "$ref": "#/components/schemas/AlertEventKindSchema"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AlertChannelKindSchema"
+          },
+          "name": {
+            "type": "string"
+          },
+          "quiet_end_hour": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "quiet_start_hour": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recipient": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "target"
         ],
         "type": "object"
       },
@@ -991,6 +1167,217 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/alerts/channels": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if database lookup fails.",
+        "operationId": "list_channels",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AlertChannelSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Configured channels without secrets"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists configured administrator alert channels (admin-only, secrets never returned).",
+        "tags": [
+          "alerts"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if input is invalid or persistence fails.",
+        "operationId": "create_channel",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAlertChannelSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertChannelSchema"
+                }
+              }
+            },
+            "description": "Channel created"
+          },
+          "400": {
+            "description": "Invalid channel"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Registers a new alert channel (`smtp`, `ntfy`, or `webhook`), encrypting any secret at rest.",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/api/v1/alerts/channels/{channel_id}": {
+      "delete": {
+        "description": "# Errors\n\nReturns [`ApiError`] if not found or persistence fails.",
+        "operationId": "delete_channel",
+        "parameters": [
+          {
+            "description": "Channel identifier",
+            "in": "path",
+            "name": "channel_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Channel deleted"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Channel not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Deletes an alert channel (admin-only).",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
+    "/api/v1/alerts/channels/{channel_id}/test": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if the channel does not exist or delivery fails.",
+        "operationId": "test_channel",
+        "parameters": [
+          {
+            "description": "Channel identifier",
+            "in": "path",
+            "name": "channel_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertTestResultSchema"
+                }
+              }
+            },
+            "description": "Test alert delivered"
+          },
+          "400": {
+            "description": "Delivery failed"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Channel not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Sends a test notification immediately through a specific alert channel (admin-only).",
+        "tags": [
+          "alerts"
+        ]
+      }
+    },
     "/api/v1/alerts/deliveries": {
       "get": {
         "description": "# Errors\n\nReturns [`ApiError`] if persistence lookup fails.",

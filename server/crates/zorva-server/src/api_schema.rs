@@ -312,3 +312,69 @@ pub(crate) struct DeviceAssignmentSchema {
     #[schema(format = DateTime)]
     updated_at: String,
 }
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes administrator alert channels")]
+pub(crate) enum AlertChannelKindSchema {
+    Smtp,
+    Ntfy,
+    Webhook,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes administrator alert filters")]
+pub(crate) enum AlertEventKindSchema {
+    CriticalHighCheckFailed,
+    DeviceNonCompliantOrStale,
+    TamperEvent,
+    EnforcementCircuitBreakerTripped,
+    ExceptionExpiringSoon,
+    CertOrTokenExpiring,
+    TestAlert,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes administrator alert channel creation")]
+pub(crate) struct CreateAlertChannelSchema {
+    name: String,
+    kind: AlertChannelKindSchema,
+    target: String,
+    recipient: Option<String>,
+    secret: Option<String>,
+    #[serde(default)]
+    event_filters: Vec<AlertEventKindSchema>,
+    #[serde(default)]
+    daily_digest: bool,
+    quiet_start_hour: Option<u8>,
+    quiet_end_hour: Option<u8>,
+    dedup_window_secs: Option<i64>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes administrator alert channel responses")]
+pub(crate) struct AlertChannelSchema {
+    channel_id: String,
+    name: String,
+    kind: AlertChannelKindSchema,
+    target: String,
+    recipient: Option<String>,
+    has_secret: bool,
+    event_filters: Vec<AlertEventKindSchema>,
+    daily_digest: bool,
+    quiet_start_hour: Option<u8>,
+    quiet_end_hour: Option<u8>,
+    dedup_window_secs: i64,
+    enabled: bool,
+    #[schema(format = DateTime)]
+    created_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes administrator alert test responses")]
+pub(crate) struct AlertTestResultSchema {
+    status: String,
+    channel_id: String,
+    event_id: String,
+}

@@ -1100,7 +1100,11 @@ async fn healthz() -> &'static str {
     packs::delete_pack,
     packs::get_device_assignment,
     packs::assign_device_pack,
-    alerts::list_deliveries
+    alerts::list_deliveries,
+    alerts::list_channels,
+    alerts::create_channel,
+    alerts::delete_channel,
+    alerts::test_channel
 ), modifiers(&AdminSessionSecurity))]
 struct ApiDoc;
 
@@ -3125,6 +3129,102 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|item| item["type"] == "null")
+        );
+    }
+
+    #[test]
+    fn alert_channel_openapi_matches_wire_fields_and_authentication() {
+        use zorva_core::AlertEventKind;
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let request: zorva_core::CreateAlertChannelRequest =
+            serde_json::from_value(serde_json::json!({
+                "name":"Alerts", "kind":"webhook", "target":"https://example.test", "secret":"key"
+            }))
+            .unwrap();
+        let view: zorva_core::AlertChannelView = serde_json::from_value(serde_json::json!({
+            "channel_id":"id", "name":"Alerts", "kind":"webhook", "target":"https://example.test",
+            "recipient":null, "has_secret":true, "event_filters":[], "daily_digest":false,
+            "quiet_start_hour":null, "quiet_end_hour":null, "dedup_window_secs":3600,
+            "enabled":true, "created_at":"2026-12-01T00:00:00Z"
+        }))
+        .unwrap();
+        for (name, wire) in [
+            (
+                "CreateAlertChannelSchema",
+                serde_json::to_value(request).unwrap(),
+            ),
+            ("AlertChannelSchema", serde_json::to_value(view).unwrap()),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][name]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        let required = spec["components"]["schemas"]["CreateAlertChannelSchema"]["required"]
+            .as_array()
+            .unwrap();
+        for optional in [
+            "recipient",
+            "secret",
+            "event_filters",
+            "daily_digest",
+            "quiet_start_hour",
+            "quiet_end_hour",
+            "dedup_window_secs",
+        ] {
+            assert!(
+                !required.iter().any(|field| field == optional),
+                "{optional} is optional on the wire"
+            );
+        }
+        for (path, method) in [
+            ("/api/v1/alerts/channels", "get"),
+            ("/api/v1/alerts/channels", "post"),
+            ("/api/v1/alerts/channels/{channel_id}", "delete"),
+            ("/api/v1/alerts/channels/{channel_id}/test", "post"),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert!(operation["security"][0].get("admin_session").is_some());
+            if method != "get" {
+                assert!(
+                    operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["name"] == "x-csrf-token" && p["required"] == true)
+                );
+            }
+        }
+        let variants = [
+            AlertEventKind::CriticalHighCheckFailed,
+            AlertEventKind::DeviceNonCompliantOrStale,
+            AlertEventKind::TamperEvent,
+            AlertEventKind::EnforcementCircuitBreakerTripped,
+            AlertEventKind::ExceptionExpiringSoon,
+            AlertEventKind::CertOrTokenExpiring,
+            AlertEventKind::TestAlert,
+        ];
+        assert_eq!(
+            spec["components"]["schemas"]["AlertEventKindSchema"]["enum"],
+            serde_json::to_value(variants).unwrap()
+        );
+        assert_eq!(
+            spec["components"]["schemas"]["AlertChannelKindSchema"]["enum"],
+            serde_json::to_value([
+                zorva_core::AlertChannelKind::Smtp,
+                zorva_core::AlertChannelKind::Ntfy,
+                zorva_core::AlertChannelKind::Webhook
+            ])
+            .unwrap()
+        );
+        assert!(
+            spec["components"]["schemas"]["AlertChannelSchema"]["properties"]
+                .get("secret")
+                .is_none()
         );
     }
 

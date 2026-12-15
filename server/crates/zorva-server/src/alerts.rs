@@ -95,6 +95,12 @@ pub(crate) async fn list_deliveries(
 /// # Errors
 ///
 /// Returns [`ApiError`] if database lookup fails.
+#[utoipa::path(get, path = "/api/v1/alerts/channels", security(("admin_session" = [])), responses(
+    (status = 200, description = "Configured channels without secrets", body = [crate::api_schema::AlertChannelSchema]),
+    (status = 401, description = "Missing administrator session"),
+    (status = 403, description = "Insufficient role"),
+    (status = 500, description = "Database failure")
+))]
 pub(crate) async fn list_channels(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -108,6 +114,17 @@ pub(crate) async fn list_channels(
 /// # Errors
 ///
 /// Returns [`ApiError`] if input is invalid or persistence fails.
+#[utoipa::path(post, path = "/api/v1/alerts/channels", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::CreateAlertChannelSchema,
+    responses(
+        (status = 201, description = "Channel created", body = crate::api_schema::AlertChannelSchema),
+        (status = 400, description = "Invalid channel"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn create_channel(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -205,6 +222,16 @@ pub(crate) async fn create_channel(
 /// # Errors
 ///
 /// Returns [`ApiError`] if not found or persistence fails.
+#[utoipa::path(delete, path = "/api/v1/alerts/channels/{channel_id}", security(("admin_session" = [])),
+    params(("channel_id" = String, Path, description = "Channel identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses(
+        (status = 204, description = "Channel deleted"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Channel not found"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn delete_channel(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -254,6 +281,17 @@ pub(crate) async fn delete_channel(
 /// # Errors
 ///
 /// Returns [`ApiError`] if the channel does not exist or delivery fails.
+#[utoipa::path(post, path = "/api/v1/alerts/channels/{channel_id}/test", security(("admin_session" = [])),
+    params(("channel_id" = String, Path, description = "Channel identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses(
+        (status = 200, description = "Test alert delivered", body = crate::api_schema::AlertTestResultSchema),
+        (status = 400, description = "Delivery failed"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Channel not found"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn test_channel(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -692,8 +730,16 @@ mod tests {
         reason = "covers delivery, reconnect, deduplication, failure, retry, and history"
     )]
     async fn postgres_alert_history_and_dedup_survive_reconnect() {
+        use sqlx::Connection as _;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        // Alert dispatch visits every configured channel, so serialize the two
+        // PostgreSQL alert tests that share this disposable database.
+        let mut test_lock = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(784632901)")
+            .execute(&mut test_lock)
+            .await
+            .unwrap();
         let state = AppState::connect_postgres(&url, None, None, None)
             .await
             .unwrap();

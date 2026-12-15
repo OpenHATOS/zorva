@@ -531,7 +531,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
     async fn postgres_digest_batches_deduplicates_and_retries() {
+        use sqlx::Connection as _;
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        // Dispatch visits every configured channel; keep alert tests isolated.
+        let mut test_lock = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(784632901)")
+            .execute(&mut test_lock)
+            .await
+            .unwrap();
         let state = AppState::connect_postgres(&url, None, None, None)
             .await
             .unwrap();
