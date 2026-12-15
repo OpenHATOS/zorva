@@ -1708,6 +1708,8 @@ async fn get_flatpaks(State(state): State<ServiceState>) -> Json<FlatpakInventor
         let mut inventory =
             FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
         inventory.apps_collected = false;
+        inventory.remotes_collected = Some(false);
+        inventory.updates_collected = Some(false);
         inventory
     });
     Json(inv)

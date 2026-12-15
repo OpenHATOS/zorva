@@ -89,6 +89,8 @@ export interface FlatpakInventory {
   inventory_reported?: boolean
   apps_collected?: boolean
   runtimes_collected?: boolean
+  remotes_collected?: boolean | null
+  updates_collected?: boolean | null
   collected_at: string
   summary: FlatpakSummary
   apps: FlatpakApp[]

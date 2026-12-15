@@ -427,17 +427,21 @@ impl CheckProvider for FlatpakCheckProvider {
                 .filter(|r| !r.disabled && !allowed.iter().any(|a| a == &r.name))
                 .map(|r| r.name.as_str())
                 .collect();
-            let status = if unapproved.is_empty() {
+            let status = if !unapproved.is_empty() {
+                CheckStatus::Fail
+            } else if inv.remotes_collected == Some(true) {
                 CheckStatus::Pass
             } else {
-                CheckStatus::Fail
+                CheckStatus::Unknown
             };
             Ok(CheckResult {
                 check_id: check_id.clone(),
                 status,
                 mode: CheckMode::Report,
                 enforcement: EnforcementOutcome::NotAttempted,
-                summary: if unapproved.is_empty() {
+                summary: if unapproved.is_empty() && inv.remotes_collected != Some(true) {
+                    "Flatpak remote inventory is unavailable or incomplete".to_owned()
+                } else if unapproved.is_empty() {
                     "All enabled Flatpak remotes are allowlisted".to_owned()
                 } else {
                     format!("Unapproved Flatpak remotes: {}", unapproved.join(", "))
@@ -829,6 +833,69 @@ mod tests {
                 .unwrap()
                 .status,
             CheckStatus::Fail
+        );
+    }
+
+    #[tokio::test]
+    async fn flatpak_remotes_require_complete_inventory_for_pass() {
+        let cache = Arc::new(RwLock::new(ProviderInventoryCache::default()));
+        let fp = FlatpakCheckProvider::new(Arc::clone(&cache));
+        let ctx = CheckContext::system(BTreeMap::new());
+        let flatpak_check_id = CheckId::parse("flatpak.remotes_allowed").expect("id");
+        cache.write().expect("lock").flatpak = Some(FlatpakInventory::from_parts(
+            Utc::now(),
+            vec![],
+            vec![FlatpakRemote {
+                name: "untrusted-remote".to_owned(),
+                url: "https://example.com".to_owned(),
+                installation: FlatpakInstallation::System,
+                filtered: false,
+                disabled: false,
+            }],
+            vec![],
+        ));
+        {
+            let mut guard = cache.write().expect("lock");
+            let inventory = guard.flatpak.as_mut().expect("flatpak inventory");
+            inventory.remotes_collected = Some(false);
+        }
+        assert_eq!(
+            fp.evaluate(&flatpak_check_id, &BTreeMap::new(), &ctx)
+                .await
+                .expect("eval")
+                .status,
+            CheckStatus::Fail
+        );
+        {
+            let mut guard = cache.write().expect("lock");
+            guard
+                .flatpak
+                .as_mut()
+                .expect("flatpak inventory")
+                .remotes
+                .clear();
+        }
+        assert_eq!(
+            fp.evaluate(&flatpak_check_id, &BTreeMap::new(), &ctx)
+                .await
+                .expect("eval")
+                .status,
+            CheckStatus::Unknown
+        );
+        {
+            let mut guard = cache.write().expect("lock");
+            guard
+                .flatpak
+                .as_mut()
+                .expect("flatpak inventory")
+                .remotes_collected = Some(true);
+        }
+        assert_eq!(
+            fp.evaluate(&flatpak_check_id, &BTreeMap::new(), &ctx)
+                .await
+                .expect("eval")
+                .status,
+            CheckStatus::Pass
         );
     }
 

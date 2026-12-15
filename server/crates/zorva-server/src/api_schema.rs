@@ -960,7 +960,11 @@ pub(crate) struct SyncFlatpakInventorySchema {
     #[serde(default)]
     remotes: Vec<SyncFlatpakRemoteSchema>,
     #[serde(default)]
+    remotes_collected: Option<bool>,
+    #[serde(default)]
     updates: Vec<SyncFlatpakUpdateSchema>,
+    #[serde(default)]
+    updates_collected: Option<bool>,
 }
 
 #[derive(utoipa::ToSchema)]

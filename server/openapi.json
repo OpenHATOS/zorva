@@ -2493,6 +2493,12 @@
             },
             "type": "array"
           },
+          "remotes_collected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "runtimes": {
             "items": {
               "$ref": "#/components/schemas/SyncFlatpakRuntimeSchema"
@@ -2510,6 +2516,12 @@
               "$ref": "#/components/schemas/SyncFlatpakUpdateSchema"
             },
             "type": "array"
+          },
+          "updates_collected": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [

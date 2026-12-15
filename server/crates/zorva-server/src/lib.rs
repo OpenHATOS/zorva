@@ -1482,6 +1482,8 @@ async fn get_device_flatpaks(
             let mut inventory =
                 FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
             inventory.apps_collected = false;
+            inventory.remotes_collected = Some(false);
+            inventory.updates_collected = Some(false);
             inventory
         }),
         inventory_reported,

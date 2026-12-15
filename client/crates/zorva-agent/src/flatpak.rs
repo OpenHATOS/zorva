@@ -217,14 +217,30 @@ pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
     let apps =
         apps_output.map_or_default(|o| parse_flatpak_apps(&String::from_utf8_lossy(&o.stdout)));
 
-    let remotes = Command::new("flatpak")
+    let remotes_output = Command::new("flatpak")
         .args(["remotes", "--show-disabled", "--columns=name,url,options"])
         .output()
         .ok()
-        .filter(|o| o.status.success())
+        .filter(|o| o.status.success());
+    let remotes_collected = remotes_output.as_ref().is_some_and(|o| {
+        std::str::from_utf8(&o.stdout).is_ok_and(|text| {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| {
+                    line.split('\t').count() >= 2
+                        && !line
+                            .split('\t')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .is_empty()
+                })
+        })
+    });
+    let remotes = remotes_output
         .map_or_default(|o| parse_flatpak_remotes(&String::from_utf8_lossy(&o.stdout)));
 
-    let updates = Command::new("flatpak")
+    let updates_output = Command::new("flatpak")
         .args([
             "remote-ls",
             "--updates",
@@ -232,7 +248,23 @@ pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
         ])
         .output()
         .ok()
-        .filter(|o| o.status.success())
+        .filter(|o| o.status.success());
+    let updates_collected = updates_output.as_ref().is_some_and(|o| {
+        std::str::from_utf8(&o.stdout).is_ok_and(|text| {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| {
+                    line.split('\t').count() >= 3
+                        && !line
+                            .split('\t')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .is_empty()
+                })
+        })
+    });
+    let updates = updates_output
         .map_or_default(|o| parse_flatpak_updates(&String::from_utf8_lossy(&o.stdout)));
 
     let runtimes = Command::new("flatpak")
@@ -246,6 +278,8 @@ pub fn collect_local_flatpak_inventory() -> FlatpakInventory {
         .filter(|output| output.status.success());
     let mut inventory = FlatpakInventory::from_parts(Utc::now(), apps, remotes, updates);
     inventory.apps_collected = apps_collected;
+    inventory.remotes_collected = Some(remotes_collected);
+    inventory.updates_collected = Some(updates_collected);
     if let Some(output) = runtimes {
         inventory.runtimes = parse_flatpak_runtimes(&String::from_utf8_lossy(&output.stdout));
         inventory.runtimes_collected = true;

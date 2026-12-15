@@ -1233,3 +1233,7 @@ field instead. This has the same event structure as the fleet OCSF export.
 The signature covers the exact body in either format. Accepted format values
 are `native` and `ocsf`; an invalid value disables webhook delivery and writes
 a warning to the server log.
+
+Flatpak remote and update counts are unknown when collection fails or an older
+client does not report collection status. An incomplete remote list cannot pass
+the remote allowlist check.

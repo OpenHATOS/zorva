@@ -1602,7 +1602,21 @@ fn format_firmware_output(inv: &zorva_core::FirmwareInventory) -> String {
 fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
     let mut out = format!(
         "Flatpak Apps: {} | Remotes: {} | Updates: {}\n",
-        inv.summary.installed_count, inv.summary.remotes_count, inv.summary.updates_available_count,
+        if inv.apps_collected {
+            inv.summary.installed_count.to_string()
+        } else {
+            "unknown".to_owned()
+        },
+        if inv.remotes_collected == Some(true) {
+            inv.summary.remotes_count.to_string()
+        } else {
+            "unknown".to_owned()
+        },
+        if inv.updates_collected == Some(true) {
+            inv.summary.updates_available_count.to_string()
+        } else {
+            "unknown".to_owned()
+        },
     );
     for app in &inv.apps {
         let _ = writeln!(
@@ -1617,6 +1631,30 @@ fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flatpak_counts_distinguish_unknown_from_empty() {
+        let mut inventory = zorva_core::FlatpakInventory::from_parts(
+            "2026-01-01T00:00:00Z".parse().unwrap(),
+            vec![],
+            vec![],
+            vec![],
+        );
+        inventory.apps_collected = false;
+        inventory.remotes_collected = None;
+        inventory.updates_collected = Some(false);
+        assert_eq!(
+            format_flatpaks_output(&inventory),
+            "Flatpak Apps: unknown | Remotes: unknown | Updates: unknown"
+        );
+        inventory.apps_collected = true;
+        inventory.remotes_collected = Some(true);
+        inventory.updates_collected = Some(true);
+        assert_eq!(
+            format_flatpaks_output(&inventory),
+            "Flatpak Apps: 0 | Remotes: 0 | Updates: 0"
+        );
+    }
 
     #[test]
     fn parses_usb_reporting_policy_update() {

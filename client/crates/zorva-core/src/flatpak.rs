@@ -110,9 +110,15 @@ pub struct FlatpakInventory {
     /// Configured Flatpak remotes.
     #[serde(default)]
     pub remotes: Vec<FlatpakRemote>,
+    /// Whether remote enumeration succeeded; absent in older reports.
+    #[serde(default)]
+    pub remotes_collected: Option<bool>,
     /// Pending Flatpak updates.
     #[serde(default)]
     pub updates: Vec<FlatpakUpdate>,
+    /// Whether update enumeration succeeded; absent in older reports.
+    #[serde(default)]
+    pub updates_collected: Option<bool>,
 }
 
 impl FlatpakInventory {
@@ -137,7 +143,9 @@ impl FlatpakInventory {
             runtimes: Vec::new(),
             runtimes_collected: false,
             remotes,
+            remotes_collected: Some(true),
             updates,
+            updates_collected: Some(true),
         }
     }
 }
@@ -169,5 +177,7 @@ mod tests {
         let inventory: FlatpakInventory = serde_json::from_str(old).unwrap();
         assert_eq!(inventory.runtimes, Vec::new());
         assert!(!inventory.runtimes_collected);
+        assert_eq!(inventory.remotes_collected, None);
+        assert_eq!(inventory.updates_collected, None);
     }
 }
