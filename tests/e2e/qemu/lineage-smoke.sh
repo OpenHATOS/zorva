@@ -6,6 +6,7 @@ if [[ "${ZORVA_LINEAGE_TIMED:-}" != 1 ]]; then
 fi
 # Run one disposable Fedora guest with 1 vCPU and 1.5 GiB of RAM.
 # Build debug binaries first, or set ZORVA_LINEAGE_AGENT_RPM to an agent RPM.
+# Set ZORVA_LINEAGE_SELINUX=1 with an RPM to build and test the current policy.
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 base="$root/target/qemu-cache/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2"
 run_dir=$(mktemp -d "$root/target/lineage-vm-XXXXXX")
@@ -13,7 +14,7 @@ vm_pid=
 cleanup() {
     result=$?
     if [[ -n "$vm_pid" ]]; then kill "$vm_pid" 2>/dev/null || true; wait "$vm_pid" 2>/dev/null || true; fi
-    rm -f -- "$run_dir/id" "$run_dir/id.pub" "$run_dir/seed/user-data" "$run_dir/seed.iso" "$run_dir/guest.qcow2"
+    rm -f -- "$run_dir/id" "$run_dir/id.pub" "$run_dir/seed/user-data" "$run_dir/seed.iso" "$run_dir/guest.qcow2" "$run_dir/policy-source.tar"
     echo "Artifacts: $run_dir"
     exit "$result"
 }
@@ -21,7 +22,13 @@ trap cleanup EXIT
 test -r /dev/kvm && test -w /dev/kvm
 test -f "$base"
 printf 'Source: %s\n' "$(git -C "$root" rev-parse HEAD)"
+if ! git -C "$root" diff --quiet HEAD -- client; then
+    echo 'Warning: client source has uncommitted changes.'
+fi
 rpm_path="${ZORVA_LINEAGE_AGENT_RPM:-}"
+selinux="${ZORVA_LINEAGE_SELINUX:-0}"
+[[ "$selinux" == 0 || "$selinux" == 1 ]] || { echo 'ZORVA_LINEAGE_SELINUX must be 0 or 1' >&2; exit 1; }
+[[ "$selinux" == 0 || -n "$rpm_path" ]] || { echo 'SELinux mode requires an agent RPM' >&2; exit 1; }
 if [[ -n "$rpm_path" ]]; then
     test -f "$rpm_path"
     rpm_path="$(realpath "$rpm_path")"
@@ -70,14 +77,37 @@ mode=debug
 if [[ -n "$rpm_path" ]]; then
     mode=rpm
     scp -q "${ssh_opts[@]}" -P "$port" "$rpm_path" fedora@127.0.0.1:/tmp/zorva-lineage.rpm
+    if [[ "$selinux" == 1 ]]; then
+        tar -cf "$run_dir/policy-source.tar" -C "$root/client" deploy/selinux/mdm_serviced.te \
+            deploy/selinux/mdm_serviced.fc deploy/selinux/mdm_serviced.if \
+            deploy/rpm/zorva-agent-selinux.spec LICENSE-MIT LICENSE-APACHE
+        sha256sum "$run_dir/policy-source.tar"
+        scp -q "${ssh_opts[@]}" -P "$port" "$run_dir/policy-source.tar" fedora@127.0.0.1:/tmp/policy-source.tar
+    fi
 else
     scp -q "${ssh_opts[@]}" -P "$port" "$root/client/target/debug/zorvad" "$root/client/target/debug/zorva-cli" fedora@127.0.0.1:/tmp/
 fi
-ssh "${ssh_opts[@]}" -p "$port" fedora@127.0.0.1 "sudo bash -s -- $mode" <<'GUEST'
+ssh "${ssh_opts[@]}" -p "$port" fedora@127.0.0.1 "sudo bash -s -- $mode $selinux" <<'GUEST'
 set -euo pipefail
+trap 'journalctl -u zorvad -u auditd -n 80 --no-pager || true; if command -v ausearch >/dev/null; then ausearch -m AVC,USER_AVC -ts boot 2>/dev/null | tail -80 || true; fi' ERR
 install -d /run/zorva /var/lib/zorva /tmp/zorva-lineage-watch
 if [[ "$1" == rpm ]]; then
   dnf5 -y --setopt=max_parallel_downloads=1 install /tmp/zorva-lineage.rpm
+  if [[ "$2" == 1 ]]; then
+    [[ "$(getenforce)" == Enforcing ]]
+    dnf5 -y --setopt=max_parallel_downloads=1 install rpm-build make selinux-policy-devel policycoreutils-python-utils audit
+    install -d /tmp/policy-source /tmp/policy-rpmbuild
+    tar -xf /tmp/policy-source.tar -C /tmp/policy-source
+    version=$(rpm -qp --qf '%{VERSION}' /tmp/zorva-lineage.rpm)
+    rpmbuild -bb /tmp/policy-source/deploy/rpm/zorva-agent-selinux.spec \
+      --define '_topdir /tmp/policy-rpmbuild' --define 'debug_package %{nil}' \
+      --define "zorva_version $version" --define 'zorva_workspace /tmp/policy-source'
+    mapfile -t policies < <(find /tmp/policy-rpmbuild/RPMS -name 'zorva-agent-selinux-*.rpm' -type f)
+    [[ "${#policies[@]}" == 1 ]]
+    sha256sum "${policies[0]}"
+    dnf5 -y --setopt=max_parallel_downloads=1 install "${policies[0]}"
+    systemctl start auditd
+  fi
   cli=/usr/bin/zorva-cli
   service=zorvad
   install -d /etc/systemd/system/zorvad.service.d
@@ -93,6 +123,27 @@ Environment=ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true
 UNIT
   systemctl daemon-reload
   systemctl start "$service"
+  if [[ "$2" == 1 ]]; then
+    [[ "$(getenforce)" == Enforcing ]]
+    domain_ready=false
+    for _ in $(seq 1 30); do
+      service_pid=$(systemctl show --property=MainPID --value "$service")
+      domain=$(tr -d '\000' 2>/dev/null < "/proc/$service_pid/attr/current" || true)
+      if [[ "$domain" == *:mdm_serviced_t:* ]]; then domain_ready=true; break; fi
+      if ! systemctl is-active --quiet "$service"; then break; fi
+      sleep 1
+    done
+    if [[ "$domain_ready" != true ]]; then
+      echo "error: agent did not enter mdm_serviced_t (PID $service_pid, context $domain)" >&2
+      systemctl status "$service" --no-pager || true
+      exit 1
+    fi
+    if semanage permissive -l | awk '{print $1}' | grep -qx mdm_serviced_t; then
+      echo 'error: agent SELinux domain is permissive' >&2
+      exit 1
+    fi
+    echo 'The packaged agent runs in the enforcing mdm_serviced_t domain.'
+  fi
 else
   install -m 0755 /tmp/zorvad /usr/local/sbin/zorvad
   install -m 0755 /tmp/zorva-cli /usr/local/bin/zorva-cli
@@ -124,21 +175,26 @@ assert result.returncode != 0, 'untrusted fixture was not blocked'
 PY
 found=false
 for _ in $(seq 1 30); do
-    if "$cli" protect events --json | python3 -c '
+    result=0
+    "$cli" protect events --json | python3 -c '
 import json,sys
 events=json.load(sys.stdin)
 for event in events:
     if event.get("target") != "/tmp/zorva-lineage-watch/fixture" or event.get("kind") != "execution_blocked": continue
     context=event.get("process") or {}
     chain=context.get("ancestors",[])+[context.get("process",{})]
-    assert context.get("lineage_complete") is True, context
+    if context.get("lineage_complete") is not True:
+        print("Incomplete observed chain; oldest parent PID:",chain[0].get("ppid"), file=sys.stderr)
+        sys.exit(2)
     assert len(chain) >= 9, len(chain)
     assert all(chain[i]["ppid"] == chain[i-1]["pid"] for i in range(1,len(chain))), chain
     assert all("cmdline" not in node for node in context.get("ancestors",[])), context
     print("Verified blocked execution with",len(chain)-1,"ordered ancestors")
     sys.exit(0)
 sys.exit(1)
-'; then found=true; break; fi
+' || result=$?
+    if [[ "$result" == 0 ]]; then found=true; break; fi
+    if [[ "$result" == 2 ]]; then break; fi
     sleep 1
 done
 [[ "$found" == true ]]
@@ -146,6 +202,15 @@ digest=$(sha256sum /tmp/zorva-lineage-watch/fixture | cut -d ' ' -f 1)
 curl -fsS --unix-socket /run/zorva/zorva.sock -o /dev/null -H 'Content-Type: application/json' \
     --data-binary "{\"kind\":\"sha256\",\"value\":\"$digest\",\"action\":\"allow\"}" http://localhost/v1/protect/rules
 /tmp/zorva-lineage-watch/fixture
+if [[ "$2" == 1 ]]; then
+  ausearch -m AVC,USER_AVC -ts boot > /tmp/lineage-avc.log 2>/dev/null || true
+  if grep -q ':mdm_serviced_t:' /tmp/lineage-avc.log; then
+    cat /tmp/lineage-avc.log >&2
+    echo 'error: agent SELinux denials occurred during the test' >&2
+    exit 1
+  fi
+  echo 'No agent SELinux denials were recorded.'
+fi
 echo 'PASS: Fedora fanotify blocked, recorded deep lineage, and allowed the hash exception.'
 systemctl stop "$service"
 GUEST
