@@ -37,6 +37,7 @@ pub(crate) struct MemoryAlertsState {
     pub channels: HashMap<String, StoredAlertChannel>,
     pub dedup_cache: HashMap<(String, String), DateTime<Utc>>,
     pub deliveries: Vec<AlertDeliveryRecord>,
+    pub digests: Vec<crate::alert_digest::QueuedAlert>,
 }
 
 /// Lists recent alert delivery attempts (admin-only).
@@ -229,6 +230,10 @@ pub(crate) async fn delete_channel(
                     "alert channel {channel_id} not found"
                 )));
             }
+            guard
+                .alerts
+                .digests
+                .retain(|item| item.channel_id != channel_id);
         }
     }
 
@@ -300,6 +305,10 @@ pub(crate) fn dispatch_alert_background(
 ///
 /// Returns an error if channel configuration or delivery history cannot be read or stored.
 /// Failed sends are recorded and excluded from the returned count.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatch applies channel rules and records each delivery"
+)]
 pub(crate) async fn dispatch_alert_now(
     store: &DeviceStore,
     master_key: &[u8; 32],
@@ -320,10 +329,15 @@ pub(crate) async fn dispatch_alert_now(
         {
             continue;
         }
-        if ch.view.daily_digest && payload.event_kind != AlertEventKind::TamperEvent {
-            continue;
-        }
-        if is_in_quiet_hours(hour_utc, ch.view.quiet_start_hour, ch.view.quiet_end_hour) {
+        let digest = ch.view.daily_digest
+            && matches!(
+                payload.event_kind,
+                AlertEventKind::DeviceNonCompliantOrStale
+                    | AlertEventKind::ExceptionExpiringSoon
+                    | AlertEventKind::CertOrTokenExpiring
+            );
+        if !digest && is_in_quiet_hours(hour_utc, ch.view.quiet_start_hour, ch.view.quiet_end_hour)
+        {
             continue;
         }
 
@@ -339,6 +353,18 @@ pub(crate) async fn dispatch_alert_now(
             if should_deduplicate(last_sent, now, ch.view.dedup_window_secs) {
                 continue;
             }
+        }
+
+        if digest {
+            crate::alert_digest::enqueue(
+                store,
+                &ch.view.channel_id,
+                payload,
+                now,
+                ch.view.dedup_window_secs,
+            )
+            .await?;
+            continue;
         }
 
         let mut last_err = None;
@@ -403,10 +429,21 @@ pub(crate) async fn dispatch_alert_now(
     Ok(delivered)
 }
 
-async fn deliver_to_channel(
+pub(crate) async fn deliver_to_channel(
     ch: &StoredAlertChannel,
     master_key: &[u8; 32],
     payload: &AlertPayload,
+) -> Result<(), String> {
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    deliver_message(ch, master_key, &payload.title, &payload.message, body).await
+}
+
+pub(crate) async fn deliver_message(
+    ch: &StoredAlertChannel,
+    master_key: &[u8; 32],
+    title: &str,
+    message: &str,
+    body: Vec<u8>,
 ) -> Result<(), String> {
     let secret = ch
         .sealed_secret
@@ -422,7 +459,7 @@ async fn deliver_to_channel(
                 .recipient
                 .as_deref()
                 .ok_or_else(|| "missing SMTP recipient".to_owned())?;
-            send_smtp_alert(&ch.view.target, rcpt, &payload.title, &payload.message).await
+            send_smtp_alert(&ch.view.target, rcpt, title, message).await
         }
         AlertChannelKind::Ntfy => {
             let client = reqwest::Client::builder()
@@ -431,8 +468,8 @@ async fn deliver_to_channel(
                 .map_err(|e| e.to_string())?;
             let mut req = client
                 .post(&ch.view.target)
-                .header("Title", &payload.title)
-                .body(payload.message.clone());
+                .header("Title", title)
+                .body(message.to_owned());
             if let Some(tok) = secret {
                 req = req.bearer_auth(tok);
             }
@@ -443,7 +480,6 @@ async fn deliver_to_channel(
             Ok(())
         }
         AlertChannelKind::Webhook => {
-            let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -523,7 +559,9 @@ async fn expect_smtp_code(
     Err(format!("SMTP connection closed before {prefix}"))
 }
 
-async fn load_all_channels(store: &DeviceStore) -> Result<Vec<StoredAlertChannel>, ApiError> {
+pub(crate) async fn load_all_channels(
+    store: &DeviceStore,
+) -> Result<Vec<StoredAlertChannel>, ApiError> {
     match store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(

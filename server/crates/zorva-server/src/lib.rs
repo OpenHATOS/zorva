@@ -5,6 +5,7 @@
 //! and processing sync requests from `mdm-serviced`.
 
 pub mod admin_auth;
+mod alert_digest;
 mod alerts;
 mod api_schema;
 pub mod backup;
@@ -1038,6 +1039,7 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
     if let Some(webhook) = webhooks::config() {
         webhook_outbox::start(state.store.clone(), webhook);
     }
+    alert_digest::start(state.store.clone(), state.escrow_master_key);
     let mut app = build_router(state, &config.cors_origins);
     if let Some(directory) = &config.console_dir {
         app = with_console(app, directory);

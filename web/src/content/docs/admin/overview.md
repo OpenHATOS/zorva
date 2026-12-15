@@ -1033,6 +1033,20 @@ A wildcard advisory without an ecosystem is ignored.
 Use `systemctl status zorva-advisory-refresh.timer` and
 `journalctl -u zorva-advisory-refresh.service` to check its status.
 
+Alert channels with `daily_digest` enabled batch device noncompliance and stale
+state, expiring exceptions, and expiring certificates or tokens. Other events,
+including tamper and critical or high check failures, are sent individually.
+Individual alerts that occur during quiet hours are suppressed.
+The server sends digest batches after 00:00 UTC and outside the channel's quiet
+hours. Each batch contains up to 100 events; a backlog can require several
+minutes to clear. Failed batches are retried. PostgreSQL retains queued events
+across restarts; the in-memory development store does not. Pending PostgreSQL
+events are not pruned automatically. A delivery may be repeated if the server
+stops after the receiver accepts it but before the server records success.
+For webhook channels, a digest is a JSON object with `kind` set to
+`daily_digest` and an `events` array of the usual alert payloads. If the channel
+has a secret, the webhook is signed.
+
 Event-triggered administrator alert delivery history is available at
 `GET /api/v1/alerts/deliveries`, newest first, with up to 1,000 records.
 PostgreSQL stores delivery results and uses successful deliveries for the
