@@ -176,6 +176,19 @@ pub(super) async fn refresh(
     }
 }
 
+fn management_bootstrap_present(inner: &crate::InnerState) -> bool {
+    inner.management_bootstrap.is_some() || inner.pending_bootstrap.is_some()
+}
+
+fn allow_mesh_update(inner: &crate::InnerState) -> Result<(), String> {
+    if management_bootstrap_present(inner) {
+        return Err(
+            "mesh update paused: private management peer cannot yet be preserved".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 async fn sync(
     state: &ServiceState,
     url: &str,
@@ -183,6 +196,7 @@ async fn sync(
     cert: &ClientCertBundle,
     mesh: &mut MeshRuntime,
 ) -> Result<(), String> {
+    allow_mesh_update(&*state.inner.read().await)?;
     let path = mesh.key.clone();
     let wireguard_public_key = tokio::task::spawn_blocking(move || wireguard_public_key(&path))
         .await
@@ -255,6 +269,7 @@ async fn sync(
     {
         return Err("enrollment changed before the mesh map could be applied".to_owned());
     }
+    allow_mesh_update(&current)?;
     let key = mesh.key.clone();
     let port = mesh.endpoint.port();
     let records = std::mem::take(&mut map.payload.dns_records);
@@ -282,6 +297,13 @@ pub(super) async fn clear(state: &ServiceState, stop: bool) {
     mesh.stopped |= stop;
     mesh.relay = None;
     mesh.dns.replace(&[]);
+    let current = state.inner.read().await;
+    if stop
+        && current.device.enrollment != EnrollmentState::Revoked
+        && management_bootstrap_present(&current)
+    {
+        return;
+    }
     match tokio::task::spawn_blocking(remove_owned_interface).await {
         Ok(Ok(())) => mesh.status = MeshDataplaneStatus::default(),
         Ok(Err(error)) => tracing::warn!(%error, "could not remove mesh interface"),
@@ -292,6 +314,94 @@ pub(super) async fn clear(state: &ServiceState, stop: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    #[tokio::test]
+    async fn bootstrap_blocks_mesh_update() {
+        let state = ServiceState::new(&crate::ServiceConfig::default());
+        let mut inner = state.inner.write().await;
+        assert!(allow_mesh_update(&inner).is_ok());
+        inner.management_bootstrap = Some(crate::tests::test_signed_bootstrap(inner.device.id));
+        assert!(
+            allow_mesh_update(&inner)
+                .unwrap_err()
+                .contains("private management peer")
+        );
+        inner.pending_bootstrap = inner.management_bootstrap.take();
+        assert!(allow_mesh_update(&inner).is_err());
+        let device = inner.device.id;
+        drop(inner);
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let public = STANDARD
+            .decode(state.identity_key.public_key_b64())
+            .unwrap();
+        let cert = ca.issue_client_cert(device, &public, 3600).unwrap();
+        let key_dir =
+            std::env::temp_dir().join(format!("zorva-mesh-blocked-{}", uuid::Uuid::new_v4()));
+        let mut mesh = MeshRuntime::new("127.0.0.1:51820".parse().unwrap(), &key_dir, None);
+        let error = sync(&state, "https://127.0.0.1", device, &cert, &mut mesh)
+            .await
+            .unwrap_err();
+        assert!(error.contains("private management peer"));
+        assert!(!mesh.key.exists());
+        let mut inner = state.inner.write().await;
+        inner.pending_bootstrap = None;
+        assert!(allow_mesh_update(&inner).is_ok());
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires disposable user, mount, and network namespaces with namespace-local sysfs, ip, nft, and dummy"]
+    async fn shutdown_retains_bootstrap_interface_but_unenrollment_removes_it() {
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        assert!(
+            std::process::Command::new("ip")
+                .args(["link", "add", "wg-mdm0", "type", "dummy"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("ip")
+                .args([
+                    "link",
+                    "set",
+                    "dev",
+                    "wg-mdm0",
+                    "alias",
+                    "zorva-managed-mesh"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config = crate::ServiceConfig {
+            mesh_endpoint: Some("127.0.0.1:51820".parse().unwrap()),
+            state_path: Some(
+                std::env::temp_dir().join(format!("zorva-shutdown-{}", uuid::Uuid::new_v4())),
+            ),
+            ..crate::ServiceConfig::default()
+        };
+        let state = ServiceState::new(&config);
+        {
+            let mut inner = state.inner.write().await;
+            inner.device.enrollment = EnrollmentState::Enrolled;
+            inner.management_bootstrap = Some(crate::tests::test_signed_bootstrap(inner.device.id));
+        }
+        clear(&state, true).await;
+        assert!(std::path::Path::new("/sys/class/net/wg-mdm0").exists());
+        {
+            let mut inner = state.inner.write().await;
+            inner.management_bootstrap = None;
+            inner.device.enrollment = EnrollmentState::Revoked;
+        }
+        clear(&state, false).await;
+        assert!(!std::path::Path::new("/sys/class/net/wg-mdm0").exists());
+    }
 
     #[tokio::test]
     async fn certificate_issuance_requires_root_unix_credentials() {

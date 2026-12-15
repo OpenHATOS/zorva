@@ -1048,9 +1048,11 @@ The current public bootstrap derives a tunnel address from the device identifier
 Different devices can receive the same address, and mesh registration can select
 a different address. Do not rely on public bootstrap for multiple devices until
 the server has a shared, collision-safe allocation and recovery mechanism.
-Applying a mesh map can also replace the management peer and interrupt sync.
-Keep the optional mesh runtime disabled on publicly bootstrapped devices until
-the management peer is preserved across mesh updates.
+The agent pauses mesh updates for a device with a saved or pending management
+bootstrap. The mesh status explains why. This prevents a mesh update from
+replacing the management peer until the agent can preserve and verify that path.
+On normal agent shutdown, the existing bootstrap interface stays present. A
+reboot can still remove the interface; automatic restoration is not yet available.
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the

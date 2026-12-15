@@ -5090,7 +5090,7 @@ mod tests {
         assert_eq!(run_resp.status(), StatusCode::OK);
     }
 
-    fn test_signed_bootstrap(
+    pub(super) fn test_signed_bootstrap(
         device_id: DeviceId,
     ) -> zorva_core::enrollment::SignedWireGuardBootstrap {
         zorva_core::enrollment::SignedWireGuardBootstrap {
