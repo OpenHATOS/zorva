@@ -142,6 +142,8 @@ assert [x['package'] for x in a['findings']] == [f'org.example.User{first}']
 assert [x['package'] for x in b['findings']] == [f'org.example.User{second}']
 assert [x['uid'] for x in a['user_flatpak_coverage']] == [int(first)]
 assert [x['uid'] for x in b['user_flatpak_coverage']] == [int(second)]
+assert f'CVE-2026-12340:org.example.User{first}' in a['unsupported_range_advisories']
+assert f'CVE-2026-12341:org.example.User{second}' in b['unsupported_range_advisories']
 PY
 printf 'PASS: OSV matches remain scoped to the socket user\n'
 GUEST
