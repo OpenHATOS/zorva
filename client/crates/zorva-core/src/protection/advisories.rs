@@ -871,11 +871,32 @@ pub fn advisories_from_osv_json(text: &str) -> Result<Vec<VulnAdvisory>, String>
     Ok(advisories)
 }
 
+/// Returns the canonical uppercase CVE identifier, if the syntax is valid.
+#[must_use]
+pub fn normalize_cve_id(value: &str) -> Option<String> {
+    let upper = value.trim().to_ascii_uppercase();
+    let mut parts = upper.split('-');
+    let (Some("CVE"), Some(year), Some(number), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && (4..=19).contains(&number.len())
+        && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(upper)
+    } else {
+        None
+    }
+}
+
 /// Reads a CVE list or the CISA known-exploited vulnerabilities catalog.
 ///
 /// # Errors
 ///
-/// Returns a message when the JSON is malformed.
+/// Returns a message when the JSON, CVE identifiers, or declared count are invalid.
 pub fn known_exploited_from_json(text: &str) -> Result<std::collections::BTreeSet<String>, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|err| format!("invalid KEV JSON: {err}"))?;
@@ -888,14 +909,21 @@ pub fn known_exploited_from_json(text: &str) -> Result<std::collections::BTreeSe
                 .and_then(serde_json::Value::as_array)
         })
         .ok_or_else(|| "KEV JSON contains no CVE list".to_owned())?;
+    if let Some(count) = value.get("count") {
+        let declared = count
+            .as_u64()
+            .ok_or_else(|| "invalid KEV catalog count".to_owned())?;
+        if usize::try_from(declared).ok() != Some(items.len()) {
+            return Err("KEV catalog count does not match its entries".to_owned());
+        }
+    }
     items
         .iter()
         .map(|item| {
             item.as_str()
                 .or_else(|| item.get("cveID").and_then(serde_json::Value::as_str))
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| "KEV entry has no CVE identifier".to_owned())
+                .and_then(normalize_cve_id)
+                .ok_or_else(|| "KEV entry has an invalid CVE identifier".to_owned())
         })
         .collect()
 }
@@ -909,7 +937,7 @@ pub fn annotate_known_exploited(
         advisory.known_exploited = advisory
             .cves
             .iter()
-            .any(|cve| known_exploited.contains(cve));
+            .any(|cve| normalize_cve_id(cve).is_some_and(|id| known_exploited.contains(&id)));
     }
 }
 
@@ -937,6 +965,29 @@ mod tests {
             known_exploited: false,
             remediation: None,
         }
+    }
+
+    #[test]
+    fn kev_catalog_rejects_invalid_ids_and_inconsistent_counts() {
+        let known = known_exploited_from_json(
+            r#"{"count":1,"vulnerabilities":[{"cveID":" cve-2026-12345 "}]}"#,
+        )
+        .unwrap();
+        assert!(known.contains("CVE-2026-12345"));
+        let mut findings = vec![advisory("example", "2")];
+        findings[0].cves = vec!["cve-2026-12345".into()];
+        annotate_known_exploited(&mut findings, &known);
+        assert!(findings[0].known_exploited);
+        for invalid in [
+            r#"{"count":2,"vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,
+            r#"{"count":"1","vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,
+            r#"["CVE-2026-12345", "invalid"]"#,
+            r#"["CVE-26-12345"]"#,
+            r#"["CVE-2026-123"]"#,
+        ] {
+            assert!(known_exploited_from_json(invalid).is_err(), "{invalid}");
+        }
+        assert!(known_exploited_from_json("[]").unwrap().is_empty());
     }
 
     #[test]

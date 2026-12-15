@@ -2135,8 +2135,12 @@ mod tests {
         let kev_path = directory.path().join("kev.json");
         std::fs::write(&path, r#"{"vulns":[]}"#).unwrap();
         std::fs::write(&kev_path, "[]").unwrap();
-        assert!(super::write_advisory_caches(&path, "invalid", Some(r#"["CVE-2026-1"]"#)).is_err());
+        assert!(
+            super::write_advisory_caches(&path, "invalid", Some(r#"["CVE-2026-0001"]"#)).is_err()
+        );
         assert!(super::write_advisory_caches(&path, r#"{"vulns":[]}"#, Some("invalid")).is_err());
+        let incomplete = r#"{"count":2,"vulnerabilities":[{"cveID":"CVE-2026-0001"}]}"#;
+        assert!(super::write_advisory_caches(&path, r#"{"vulns":[]}"#, Some(incomplete)).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"vulns":[]}"#);
         assert_eq!(std::fs::read_to_string(&kev_path).unwrap(), "[]");
     }
@@ -2148,7 +2152,7 @@ mod tests {
         let kev_path = directory.path().join("kev.json");
         std::fs::create_dir(&path).unwrap();
         std::fs::write(&kev_path, "[]").unwrap();
-        let new_kev = r#"["CVE-2026-1"]"#;
+        let new_kev = r#"["CVE-2026-0001"]"#;
         assert!(super::write_advisory_caches(&path, r#"{"vulns":[]}"#, Some(new_kev)).is_err());
         assert_eq!(std::fs::read_to_string(kev_path).unwrap(), new_kev);
     }

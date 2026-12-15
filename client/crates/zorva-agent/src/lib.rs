@@ -1548,7 +1548,10 @@ fn package_advisory_report(
                 advisory
                     .cves
                     .iter()
-                    .filter(|cve| known.contains(*cve))
+                    .filter(|cve| {
+                        zorva_core::protection::advisories::normalize_cve_id(cve)
+                            .is_some_and(|id| known.contains(&id))
+                    })
                     .cloned()
                     .collect()
             });
@@ -3553,7 +3556,7 @@ mod tests {
             id: "FEDORA-TEST".into(),
             title: "Security update".into(),
             severity: zorva_core::AdvisorySeverity::Important,
-            cves: vec!["CVE-2026-12345".into(), "CVE-2026-54321".into()],
+            cves: vec!["cve-2026-12345".into(), "CVE-2026-54321".into()],
             packages: vec!["example".into()],
             issued_at: None,
         };
@@ -3593,9 +3596,13 @@ mod tests {
         assert!(report.kev_updated_at.is_some());
         assert_eq!(
             report.advisories[0].known_exploited_cves,
-            ["CVE-2026-12345"]
+            ["cve-2026-12345"]
         );
-        std::fs::write(dir.join("kev.json"), "invalid").unwrap();
+        std::fs::write(
+            dir.join("kev.json"),
+            r#"{"count":2,"vulnerabilities":[{"cveID":"CVE-2026-12345"}]}"#,
+        )
+        .unwrap();
         let response = app.oneshot(request()).await.unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
