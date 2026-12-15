@@ -578,7 +578,7 @@ Environment=ZORVA_PROTECTION_FIM_PATHS=/etc/sudoers.d
 Environment=ZORVA_PROTECTION_FIM_INTERVAL_SECS=2
 Environment=ZORVA_PROTECTION_USB_MODE=allowlist
 Environment=ZORVA_PROTECTION_USB_ALLOWLIST=0000:0000
-Environment=ZORVA_PROTECTION_USB_INTERVAL_SECS=1
+Environment=ZORVA_PROTECTION_USB_INTERVAL_SECS=3600
 Environment=ZORVA_PROTECTION_SNAPSHOT_SOURCE=/var/lib/zorva/rollback-vm/documents
 Environment=ZORVA_PROTECTION_SNAPSHOT_DIRECTORY=/var/lib/zorva/rollback-vm/snapshots
 Environment=ZORVA_PROTECTION_PROCESS_MONITOR=true
@@ -1154,7 +1154,8 @@ echo "  Startup configuration audit recorded the local change and exposed it to 
 
 REMOTE_PROTECTION
 
-# Hotplug a QEMU USB keyboard and expect an allowlist decision.
+# Hotplug a QEMU USB keyboard and expect an allowlist decision. The long
+# fallback interval makes this exercise the hotplug notification path.
 python3 - "$RUN_DIR/client-qmp" <<'PY'
 import json
 import socket
@@ -1209,7 +1210,7 @@ if [[ "$usb_found" != true ]]; then
     echo "error: no USB hotplug event was recorded" >&2
     exit 1
 fi
-echo "  USB hotplug was detected and blocked by the allowlist policy."
+echo "  USB hotplug was detected and reported as a block decision (not enforced)."
 REMOTE_USB_ASSERT
 
 echo "  Opening the installed Zorva desktop app as the device user..."
