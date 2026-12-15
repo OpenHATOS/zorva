@@ -838,6 +838,39 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                         "Warning: Flatpak runtime inventory was not available for this report."
                     );
                 }
+                for user in &inventory.user_inventories {
+                    eprintln!(
+                        "User {} Flatpak inventory received {}.",
+                        user.uid, user.received_at
+                    );
+                    if !user.apps_collected || !user.runtimes_collected {
+                        eprintln!(
+                            "Warning: User {} Flatpak inventory was incomplete.",
+                            user.uid
+                        );
+                    }
+                    let missing_apps = user
+                        .apps
+                        .iter()
+                        .filter(|app| !flatpak_version_known(&app.version))
+                        .count();
+                    let missing_runtimes = user
+                        .runtimes
+                        .iter()
+                        .filter(|runtime| {
+                            runtime
+                                .version
+                                .as_deref()
+                                .is_none_or(|version| !flatpak_version_known(version))
+                        })
+                        .count();
+                    if missing_apps > 0 || missing_runtimes > 0 {
+                        eprintln!(
+                            "Warning: User {} has {missing_apps} Flatpak application(s) and {missing_runtimes} runtime(s) without a usable version.",
+                            user.uid
+                        );
+                    }
+                }
             } else {
                 eprintln!("Warning: Flatpak inventory was not available for this report.");
             }
@@ -1627,6 +1660,31 @@ fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
             "  {} ({}) {} [{}]",
             app.app_id, app.version, app.origin, app.branch
         );
+    }
+    for user in &inv.user_inventories {
+        let _ = writeln!(
+            out,
+            "  User {} (received {}): applications {}, runtimes {}",
+            user.uid,
+            user.received_at,
+            if user.apps_collected {
+                user.apps.len().to_string()
+            } else {
+                "unknown".to_owned()
+            },
+            if user.runtimes_collected {
+                user.runtimes.len().to_string()
+            } else {
+                "unknown".to_owned()
+            }
+        );
+        for app in &user.apps {
+            let _ = writeln!(
+                out,
+                "    {} ({}) {} [{}]",
+                app.app_id, app.version, app.origin, app.branch
+            );
+        }
     }
     out.trim_end().to_owned()
 }

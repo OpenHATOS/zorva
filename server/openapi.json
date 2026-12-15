@@ -2554,6 +2554,12 @@
               "boolean",
               "null"
             ]
+          },
+          "user_inventories": {
+            "items": {
+              "$ref": "#/components/schemas/SyncUserFlatpakInventorySchema"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -3372,6 +3378,46 @@
           "rpm_name",
           "key_id",
           "summary"
+        ],
+        "type": "object"
+      },
+      "SyncUserFlatpakInventorySchema": {
+        "properties": {
+          "apps": {
+            "items": {
+              "$ref": "#/components/schemas/SyncFlatpakAppSchema"
+            },
+            "type": "array"
+          },
+          "apps_collected": {
+            "type": "boolean"
+          },
+          "received_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "runtimes": {
+            "items": {
+              "$ref": "#/components/schemas/SyncFlatpakRuntimeSchema"
+            },
+            "type": "array"
+          },
+          "runtimes_collected": {
+            "type": "boolean"
+          },
+          "uid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "uid",
+          "received_at",
+          "apps_collected",
+          "apps",
+          "runtimes_collected",
+          "runtimes"
         ],
         "type": "object"
       },

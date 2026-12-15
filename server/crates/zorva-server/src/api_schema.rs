@@ -944,6 +944,18 @@ pub(crate) struct SyncFlatpakSummarySchema {
 }
 
 #[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes a user-session Flatpak inventory")]
+pub(crate) struct SyncUserFlatpakInventorySchema {
+    uid: u32,
+    #[schema(format = DateTime)]
+    received_at: String,
+    apps_collected: bool,
+    apps: Vec<SyncFlatpakAppSchema>,
+    runtimes_collected: bool,
+    runtimes: Vec<SyncFlatpakRuntimeSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes Flatpak inventory")]
 pub(crate) struct SyncFlatpakInventorySchema {
     #[schema(format = DateTime)]
@@ -965,6 +977,8 @@ pub(crate) struct SyncFlatpakInventorySchema {
     updates: Vec<SyncFlatpakUpdateSchema>,
     #[serde(default)]
     updates_collected: Option<bool>,
+    #[serde(default)]
+    user_inventories: Vec<SyncUserFlatpakInventorySchema>,
 }
 
 #[derive(utoipa::ToSchema)]

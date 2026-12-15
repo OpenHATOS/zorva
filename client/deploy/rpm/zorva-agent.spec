@@ -1,6 +1,6 @@
 Name:           zorva-agent
 Version:        %{zorva_version}
-Release:        9%{?dist}
+Release:        10%{?dist}
 Summary:        Zorva device management and endpoint protection agent
 License:        MIT OR Apache-2.0
 URL:            https://github.com/OpenHATOS/zorva
@@ -45,6 +45,12 @@ install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorva-advisory-refresh.ser
     "%{buildroot}%{_unitdir}/zorva-advisory-refresh.service"
 install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorva-advisory-refresh.timer" \
     "%{buildroot}%{_unitdir}/zorva-advisory-refresh.timer"
+install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorva-user-flatpak.service" \
+    "%{buildroot}%{_userunitdir}/zorva-user-flatpak.service"
+install -D -m 0644 "%{zorva_workspace}/deploy/systemd/zorva-user-flatpak.timer" \
+    "%{buildroot}%{_userunitdir}/zorva-user-flatpak.timer"
+install -d "%{buildroot}%{_userunitdir}/timers.target.wants"
+ln -s ../zorva-user-flatpak.timer "%{buildroot}%{_userunitdir}/timers.target.wants/zorva-user-flatpak.timer"
 ln -s zorvad.service "%{buildroot}%{_unitdir}/mdm-serviced.service"
 install -D -m 0644 "%{zorva_workspace}/deploy/polkit/org.openhatos.zorva.policy" \
     "%{buildroot}%{_datadir}/polkit-1/actions/org.openhatos.zorva.policy"
@@ -91,5 +97,8 @@ fi
 %{_unitdir}/zorvad.service
 %{_unitdir}/zorva-advisory-refresh.service
 %{_unitdir}/zorva-advisory-refresh.timer
+%{_userunitdir}/zorva-user-flatpak.service
+%{_userunitdir}/zorva-user-flatpak.timer
+%{_userunitdir}/timers.target.wants/zorva-user-flatpak.timer
 %{_prefix}/lib/tmpfiles.d/zorva-resolved.conf
 %{_datadir}/polkit-1/actions/org.openhatos.zorva.policy

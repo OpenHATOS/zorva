@@ -9,6 +9,22 @@ use zorva_ipc::DEFAULT_SERVICE_SOCKET;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--report-user-flatpaks"))
+    {
+        let report =
+            tokio::task::spawn_blocking(zorva_agent::flatpak::collect_user_flatpak_report).await?;
+        let socket = std::env::var_os("ZORVA_USER_FLATPAK_SOCKET")
+            .map_or_else(|| PathBuf::from(DEFAULT_SERVICE_SOCKET), PathBuf::from);
+        if !socket.is_absolute() {
+            return Err("ZORVA_USER_FLATPAK_SOCKET must be an absolute Unix socket path".into());
+        }
+        let socket = socket
+            .to_str()
+            .ok_or("user Flatpak socket path is not UTF-8")?;
+        let client = zorva_ipc::LocalServiceClient::new(socket)?;
+        client.report_user_flatpaks(&report).await?;
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();

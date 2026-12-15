@@ -79,6 +79,15 @@ export interface FlatpakUpdate {
   version: string | null
 }
 
+export interface UserFlatpakInventory {
+  uid: number
+  received_at: string
+  apps_collected: boolean
+  apps: FlatpakApp[]
+  runtimes_collected: boolean
+  runtimes: Array<{ runtime_id: string; name: string; version: string | null; branch: string; origin: string; installation: 'system' | 'user' }>
+}
+
 export interface FlatpakSummary {
   installed_count: number
   remotes_count: number
@@ -89,6 +98,7 @@ export interface FlatpakInventory {
   inventory_reported?: boolean
   apps_collected?: boolean
   runtimes_collected?: boolean
+  user_inventories?: UserFlatpakInventory[]
   remotes_collected?: boolean | null
   updates_collected?: boolean | null
   collected_at: string

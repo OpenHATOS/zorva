@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh this user's Flatpak inventory
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=1h
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target

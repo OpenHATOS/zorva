@@ -88,6 +88,37 @@ pub struct FlatpakSummary {
     pub updates_available_count: usize,
 }
 
+/// Inventory submitted by a user-session collector. The agent assigns the UID
+/// and timestamp from its Unix peer credentials and local clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserFlatpakInventory {
+    /// User ID reported by the operating system for the submitting process.
+    pub uid: u32,
+    /// Time when the agent received the report.
+    pub received_at: DateTime<Utc>,
+    /// Whether application enumeration completed successfully.
+    pub apps_collected: bool,
+    /// User-installed applications.
+    pub apps: Vec<FlatpakApp>,
+    /// Whether runtime enumeration completed successfully.
+    pub runtimes_collected: bool,
+    /// User-installed runtimes and extensions.
+    pub runtimes: Vec<FlatpakRuntime>,
+}
+
+/// User-session report submitted over the agent's Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserFlatpakReport {
+    /// Whether application enumeration completed successfully.
+    pub apps_collected: bool,
+    /// User-installed applications.
+    pub apps: Vec<FlatpakApp>,
+    /// Whether runtime enumeration completed successfully.
+    pub runtimes_collected: bool,
+    /// User-installed runtimes and extensions.
+    pub runtimes: Vec<FlatpakRuntime>,
+}
+
 /// Full Flatpak inventory collected from a managed device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlatpakInventory {
@@ -119,6 +150,9 @@ pub struct FlatpakInventory {
     /// Whether update enumeration succeeded; absent in older reports.
     #[serde(default)]
     pub updates_collected: Option<bool>,
+    /// Recent user-session reports. Local IPC limits these to the caller's UID.
+    #[serde(default)]
+    pub user_inventories: Vec<UserFlatpakInventory>,
 }
 
 impl FlatpakInventory {
@@ -146,6 +180,7 @@ impl FlatpakInventory {
             remotes_collected: Some(true),
             updates,
             updates_collected: Some(true),
+            user_inventories: Vec::new(),
         }
     }
 }
@@ -179,5 +214,6 @@ mod tests {
         assert!(!inventory.runtimes_collected);
         assert_eq!(inventory.remotes_collected, None);
         assert_eq!(inventory.updates_collected, None);
+        assert_eq!(inventory.user_inventories, Vec::new());
     }
 }

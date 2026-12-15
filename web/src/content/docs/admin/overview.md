@@ -1057,9 +1057,33 @@ treats a missing epoch as zero. Flatpak applications and runtimes with no usable
 version are excluded from OSV version matching; the desktop and explicit-feed
 CLI reports note incomplete coverage, including when application collection
 fails, returns malformed data, or an older agent does not report its status.
-The system agent inventories system-wide Flatpaks, including runtime extensions,
-and those visible to its own service account. Its service hides home directories, so this inventory does not
-cover Flatpaks installed separately by other users. Both reports note when
+The system agent inventories system-wide Flatpaks, including runtime extensions.
+A user-session timer also queries that user's Flatpak applications and runtimes,
+then sends their IDs, names, versions, branches and origins to the local agent.
+On enrolled devices, the agent includes recent reports and their user IDs in the
+inventory sent to the administrator. Local users can read only their own report;
+root can read all reports. The system agent does not open user home directories.
+The local agent drops reports after 24 hours or when it restarts. The server keeps
+the last synced inventory until a later inventory replaces it, so a device that
+is offline can show older user reports. Masking the timer stops new collection,
+but the agent may continue to send its last report until it expires. It does not
+erase reports already sent to the server. Users without a recent session report
+are not covered. Collection failures and entries without versions remain unknown.
+The agent accepts up to 32 recent user reports, each at most 128 KiB and 1,024
+applications and 1,024 runtimes. A larger report is rejected. User reports are
+self-reported and do not determine system compliance checks.
+
+The Fedora package enables `zorva-user-flatpak.timer` for user sessions. Existing
+sessions may need a new login or `systemctl --user daemon-reload` and a timer
+start before collection begins. A user can stop and mask it with `systemctl --user mask --now zorva-user-flatpak.timer`.
+To resume it, run `systemctl --user unmask zorva-user-flatpak.timer` and then
+`systemctl --user enable --now zorva-user-flatpak.timer`. The timer first runs
+within about four minutes and repeats hourly, with a random delay of up to two
+minutes. Use `systemctl --user list-timers zorva-user-flatpak.timer` to check it.
+If the agent uses a non-default Unix socket, set `ZORVA_USER_FLATPAK_SOCKET` to
+its absolute path in a user service override.
+
+Both reports note when
 exploitation status is unknown because the catalog is unavailable; the desktop
 also shows its update time. OSV advisories that apply to every package in an
 ecosystem match only packages in that ecosystem.

@@ -316,6 +316,16 @@
         </table>
       </div>
 
+      <div v-if="flatpaks && flatpaks.inventory_reported === true && flatpaks.user_inventories?.length" class="card">
+        <h2>User Flatpak inventories</h2>
+        <p>Reports come from user sessions and may not include users who have not reported recently.</p>
+        <div v-for="user in flatpaks.user_inventories" :key="user.uid">
+          <h3>User {{ user.uid }}</h3>
+          <p>Received {{ user.received_at }}. Applications: {{ user.apps_collected ? user.apps.length : 'unknown' }}. Runtimes: {{ user.runtimes_collected ? user.runtimes.length : 'unknown' }}.</p>
+          <ul><li v-for="app in user.apps" :key="`${app.app_id}-${app.branch}`"><code>{{ app.app_id }}</code> {{ app.version }}</li></ul>
+        </div>
+      </div>
+
       <div v-if="firmware && firmware.inventory_reported !== true" class="card">
         <h2>Hardware Firmware (fwupd)</h2>
         <p>Firmware inventory was not reported or its availability is unknown.</p>

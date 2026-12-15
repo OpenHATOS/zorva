@@ -65,6 +65,19 @@ pub struct LocalPackageInventory {
     pub rpm_inventory_last_refresh_ok: Option<bool>,
 }
 
+/// Coverage of a user-session Flatpak inventory in a vulnerability report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserFlatpakCoverage {
+    /// User ID of the submitting session.
+    pub uid: u32,
+    /// Time the agent received this report.
+    pub received_at: DateTime<Utc>,
+    /// Number of applications without a version, or none when collection failed.
+    pub apps_unversioned: Option<usize>,
+    /// Number of runtimes without a version, or none when collection failed.
+    pub runtimes_unversioned: Option<usize>,
+}
+
 /// Vulnerability matches computed from the local package inventory and OSV cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalVulnerabilities {
@@ -90,6 +103,9 @@ pub struct LocalVulnerabilities {
     /// Number of runtimes without a reported version.
     #[serde(default)]
     pub flatpak_runtimes_unversioned: usize,
+    /// Coverage of visible user-session inventories.
+    #[serde(default)]
+    pub user_flatpak_coverage: Vec<UserFlatpakCoverage>,
     /// Distinct advisories whose package ecosystem is not identified.
     #[serde(default)]
     pub unscoped_advisories: usize,
@@ -664,6 +680,26 @@ impl LocalServiceClient {
         let url = format!("{}/v1/package-advisories", self.base_url);
         let resp = self.http.get(url).send().await?;
         parse_json_response(resp).await
+    }
+
+    /// Submits the current Unix user's Flatpak inventory to the agent.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the agent rejects the report or the connection fails.
+    pub async fn report_user_flatpaks(
+        &self,
+        report: &zorva_core::UserFlatpakReport,
+    ) -> Result<(), IpcError> {
+        let url = format!("{}/v1/flatpaks/user", self.base_url);
+        let response = self.http.post(url).json(report).send().await?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(IpcError::ServiceRejected {
+                status: response.status().as_u16(),
+                body: "user inventory report rejected".to_owned(),
+            })
+        }
     }
 
     /// Fetches the latest local Flatpak application and remote inventory.

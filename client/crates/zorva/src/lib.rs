@@ -536,6 +536,11 @@ impl App {
                         _ => {}
                     }
                 }
+                for user in &report.user_flatpak_coverage {
+                    items = items.push(text(format!("User {} Flatpak inventory received {} (applications without versions: {}; runtimes without versions: {}).", user.uid, user.received_at,
+                        user.apps_unversioned.map_or_else(|| "unknown".to_owned(), |count| count.to_string()),
+                        user.runtimes_unversioned.map_or_else(|| "unknown".to_owned(), |count| count.to_string()))));
+                }
                 if report.unscoped_advisories > 0 {
                     items = items.push(text(format!(
                         "{} advisories do not identify an ecosystem; their matches are uncertain.",

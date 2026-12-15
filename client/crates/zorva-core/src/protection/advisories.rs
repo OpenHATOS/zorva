@@ -155,6 +155,29 @@ pub fn inventory_software(
                     source: PackageSource::Flatpak,
                 })
         }));
+        for user in &flatpaks.user_inventories {
+            installed.extend(
+                user.apps
+                    .iter()
+                    .filter(|app| user.apps_collected && flatpak_version_known(&app.version))
+                    .map(|app| InstalledSoftware {
+                        name: app.app_id.clone(),
+                        version: app.version.trim().to_owned(),
+                        source: PackageSource::Flatpak,
+                    }),
+            );
+            installed.extend(user.runtimes.iter().filter_map(|runtime| {
+                runtime
+                    .version
+                    .as_ref()
+                    .filter(|version| user.runtimes_collected && flatpak_version_known(version))
+                    .map(|version| InstalledSoftware {
+                        name: runtime.runtime_id.clone(),
+                        version: version.trim().to_owned(),
+                        source: PackageSource::Flatpak,
+                    })
+            }));
+        }
     }
     installed
 }

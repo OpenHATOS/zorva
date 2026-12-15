@@ -288,6 +288,43 @@ fn collect_flatpak_inventory_with(program: &std::ffi::OsStr) -> FlatpakInventory
     inventory
 }
 
+/// Enumerates only the current user's applications and runtimes.
+#[must_use]
+pub fn collect_user_flatpak_report() -> zorva_core::UserFlatpakReport {
+    collect_user_flatpak_with(std::ffi::OsStr::new("flatpak"))
+}
+
+fn collect_user_flatpak_with(program: &std::ffi::OsStr) -> zorva_core::UserFlatpakReport {
+    let apps_output = Command::new(program)
+        .args([
+            "list",
+            "--user",
+            "--app",
+            "--columns=application,name,version,branch,origin,installation,runtime",
+        ])
+        .output()
+        .ok();
+    let (apps, apps_collected) = parse_collection(apps_output, 6, parse_flatpak_apps);
+    let runtimes_output = Command::new(program)
+        .args([
+            "list",
+            "--user",
+            "--runtime",
+            "--all",
+            "--columns=application,name,version,branch,origin,installation",
+        ])
+        .output()
+        .ok();
+    let (runtimes, runtimes_collected) =
+        parse_collection(runtimes_output, 6, parse_flatpak_runtimes);
+    zorva_core::UserFlatpakReport {
+        apps_collected,
+        apps,
+        runtimes_collected,
+        runtimes,
+    }
+}
+
 /// Outcome of reconciling [`FlatpakPolicySpec`] against observed [`FlatpakInventory`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FlatpakReconcileOutcome {
@@ -450,6 +487,29 @@ esac
         assert_eq!(inventory.runtimes[0].runtime_id, "org.example.Extension");
         assert_eq!(inventory.remotes_collected, Some(false));
         assert_eq!(inventory.updates_collected, Some(true));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn user_collector_queries_only_user_installations() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory =
+            std::env::temp_dir().join(format!("zorva-user-flatpak-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let executable = directory.join("flatpak");
+        std::fs::write(&executable, r#"#!/bin/sh
+[ "$1" = list ] && [ "$2" = --user ] || exit 7
+case "$3" in
+ --app) printf 'org.example.User\tApp\t1\tstable\tremote\tuser\t\n' ;;
+ --runtime) [ "$4" = --all ] || exit 8; printf 'org.example.Runtime\tRuntime\t2\tstable\tremote\tuser\n' ;;
+ *) exit 9 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let report = collect_user_flatpak_with(executable.as_os_str());
+        assert!(report.apps_collected && report.runtimes_collected);
+        assert_eq!(report.apps[0].installation, FlatpakInstallation::User);
+        assert_eq!(report.runtimes[0].installation, FlatpakInstallation::User);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

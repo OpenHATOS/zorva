@@ -3737,6 +3737,12 @@ mod tests {
                 wire::<zorva_core::FlatpakSummary>(flatpak_summary.clone()),
             ),
             (
+                "SyncUserFlatpakInventorySchema",
+                wire::<zorva_core::UserFlatpakInventory>(
+                    serde_json::json!({"uid":1000,"received_at":"2026-01-01T00:00:00Z","apps_collected":true,"apps":[],"runtimes_collected":false,"runtimes":[]}),
+                ),
+            ),
+            (
                 "SyncFlatpakInventorySchema",
                 wire::<zorva_core::FlatpakInventory>(
                     serde_json::json!({"collected_at":"2026-01-01T00:00:00Z","summary":flatpak_summary,"apps":[],"apps_collected":true,"runtimes":[],"runtimes_collected":false,"remotes":[],"updates":[]}),
@@ -3777,7 +3783,7 @@ mod tests {
             ])
             .unwrap()
         );
-        for key in ["apps_collected", "runtimes_collected"] {
+        for key in ["apps_collected", "runtimes_collected", "user_inventories"] {
             assert!(
                 !spec["components"]["schemas"]["SyncFlatpakInventorySchema"]["required"]
                     .as_array()
@@ -4346,6 +4352,66 @@ mod tests {
         let inventory: FlatpakInventory = serde_json::from_slice(&body).unwrap();
         assert!(!inventory.apps_collected);
         assert!(!inventory.runtimes_collected);
+    }
+
+    #[tokio::test]
+    async fn user_flatpak_inventory_round_trips_through_sync_for_administrators() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let device_id = DeviceId::new();
+        let peer = enroll_test_peer(&app, device_id, "flatpak-user-fixture").await;
+        let mut request = build_test_sync_req(device_id, "flatpak-user-fixture");
+        let mut inventory = FlatpakInventory::from_parts(Utc::now(), vec![], vec![], vec![]);
+        inventory
+            .user_inventories
+            .push(zorva_core::UserFlatpakInventory {
+                uid: 1000,
+                received_at: Utc::now(),
+                apps_collected: true,
+                apps: vec![zorva_core::FlatpakApp {
+                    app_id: "org.example.User".into(),
+                    name: "App".into(),
+                    version: "1".into(),
+                    branch: "stable".into(),
+                    origin: "remote".into(),
+                    installation: zorva_core::FlatpakInstallation::User,
+                    runtime: None,
+                }],
+                runtimes_collected: true,
+                runtimes: vec![],
+            });
+        request.flatpak = Some(inventory);
+        assert_eq!(
+            test_sync(&app, peer, &request).await.status(),
+            StatusCode::OK
+        );
+        let path = format!("/api/v1/devices/{device_id}/flatpaks");
+        let anonymous = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .oneshot(
+                Request::get(&path)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let inventory: FlatpakInventory = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(inventory.user_inventories[0].uid, 1000);
+        assert_eq!(
+            inventory.user_inventories[0].apps[0].app_id,
+            "org.example.User"
+        );
     }
 
     #[tokio::test]

@@ -258,6 +258,7 @@ struct InnerState {
     packages: Option<PackageInventory>,
     rpm_inventory_last_refresh_ok: Option<bool>,
     flatpak: Option<FlatpakInventory>,
+    user_flatpaks: BTreeMap<u32, zorva_core::UserFlatpakInventory>,
     firmware: Option<FirmwareInventory>,
     active_bundle: Option<SignedPolicyBundle>,
     last_policy_sequence: u64,
@@ -484,6 +485,7 @@ impl ServiceState {
                 packages: None,
                 rpm_inventory_last_refresh_ok: None,
                 flatpak: None,
+                user_flatpaks: BTreeMap::new(),
                 firmware: None,
                 active_bundle,
                 last_policy_sequence,
@@ -1011,6 +1013,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/package-advisories", get(get_package_advisories))
         .route("/v1/vulnerabilities", get(get_vulnerabilities))
         .route("/v1/flatpaks", get(get_flatpaks))
+        .route("/v1/flatpaks/user", post(report_user_flatpaks))
         .route("/v1/firmware", get(get_firmware))
         .route("/v1/checks", get(get_local_checks))
         .route("/v1/checks/run", post(run_local_checks))
@@ -1565,22 +1568,24 @@ fn package_advisory_report(
 
 async fn get_vulnerabilities(
     State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
 ) -> Result<Json<zorva_ipc::LocalVulnerabilities>, StatusCode> {
     let (installed, sources, coverage) = {
         use zorva_core::protection::advisories::{PackageSource, inventory_software, rpm_source};
         let guard = state.inner.read().await;
-        if guard.packages.is_none() && guard.flatpak.is_none() {
+        let local_flatpak = visible_flatpak_inventory(&guard, peer_uid(peer));
+        if guard.packages.is_none() && local_flatpak.is_none() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let source = rpm_source(guard.device.platform, &guard.device.status.os_version);
         let empty = PackageInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
         let packages = guard.packages.as_ref().unwrap_or(&empty);
-        let installed = inventory_software(packages, guard.flatpak.as_ref(), &source);
+        let installed = inventory_software(packages, local_flatpak.as_ref(), &source);
         let mut sources = Vec::new();
         if guard.packages.is_some() {
             sources.push(source);
         }
-        if guard.flatpak.is_some() {
+        if local_flatpak.is_some() {
             sources.push(PackageSource::Flatpak);
         }
         (
@@ -1592,7 +1597,7 @@ async fn get_vulnerabilities(
                     .packages
                     .as_ref()
                     .map(|inventory| inventory.collected_at),
-                flatpak_included: guard.flatpak.is_some(),
+                flatpak_included: local_flatpak.is_some(),
                 flatpak_apps_unversioned: guard
                     .flatpak
                     .as_ref()
@@ -1623,6 +1628,14 @@ async fn get_vulnerabilities(
                         })
                         .count()
                 }),
+                user_flatpak_coverage: local_flatpak.as_ref().map_or_else(Vec::new, |inventory| {
+                    inventory.user_inventories.iter().map(|user| zorva_ipc::UserFlatpakCoverage {
+                        uid: user.uid,
+                        received_at: user.received_at,
+                        apps_unversioned: user.apps_collected.then(|| user.apps.iter().filter(|app| !zorva_core::protection::advisories::flatpak_version_known(&app.version)).count()),
+                        runtimes_unversioned: user.runtimes_collected.then(|| user.runtimes.iter().filter(|runtime| runtime.version.as_deref().is_none_or(|version| !zorva_core::protection::advisories::flatpak_version_known(version))).count()),
+                    }).collect()
+                }),
             },
         )
     };
@@ -1643,6 +1656,7 @@ struct VulnerabilityInventoryCoverage {
     flatpak_apps_unversioned: Option<usize>,
     flatpak_runtimes_included: bool,
     flatpak_runtimes_unversioned: usize,
+    user_flatpak_coverage: Vec<zorva_ipc::UserFlatpakCoverage>,
 }
 
 fn local_vulnerabilities(
@@ -1677,6 +1691,7 @@ fn local_vulnerabilities(
         flatpak_apps_unversioned: inventory_coverage.flatpak_apps_unversioned,
         flatpak_runtimes_included: inventory_coverage.flatpak_runtimes_included,
         flatpak_runtimes_unversioned: inventory_coverage.flatpak_runtimes_unversioned,
+        user_flatpak_coverage: inventory_coverage.user_flatpak_coverage.clone(),
         unscoped_advisories: coverage.unscoped_advisories,
         ignored_ecosystems: coverage.ignored_ecosystems,
         findings: match_scoped_advisories(installed, &advisories),
@@ -1702,15 +1717,112 @@ fn read_advisory_cache(path: &std::path::Path) -> Result<(String, chrono::DateTi
     Ok((text, updated.into()))
 }
 
-async fn get_flatpaks(State(state): State<ServiceState>) -> Json<FlatpakInventory> {
-    let guard = state.inner.read().await;
-    let inv = guard.flatpak.clone().unwrap_or_else(|| {
-        let mut inventory =
+const USER_FLATPAK_MAX_AGE_HOURS: i64 = 24;
+const USER_FLATPAK_MAX_USERS: usize = 32;
+const USER_FLATPAK_MAX_BYTES: usize = 128 * 1024;
+
+fn peer_uid(peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>) -> Option<u32> {
+    peer.and_then(|Extension(ConnectInfo(info))| info.peer.map(|credentials| credentials.uid))
+}
+
+fn fresh_user_flatpaks(
+    guard: &InnerState,
+    uid: Option<u32>,
+) -> Vec<zorva_core::UserFlatpakInventory> {
+    let cutoff = Utc::now() - chrono::Duration::hours(USER_FLATPAK_MAX_AGE_HOURS);
+    guard
+        .user_flatpaks
+        .values()
+        .filter(|report| {
+            report.received_at >= cutoff && uid.is_some_and(|uid| uid == 0 || uid == report.uid)
+        })
+        .cloned()
+        .collect()
+}
+
+fn visible_flatpak_inventory(guard: &InnerState, uid: Option<u32>) -> Option<FlatpakInventory> {
+    let reports = fresh_user_flatpaks(guard, uid);
+    if guard.flatpak.is_none() && reports.is_empty() {
+        return None;
+    }
+    let mut inventory = guard.flatpak.clone().unwrap_or_else(|| {
+        let mut empty =
             FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
-        inventory.apps_collected = false;
-        inventory.remotes_collected = Some(false);
-        inventory.updates_collected = Some(false);
-        inventory
+        empty.apps_collected = false;
+        empty.remotes_collected = Some(false);
+        empty.updates_collected = Some(false);
+        empty
+    });
+    inventory.user_inventories = reports;
+    Some(inventory)
+}
+
+async fn report_user_flatpaks(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+    Json(mut report): Json<zorva_core::UserFlatpakReport>,
+) -> Result<StatusCode, StatusCode> {
+    let uid = peer_uid(peer).ok_or(StatusCode::UNAUTHORIZED)?;
+    if serde_json::to_vec(&report)
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .len()
+        > USER_FLATPAK_MAX_BYTES
+        || report.apps.len() > 1024
+        || report.runtimes.len() > 1024
+    {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    // The sender cannot attribute its entries to a system installation.
+    for app in &mut report.apps {
+        app.installation = zorva_core::FlatpakInstallation::User;
+    }
+    for runtime in &mut report.runtimes {
+        runtime.installation = zorva_core::FlatpakInstallation::User;
+    }
+    let now = Utc::now();
+    let mut guard = state.inner.write().await;
+    let cutoff = now - chrono::Duration::hours(USER_FLATPAK_MAX_AGE_HOURS);
+    guard
+        .user_flatpaks
+        .retain(|_, item| item.received_at >= cutoff);
+    if guard
+        .user_flatpaks
+        .get(&uid)
+        .is_some_and(|previous| now - previous.received_at < chrono::Duration::seconds(10))
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if !guard.user_flatpaks.contains_key(&uid)
+        && guard.user_flatpaks.len() >= USER_FLATPAK_MAX_USERS
+    {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    guard.user_flatpaks.insert(
+        uid,
+        zorva_core::UserFlatpakInventory {
+            uid,
+            received_at: now,
+            apps_collected: report.apps_collected,
+            apps: report.apps,
+            runtimes_collected: report.runtimes_collected,
+            runtimes: report.runtimes,
+        },
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_flatpaks(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+) -> Json<FlatpakInventory> {
+    let guard = state.inner.read().await;
+    let inv = visible_flatpak_inventory(&guard, peer_uid(peer)).unwrap_or_else(|| {
+        let mut empty =
+            FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
+        empty.apps_collected = false;
+        empty.remotes_collected = Some(false);
+        empty.updates_collected = Some(false);
+        empty
     });
     Json(inv)
 }
@@ -2392,7 +2504,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         check_catalog: state.check_engine.catalog().to_vec(),
         packages: guard.packages.clone(),
         tamper_events: guard.device.status.tamper_events.clone(),
-        flatpak: guard.flatpak.clone(),
+        flatpak: visible_flatpak_inventory(&guard, Some(0)),
         firmware: guard.firmware.clone(),
         protection_events: None,
     };
@@ -2590,6 +2702,226 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn user_flatpak_reports_are_scoped_to_socket_credentials() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let app = build_router(state.clone());
+        let peer = |uid| {
+            ConnectInfo(PeerConnectInfo {
+                peer: Some(PeerCredentials {
+                    uid,
+                    gid: uid,
+                    pid: Some(123),
+                    start_time: Some(456),
+                }),
+            })
+        };
+        let body = serde_json::json!({
+            "uid": 9999, "apps_collected": true,
+            "apps": [{"app_id":"org.example.App", "name":"App", "version":"1.0", "branch":"stable", "origin":"remote", "installation":"system", "runtime":null}],
+            "runtimes_collected": true, "runtimes": []
+        }).to_string();
+        let request = || {
+            Request::post("/v1/flatpaks/user")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for uid in [1000, 1001] {
+            let mut req = request();
+            req.extensions_mut().insert(peer(uid));
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        let mut repeated = request();
+        repeated.extensions_mut().insert(peer(1000));
+        assert_eq!(
+            app.clone().oneshot(repeated).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let read = |uid| {
+            Request::get("/v1/flatpaks")
+                .extension(peer(uid))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(read(1000)).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let inventory: FlatpakInventory = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(inventory.user_inventories.len(), 1);
+        assert_eq!(inventory.user_inventories[0].uid, 1000);
+        assert_eq!(
+            inventory.user_inventories[0].apps[0].installation,
+            zorva_core::FlatpakInstallation::User
+        );
+        let response = app.clone().oneshot(read(0)).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let inventory: FlatpakInventory = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(inventory.user_inventories.len(), 2);
+        let response = app
+            .oneshot(Request::get("/v1/flatpaks").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<FlatpakInventory>(&bytes)
+                .unwrap()
+                .user_inventories,
+            Vec::new()
+        );
+        let (sync, _, _) = build_sync_payload(&state).await;
+        assert_eq!(sync.flatpak.unwrap().user_inventories.len(), 2);
+        state
+            .inner
+            .write()
+            .await
+            .user_flatpaks
+            .get_mut(&1000)
+            .unwrap()
+            .received_at = Utc::now() - chrono::Duration::hours(25);
+        let guard = state.inner.read().await;
+        assert_eq!(fresh_user_flatpaks(&guard, Some(1000)), Vec::new());
+        assert_eq!(fresh_user_flatpaks(&guard, Some(0)).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn user_flatpak_vulnerabilities_are_private_to_the_reporting_user() {
+        let dir = std::env::temp_dir().join(format!("zorva-user-osv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("osv.json");
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"org.example.App","ecosystem":"Flatpak"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"2.0"}]}]}]}"#).unwrap();
+        let state = ServiceState::new(&ServiceConfig {
+            advisory_cache_path: path,
+            ..ServiceConfig::default()
+        });
+        state.inner.write().await.flatpak = Some(FlatpakInventory::from_parts(
+            Utc::now(),
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let peer = |uid| {
+            Some(Extension(ConnectInfo(PeerConnectInfo {
+                peer: Some(PeerCredentials {
+                    uid,
+                    gid: uid,
+                    pid: None,
+                    start_time: None,
+                }),
+            })))
+        };
+        let report = zorva_core::UserFlatpakReport {
+            apps_collected: true,
+            apps: vec![zorva_core::FlatpakApp {
+                app_id: "org.example.App".into(),
+                name: "App".into(),
+                version: "1.0".into(),
+                branch: "stable".into(),
+                origin: "remote".into(),
+                installation: zorva_core::FlatpakInstallation::User,
+                runtime: None,
+            }],
+            runtimes_collected: false,
+            runtimes: vec![],
+        };
+        report_user_flatpaks(State(state.clone()), peer(1000), Json(report))
+            .await
+            .unwrap();
+        let Json(owner) = get_vulnerabilities(State(state.clone()), peer(1000))
+            .await
+            .unwrap();
+        assert_eq!(owner.findings.len(), 1);
+        assert_eq!(owner.user_flatpak_coverage[0].uid, 1000);
+        assert_eq!(owner.user_flatpak_coverage[0].runtimes_unversioned, None);
+        let Json(other) = get_vulnerabilities(State(state), peer(1001)).await.unwrap();
+        assert_eq!(other.findings, Vec::new());
+        assert_eq!(other.user_flatpak_coverage.len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_flatpak_report_uses_real_unix_peer_credentials() {
+        let directory =
+            std::env::temp_dir().join(format!("zorva-user-peer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let app = build_router(ServiceState::new(&ServiceConfig::default()));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<PeerConnectInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client =
+            zorva_ipc::LocalServiceClient::new(format!("unix://{}", path.display())).unwrap();
+        let report = zorva_core::UserFlatpakReport {
+            apps_collected: true,
+            apps: vec![],
+            runtimes_collected: true,
+            runtimes: vec![],
+        };
+        client.report_user_flatpaks(&report).await.unwrap();
+        let inventory = client.flatpaks().await.unwrap();
+        let output = std::process::Command::new("id").arg("-u").output().unwrap();
+        let uid: u32 = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(inventory.user_inventories.len(), 1);
+        assert_eq!(inventory.user_inventories[0].uid, uid);
+        server.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_flatpak_report_size_is_bounded() {
+        let state = ServiceState::new(&ServiceConfig::default());
+        let peer = Some(Extension(ConnectInfo(PeerConnectInfo {
+            peer: Some(PeerCredentials {
+                uid: 1000,
+                gid: 1000,
+                pid: None,
+                start_time: None,
+            }),
+        })));
+        let report = zorva_core::UserFlatpakReport {
+            apps_collected: true,
+            apps: vec![zorva_core::FlatpakApp {
+                app_id: "x".repeat(USER_FLATPAK_MAX_BYTES),
+                name: String::new(),
+                version: "1".into(),
+                branch: String::new(),
+                origin: String::new(),
+                installation: zorva_core::FlatpakInstallation::User,
+                runtime: None,
+            }],
+            runtimes_collected: true,
+            runtimes: vec![],
+        };
+        assert_eq!(
+            report_user_flatpaks(State(state), peer, Json(report))
+                .await
+                .unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
 
     #[tokio::test]
     async fn usb_preview_requires_authorization_and_does_not_save_policy() {

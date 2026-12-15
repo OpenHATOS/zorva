@@ -67,6 +67,11 @@ impl VulnerabilityReports {
                         "Other users’ private Flatpak installations may not be included.".into(),
                     );
                 }
+                for user in &report.user_flatpak_coverage {
+                    lines.push(format!("User {} Flatpak inventory received {} (applications without versions: {}; runtimes without versions: {}).", user.uid, user.received_at,
+                        user.apps_unversioned.map_or_else(|| "unknown".into(), |count| count.to_string()),
+                        user.runtimes_unversioned.map_or_else(|| "unknown".into(), |count| count.to_string())));
+                }
                 if report.flatpak_included && report.flatpak_apps_unversioned.is_none() {
                     lines.push("Flatpak application inventory unavailable or not reported.".into());
                 }

@@ -1,0 +1,8 @@
+[Unit]
+Description=Report this user's Flatpak inventory to the local Zorva agent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/zorvad --report-user-flatpaks
+NoNewPrivileges=yes
+TimeoutStartSec=60
