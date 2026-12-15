@@ -164,3 +164,40 @@ pub(crate) enum ExecutionOutcomeSchema {
     Audited,
     Unconfirmed,
 }
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes check exception scope")]
+pub(crate) enum ExceptionScopeSchema {
+    Fleet,
+    Device,
+    Group,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes the check exception API")]
+pub(crate) struct CreateExceptionSchema {
+    check_id: String,
+    scope_kind: ExceptionScopeSchema,
+    /// Required for device and group scopes.
+    scope_target_id: Option<String>,
+    reason: String,
+    /// Must be in the future and at most 365 days away.
+    #[schema(format = DateTime)]
+    expires_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes the check exception API")]
+pub(crate) struct CheckExceptionSchema {
+    exception_id: String,
+    check_id: String,
+    scope_kind: ExceptionScopeSchema,
+    scope_target_id: Option<String>,
+    reason: String,
+    created_by: String,
+    #[schema(format = DateTime)]
+    created_at: String,
+    #[schema(format = DateTime)]
+    expires_at: String,
+}

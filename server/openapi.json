@@ -31,6 +31,49 @@
         ],
         "type": "object"
       },
+      "CheckExceptionSchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "exception_id": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "scope_kind": {
+            "$ref": "#/components/schemas/ExceptionScopeSchema"
+          },
+          "scope_target_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "exception_id",
+          "check_id",
+          "scope_kind",
+          "reason",
+          "created_by",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "ClientCertBundleSchema": {
         "properties": {
           "ca_cert_pem": {
@@ -98,6 +141,38 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "CreateExceptionSchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "Must be in the future and at most 365 days away.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "scope_kind": {
+            "$ref": "#/components/schemas/ExceptionScopeSchema"
+          },
+          "scope_target_id": {
+            "description": "Required for device and group scopes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "check_id",
+          "scope_kind",
+          "reason",
+          "expires_at"
+        ],
         "type": "object"
       },
       "CsrEnrollRequestSchema": {
@@ -273,6 +348,14 @@
           "expires_at"
         ],
         "type": "object"
+      },
+      "ExceptionScopeSchema": {
+        "enum": [
+          "fleet",
+          "device",
+          "group"
+        ],
+        "type": "string"
       },
       "ExecutionOutcomeSchema": {
         "enum": [
@@ -924,6 +1007,194 @@
         "summary": "Revokes an existing enrollment code immediately (admin-only).",
         "tags": [
           "enrollment"
+        ]
+      }
+    },
+    "/api/v1/exceptions": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if database lookup fails.",
+        "operationId": "list_exceptions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CheckExceptionSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Configured exceptions, ordered by expiry"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists all active and recently configured check exceptions (admin-only).",
+        "tags": [
+          "exceptions"
+        ]
+      },
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] if validation or persistence fails.",
+        "operationId": "create_exception",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateExceptionSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckExceptionSchema"
+                }
+              }
+            },
+            "description": "Exception created"
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Creates a time-bounded check exception (admin-only, max 365 days).",
+        "tags": [
+          "exceptions"
+        ]
+      }
+    },
+    "/api/v1/exceptions/expiring": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] if database lookup fails.",
+        "operationId": "get_expiring_exceptions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CheckExceptionSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Active exceptions expiring within seven days"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/exceptions/expiring` — returns exceptions expiring within 7 days (admin-only).",
+        "tags": [
+          "exceptions"
+        ]
+      }
+    },
+    "/api/v1/exceptions/{exception_id}": {
+      "delete": {
+        "description": "# Errors\n\nReturns [`ApiError`] if not found or persistence fails.",
+        "operationId": "delete_exception",
+        "parameters": [
+          {
+            "description": "Exception identifier",
+            "in": "path",
+            "name": "exception_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Exception deleted"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Exception not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Deletes a check exception (admin-only) and writes an audit event.",
+        "tags": [
+          "exceptions"
         ]
       }
     },

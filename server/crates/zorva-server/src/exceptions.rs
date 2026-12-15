@@ -23,6 +23,15 @@ pub(crate) struct MemoryExceptionsState {
 /// # Errors
 ///
 /// Returns [`ApiError`] if database lookup fails.
+#[utoipa::path(
+    get, path = "/api/v1/exceptions", security(("admin_session" = [])),
+    responses(
+        (status = 200, description = "Configured exceptions, ordered by expiry", body = [crate::api_schema::CheckExceptionSchema]),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn list_exceptions(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
@@ -37,6 +46,18 @@ pub(crate) async fn list_exceptions(
 /// # Errors
 ///
 /// Returns [`ApiError`] if validation or persistence fails.
+#[utoipa::path(
+    post, path = "/api/v1/exceptions", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = crate::api_schema::CreateExceptionSchema,
+    responses(
+        (status = 201, description = "Exception created", body = crate::api_schema::CheckExceptionSchema),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn create_exception(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -117,6 +138,17 @@ pub(crate) async fn create_exception(
 /// # Errors
 ///
 /// Returns [`ApiError`] if not found or persistence fails.
+#[utoipa::path(
+    delete, path = "/api/v1/exceptions/{exception_id}", security(("admin_session" = [])),
+    params(("exception_id" = String, Path, description = "Exception identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses(
+        (status = 204, description = "Exception deleted"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role or invalid CSRF token"),
+        (status = 404, description = "Exception not found"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn delete_exception(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -179,6 +211,15 @@ pub(crate) async fn active_excepted_map_for_device(
 /// # Errors
 ///
 /// Returns [`ApiError`] if database lookup fails.
+#[utoipa::path(
+    get, path = "/api/v1/exceptions/expiring", security(("admin_session" = [])),
+    responses(
+        (status = 200, description = "Active exceptions expiring within seven days", body = [crate::api_schema::CheckExceptionSchema]),
+        (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Insufficient role"),
+        (status = 500, description = "Database failure")
+    )
+)]
 pub(crate) async fn get_expiring_exceptions(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,

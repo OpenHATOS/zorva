@@ -1086,7 +1086,11 @@ async fn healthz() -> &'static str {
     webhook_outbox::list_dead,
     webhook_outbox::retry_dead,
     reports::export_compliance_report,
-    reports::get_insurance_questionnaire
+    reports::get_insurance_questionnaire,
+    exceptions::list_exceptions,
+    exceptions::create_exception,
+    exceptions::delete_exception,
+    exceptions::get_expiring_exceptions
 ), modifiers(&AdminSessionSecurity))]
 struct ApiDoc;
 
@@ -2958,6 +2962,55 @@ mod tests {
             spec["components"]["schemas"]["InsuranceAnswerSchema"]["enum"],
             serde_json::json!(["yes", "partly", "no"])
         );
+    }
+
+    #[test]
+    fn exception_openapi_matches_wire_types_and_authentication() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let request = serde_json::json!({"check_id":"boot.secure_boot", "scope_kind":"device", "scope_target_id":"device-id", "reason":"maintenance", "expires_at":"2027-01-01T00:00:00Z"});
+        let request = serde_json::to_value(
+            serde_json::from_value::<zorva_core::CreateExceptionRequest>(request).unwrap(),
+        )
+        .unwrap();
+        let response = serde_json::json!({"exception_id":"id", "check_id":"boot.secure_boot", "scope_kind":"device", "scope_target_id":"device-id", "reason":"maintenance", "created_by":"admin", "created_at":"2026-12-01T00:00:00Z", "expires_at":"2027-01-01T00:00:00Z"});
+        let response = serde_json::to_value(
+            serde_json::from_value::<zorva_core::CheckException>(response).unwrap(),
+        )
+        .unwrap();
+        for (name, wire) in [
+            ("CreateExceptionSchema", request),
+            ("CheckExceptionSchema", response),
+        ] {
+            let properties = spec["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            assert_eq!(
+                properties.keys().collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            spec["components"]["schemas"]["ExceptionScopeSchema"]["enum"],
+            serde_json::json!(["fleet", "device", "group"])
+        );
+        for (path, method) in [
+            ("/api/v1/exceptions", "get"),
+            ("/api/v1/exceptions", "post"),
+            ("/api/v1/exceptions/expiring", "get"),
+            ("/api/v1/exceptions/{exception_id}", "delete"),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert!(operation["security"][0].get("admin_session").is_some());
+            if method != "get" {
+                assert!(
+                    operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["name"] == "x-csrf-token" && p["required"] == true)
+                );
+            }
+        }
     }
 
     #[test]
