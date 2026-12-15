@@ -369,12 +369,6 @@ impl ServiceState {
                 .and_then(|s| s.load_enrollment_token().ok().flatten())
         });
 
-        let enrollment = if api_url.is_some() {
-            EnrollmentState::Pending
-        } else {
-            EnrollmentState::Standalone
-        };
-
         let policy_keyring =
             PolicyKeyRing::from_keys(&config.trusted_policy_keys).unwrap_or_else(|err| {
                 tracing::warn!(%err, "invalid trusted policy key configuration; starting with empty keyring");
@@ -387,6 +381,13 @@ impl ServiceState {
         let pending_bootstrap = persisted
             .filter(|saved| saved.api_url == api_url)
             .and_then(|saved| saved.pending_bootstrap.clone());
+        let enrollment = if pending_bootstrap.is_some() && client_cert.is_some() {
+            EnrollmentState::Enrolled
+        } else if api_url.is_some() {
+            EnrollmentState::Pending
+        } else {
+            EnrollmentState::Standalone
+        };
         let code_keyring = PolicyKeyRing::from_keys(&code_policy_keys)
             .ok()
             .filter(|_| policy_keyring.is_empty() && !code_policy_keys.is_empty());
@@ -408,7 +409,13 @@ impl ServiceState {
         let evaluated_checks = cached_checks.map(|snapshot| snapshot.configuration.clone());
 
         let os_version = fedora_packages::detect_os_version(env!("CARGO_PKG_VERSION"));
-        let facts = build_initial_facts(&identity_key, client_cert.as_ref());
+        let mut facts = build_initial_facts(&identity_key, client_cert.as_ref());
+        if pending_bootstrap.is_some() {
+            facts.insert(
+                "wireguard_bootstrap".to_owned(),
+                "pending: private management handoff".to_owned(),
+            );
+        }
 
         let device = DeviceRecord {
             id: device_id,
@@ -820,8 +827,17 @@ impl ServiceState {
     }
 
     async fn persist_state(&self, write_token: bool) {
-        let Some(path) = &self.state_path else {
+        if self.state_path.is_none() {
             return;
+        }
+        if let Err(err) = self.persist_state_checked(write_token).await {
+            tracing::warn!(%err, "failed to persist agent state");
+        }
+    }
+
+    async fn persist_state_checked(&self, write_token: bool) -> std::io::Result<()> {
+        let Some(path) = &self.state_path else {
+            return Err(std::io::Error::other("agent state path is not configured"));
         };
         let _persist = self.persistence_lock.lock().await;
         let (snapshot, token) = {
@@ -862,15 +878,11 @@ impl ServiceState {
         } else {
             save_persisted_state(path, &snapshot)
         };
-        if let Err(err) = result {
-            tracing::warn!(%err, path = %path.display(), "failed to persist state");
+        result?;
+        if write_token && let Some(store) = &self.secret_store {
+            store.store_enrollment_token(token.as_deref())?;
         }
-        if write_token
-            && let Some(store) = &self.secret_store
-            && let Err(err) = store.store_enrollment_token(token.as_deref())
-        {
-            tracing::warn!(%err, "failed to persist enrollment token");
-        }
+        Ok(())
     }
 }
 
@@ -994,11 +1006,18 @@ fn load_persisted_state(path: &Path) -> Option<PersistedState> {
 }
 
 fn save_persisted_state(path: &Path, state: &PersistedState) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
     let json = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(json.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -5058,6 +5077,75 @@ mod tests {
             key_id: "key".to_owned(),
             signature_b64: "signature".to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn pending_bootstrap_and_certificate_survive_restart_before_handoff() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let dir = std::env::temp_dir().join(format!("zorva-pending-{}", uuid::Uuid::new_v4()));
+        let state_path = dir.join("state.json");
+        let config = ServiceConfig {
+            state_path: Some(state_path),
+            ..ServiceConfig::default()
+        };
+        let state = ServiceState::new(&config);
+        let device_id = state.inner.read().await.device.id;
+        let key = zorva_core::PolicySigningKey::generate("pending").unwrap();
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let public = STANDARD
+            .decode(state.identity_key.public_key_b64())
+            .unwrap();
+        let certificate = ca.issue_client_cert(device_id, &public, 3600).unwrap();
+        let signed = zorva_core::enrollment::sign_wireguard_bootstrap(
+            &key,
+            test_signed_bootstrap(device_id).payload,
+        )
+        .unwrap();
+        let enrolled = CsrEnrollResponse {
+            enrollment: EnrollmentState::Enrolled,
+            certificate: certificate.clone(),
+            wireguard_bootstrap: Some(signed.clone()),
+        };
+        let bundle = zorva_core::EnrollmentCodeBundle {
+            api_url: "https://enroll.example".into(),
+            ca_fingerprint_sha256: "unused".into(),
+            trusted_policy_keys: vec![key.public_key()],
+            token: "unused".into(),
+        };
+        enrollment_code::stage_pending_bootstrap(&state, &bundle, &enrolled)
+            .await
+            .unwrap();
+        drop(state);
+
+        let reloaded = ServiceState::new(&config);
+        let guard = reloaded.inner.read().await;
+        assert_eq!(guard.pending_bootstrap.as_ref(), Some(&signed));
+        assert_eq!(
+            guard.client_cert.as_ref().map(|cert| &cert.serial_hex),
+            Some(&certificate.serial_hex)
+        );
+        assert_eq!(guard.code_policy_keys, bundle.trusted_policy_keys);
+        assert!(guard.api_url.is_none());
+        assert_eq!(guard.device.enrollment, EnrollmentState::Enrolled);
+        assert!(guard.device.status.facts["wireguard_bootstrap"].starts_with("pending:"));
+        drop(guard);
+        let mut failed = reloaded.clone();
+        let invalid_path = dir.join("state-is-a-directory");
+        std::fs::create_dir(&invalid_path).unwrap();
+        failed.state_path = Some(invalid_path);
+        assert!(
+            enrollment_code::stage_pending_bootstrap(&failed, &bundle, &enrolled)
+                .await
+                .is_err()
+        );
+        assert!(failed.inner.read().await.pending_bootstrap.is_some());
+        std::fs::remove_file(dir.join("device-identity.cred")).unwrap();
+        assert!(
+            enrollment_code::stage_pending_bootstrap(&reloaded, &bundle, &enrolled)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

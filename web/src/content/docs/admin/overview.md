@@ -1044,7 +1044,9 @@ configuration succeeds, the interface remains for the retry. The agent records
 the outcome in the `wireguard_bootstrap` fact.
 
 If the bootstrap fails, the agent keeps the device certificate and the signed
-payload, does not set a sync origin, and reports `failed: <reason>`. Run the
+payload, does not set a sync origin, and reports `failed: <reason>`. It saves
+the pending handoff before it applies WireGuard and checks readiness. If the
+agent restarts after that save, the handoff remains available for retry. Run the
 enrolment command again with the same code: the agent retries only the
 WireGuard apply and readiness check and does not redeem the code a second time.
 

@@ -57,6 +57,12 @@ impl DeviceIdentityStore {
         Ok(key)
     }
 
+    /// Checks that the active identity can be recovered from local storage.
+    pub(crate) fn contains_key(&self, key: &DeviceIdentityKey) -> bool {
+        self.try_load_key()
+            .is_some_and(|saved| saved.public_key_b64() == key.public_key_b64())
+    }
+
     /// Loads the persisted [`ClientCertBundle`], if present and valid JSON.
     #[must_use]
     pub fn load_cert(&self) -> Option<ClientCertBundle> {
@@ -76,12 +82,13 @@ impl DeviceIdentityStore {
             }
             return Ok(());
         };
-        if let Some(parent) = self.cert_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let parent = self.cert_path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let json = serde_json::to_string_pretty(cert).map_err(std::io::Error::other)?;
-        std::fs::write(&self.cert_path, json)?;
-        set_mode_600(&self.cert_path)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(json.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&self.cert_path).map_err(|error| error.error)?;
         Ok(())
     }
 

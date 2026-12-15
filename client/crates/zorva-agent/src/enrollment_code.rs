@@ -71,16 +71,42 @@ pub(crate) async fn enroll(
         );
     }
     let api_url = url.as_str().trim_end_matches('/');
+    if csr.wireguard_pubkey_b64.is_some()
+        && !state
+            .identity_store
+            .as_ref()
+            .is_some_and(|store| store.contains_key(&state.identity_key))
+    {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The device identity is not safely stored; enrollment was not attempted.",
+        );
+    }
     let enrolled = match request_certificate(&state, api_url, &bundle, &csr).await {
         Ok(enrolled) => enrolled,
         Err((status, detail)) => return error(status, detail),
     };
+    if let Err(response) = stage_if_needed(&state, &bundle, &enrolled).await {
+        return response;
+    }
     let bootstrap = apply_bootstrap(&state, &bundle, &enrolled).await;
+    finish_enrollment(&state, bundle, enrolled, bootstrap, api_url).await
+}
+
+async fn finish_enrollment(
+    state: &ServiceState,
+    bundle: EnrollmentCodeBundle,
+    enrolled: CsrEnrollResponse,
+    bootstrap: Result<Option<String>, String>,
+    api_url: &str,
+) -> Response {
     let mut guard = state.inner.write().await;
     if guard.isolation_active {
         return crate::isolation_configuration_conflict();
     }
-    if let Err(detail) = persist_certificate(&state, &enrolled.certificate) {
+    if enrolled.wireguard_bootstrap.is_none()
+        && let Err(detail) = persist_certificate(state, &enrolled.certificate)
+    {
         return error(StatusCode::INTERNAL_SERVER_ERROR, detail);
     }
     let (url, fact) = bootstrap_state(&bootstrap, api_url);
@@ -110,6 +136,66 @@ pub(crate) async fn enroll(
     drop(guard);
     state.persist_current().await;
     (StatusCode::OK, Json(snapshot)).into_response()
+}
+
+async fn stage_if_needed(
+    state: &ServiceState,
+    bundle: &EnrollmentCodeBundle,
+    enrolled: &CsrEnrollResponse,
+) -> Result<(), Response> {
+    if enrolled.wireguard_bootstrap.is_some() {
+        stage_pending_bootstrap(state, bundle, enrolled)
+            .await
+            .map_err(|detail| error(StatusCode::INTERNAL_SERVER_ERROR, &detail))?;
+        if state.inner.read().await.isolation_active {
+            return Err(crate::isolation_configuration_conflict());
+        }
+    }
+    Ok(())
+}
+
+/// Saves the consumed enrollment response before a potentially long handoff.
+pub(super) async fn stage_pending_bootstrap(
+    state: &ServiceState,
+    bundle: &EnrollmentCodeBundle,
+    enrolled: &CsrEnrollResponse,
+) -> Result<(), String> {
+    if state.state_path.is_none() || state.identity_store.is_none() {
+        return Err("A state path is required to save the pending WireGuard bootstrap.".to_owned());
+    }
+    if !state
+        .identity_store
+        .as_ref()
+        .is_some_and(|store| store.contains_key(&state.identity_key))
+    {
+        return Err("The device identity is not safely stored.".to_owned());
+    }
+    persist_certificate(state, &enrolled.certificate).map_err(str::to_owned)?;
+    {
+        let mut guard = state.inner.write().await;
+        guard.api_url = None;
+        guard
+            .pending_bootstrap
+            .clone_from(&enrolled.wireguard_bootstrap);
+        guard
+            .code_policy_keys
+            .clone_from(&bundle.trusted_policy_keys);
+        guard.enrollment_token = None;
+        guard.device.enrollment = enrolled.enrollment;
+        guard.device.status.facts.insert(
+            "wireguard_bootstrap".to_owned(),
+            "pending: private management handoff".to_owned(),
+        );
+        guard.device.status.facts.insert(
+            "cert_serial".to_owned(),
+            enrolled.certificate.serial_hex.clone(),
+        );
+        guard.client_cert = Some(enrolled.certificate.clone());
+    }
+    state.persist_state_checked(true).await.map_err(|error| {
+        tracing::warn!(%error, "could not save pending enrollment bootstrap");
+        "Could not save the pending enrollment; retry while the agent is running.".to_owned()
+    })
 }
 
 /// Verifies the signed bootstrap, brings up the first peer, and probes the
@@ -158,6 +244,13 @@ async fn retry_pending_bootstrap(
     if let Err(detail) = zorva_core::enrollment::verify_wireguard_bootstrap(&ring, pending) {
         let message = format!("The pending bootstrap is not valid: {detail}");
         return error(StatusCode::BAD_REQUEST, &message);
+    }
+    if let Err(detail) = state.persist_state_checked(true).await {
+        tracing::warn!(%detail, "could not persist pending enrollment before retry");
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save the pending enrollment; retry while the agent is running.",
+        );
     }
     let certificate = state.inner.read().await.client_cert.clone();
     let result = async {
