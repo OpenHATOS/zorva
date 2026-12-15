@@ -32,6 +32,7 @@ struct UsbPolicyForm {
     mode: String,
     allowlist: String,
     dirty: bool,
+    preview: Option<String>,
     saving: bool,
 }
 
@@ -41,6 +42,7 @@ impl Default for UsbPolicyForm {
             mode: "audit".to_owned(),
             allowlist: String::new(),
             dirty: false,
+            preview: None,
             saving: false,
         }
     }
@@ -81,6 +83,10 @@ pub enum Message {
     SaveUsbPolicy,
     /// USB policy update completed.
     UsbPolicySaved(Result<Box<zorva_core::protection::UsbPolicyStatus>, String>),
+    /// Preview current form values without saving them.
+    PreviewUsbPolicy,
+    /// USB policy preview completed.
+    UsbPolicyPreviewed(Result<Box<zorva_core::protection::UsbPolicyPreview>, String>),
     /// Open a protection detail view.
     OpenProtection(ProtectionView),
     /// Protection details loaded or authorization failed.
@@ -152,6 +158,8 @@ impl App {
             Message::UsbAllowlistChanged(value) => self.set_usb_input(value, false),
             Message::SaveUsbPolicy => self.save_usb_policy(),
             Message::UsbPolicySaved(result) => self.finish_usb_policy(result),
+            Message::PreviewUsbPolicy => self.preview_usb_policy(),
+            Message::UsbPolicyPreviewed(result) => self.finish_usb_preview(result),
             Message::VulnerabilitiesLoaded(result) => self.set_vulnerabilities(result),
             Message::OpenProtection(view) => {
                 self.protection_details = ProtectionDetails::Loading(view);
@@ -314,6 +322,11 @@ impl App {
             && let Ok(value) = &status
             && let Some(policy) = &value.usb_policy
         {
+            if self.usb_form.mode != policy.mode
+                || self.usb_form.allowlist != policy.allowlist.join(", ")
+            {
+                self.usb_form.preview = None;
+            }
             self.usb_form.mode.clone_from(&policy.mode);
             self.usb_form.allowlist = policy.allowlist.join(", ");
         }
@@ -328,10 +341,63 @@ impl App {
             self.usb_form.allowlist = value;
         }
         self.usb_form.dirty = true;
+        self.usb_form.preview = None;
+        Task::none()
+    }
+
+    fn preview_usb_policy(&mut self) -> Task<Message> {
+        if self.usb_form.saving {
+            return Task::none();
+        }
+        let policy = zorva_core::protection::UsbPolicyUpdate {
+            mode: self.usb_form.mode.trim().to_owned(),
+            allowlist: self
+                .usb_form
+                .allowlist
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        };
+        self.usb_form.saving = true;
+        self.usb_form.preview = None;
+        "Authorizing USB policy preview…".clone_into(&mut self.banner);
+        let target = self.service_url.clone();
+        Task::perform(
+            async move {
+                let client = LocalServiceClient::new(target).map_err(|error| error.to_string())?;
+                client
+                    .preview_usb_policy(&policy)
+                    .await
+                    .map(Box::new)
+                    .map_err(|error| error.to_string())
+            },
+            Message::UsbPolicyPreviewed,
+        )
+    }
+
+    fn finish_usb_preview(
+        &mut self,
+        result: Result<Box<zorva_core::protection::UsbPolicyPreview>, String>,
+    ) -> Task<Message> {
+        self.usb_form.saving = false;
+        match result {
+            Ok(preview) => {
+                self.usb_form.preview = Some(preview.summary());
+                "USB preview is a point-in-time observation; no policy was saved."
+                    .clone_into(&mut self.banner);
+            }
+            Err(error) => {
+                self.usb_form.preview = None;
+                self.banner = format!("USB policy preview failed: {error}");
+            }
+        }
         Task::none()
     }
 
     fn save_usb_policy(&mut self) -> Task<Message> {
+        self.usb_form.preview = None;
         if self.usb_form.saving {
             return Task::none();
         }
@@ -391,6 +457,13 @@ impl App {
                 &self.usb_form.allowlist
             )
             .on_input_maybe((!self.usb_form.saving).then_some(Message::UsbAllowlistChanged)),
+            button("Preview USB reporting policy")
+                .on_press_maybe((!self.usb_form.saving).then_some(Message::PreviewUsbPolicy)),
+            text(self.usb_form.preview.as_ref().map_or(
+                "",
+                |_| "Preview is a point-in-time observation; no policy was saved."
+            )),
+            text(self.usb_form.preview.as_deref().unwrap_or("")),
             button("Save USB reporting policy")
                 .on_press_maybe((!self.usb_form.saving).then_some(Message::SaveUsbPolicy)),
         ]
@@ -861,6 +934,36 @@ pub fn critical_high_failing_alert(health: &LocalChecksResponse) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_preview_keeps_edits_and_clears_stale_results() {
+        let (mut model, _) = App::new(DEFAULT_SERVICE_URL.to_owned());
+        let _ = model.update(Message::UsbModeChanged("audit".into()));
+        let preview = zorva_core::protection::UsbPolicyPreview {
+            proposal: zorva_core::protection::UsbPolicyUpdate {
+                mode: "audit".into(),
+                allowlist: vec![],
+            },
+            current: None,
+            devices: vec![],
+            snapshot_id: "snapshot".into(),
+        };
+        let _ = model.update(Message::UsbPolicyPreviewed(Ok(Box::new(preview))));
+        assert!(
+            model
+                .usb_form
+                .preview
+                .as_ref()
+                .unwrap()
+                .contains("Decisions are not enforced")
+        );
+        assert!(model.usb_form.dirty);
+        let _ = model.update(Message::UsbAllowlistChanged("1234:5678".into()));
+        assert!(model.usb_form.preview.is_none());
+        let _ = model.update(Message::UsbPolicyPreviewed(Err("denied".into())));
+        assert!(model.banner.contains("denied"));
+        assert_eq!(model.usb_form.allowlist, "1234:5678");
+    }
 
     #[test]
     fn usb_policy_form_preserves_edits_after_failed_save() {

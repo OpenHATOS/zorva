@@ -717,7 +717,9 @@ The preview does not save a policy or enforce device access. Its snapshot ID
 identifies the observed proposal and device data; it is not an authorization
 token or a guarantee that connected devices remain unchanged. Add `--json`
 for structured output. The standalone `eep-cli usb` command also accepts
-`--preview`.
+`--preview`. In the Zorva desktop or `eep-gui`, enter the proposed mode and
+allowlist and select **Preview USB reporting policy**. The preview reflects a
+point-in-time device scan and does not save the form.
 
 To change the local reporting policy without restarting, run as root:
 
