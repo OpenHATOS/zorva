@@ -6,8 +6,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::fs::MetadataExt as _;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -61,13 +63,69 @@ pub struct FimChange {
     pub permission_changed: bool,
 }
 
+fn same_snapshot(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.is_file()
+        && right.is_file()
+        && left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.len() == right.len()
+        && left.mode() == right.mode()
+        && left.uid() == right.uid()
+        && left.gid() == right.gid()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
+
+fn changed_during_capture() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "file changed during integrity capture",
+    )
+}
+
+fn hash_bounded(reader: &mut impl io::Read) -> io::Result<String> {
+    let mut reader = reader.take(MAX_HASH_BYTES + 1);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += u64::try_from(count).map_err(|_| changed_during_capture())?;
+        if total > MAX_HASH_BYTES {
+            return Err(changed_during_capture());
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Hashes one regular file.
-fn digest(path: &Path, size: u64) -> io::Result<String> {
-    if size > MAX_HASH_BYTES {
+fn digest(path: &Path, metadata: &fs::Metadata) -> io::Result<String> {
+    if metadata.len() > MAX_HASH_BYTES {
+        if !same_snapshot(metadata, &fs::symlink_metadata(path)?) {
+            return Err(changed_during_capture());
+        }
         return Ok(String::new());
     }
-    let bytes = fs::read(path)?;
-    Ok(hex::encode(Sha256::digest(bytes)))
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    let mut file = options.open(path)?;
+    if !same_snapshot(metadata, &file.metadata()?) {
+        return Err(changed_during_capture());
+    }
+    let digest = hash_bounded(&mut file)?;
+    let after = file.metadata()?;
+    if !same_snapshot(metadata, &after) || !same_snapshot(&after, &fs::symlink_metadata(path)?) {
+        return Err(changed_during_capture());
+    }
+    Ok(digest)
 }
 
 fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
@@ -93,7 +151,7 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
     out.insert(
         path.to_owned(),
         FimMetadata {
-            sha256: digest(path.as_ref(), metadata.len())?,
+            sha256: digest(path.as_ref(), &metadata)?,
             mode: metadata.mode() & 0o7777,
             uid: metadata.uid(),
             gid: metadata.gid(),
@@ -172,7 +230,7 @@ pub fn diff(previous: &FimBaseline, current: &FimBaseline) -> Vec<FimChange> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FimChangeKind, capture, diff};
+    use super::{FimChangeKind, MAX_HASH_BYTES, capture, diff, digest, hash_bounded};
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
@@ -237,6 +295,46 @@ mod tests {
     fn rejects_relative_roots() {
         let error = capture(&[PathBuf::from("relative/path")]).expect_err("reject relative root");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn hashing_is_bounded_even_when_a_reader_keeps_growing() {
+        let mut infinite = std::io::repeat(0);
+        let error = hash_bounded(&mut infinite).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn changed_or_replaced_files_do_not_produce_a_snapshot() {
+        let dir = scratch("racing-file");
+        let file = dir.join("watched");
+        fs::write(&file, b"original").unwrap();
+        let before = fs::symlink_metadata(&file).unwrap();
+        let opened = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        opened.set_len(MAX_HASH_BYTES + 1).unwrap();
+        assert_eq!(
+            digest(&file, &before).unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        let large = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(digest(&file, &large).unwrap(), "");
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), &file).unwrap();
+        assert!(digest(&file, &before).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_a_file_with_a_fifo_does_not_block_capture() {
+        let dir = scratch("racing-fifo");
+        let path = dir.join("watched");
+        fs::write(&path, b"original").unwrap();
+        let before = fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        assert!(digest(&path, &before).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -642,6 +642,9 @@ a permission change. Files larger than 8 MiB are recorded without a digest, and
 symbolic links are skipped. The standalone service uses `EEP_FIM_PATHS` and
 `EEP_FIM_INTERVAL_SECS`.
 
+If the agent detects a file change during capture, it discards that scan and
+retries later. File reads are bounded to the 8 MiB hash limit plus one byte.
+
 An empty or missing monitored root is recorded as an empty baseline. If a root
 is removed, the next scan reports its monitored files as removed. A later scan
 reports files created under that root as added.
