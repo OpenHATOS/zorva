@@ -444,6 +444,10 @@ pub struct ProcessContext {
     pub ancestors: Vec<ProcessNode>,
     /// Human-readable lineage summary (`root -> parent (ppid) -> child (pid)`).
     pub lineage: String,
+    /// Whether the observed ancestry reached a process with no parent.
+    /// Absent when the producer cannot determine completeness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_complete: Option<bool>,
 }
 
 /// Outcome of an execution policy response.

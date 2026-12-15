@@ -650,6 +650,7 @@ mod tests {
                 },
                 ancestors: Vec::new(),
                 lineage: "bash(1)".to_owned(),
+                lineage_complete: None,
             }),
         }
     }

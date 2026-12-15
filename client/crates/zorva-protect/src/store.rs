@@ -1420,6 +1420,7 @@ mod tests {
             process: node,
             ancestors: vec![parent],
             lineage: "firefox (1000) -> bash (4242)".to_owned(),
+            lineage_complete: None,
         };
         let event = SecurityEvent {
             network_src_ip: None,

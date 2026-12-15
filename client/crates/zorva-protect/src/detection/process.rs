@@ -263,6 +263,7 @@ impl ProcessLineageCache {
                 process: fallback_node,
                 ancestors: Vec::new(),
                 lineage,
+                lineage_complete: None,
             }
         })
     }
@@ -315,6 +316,7 @@ impl ProcessLineageCache {
             process: leaf,
             ancestors: ancestors_rev,
             lineage,
+            lineage_complete: None,
         })
     }
 
@@ -890,6 +892,7 @@ mod tests {
             process: after,
             ancestors: Vec::new(),
             lineage: "sleep".to_owned(),
+            lineage_complete: None,
         };
         assert_eq!(
             detect_suspicious_chain(&ctx).map(|rule| rule.0),
@@ -979,6 +982,7 @@ mod tests {
             process: shell_child,
             ancestors: vec![browser_parent],
             lineage: "firefox (1000) -> bash (2000)".to_owned(),
+            lineage_complete: None,
         };
         let (rule, sev, _) = detect_suspicious_chain(&ctx_browser).expect("browser rule");
         assert_eq!(rule, "browser_spawns_shell");
@@ -1002,6 +1006,7 @@ mod tests {
             process: curl_child,
             ancestors: vec![office_parent],
             lineage: "soffice.bin (1100) -> curl (2100)".to_owned(),
+            lineage_complete: None,
         };
         assert_eq!(
             detect_suspicious_chain(&ctx_office).map(|r| r.0),
@@ -1012,6 +1017,7 @@ mod tests {
             process: node(3000, 1, "payload", Some("memfd:payload"), None),
             ancestors: Vec::new(),
             lineage: "payload (3000)".to_owned(),
+            lineage_complete: None,
         };
         assert_eq!(
             detect_suspicious_chain(&memfd_ctx).map(|r| r.0),
@@ -1022,6 +1028,7 @@ mod tests {
             process: node(3001, 1, "dropper", Some("/dev/shm/dropper"), None),
             ancestors: Vec::new(),
             lineage: "dropper (3001)".to_owned(),
+            lineage_complete: None,
         };
         assert_eq!(
             detect_suspicious_chain(&shm_ctx).map(|r| r.0),
@@ -1038,6 +1045,7 @@ mod tests {
             ),
             ancestors: Vec::new(),
             lineage: "bash (3002)".to_owned(),
+            lineage_complete: None,
         };
         assert_eq!(
             detect_suspicious_chain(&encoded_ctx).map(|r| r.0),
@@ -1054,6 +1062,7 @@ mod tests {
             ),
             ancestors: vec![node(10, 1, "bash", Some("/usr/bin/bash"), None)],
             lineage: "bash (10) -> cargo (4000)".to_owned(),
+            lineage_complete: None,
         };
         assert!(detect_suspicious_chain(&benign_ctx).is_none());
     }

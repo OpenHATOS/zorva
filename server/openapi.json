@@ -2324,6 +2324,13 @@
           "lineage": {
             "type": "string"
           },
+          "lineage_complete": {
+            "description": "Whether the observed lineage reached a process with no parent.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "process": {
             "$ref": "#/components/schemas/ProcessNodeSchema"
           }

@@ -532,6 +532,7 @@ mod tests {
                 },
                 ancestors: Vec::new(),
                 lineage: "systemd (1) -> curl (4242)".to_owned(),
+                lineage_complete: None,
             }),
         }
     }

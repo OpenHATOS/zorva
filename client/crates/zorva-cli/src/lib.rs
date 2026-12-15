@@ -1229,7 +1229,12 @@ fn format_protection_events(events: &[zorva_core::protection::SecurityEvent]) ->
             let _ = writeln!(output, "  DNS source IP: {ip}");
         }
         if let Some(process) = &event.process {
-            let _ = writeln!(output, "  Lineage: {}", process.lineage);
+            let completeness = match process.lineage_complete {
+                Some(true) => "",
+                Some(false) => " (incomplete)",
+                None => " (completeness unknown)",
+            };
+            let _ = writeln!(output, "  Lineage: {}{completeness}", process.lineage);
             if let Some(hash) = &process.process.sha256 {
                 let _ = writeln!(output, "  SHA-256: {hash}");
             }
@@ -2138,6 +2143,27 @@ mod tests {
             output.contains(&format!("File SHA-256: {}", "ab".repeat(32))),
             "{output}"
         );
+    }
+
+    #[test]
+    fn protection_event_output_marks_incomplete_or_unknown_lineage() {
+        let mut event: zorva_core::protection::SecurityEvent = serde_json::from_value(serde_json::json!({
+            "id": "6c1e5b1a-0000-4000-8000-0000000000bb",
+            "kind": "execution_blocked", "severity": "high", "summary": "blocked",
+            "target": "/tmp/x", "occurred_at": "2026-12-01T00:00:00Z",
+            "process": {"process": {"pid": 2, "ppid": 1, "comm": "test", "started_at": "2026-12-01T00:00:00Z"},
+                "ancestors": [], "lineage": "test(2)"}
+        })).unwrap();
+        assert!(
+            format_protection_events(&[event.clone()])
+                .contains("Lineage: test(2) (completeness unknown)")
+        );
+        event.process.as_mut().unwrap().lineage_complete = Some(false);
+        assert!(
+            format_protection_events(&[event.clone()]).contains("Lineage: test(2) (incomplete)")
+        );
+        event.process.as_mut().unwrap().lineage_complete = Some(true);
+        assert!(format_protection_events(&[event]).contains("Lineage: test(2)\n"));
     }
 
     #[test]

@@ -638,6 +638,15 @@ outcome does not claim an action or disposition. Finding `status_id` is not
 used for the control outcome. Update consumers that used `status_id` to detect
 execution blocks.
 
+For a blocked or audited execution, the local event records up to 64 observed
+ancestors in root-first order. `process.lineage_complete` is `true` when the
+walk reached a process with no parent and `false` when a parent was unavailable,
+a cycle was detected, or the limit was reached. It may be absent from older
+events and events from other monitors. The text event list marks incomplete or
+unknown lineage. Ancestor command lines are not collected;
+the triggering process command line is limited to 4 KiB. Process details remain
+on the device and are removed from synchronized events.
+
 Set `ZORVA_PROTECTION_ALLOWLIST_REQUIRED=true` with
 `ZORVA_PROTECTION_EXEC_TIMEOUT_MS` to allow execution in the watched
 directories only when the file SHA-256 is allowlisted. Add such a rule with

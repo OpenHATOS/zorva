@@ -248,6 +248,8 @@ pub(crate) struct ProcessContextSchema {
     process: ProcessNodeSchema,
     ancestors: Vec<ProcessNodeSchema>,
     lineage: String,
+    /// Whether the observed lineage reached a process with no parent.
+    lineage_complete: Option<bool>,
 }
 
 #[derive(utoipa::ToSchema)]
