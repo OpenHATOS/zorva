@@ -629,8 +629,19 @@ fn ordered_osv_events(
                     evr_cmp(left.1, right.1)
                 }
             })
-            .then_with(|| left.2.cmp(&right.2))
+            // A fixed version can also be the start of a later interval.
+            .then_with(|| right.2.cmp(&left.2))
     });
+    // After sorting, each interval must start once and end at most once.
+    // Silently dropping extra events can report an incomplete feed as clean.
+    let mut in_interval = false;
+    for (_, _, rank, _, _) in &ordered {
+        match (*rank, in_interval) {
+            (0, false) => in_interval = true,
+            (1 | 2, true) => in_interval = false,
+            _ => return None,
+        }
+    }
     Some(ordered.into_iter().map(|(event, ..)| event).collect())
 }
 
@@ -1247,6 +1258,58 @@ mod tests {
             }],
         );
         assert_eq!(fedora.unsupported_range_advisories, Vec::<String>::new());
+    }
+
+    #[test]
+    fn malformed_osv_intervals_are_reported_as_incomplete() {
+        let source = PackageSource::Fedora {
+            release: Some("45".into()),
+        };
+        for events in [
+            serde_json::json!([{"introduced":"0"}, {"introduced":"1"}, {"fixed":"2"}]),
+            serde_json::json!([{"fixed":"1"}, {"introduced":"2"}]),
+            serde_json::json!([{"introduced":"0"}, {"fixed":"1"}, {"fixed":"2"}]),
+        ] {
+            let document = serde_json::json!({"id":"CVE-2026-99999", "affected":[{
+                "package":{"name":"example", "ecosystem":"Fedora"},
+                "versions":["1"], "ranges":[{"type":"ECOSYSTEM", "events":events}]
+            }]});
+            let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+            let coverage = ecosystem_coverage(&feed, std::slice::from_ref(&source));
+            assert_eq!(
+                coverage.unsupported_range_advisories,
+                ["CVE-2026-99999:example"]
+            );
+            let installed = |version: &str| {
+                vec![InstalledSoftware {
+                    name: "example".into(),
+                    version: version.into(),
+                    source: source.clone(),
+                }]
+            };
+            assert_eq!(match_scoped_advisories(installed("1"), &feed).len(), 1);
+            assert_eq!(match_scoped_advisories(installed("1.5"), &feed), []);
+        }
+    }
+
+    #[test]
+    fn adjacent_osv_intervals_are_valid() {
+        let document = serde_json::json!({"id":"CVE-2026-99998", "affected":[{
+            "package":{"name":"example", "ecosystem":"Fedora"},
+            "ranges":[{"type":"ECOSYSTEM", "events":[
+                {"introduced":"0"}, {"fixed":"1"}, {"introduced":"1"}, {"fixed":"2"}
+            ]}]
+        }]});
+        let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+        assert_eq!(feed.len(), 2);
+        assert!(
+            feed.iter()
+                .all(|advisory| advisory.version_scheme == VersionScheme::Rpm)
+        );
+        assert!(
+            feed.iter()
+                .any(|advisory| advisory_applies("1.5", advisory))
+        );
     }
 
     #[test]
