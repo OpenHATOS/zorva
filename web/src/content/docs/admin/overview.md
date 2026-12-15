@@ -1012,7 +1012,10 @@ and flags devices with files in quarantine.
 The fleet list shows unknown package or advisory status when a device cannot
 query its package manager, or when an older agent does not report query
 status. Advisory counts include only data that devices reported; repository
-metadata can be out of date even when a query succeeds.
+metadata can be out of date even when a query succeeds. If a device has not
+reported package inventory, its packages API returns empty lists with unknown
+update and advisory status. The response timestamp then reflects the request
+time, not a device inventory collection time.
 
 Set `ZORVA_SYNC_PROTECTION_EVENTS=true` on a managed device to send local
 protection events over authenticated HTTPS sync. Reports include event

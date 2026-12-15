@@ -1296,8 +1296,12 @@ async fn get_device_packages(
         }
     };
 
-    let mut inv = packages_opt.unwrap_or_else(|| {
-        PackageInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new())
+    let mut inv = packages_opt.unwrap_or_else(|| PackageInventory {
+        collected_at: Utc::now(),
+        summary: zorva_core::PackageSummary::default(),
+        installed: Vec::new(),
+        updates: Vec::new(),
+        security_advisories: Vec::new(),
     });
 
     if query.security_only {
@@ -2999,6 +3003,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_package_inventory_is_unknown_not_successful() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let device_id = DeviceId::new();
+        register_test_device(&app, device_id, "without-packages").await;
+        for query in ["", "?security_only=true&search=example"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/devices/{device_id}/packages{query}"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let inventory: PackageInventory = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                inventory.summary.updates_status,
+                zorva_core::PackageDataStatus::Unknown
+            );
+            assert_eq!(
+                inventory.summary.security_advisories_status,
+                zorva_core::PackageDataStatus::Unknown
+            );
+            assert_eq!(inventory.installed, []);
+            assert_eq!(inventory.updates, []);
+            assert_eq!(inventory.security_advisories, []);
+        }
+    }
+
+    #[tokio::test]
     async fn sync_stores_packages_and_highlights_security_patches() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
@@ -3090,6 +3132,14 @@ mod tests {
             .expect("read pkg body");
         let parsed: PackageInventory = serde_json::from_slice(&pkg_bytes).expect("parse pkg inv");
         assert_eq!(parsed.installed, Vec::<InstalledPackage>::new());
+        assert_eq!(
+            parsed.summary.updates_status,
+            zorva_core::PackageDataStatus::Available
+        );
+        assert_eq!(
+            parsed.summary.security_advisories_status,
+            zorva_core::PackageDataStatus::Available
+        );
         assert_eq!(parsed.security_advisories.len(), 1);
         assert_eq!(parsed.security_advisories[0].id, "FEDORA-TEST-2026-0001");
     }
