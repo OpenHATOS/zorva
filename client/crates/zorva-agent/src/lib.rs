@@ -3690,6 +3690,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vulnerability_report_discloses_uncomparable_rpm_versions() {
+        let dir = std::env::temp_dir().join(format!("zorva-rpm-coverage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("osv.json");
+        let config = ServiceConfig {
+            advisory_cache_path: path.clone(),
+            ..ServiceConfig::default()
+        };
+        let state = ServiceState::new(&config);
+        {
+            let mut guard = state.inner.write().await;
+            guard.device.platform = zorva_core::Platform::Fedora;
+            guard.device.status.os_version = "Fedora Linux 45".into();
+            guard.packages = Some(PackageInventory::from_parts(
+                Utc::now(),
+                vec![zorva_core::InstalledPackage {
+                    name: "example".into(),
+                    epoch: 0,
+                    version: "bad:1.0".into(),
+                    release: "1.fc45".into(),
+                    arch: "x86_64".into(),
+                }],
+                vec![],
+                vec![],
+            ));
+        }
+        let app = build_router(state.clone());
+        let request = || {
+            Request::get("/v1/vulnerabilities")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let record = |fixed: &str| {
+            serde_json::json!({
+                "id": "CVE-2026-12347", "affected": [{
+                    "package": {"name": "example", "ecosystem": "Fedora:45"},
+                    "ranges": [{"type": "ECOSYSTEM", "events": [
+                        {"introduced": "0"}, {"fixed": fixed}
+                    ]}]
+                }]
+            })
+            .to_string()
+        };
+        std::fs::write(&path, record("2.0-1.fc45")).unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            report.findings,
+            Vec::<zorva_core::protection::advisories::VulnerablePackage>::new()
+        );
+        assert_eq!(
+            report.unsupported_range_advisories,
+            ["CVE-2026-12347:example"]
+        );
+
+        state
+            .inner
+            .write()
+            .await
+            .packages
+            .as_mut()
+            .unwrap()
+            .installed[0]
+            .version = "1.0".into();
+        std::fs::write(&path, record("bad:2.0-1.fc45")).unwrap();
+        let response = app.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            report.findings,
+            Vec::<zorva_core::protection::advisories::VulnerablePackage>::new()
+        );
+        assert_eq!(
+            report.unsupported_range_advisories,
+            ["CVE-2026-12347:example"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "covers cache, ecosystem, Flatpak coverage, and known-exploited data"
