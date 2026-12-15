@@ -540,6 +540,50 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn invalid_parent_keeps_baseline_and_monitor_recovers() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("zorva-fim-invalid-parent-{}", Uuid::new_v4()));
+        let parent = dir.join("parent");
+        let saved_parent = dir.join("saved-parent");
+        let alternate = dir.join("alternate");
+        std::fs::create_dir_all(parent.join("watched")).unwrap();
+        std::fs::create_dir_all(alternate.join("watched")).unwrap();
+        let root = parent.join("watched");
+        let file = root.join("config");
+        std::fs::write(&file, b"original").unwrap();
+        std::fs::write(alternate.join("watched/config"), b"alternate").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(run_fim_monitor(
+            store.clone(),
+            vec![root],
+            Duration::from_millis(30),
+            receiver,
+        ));
+        wait_for(|| store.fim_baseline_initialized().unwrap()).await;
+        let baseline = store.load_fim_baseline().unwrap();
+        std::fs::rename(&parent, &saved_parent).unwrap();
+        symlink(&alternate, &parent).unwrap();
+        // Allow the notification debounce and multiple periodic scan attempts.
+        tokio::time::sleep(NOTIFICATION_DEBOUNCE + Duration::from_millis(300)).await;
+        assert_eq!(store.load_fim_baseline().unwrap(), baseline);
+        assert!(store.list_events(10).unwrap().is_empty());
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::rename(&saved_parent, &parent).unwrap();
+        std::fs::write(&file, b"changed").unwrap();
+        wait_for(|| {
+            store.list_events(10).unwrap().iter().any(|event| {
+                event.target == file.to_string_lossy() && event.summary.contains("content changed")
+            })
+        })
+        .await;
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn notifications_detect_changes_before_the_periodic_scan() {
         let dir = std::env::temp_dir().join(format!("zorva-fim-notify-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
