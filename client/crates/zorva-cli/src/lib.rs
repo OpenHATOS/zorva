@@ -2012,7 +2012,9 @@ mod tests {
         let vuln = VulnerablePackage {
             package: "openssl-libs".to_owned(),
             installed: "3.0.8-1.fc45".to_owned(),
-            source: None,
+            source: Some(zorva_core::protection::advisories::PackageSource::Fedora {
+                release: Some("45".to_owned()),
+            }),
             advisory: VulnAdvisory {
                 id: "FEDORA-2026-x".to_owned(),
                 package: "openssl-libs".to_owned(),

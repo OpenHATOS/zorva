@@ -207,12 +207,24 @@ impl VulnerablePackage {
                 return "No fixed version reported; check the advisory and vendor guidance"
                     .to_owned();
             }
-            if matches!(self.source, Some(PackageSource::Flatpak))
-                || (self.source.is_none() && self.package.contains('.'))
-            {
-                format!("flatpak update {}", self.package)
-            } else {
-                format!("sudo dnf upgrade {}", self.package)
+            let safe_name = self
+                .package
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && self.package.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+                });
+            if !safe_name {
+                return "Review the advisory and update the package with its package manager"
+                    .to_owned();
+            }
+            match self.source {
+                Some(PackageSource::Flatpak) => format!("flatpak update {}", self.package),
+                Some(PackageSource::Fedora { .. }) => format!("sudo dnf upgrade {}", self.package),
+                Some(PackageSource::OtherRpm) | None => {
+                    "Review the advisory and update the package with its package manager".to_owned()
+                }
             }
         })
     }
@@ -930,7 +942,10 @@ mod tests {
         let matches = match_advisories(installed, &feed);
         let names: Vec<&str> = matches.iter().map(|item| item.package.as_str()).collect();
         assert_eq!(names, ["bash", "openssl-libs"]);
-        assert_eq!(matches[0].remediation(), "sudo dnf upgrade bash");
+        assert_eq!(
+            matches[0].remediation(),
+            "Review the advisory and update the package with its package manager"
+        );
         assert_eq!(matches[1].installed, "3.0.8-1.fc45");
     }
 
@@ -1009,6 +1024,40 @@ mod tests {
             "Fedora:45",
             &PackageSource::Fedora { release: None }
         ));
+    }
+
+    #[test]
+    fn generated_remediation_requires_a_known_source_and_safe_package_name() {
+        let mut finding = super::VulnerablePackage {
+            package: "openssl-libs".into(),
+            installed: "1.0".into(),
+            source: Some(PackageSource::Fedora {
+                release: Some("45".into()),
+            }),
+            advisory: advisory("openssl-libs", "2.0"),
+        };
+        assert_eq!(finding.remediation(), "sudo dnf upgrade openssl-libs");
+        finding.source = Some(PackageSource::Flatpak);
+        finding.package = "org.example.App".into();
+        assert_eq!(finding.remediation(), "flatpak update org.example.App");
+        for name in ["-option", "name with spaces", "name;other", ""] {
+            finding.package = name.into();
+            assert_eq!(
+                finding.remediation(),
+                "Review the advisory and update the package with its package manager"
+            );
+        }
+        finding.package = "openssl-libs".into();
+        finding.source = Some(PackageSource::OtherRpm);
+        assert_eq!(
+            finding.remediation(),
+            "Review the advisory and update the package with its package manager"
+        );
+        finding.source = None;
+        assert_eq!(
+            finding.remediation(),
+            "Review the advisory and update the package with its package manager"
+        );
     }
 
     #[test]
@@ -1501,7 +1550,7 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(
             matches[0].remediation(),
-            "flatpak update org.gnome.Calculator"
+            "Review the advisory and update the package with its package manager"
         );
     }
 

@@ -82,6 +82,10 @@ cached device health checks, local protection status, and vulnerability
 matches in one window. The vulnerability section shows the cache update time
 and remediation hints. The package advisory section separately shows available
 Fedora security advisories and their CVE identifiers, even without an OSV cache.
+Generated update commands are shown only when the package source is known and
+the package name can be used as a simple command argument. For other packages,
+review the advisory and use the package manager for that device. Custom
+remediation guidance supplied by an advisory feed is shown as provided.
 Both sections flag CVEs in the cached known-exploited catalog.
 The app reports when the advisory cache or package inventory
 is unavailable, when Flatpak runtime collection fails, or when a runtime has no
