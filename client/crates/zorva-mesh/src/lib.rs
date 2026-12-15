@@ -1,5 +1,6 @@
 //! Linux mesh configuration, local DNS, and relay transport for Zorva.
 
+mod command;
 pub mod magicdns;
 pub mod relay;
 
@@ -28,6 +29,7 @@ fn clear_mesh_chains() -> String {
 use zorva_core::MeshDataplaneStatus;
 
 const OWNER: &str = "zorva-managed-mesh";
+const NETWORK_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Trait abstracting `WireGuard` (`wg-mdm0`) and `nftables` grant rule application.
 pub trait MeshDataplaneExecutor: Send + Sync {
@@ -61,25 +63,17 @@ impl MeshDataplaneExecutor for SystemMeshDataplaneExecutor {
 }
 
 fn apply_config(tool: &str, args: &[&str], config: &str) -> Result<(), String> {
-    let mut child = Command::new(tool)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("failed to invoke {tool}: {err}"))?;
-    let written = child
-        .stdin
-        .take()
-        .expect("piped stdin")
-        .write_all(config.as_bytes());
-    let status = child
-        .wait()
-        .map_err(|err| format!("could not wait for {tool}: {err}"))?;
-    if !status.success() {
-        return Err(format!("{tool} exited with {status}"));
+    let mut command = Command::new(tool);
+    command.args(args);
+    let output = command::run(
+        command,
+        Some(config.as_bytes().to_vec()),
+        NETWORK_COMMAND_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(format!("{tool} exited with {}", output.status));
     }
-    written.map_err(|err| format!("could not send configuration to {tool}: {err}"))
+    Ok(())
 }
 
 /// Renders `wg-mdm0` peer configuration from a [`NetworkMapPayload`].
@@ -165,10 +159,10 @@ pub fn bootstrap_ip_commands(address: &str) -> Vec<Vec<String>> {
     commands
 }
 
-/// Creates or reuses the agent-owned interface for the first bootstrap peer.
-fn ensure_owned_interface() -> Result<(), String> {
+/// Returns whether this attempt created the agent-owned interface.
+fn ensure_owned_interface() -> Result<bool, String> {
     match interface_alias() {
-        Ok(alias) if alias.trim() == OWNER => Ok(()),
+        Ok(alias) if alias.trim() == OWNER => Ok(false),
         Ok(_) => Err("the mesh interface name is already in use".to_owned()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             ip(&[
@@ -183,7 +177,7 @@ fn ensure_owned_interface() -> Result<(), String> {
                 let _ = ip(&["link", "delete", "dev", MESH_INTERFACE_NAME]);
                 return Err(error);
             }
-            Ok(())
+            Ok(true)
         }
         Err(err) => Err(err.to_string()),
     }
@@ -193,7 +187,8 @@ fn ensure_owned_interface() -> Result<(), String> {
 ///
 /// The interface is created when it does not exist, the local private key is
 /// installed after `setconf`, and the device address and overlay routes are
-/// added. A failure removes the interface so the device can retry.
+/// added. On failure, an interface created by this attempt is removed.
+/// An existing interface is retained, but its configuration may have changed.
 ///
 /// # Errors
 ///
@@ -204,7 +199,7 @@ pub fn apply_bootstrap_peer(
     server_public_key: &str,
     endpoint: &str,
 ) -> Result<(), String> {
-    ensure_owned_interface()?;
+    let created = ensure_owned_interface()?;
     let result = (|| {
         SystemMeshDataplaneExecutor.apply_wireguard(
             MESH_INTERFACE_NAME,
@@ -219,10 +214,19 @@ pub fn apply_bootstrap_peer(
         }
         Ok(())
     })();
+    finish_configuration(created, result, remove_owned_interface)
+}
+
+fn finish_configuration<T>(
+    created: bool,
+    result: Result<T, String>,
+    cleanup: impl FnOnce() -> Result<(), String>,
+) -> Result<T, String> {
     if result.is_err()
-        && let Err(cleanup) = remove_owned_interface()
+        && created
+        && let Err(error) = cleanup()
     {
-        tracing::warn!(%cleanup, "bootstrap cleanup failed");
+        tracing::warn!(%error, "could not remove the newly created mesh interface");
     }
     result
 }
@@ -325,7 +329,7 @@ pub fn wireguard_public_key(path: &Path) -> Result<String, String> {
             .map_err(|err| err.to_string())?;
     }
     let key = std::fs::File::open(path).map_err(|err| err.to_string())?;
-    let output = run(Command::new("wg").arg("pubkey").stdin(Stdio::from(key)))?;
+    let output = run_with_input(Command::new("wg").arg("pubkey").stdin(Stdio::from(key)))?;
     String::from_utf8(output)
         .map(|key| key.trim().to_owned())
         .map_err(|err| err.to_string())
@@ -353,34 +357,8 @@ pub fn apply_network_map(
     port: u16,
     map: &NetworkMapPayload,
 ) -> Result<MeshDataplaneStatus, String> {
-    match interface_alias() {
-        Ok(alias) if alias.trim() == OWNER => {}
-        Ok(_) => return Err("the mesh interface name is already in use".to_owned()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            ip(&[
-                "link",
-                "add",
-                "dev",
-                MESH_INTERFACE_NAME,
-                "type",
-                "wireguard",
-            ])?;
-            if let Err(error) = ip(&["link", "set", "dev", MESH_INTERFACE_NAME, "alias", OWNER]) {
-                let _ = ip(&["link", "delete", "dev", MESH_INTERFACE_NAME]);
-                return Err(error);
-            }
-        }
-        Err(err) => return Err(err.to_string()),
-    }
-    match configure(key, port, map) {
-        Ok(status) => Ok(status),
-        Err(error) => {
-            if let Err(cleanup) = remove_owned_interface() {
-                tracing::warn!(%cleanup, "mesh cleanup after configuration failure failed");
-            }
-            Err(error)
-        }
-    }
+    let created = ensure_owned_interface()?;
+    finish_configuration(created, configure(key, port, map), remove_owned_interface)
 }
 
 fn configure(
@@ -497,13 +475,20 @@ fn ip(args: &[&str]) -> Result<(), String> {
 }
 
 fn run(command: &mut Command) -> Result<Vec<u8>, String> {
-    let output = command.output().map_err(|err| err.to_string())?;
+    command.stdin(Stdio::null());
+    run_with_input(command)
+}
+
+fn run_with_input(command: &mut Command) -> Result<Vec<u8>, String> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let command = std::mem::replace(command, Command::new("unused"));
+    let output = command::run(command, None, NETWORK_COMMAND_TIMEOUT)?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
         Err(format!(
             "{} failed: {}",
-            command.get_program().to_string_lossy(),
+            name,
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
@@ -516,6 +501,55 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::sync::Mutex;
     use zorva_core::DeviceId;
+
+    #[test]
+    fn failed_configuration_only_cleans_up_a_new_interface() {
+        let calls = std::cell::Cell::new(0);
+        let cleanup = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let existing =
+            finish_configuration::<()>(false, Err("configuration failed".to_owned()), cleanup);
+        assert_eq!(existing.unwrap_err(), "configuration failed");
+        assert_eq!(calls.get(), 0);
+        let created =
+            finish_configuration::<()>(true, Err("configuration failed".to_owned()), cleanup);
+        assert_eq!(created.unwrap_err(), "configuration failed");
+        assert_eq!(calls.get(), 1);
+        finish_configuration(true, Ok(()), cleanup).unwrap();
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires disposable Linux user, mount, and network namespaces with namespace-local sysfs, ip, wg, nft, and dummy"]
+    fn failed_update_keeps_existing_owned_interface_in_namespace() {
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        assert!(
+            Command::new("ip")
+                .args(["link", "add", MESH_INTERFACE_NAME, "type", "dummy"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("ip")
+                .args(["link", "set", "dev", MESH_INTERFACE_NAME, "alias", OWNER])
+                .status()
+                .unwrap()
+                .success()
+        );
+        apply_config("nft", &["-f", "-"], "add table inet zorva\n").unwrap();
+        let result = apply_network_map(Path::new("/unused-mesh-key"), 51820, &fixture_map());
+        let error = result.unwrap_err();
+        assert!(error.contains("wg"), "unexpected failure: {error}");
+        assert_eq!(interface_alias().unwrap().trim(), OWNER);
+    }
 
     #[derive(Default)]
     struct MockMeshExec {
@@ -580,6 +614,34 @@ mod tests {
         assert!(!reconcile_mesh_dataplane(&exec, &map).compliant);
         assert_eq!(exec.wg_confs.lock().expect("lock").len(), 0);
         assert_eq!(exec.nft_rules.lock().expect("lock").len(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a disposable Linux user and network namespace with nft"]
+    fn bounded_command_applies_nft_in_a_network_namespace() {
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        apply_config("nft", &["-f", "-"], "add table inet zorva_bounded_test\n").unwrap();
+        let output =
+            run(Command::new("nft").args(["list", "table", "inet", "zorva_bounded_test"])).unwrap();
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains("zorva_bounded_test")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn bounded_command_preserves_explicit_stdin_file() {
+        let expected = std::fs::read("/etc/hostname").unwrap();
+        let file = std::fs::File::open("/etc/hostname").unwrap();
+        let output = run_with_input(Command::new("/usr/bin/cat").stdin(Stdio::from(file))).unwrap();
+        assert_eq!(output, expected);
     }
 
     #[test]
