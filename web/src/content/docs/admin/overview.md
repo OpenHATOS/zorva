@@ -1173,9 +1173,11 @@ certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
 audit and sink configuration, device listing, and package, Flatpak,
 and firmware inventory endpoints. If a device has not reported an inventory,
-the three inventory endpoints return an empty fallback with the current time;
-that time does
-not mean a scan succeeded. Other API routes are not yet listed.
+the three inventory endpoints return an empty fallback with the current time
+and `inventory_reported: false`. That time does not mean a scan succeeded.
+`inventory_reported: true` means the device sent an inventory; check the
+individual collection-status fields for query failures. The console displays
+missing or unverified inventory as unknown. Other API routes are not yet listed.
 Fleet audit webhook sinks use best-effort delivery. The fleet audit API accepts
 `rfc5425_syslog` sink configurations, but the server does not dispatch them.
 These fleet audit sinks are separate from the signed protection-event webhooks

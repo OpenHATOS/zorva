@@ -497,6 +497,14 @@ pub struct TamperEventsResponse {
     pub events: Vec<TamperEvent>,
 }
 
+/// Inventory response with an explicit distinction between a report and a fallback.
+#[derive(Debug, Serialize)]
+struct ReportedInventory<T> {
+    #[serde(flatten)]
+    inventory: T,
+    inventory_reported: bool,
+}
+
 /// Centralized API error serialized as RFC 9457 Problem Details.
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -1332,7 +1340,7 @@ async fn get_device(
         ("search" = Option<String>, Query, description = "Case-insensitive package, advisory, or CVE substring")
     ),
     responses(
-        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and unknown query status", body = api_schema::SyncPackageInventorySchema),
+        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and unknown query status", body = api_schema::ReportedPackageInventorySchema),
         (status = 400, description = "Invalid device UUID or query"),
         (status = 401, description = "Missing administrator session"),
         (status = 403, description = "Insufficient role"),
@@ -1344,7 +1352,7 @@ async fn get_device_packages(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<PackagesQuery>,
-) -> Result<Json<PackageInventory>, ApiError> {
+) -> Result<Json<ReportedInventory<PackageInventory>>, ApiError> {
     let device_id = parse_device_id(&id)?;
     let packages_opt = match &state.store {
         DeviceStore::Postgres(pool) => {
@@ -1378,6 +1386,7 @@ async fn get_device_packages(
         }
     };
 
+    let inventory_reported = packages_opt.is_some();
     let mut inv = packages_opt.unwrap_or_else(|| PackageInventory {
         collected_at: Utc::now(),
         summary: zorva_core::PackageSummary::default(),
@@ -1411,7 +1420,10 @@ async fn get_device_packages(
         }
     }
 
-    Ok(Json(inv))
+    Ok(Json(ReportedInventory {
+        inventory: inv,
+        inventory_reported,
+    }))
 }
 
 /// Returns the last reported Flatpak inventory.
@@ -1419,7 +1431,7 @@ async fn get_device_packages(
     get, path = "/api/v1/devices/{id}/flatpaks", security(("admin_session" = [])),
     params(("id" = String, Path, description = "Device UUID")),
     responses(
-        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and sets collection flags to false", body = api_schema::SyncFlatpakInventorySchema),
+        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and sets collection flags to false", body = api_schema::ReportedFlatpakInventorySchema),
         (status = 400, description = "Invalid device UUID"),
         (status = 401, description = "Missing administrator session"),
         (status = 403, description = "Insufficient role"),
@@ -1430,7 +1442,7 @@ async fn get_device_packages(
 async fn get_device_flatpaks(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<FlatpakInventory>, ApiError> {
+) -> Result<Json<ReportedInventory<FlatpakInventory>>, ApiError> {
     let device_id = parse_device_id(&id)?;
     let flatpak_opt = match &state.store {
         DeviceStore::Postgres(pool) => {
@@ -1464,12 +1476,16 @@ async fn get_device_flatpaks(
         }
     };
 
-    Ok(Json(flatpak_opt.unwrap_or_else(|| {
-        let mut inventory =
-            FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
-        inventory.apps_collected = false;
-        inventory
-    })))
+    let inventory_reported = flatpak_opt.is_some();
+    Ok(Json(ReportedInventory {
+        inventory: flatpak_opt.unwrap_or_else(|| {
+            let mut inventory =
+                FlatpakInventory::from_parts(Utc::now(), Vec::new(), Vec::new(), Vec::new());
+            inventory.apps_collected = false;
+            inventory
+        }),
+        inventory_reported,
+    }))
 }
 
 /// Returns the last reported firmware inventory.
@@ -1477,7 +1493,7 @@ async fn get_device_flatpaks(
     get, path = "/api/v1/devices/{id}/firmware", security(("admin_session" = [])),
     params(("id" = String, Path, description = "Device UUID")),
     responses(
-        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and does not establish that the scan succeeded", body = api_schema::SyncFirmwareInventorySchema),
+        (status = 200, description = "Inventory; if none was reported, an empty fallback uses the current time and does not establish that the scan succeeded", body = api_schema::ReportedFirmwareInventorySchema),
         (status = 400, description = "Invalid device UUID"),
         (status = 401, description = "Missing administrator session"),
         (status = 403, description = "Insufficient role"),
@@ -1488,7 +1504,7 @@ async fn get_device_flatpaks(
 async fn get_device_firmware(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<FirmwareInventory>, ApiError> {
+) -> Result<Json<ReportedInventory<FirmwareInventory>>, ApiError> {
     let device_id = parse_device_id(&id)?;
     let firmware_opt = match &state.store {
         DeviceStore::Postgres(pool) => {
@@ -1522,9 +1538,12 @@ async fn get_device_firmware(
         }
     };
 
-    Ok(Json(firmware_opt.unwrap_or_else(|| {
-        FirmwareInventory::from_parts(Utc::now(), None, Vec::new())
-    })))
+    let inventory_reported = firmware_opt.is_some();
+    Ok(Json(ReportedInventory {
+        inventory: firmware_opt
+            .unwrap_or_else(|| FirmwareInventory::from_parts(Utc::now(), None, Vec::new())),
+        inventory_reported,
+    }))
 }
 
 fn load_escrow_master_key() -> [u8; 32] {
@@ -3909,15 +3928,15 @@ mod tests {
             ("/api/v1/devices/{id}", "DeviceRecordSchema"),
             (
                 "/api/v1/devices/{id}/packages",
-                "SyncPackageInventorySchema",
+                "ReportedPackageInventorySchema",
             ),
             (
                 "/api/v1/devices/{id}/flatpaks",
-                "SyncFlatpakInventorySchema",
+                "ReportedFlatpakInventorySchema",
             ),
             (
                 "/api/v1/devices/{id}/firmware",
-                "SyncFirmwareInventorySchema",
+                "ReportedFirmwareInventorySchema",
             ),
         ] {
             let operation = &spec["paths"][path]["get"];
@@ -3928,6 +3947,23 @@ mod tests {
             assert_eq!(
                 operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
                 format!("#/components/schemas/{response}")
+            );
+        }
+        for name in [
+            "ReportedPackageInventorySchema",
+            "ReportedFlatpakInventorySchema",
+            "ReportedFirmwareInventorySchema",
+        ] {
+            let parts = spec["components"]["schemas"][name]["allOf"]
+                .as_array()
+                .unwrap();
+            assert!(
+                parts
+                    .iter()
+                    .any(|part| part["required"].as_array().is_some_and(
+                        |values| values.contains(&serde_json::json!("inventory_reported"))
+                    ) && part["properties"]["inventory_reported"]["type"] == "boolean"),
+                "{name}"
             );
         }
         let params = spec["paths"]["/api/v1/devices/{id}/packages"]["get"]["parameters"]
@@ -4136,6 +4172,69 @@ mod tests {
                 .await
                 .expect("call router");
             assert_eq!(resp.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_responses_distinguish_missing_and_reported_empty_data() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let id = DeviceId::new();
+        register_test_device(&app, id, "inventory-state").await;
+        for reported in [false, true] {
+            if reported {
+                let DeviceStore::Memory(mem) = &state.store else {
+                    panic!("expected memory store")
+                };
+                let mut guard = mem.write().await;
+                let device = guard.devices.get_mut(&id).unwrap();
+                device.packages = Some(PackageInventory::from_parts(
+                    Utc::now(),
+                    vec![],
+                    vec![],
+                    vec![],
+                ));
+                device.flatpak = Some(FlatpakInventory::from_parts(
+                    Utc::now(),
+                    vec![],
+                    vec![],
+                    vec![],
+                ));
+                device.firmware = Some(FirmwareInventory::from_parts(Utc::now(), None, vec![]));
+            }
+            for path in ["packages", "flatpaks", "firmware"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/v1/devices/{id}/{path}"))
+                            .header(header::COOKIE, &cookie)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(json["inventory_reported"], reported, "{path}");
+                assert!(json["collected_at"].is_string(), "{path}");
+                match path {
+                    "packages" => {
+                        serde_json::from_slice::<PackageInventory>(&body).unwrap();
+                    }
+                    "flatpaks" => {
+                        serde_json::from_slice::<FlatpakInventory>(&body).unwrap();
+                    }
+                    "firmware" => {
+                        serde_json::from_slice::<FirmwareInventory>(&body).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 

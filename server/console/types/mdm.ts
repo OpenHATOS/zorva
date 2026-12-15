@@ -40,6 +40,7 @@ export interface PackageSummary {
 }
 
 export interface PackageInventory {
+  inventory_reported?: boolean
   collected_at: string
   summary: PackageSummary
   installed: InstalledPackage[]
@@ -85,6 +86,9 @@ export interface FlatpakSummary {
 }
 
 export interface FlatpakInventory {
+  inventory_reported?: boolean
+  apps_collected?: boolean
+  runtimes_collected?: boolean
   collected_at: string
   summary: FlatpakSummary
   apps: FlatpakApp[]
@@ -110,6 +114,7 @@ export interface FirmwareSummary {
 }
 
 export interface FirmwareInventory {
+  inventory_reported?: boolean
   collected_at: string
   summary: FirmwareSummary
   devices: FirmwareDevice[]

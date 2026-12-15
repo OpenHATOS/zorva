@@ -38,8 +38,11 @@
           <dd>{{ device.enrollment }}</dd>
           <dt>Packages</dt>
           <dd>
-            {{ device.status.package_summary.installed_count }} installed,
-            {{ device.status.package_summary.updates_status === 'available' ? `${device.status.package_summary.updates_available_count} updates available` : 'update availability unknown' }}
+            <template v-if="packages?.inventory_reported === true">
+              {{ device.status.package_summary.installed_count }} installed,
+              {{ device.status.package_summary.updates_status === 'available' ? `${device.status.package_summary.updates_available_count} updates available` : 'update availability unknown' }}
+            </template>
+            <template v-else>Inventory not reported or availability unknown</template>
           </dd>
           <dt>Endpoint protection</dt>
           <dd>{{ device.status.protection_state ? protectionLabels[device.status.protection_state] : 'Not reported' }}</dd>
@@ -199,7 +202,11 @@
         </table>
       </div>
 
-      <div v-if="packages" class="card">
+      <div v-if="packages && packages.inventory_reported !== true" class="card">
+        <h2>DNF / RPM Packages</h2>
+        <p>Package inventory was not reported or its availability is unknown.</p>
+      </div>
+      <div v-if="packages && packages.inventory_reported === true" class="card">
         <div class="title-row">
           <h2>DNF / RPM Packages</h2>
           <div class="filter-bar">
@@ -249,7 +256,7 @@
               </td>
             </tr>
             <tr v-if="filteredUpdates.length === 0">
-              <td colspan="5" class="muted">No matching updates.</td>
+              <td colspan="5" class="muted">{{ packages.summary.updates_status === 'available' && (viewMode !== 'security' || packages.summary.security_advisories_status === 'available') ? 'No matching updates.' : 'Update availability is unknown.' }}</td>
             </tr>
           </tbody>
         </table>
@@ -277,7 +284,15 @@
         </table>
       </div>
 
-      <div v-if="flatpaks && flatpaks.apps.length > 0" class="card">
+      <div v-if="flatpaks && flatpaks.inventory_reported !== true" class="card">
+        <h2>Flatpak Applications</h2>
+        <p>Flatpak inventory was not reported or its availability is unknown.</p>
+      </div>
+      <div v-if="flatpaks && flatpaks.inventory_reported === true && flatpaks.apps_collected !== true" class="card">
+        <h2>Flatpak Applications</h2>
+        <p>Application collection was unavailable or not reported.</p>
+      </div>
+      <div v-if="flatpaks && flatpaks.inventory_reported === true && flatpaks.apps.length > 0" class="card">
         <h2>Flatpak Applications ({{ flatpaks.apps.length }})</h2>
         <table class="data-table">
           <thead>
@@ -301,7 +316,11 @@
         </table>
       </div>
 
-      <div v-if="firmware && (firmware.devices.length > 0 || firmware.summary.hsi_level)" class="card">
+      <div v-if="firmware && firmware.inventory_reported !== true" class="card">
+        <h2>Hardware Firmware (fwupd)</h2>
+        <p>Firmware inventory was not reported or its availability is unknown.</p>
+      </div>
+      <div v-if="firmware && firmware.inventory_reported === true && (firmware.devices.length > 0 || firmware.summary.hsi_level)" class="card">
         <div class="title-row">
           <h2>Hardware Firmware (fwupd)</h2>
           <span v-if="firmware.summary.hsi_level" class="badge badge-ok">{{ firmware.summary.hsi_level }}</span>

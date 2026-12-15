@@ -1276,3 +1276,33 @@ pub(crate) struct FleetAuditEventSchema {
     #[schema(format = DateTime)]
     occurred_at: String,
 }
+
+/// A package inventory response and its report availability.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device inventory response")]
+pub(crate) struct ReportedPackageInventorySchema {
+    #[serde(flatten)]
+    inventory: SyncPackageInventorySchema,
+    /// True only when the device sent this inventory.
+    inventory_reported: bool,
+}
+
+/// A Flatpak inventory response and its report availability.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device inventory response")]
+pub(crate) struct ReportedFlatpakInventorySchema {
+    #[serde(flatten)]
+    inventory: SyncFlatpakInventorySchema,
+    /// True only when the device sent this inventory.
+    inventory_reported: bool,
+}
+
+/// A firmware inventory response and its report availability.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes device inventory response")]
+pub(crate) struct ReportedFirmwareInventorySchema {
+    #[serde(flatten)]
+    inventory: SyncFirmwareInventorySchema,
+    /// True only when the device sent this inventory.
+    inventory_reported: bool,
+}

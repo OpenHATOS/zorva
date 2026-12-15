@@ -1633,6 +1633,66 @@
         ],
         "type": "string"
       },
+      "ReportedFirmwareInventorySchema": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SyncFirmwareInventorySchema"
+          },
+          {
+            "properties": {
+              "inventory_reported": {
+                "description": "True only when the device sent this inventory.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "inventory_reported"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A firmware inventory response and its report availability."
+      },
+      "ReportedFlatpakInventorySchema": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SyncFlatpakInventorySchema"
+          },
+          {
+            "properties": {
+              "inventory_reported": {
+                "description": "True only when the device sent this inventory.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "inventory_reported"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A Flatpak inventory response and its report availability."
+      },
+      "ReportedPackageInventorySchema": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SyncPackageInventorySchema"
+          },
+          {
+            "properties": {
+              "inventory_reported": {
+                "description": "True only when the device sent this inventory.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "inventory_reported"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A package inventory response and its report availability."
+      },
       "ResolvedCheckSchema": {
         "properties": {
           "auto_confirm": {
@@ -4219,7 +4279,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncFirmwareInventorySchema"
+                  "$ref": "#/components/schemas/ReportedFirmwareInventorySchema"
                 }
               }
             },
@@ -4269,7 +4329,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncFlatpakInventorySchema"
+                  "$ref": "#/components/schemas/ReportedFlatpakInventorySchema"
                 }
               }
             },
@@ -4337,7 +4397,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncPackageInventorySchema"
+                  "$ref": "#/components/schemas/ReportedPackageInventorySchema"
                 }
               }
             },
