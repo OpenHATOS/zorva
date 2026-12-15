@@ -37,10 +37,37 @@ fn device_instance(device: &UsbDevice) -> DeviceInstance {
 /// Scans sysfs and records an event for each newly attached device.
 pub async fn run_usb_monitor(
     store: Store,
+    policy_updates: watch::Receiver<Option<zorva_core::protection::UsbPolicyStatus>>,
+    sysfs_root: PathBuf,
+    interval: Duration,
+    shutdown: watch::Receiver<bool>,
+) {
+    #[cfg(target_os = "linux")]
+    let hotplug = if sysfs_root == std::path::Path::new("/sys/bus/usb/devices") {
+        super::usb_hotplug::start(shutdown.clone())
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let hotplug = None;
+    monitor(
+        store,
+        policy_updates,
+        sysfs_root,
+        interval,
+        shutdown,
+        hotplug,
+    )
+    .await;
+}
+
+async fn monitor(
+    store: Store,
     mut policy_updates: watch::Receiver<Option<zorva_core::protection::UsbPolicyStatus>>,
     sysfs_root: PathBuf,
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
+    mut hotplug: Option<tokio::sync::mpsc::Receiver<()>>,
 ) {
     let mut known = BTreeSet::new();
     if policy_updates
@@ -51,7 +78,7 @@ pub async fn run_usb_monitor(
     {
         known.extend(devices.iter().map(device_instance));
     }
-    let mut ticker = tokio::time::interval(interval);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
@@ -60,26 +87,41 @@ pub async fn run_usb_monitor(
                 // Reevaluate connected devices after a policy update.
                 known.clear();
             }
-            _ = ticker.tick() => {
-                let policy = policy_updates.borrow().as_ref().and_then(|status| {
-                    crate::usb::UsbMode::parse(&status.mode).map(|mode| UsbPolicy { mode, allowlist: status.allowlist.clone() })
-                });
-                let Some(policy) = policy else { continue; };
-                let root = sysfs_root.clone();
-                let scanned = tokio::task::spawn_blocking(move || scan_sysfs(&root)).await;
-                let devices = match scanned {
-                    Ok(Ok(devices)) => devices,
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "could not read the USB device tree");
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "USB scan task failed");
-                        continue;
-                    }
-                };
-                record_observations(&store, &policy, &mut known, devices);
+            _ = ticker.tick() => {}
+            event = async {
+                if let Some(receiver) = &mut hotplug { receiver.recv().await }
+                else { std::future::pending().await }
+            } => {
+                if event.is_none() { hotplug = None; continue; }
+                // Allow sysfs attributes and interfaces to settle; the bounded
+                // channel coalesces bursts into at most one additional scan.
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
+        }
+        {
+            let policy = policy_updates.borrow().as_ref().and_then(|status| {
+                crate::usb::UsbMode::parse(&status.mode).map(|mode| UsbPolicy {
+                    mode,
+                    allowlist: status.allowlist.clone(),
+                })
+            });
+            let Some(policy) = policy else {
+                continue;
+            };
+            let root = sysfs_root.clone();
+            let scanned = tokio::task::spawn_blocking(move || scan_sysfs(&root)).await;
+            let devices = match scanned {
+                Ok(Ok(devices)) => devices,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not read the USB device tree");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "USB scan task failed");
+                    continue;
+                }
+            };
+            record_observations(&store, &policy, &mut known, devices);
         }
     }
 }
@@ -252,6 +294,66 @@ mod tests {
                 .any(|event| event.summary.contains("complete true decision allow"))
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hotplug_signal_scans_without_waiting_for_poll_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let policy = zorva_core::protection::UsbPolicyStatus {
+            mode: "audit".into(),
+            valid_mode: true,
+            allowlist: vec![],
+            enforcement_active: false,
+        };
+        make_device(dir.path(), "1-1");
+        let (policy_tx, policy_rx) = watch::channel(None);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let (signal, hotplug) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(monitor(
+            store.clone(),
+            policy_rx,
+            dir.path().to_owned(),
+            Duration::from_secs(3600),
+            shutdown_rx,
+            Some(hotplug),
+        ));
+        // A policy update triggers a scan before the long fallback interval.
+        policy_tx.send_replace(Some(policy));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store
+                    .list_events(10)
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.summary.contains("port 1-1"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        make_device(dir.path(), "1-2");
+        signal.send(()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store
+                    .list_events(10)
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.summary.contains("port 1-2"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[tokio::test]

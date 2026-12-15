@@ -674,8 +674,10 @@ fails, the agent retains the previous baseline and retries on a later scan.
 
 Set `ZORVA_PROTECTION_USB_MODE` to `off`, `audit`, `allowlist` or `read_only` and
 `ZORVA_PROTECTION_USB_ALLOWLIST` to the permitted `VID:PID` values, separated by
-commas. When reporting is enabled, the agent polls `/sys/bus/usb/devices` every
-`ZORVA_PROTECTION_USB_INTERVAL_SECS` seconds (default 5) and writes a
+commas. When reporting is enabled, Linux USB hotplug notifications prompt the
+agent to scan `/sys/bus/usb/devices`. The agent also polls that directory every
+`ZORVA_PROTECTION_USB_INTERVAL_SECS` seconds (default 5), including when the
+hotplug subscription is unavailable. It writes a
 `usb_device_attached` event for each new device with its serial, device class
 and decision (`observe`, `allow`, `block`, `read_only` or `unknown`). Events identify the
 USB port and report interface classes. Devices with the same `VID:PID` on

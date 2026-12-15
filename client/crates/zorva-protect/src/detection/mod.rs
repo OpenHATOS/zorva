@@ -5,3 +5,5 @@ pub mod persistence;
 pub mod process;
 pub mod ransomware;
 pub mod usb;
+#[cfg(target_os = "linux")]
+mod usb_hotplug;
