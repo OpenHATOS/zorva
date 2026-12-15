@@ -22,6 +22,9 @@ const NOTIFICATION_DEBOUNCE: Duration = Duration::from_secs(1);
 fn watch_targets(roots: &[PathBuf]) -> BTreeMap<PathBuf, bool> {
     let mut targets = BTreeMap::new();
     for root in roots {
+        if fim::validate_root(root).is_err() {
+            continue;
+        }
         if std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
             targets.insert(root.clone(), true);
         }
@@ -174,6 +177,8 @@ pub async fn run_fim_monitor(
                 }
                 let targets = watch_targets(&roots);
                 if watcher.is_none() || targets != watched_targets {
+                    // Do not retain a stale watch on a path that is no longer valid.
+                    watcher = None;
                     match start_watcher(&roots, &targets, notifications.clone(), Arc::clone(&needs_restart)) {
                         Ok(replacement) => {
                             watcher = Some(replacement);
@@ -334,6 +339,18 @@ mod tests {
         let targets = watch_targets(&[link]);
         assert_eq!(targets.get(&dir), Some(&false));
         assert_eq!(targets.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_skips_roots_with_a_symbolic_link_in_the_parent_path() {
+        let dir = std::env::temp_dir().join(format!("zorva-fim-parent-link-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("target/child")).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
+        assert!(watch_targets(&[link.join("child")]).is_empty());
+        assert!(watch_targets(&[link.join("missing")]).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -518,6 +535,50 @@ mod tests {
         assert_eq!(reopened.load_fim_baseline().unwrap(), saved);
         assert_eq!(reopened.list_events(10).unwrap().len(), 1);
         drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_parent_keeps_baseline_and_monitor_recovers() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("zorva-fim-invalid-parent-{}", Uuid::new_v4()));
+        let parent = dir.join("parent");
+        let saved_parent = dir.join("saved-parent");
+        let alternate = dir.join("alternate");
+        std::fs::create_dir_all(parent.join("watched")).unwrap();
+        std::fs::create_dir_all(alternate.join("watched")).unwrap();
+        let root = parent.join("watched");
+        let file = root.join("config");
+        std::fs::write(&file, b"original").unwrap();
+        std::fs::write(alternate.join("watched/config"), b"alternate").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let (shutdown, receiver) = watch::channel(false);
+        let task = tokio::spawn(run_fim_monitor(
+            store.clone(),
+            vec![root],
+            Duration::from_millis(30),
+            receiver,
+        ));
+        wait_for(|| store.fim_baseline_initialized().unwrap()).await;
+        let baseline = store.load_fim_baseline().unwrap();
+        std::fs::rename(&parent, &saved_parent).unwrap();
+        symlink(&alternate, &parent).unwrap();
+        // Allow the notification debounce and multiple periodic scan attempts.
+        tokio::time::sleep(NOTIFICATION_DEBOUNCE + Duration::from_millis(300)).await;
+        assert_eq!(store.load_fim_baseline().unwrap(), baseline);
+        assert!(store.list_events(10).unwrap().is_empty());
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::rename(&saved_parent, &parent).unwrap();
+        std::fs::write(&file, b"changed").unwrap();
+        wait_for(|| {
+            store.list_events(10).unwrap().iter().any(|event| {
+                event.target == file.to_string_lossy() && event.summary.contains("content changed")
+            })
+        })
+        .await;
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

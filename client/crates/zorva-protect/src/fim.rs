@@ -16,7 +16,6 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt as _;
-#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -208,6 +207,34 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Reject relative paths and symbolic links in configured roots' parent paths.
+pub(crate) fn validate_root(root: &Path) -> io::Result<()> {
+    if !root.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("FIM path {} is not absolute", root.display()),
+        ));
+    }
+    // Reject a linked parent without advancing the baseline or watching its target.
+    for parent in root.ancestors().skip(1) {
+        match std::fs::symlink_metadata(parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "FIM path {} has a symbolic link in its parent path",
+                        root.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Captures the baseline for the configured roots.
 ///
 /// # Errors
@@ -221,31 +248,7 @@ fn record(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
 pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
     let mut baseline = FimBaseline::new();
     for root in roots {
-        if !root.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("FIM path {} is not absolute", root.display()),
-            ));
-        }
-        // Checking only the final component would silently follow a symlink
-        // in a configured root's parent path. Reject it without advancing the
-        // baseline so that a path change cannot hide earlier monitored files.
-        for parent in root.ancestors().skip(1) {
-            match fs::symlink_metadata(parent) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "FIM path {} has a symbolic link in its parent path",
-                            root.display()
-                        ),
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
+        validate_root(root)?;
         match record(root, &mut baseline, 0) {
             Ok(()) => {}
             Err(error)
