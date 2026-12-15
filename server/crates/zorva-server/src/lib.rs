@@ -1088,11 +1088,19 @@ async fn healthz() -> &'static str {
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
     healthz,
+    openapi_document,
     admin_auth::get_me,
     admin_auth::logout,
     admin_auth::list_admin_users,
     admin_auth::update_admin_role,
     admin_auth::list_admin_audit,
+    admin_auth::complete_bootstrap,
+    admin_auth::passkey_login_start,
+    admin_auth::passkey_login_finish,
+    admin_auth::passkey_register_start,
+    admin_auth::passkey_register_finish,
+    admin_auth::oidc_login_start,
+    admin_auth::oidc_callback,
     commands::enqueue_device_command,
     commands::list_device_commands,
     commands::report_command_result,
@@ -1201,6 +1209,8 @@ impl utoipa::Modify for AdminSessionSecurity {
     }
 }
 
+#[utoipa::path(get, path = "/api/v1/openapi.json",
+    responses((status = 200, description = "Generated OpenAPI document", content_type = "application/json")))]
 async fn openapi_document() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
 }
@@ -3148,6 +3158,108 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+            );
+        }
+    }
+
+    #[test]
+    fn classified_routes_are_in_openapi() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let paths = spec["paths"].as_object().unwrap();
+        for (path, _) in route_classification() {
+            assert!(paths.contains_key(*path), "OpenAPI is missing route {path}");
+        }
+    }
+
+    #[test]
+    fn authentication_openapi_matches_wire_types_and_access() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let bootstrap = zorva_core::BootstrapCompleteRequest {
+            token: "token".into(),
+            email: "owner@example.test".into(),
+            display_name: "Owner".into(),
+            credential_id: "id".into(),
+            public_key_b64: "key".into(),
+            label: None,
+        };
+        let challenge = zorva_core::PasskeyChallengeResponse {
+            challenge_id: "id".into(),
+            challenge_b64: "challenge".into(),
+            rp_id: "rp".into(),
+            expires_at: Utc::now(),
+        };
+        let registration = zorva_core::PasskeyRegisterFinishRequest {
+            challenge_id: "id".into(),
+            credential_id: "key".into(),
+            public_key_b64: "public".into(),
+            label: "label".into(),
+            signature_b64: "signature".into(),
+        };
+        for (schema, wire) in [
+            (
+                "BootstrapCompleteSchema",
+                serde_json::to_value(bootstrap).unwrap(),
+            ),
+            (
+                "PasskeyChallengeSchema",
+                serde_json::to_value(challenge).unwrap(),
+            ),
+            (
+                "PasskeyRegisterFinishSchema",
+                serde_json::to_value(registration).unwrap(),
+            ),
+            (
+                "OidcLoginStartSchema",
+                serde_json::json!({"authorize_url":"url","state":"state"}),
+            ),
+        ] {
+            assert_eq!(
+                spec["components"]["schemas"][schema]["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                wire.as_object().unwrap().keys().collect::<Vec<_>>()
+            );
+        }
+        for path in [
+            "/api/v1/auth/passkey/register/start",
+            "/api/v1/auth/passkey/register/finish",
+        ] {
+            let operation = &spec["paths"][path]["post"];
+            assert_eq!(
+                operation["security"][0]["admin_session"],
+                serde_json::json!([])
+            );
+            assert!(
+                operation["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|param| param["name"] == "x-csrf-token" && param["required"] == true)
+            );
+        }
+        for (path, method, status) in [
+            ("/api/v1/auth/bootstrap", "post", "201"),
+            ("/api/v1/auth/passkey/login/finish", "post", "200"),
+            ("/api/v1/auth/oidc/callback", "get", "200"),
+        ] {
+            let operation = &spec["paths"][path][method];
+            assert!(operation.get("security").is_none());
+            assert!(
+                operation["responses"][status]["headers"]
+                    .get("Set-Cookie")
+                    .is_some()
+            );
+        }
+        let params = spec["paths"]["/api/v1/auth/oidc/callback"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        for name in ["code", "state"] {
+            assert!(
+                params
+                    .iter()
+                    .any(|param| param["name"] == name && param["required"] == true)
             );
         }
     }

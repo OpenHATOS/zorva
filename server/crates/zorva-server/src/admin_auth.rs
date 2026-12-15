@@ -74,6 +74,45 @@ struct AdminAuditEventSchema {
     occurred_at: String,
 }
 
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe administrator bootstrap")]
+struct BootstrapCompleteSchema {
+    #[schema(format = Password)]
+    token: String,
+    email: String,
+    display_name: String,
+    credential_id: String,
+    public_key_b64: String,
+    label: Option<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe sign-in challenges")]
+struct PasskeyChallengeSchema {
+    challenge_id: String,
+    challenge_b64: String,
+    rp_id: String,
+    #[schema(format = DateTime)]
+    expires_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe passkey registration")]
+struct PasskeyRegisterFinishSchema {
+    challenge_id: String,
+    credential_id: String,
+    public_key_b64: String,
+    label: String,
+    signature_b64: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe OIDC login")]
+struct OidcLoginStartSchema {
+    authorize_url: String,
+    state: String,
+}
+
 /// Classification of every route in `zorva-server` for deny-by-default router auditing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteZone {
@@ -207,6 +246,13 @@ pub async fn ensure_bootstrap_token(state: &AppState) -> Result<Option<String>, 
 }
 
 /// Completes first-admin bootstrap atomically using the single-use setup token.
+#[utoipa::path(post, path = "/api/v1/auth/bootstrap",
+    request_body = BootstrapCompleteSchema,
+    responses((status = 201, description = "First administrator created and session issued", body = AdminSessionSchema,
+               headers(("Set-Cookie" = String, description = "Secure administrator session cookie"))),
+              (status = 400, description = "Missing required administrator details"),
+              (status = 401, description = "Invalid or expired setup token, or bootstrap is closed"),
+              (status = 500, description = "Store or session failure")))]
 #[expect(
     clippy::too_many_lines,
     reason = "Handles atomic bootstrap verification and persistence across Memory and Postgres stores"
@@ -353,12 +399,21 @@ pub(crate) async fn complete_bootstrap(
     issue_session_response(&state.store, user, StatusCode::CREATED).await
 }
 
+#[utoipa::path(post, path = "/api/v1/auth/passkey/login/start",
+    responses((status = 200, description = "Single-use sign-in challenge", body = PasskeyChallengeSchema),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn passkey_login_start(
     State(state): State<AppState>,
 ) -> Result<Json<PasskeyChallengeResponse>, ApiError> {
     create_challenge(&state, None).await.map(Json)
 }
 
+#[utoipa::path(post, path = "/api/v1/auth/passkey/register/start", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    responses((status = 200, description = "Single-use registration challenge", body = PasskeyChallengeSchema),
+              (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn passkey_register_start(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -411,6 +466,13 @@ async fn create_challenge(
     })
 }
 
+#[utoipa::path(post, path = "/api/v1/auth/passkey/register/finish", security(("admin_session" = [])),
+    params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
+    request_body = PasskeyRegisterFinishSchema,
+    responses((status = 201, description = "Sign-in key registered"),
+              (status = 401, description = "Missing session, invalid challenge or signature"),
+              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 500, description = "Store failure")))]
 pub(crate) async fn passkey_register_finish(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -461,6 +523,12 @@ pub(crate) async fn passkey_register_finish(
     clippy::too_many_lines,
     reason = "Verifies Ed25519 signature, monotonic sign_count, and loads admin across Memory and Postgres stores"
 )]
+#[utoipa::path(post, path = "/api/v1/auth/passkey/login/finish",
+    request_body = crate::commands::PasskeyAssertionSchema,
+    responses((status = 200, description = "Administrator session issued", body = AdminSessionSchema,
+               headers(("Set-Cookie" = String, description = "Secure administrator session cookie"))),
+              (status = 401, description = "Invalid challenge, credential, signature or counter"),
+              (status = 500, description = "Store or session failure")))]
 pub(crate) async fn passkey_login_finish(
     State(state): State<AppState>,
     Json(req): Json<PasskeyAssertionRequest>,
@@ -604,6 +672,10 @@ pub(crate) struct OidcLoginStartResponse {
     state: String,
 }
 
+#[utoipa::path(get, path = "/api/v1/auth/oidc/login",
+    responses((status = 200, description = "Authorization URL and single-use state", body = OidcLoginStartSchema),
+              (status = 400, description = "OIDC provider not configured"),
+              (status = 500, description = "State or random generation failure")))]
 pub(crate) async fn oidc_login_start(
     State(state): State<AppState>,
 ) -> Result<Json<OidcLoginStartResponse>, ApiError> {
@@ -661,6 +733,14 @@ struct OidcUserInfoResponse {
     name: Option<String>,
 }
 
+#[utoipa::path(get, path = "/api/v1/auth/oidc/callback",
+    params(("code" = String, Query, description = "Provider authorization code"),
+           ("state" = String, Query, description = "Single-use login state")),
+    responses((status = 200, description = "Administrator session issued", body = AdminSessionSchema,
+               headers(("Set-Cookie" = String, description = "Secure administrator session cookie"))),
+              (status = 400, description = "OIDC provider not configured"),
+              (status = 401, description = "Invalid state, token exchange or user information"),
+              (status = 500, description = "Store or session failure")))]
 pub(crate) async fn oidc_callback(
     State(state): State<AppState>,
     Query(query): Query<OidcCallbackQuery>,
@@ -1349,12 +1429,14 @@ pub fn route_classification() -> &'static [(&'static str, RouteZone)] {
     &[
         ("/healthz", RouteZone::Device),
         ("/readyz", RouteZone::Device),
+        ("/api/v1/openapi.json", RouteZone::Device),
         ("/api/v1/ca.pem", RouteZone::Device),
         ("/api/v1/policy-keys", RouteZone::Device),
         ("/api/v1/enroll/csr", RouteZone::Device),
         ("/api/v1/enroll/code", RouteZone::Device),
         ("/api/v1/mesh/register", RouteZone::Device),
         ("/api/v1/mesh/map/{id}", RouteZone::Device),
+        ("/api/v1/mesh/relay-ticket/{id}", RouteZone::Device),
         ("/api/v1/mesh/certs", RouteZone::Device),
         ("/api/v1/enroll/renew", RouteZone::Device),
         ("/api/v1/devices/{id}/unenroll", RouteZone::Device),

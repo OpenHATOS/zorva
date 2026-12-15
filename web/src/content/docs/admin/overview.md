@@ -1251,7 +1251,7 @@ events of the whole fleet as newline-delimited OCSF JSON from
 `GET /api/v1/protection/events/ocsf?limit=1000`, which includes a `device_id`
 field in each line.
 
-The server publishes a partial OpenAPI document at `GET /api/v1/openapi.json`
+The server publishes an OpenAPI document at `GET /api/v1/openapi.json`
 on its main listener. It describes the health and readiness checks, the device
 CA certificate, policy verification keys, per-device protection events, the
 fleet OCSF export, the webhook dead-letter endpoints, the compliance report,
@@ -1263,7 +1263,8 @@ and renewal, and the device sync endpoint. Code redemption creates a device
 record; it does not issue a device certificate. The sync entry describes its top-level fields and
 certificate authentication, device status, inventory, desired policy and
 signed command envelopes. It also includes group and rollout management, fleet
-audit and sink configuration, administrator session, user, role and audit APIs,
+audit and sink configuration, administrator bootstrap, sign-in, session, user,
+role and audit APIs,
 mesh node, resource and access-grant administration,
 device mesh registration, signed maps, certificates and relay tickets,
 desired host-isolation state endpoints, signed-command queue and result APIs,
@@ -1279,7 +1280,8 @@ individual collection-status fields for query failures. The console displays
 missing or unverified inventory as unknown. A policy update with an empty check
 list keeps the device’s existing assigned checks. Policy changes and check
 confirmations take effect when the device next syncs; a successful API response
-does not confirm that the device applied them. Other API routes are not yet listed.
+does not confirm that the device applied them. The document lists the current
+main-listener routes; use the response and authentication details for each operation.
 Fleet audit webhook and syslog sinks use best-effort delivery. For a syslog
 sink, register a `tls://hostname:6514` target and configure the server with
 `ZORVA_AUDIT_SYSLOG_CA_PATH`, `ZORVA_AUDIT_SYSLOG_CERT_PATH`, and

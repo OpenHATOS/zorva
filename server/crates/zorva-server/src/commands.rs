@@ -18,7 +18,7 @@ use zorva_core::{
 
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "used to describe command requests")]
-struct PasskeyAssertionSchema {
+pub(crate) struct PasskeyAssertionSchema {
     challenge_id: String,
     credential_id: String,
     signature_b64: String,

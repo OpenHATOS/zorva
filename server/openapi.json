@@ -303,6 +303,40 @@
         ],
         "type": "object"
       },
+      "BootstrapCompleteSchema": {
+        "properties": {
+          "credential_id": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "public_key_b64": {
+            "type": "string"
+          },
+          "token": {
+            "format": "password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "email",
+          "display_name",
+          "credential_id",
+          "public_key_b64"
+        ],
+        "type": "object"
+      },
       "CertRenewRequestSchema": {
         "properties": {
           "csr": {
@@ -1984,6 +2018,21 @@
         ],
         "type": "object"
       },
+      "OidcLoginStartSchema": {
+        "properties": {
+          "authorize_url": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorize_url",
+          "state"
+        ],
+        "type": "object"
+      },
       "PackEntrySchema": {
         "properties": {
           "check_id": {
@@ -2100,6 +2149,57 @@
         "required": [
           "challenge_id",
           "credential_id",
+          "signature_b64"
+        ],
+        "type": "object"
+      },
+      "PasskeyChallengeSchema": {
+        "properties": {
+          "challenge_b64": {
+            "type": "string"
+          },
+          "challenge_id": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "rp_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "challenge_b64",
+          "rp_id",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "PasskeyRegisterFinishSchema": {
+        "properties": {
+          "challenge_id": {
+            "type": "string"
+          },
+          "credential_id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "public_key_b64": {
+            "type": "string"
+          },
+          "signature_b64": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "credential_id",
+          "public_key_b64",
+          "label",
           "signature_b64"
         ],
         "type": "object"
@@ -5042,6 +5142,54 @@
         ]
       }
     },
+    "/api/v1/auth/bootstrap": {
+      "post": {
+        "operationId": "complete_bootstrap",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BootstrapCompleteSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSessionSchema"
+                }
+              }
+            },
+            "description": "First administrator created and session issued",
+            "headers": {
+              "Set-Cookie": {
+                "description": "Secure administrator session cookie",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing required administrator details"
+          },
+          "401": {
+            "description": "Invalid or expired setup token, or bootstrap is closed"
+          },
+          "500": {
+            "description": "Store or session failure"
+          }
+        },
+        "summary": "Completes first-admin bootstrap atomically using the single-use setup token.",
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
     "/api/v1/auth/logout": {
       "post": {
         "operationId": "logout",
@@ -5093,6 +5241,249 @@
           },
           "401": {
             "description": "Missing administrator session"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/auth/oidc/callback": {
+      "get": {
+        "operationId": "oidc_callback",
+        "parameters": [
+          {
+            "description": "Provider authorization code",
+            "in": "query",
+            "name": "code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Single-use login state",
+            "in": "query",
+            "name": "state",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSessionSchema"
+                }
+              }
+            },
+            "description": "Administrator session issued",
+            "headers": {
+              "Set-Cookie": {
+                "description": "Secure administrator session cookie",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OIDC provider not configured"
+          },
+          "401": {
+            "description": "Invalid state, token exchange or user information"
+          },
+          "500": {
+            "description": "Store or session failure"
+          }
+        },
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/auth/oidc/login": {
+      "get": {
+        "operationId": "oidc_login_start",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcLoginStartSchema"
+                }
+              }
+            },
+            "description": "Authorization URL and single-use state"
+          },
+          "400": {
+            "description": "OIDC provider not configured"
+          },
+          "500": {
+            "description": "State or random generation failure"
+          }
+        },
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/auth/passkey/login/finish": {
+      "post": {
+        "operationId": "passkey_login_finish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyAssertionSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSessionSchema"
+                }
+              }
+            },
+            "description": "Administrator session issued",
+            "headers": {
+              "Set-Cookie": {
+                "description": "Secure administrator session cookie",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid challenge, credential, signature or counter"
+          },
+          "500": {
+            "description": "Store or session failure"
+          }
+        },
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/auth/passkey/login/start": {
+      "post": {
+        "operationId": "passkey_login_start",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyChallengeSchema"
+                }
+              }
+            },
+            "description": "Single-use sign-in challenge"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/auth/passkey/register/finish": {
+      "post": {
+        "operationId": "passkey_register_finish",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyRegisterFinishSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Sign-in key registered"
+          },
+          "401": {
+            "description": "Missing session, invalid challenge or signature"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/auth/passkey/register/start": {
+      "post": {
+        "operationId": "passkey_register_start",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyChallengeSchema"
+                }
+              }
+            },
+            "description": "Single-use registration challenge"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Store failure"
           }
         },
         "security": [
@@ -7964,6 +8355,20 @@
         "tags": [
           "mesh"
         ]
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "openapi_document",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            },
+            "description": "Generated OpenAPI document"
+          }
+        },
+        "tags": []
       }
     },
     "/api/v1/packs": {
