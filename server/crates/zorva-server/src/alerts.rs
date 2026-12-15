@@ -38,6 +38,7 @@ pub(crate) struct MemoryAlertsState {
     pub dedup_cache: HashMap<(String, String), DateTime<Utc>>,
     pub deliveries: Vec<AlertDeliveryRecord>,
     pub digests: Vec<crate::alert_digest::QueuedAlert>,
+    pub scheduled: HashMap<String, crate::alert_schedule::ScheduledAlert>,
 }
 
 /// Lists recent alert delivery attempts (admin-only).
@@ -423,21 +424,35 @@ pub(crate) fn dispatch_check_transitions(
 ///
 /// Returns an error if channel configuration or delivery history cannot be read or stored.
 /// Failed sends are recorded and excluded from the returned count.
-#[expect(
-    clippy::too_many_lines,
-    reason = "dispatch applies channel rules and records each delivery"
-)]
 pub(crate) async fn dispatch_alert_now(
     store: &DeviceStore,
     master_key: &[u8; 32],
     payload: &AlertPayload,
 ) -> Result<usize, String> {
+    Ok(dispatch_alert_detailed(store, master_key, payload, false)
+        .await?
+        .0)
+}
+
+/// Returns the delivery count, whether a channel needs a retry, and whether any channel matched.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatch applies channel rules and records each delivery"
+)]
+pub(crate) async fn dispatch_alert_detailed(
+    store: &DeviceStore,
+    master_key: &[u8; 32],
+    payload: &AlertPayload,
+    force_individual: bool,
+) -> Result<(usize, bool, bool), String> {
     let channels = load_all_channels(store)
         .await
         .map_err(|_| "failed to load alert channels".to_owned())?;
     let now = Utc::now();
     let hour_utc = u8::try_from(now.hour()).unwrap_or(0);
     let mut delivered = 0_usize;
+    let mut pending = false;
+    let mut matched = false;
 
     for ch in channels {
         if !ch.view.enabled {
@@ -447,7 +462,9 @@ pub(crate) async fn dispatch_alert_now(
         {
             continue;
         }
-        let digest = ch.view.daily_digest
+        matched = true;
+        let digest = !force_individual
+            && ch.view.daily_digest
             && matches!(
                 payload.event_kind,
                 AlertEventKind::DeviceNonCompliantOrStale
@@ -456,6 +473,7 @@ pub(crate) async fn dispatch_alert_now(
             );
         if !digest && is_in_quiet_hours(hour_utc, ch.view.quiet_start_hour, ch.view.quiet_end_hour)
         {
+            pending = true;
             continue;
         }
 
@@ -505,6 +523,7 @@ pub(crate) async fn dispatch_alert_now(
         if ok {
             delivered += 1;
         } else if let Some(ref err) = last_err {
+            pending = true;
             tracing::warn!(channel_id = %ch.view.channel_id, %err, "alert delivery failed after retries");
         }
 
@@ -544,7 +563,7 @@ pub(crate) async fn dispatch_alert_now(
         }
     }
 
-    Ok(delivered)
+    Ok((delivered, pending, matched))
 }
 
 pub(crate) async fn deliver_to_channel(

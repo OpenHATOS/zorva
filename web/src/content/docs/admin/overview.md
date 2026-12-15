@@ -1042,7 +1042,20 @@ When enforcement for an active check changes to suspended, it sends an
 subject to the channel's filters, deduplication and quiet hours. An unknown
 check severity does not generate a critical or high failure alert. The server
 also reports tamper events and non-compliant device syncs. It does not yet
-generate alerts for stale devices, expiring exceptions, certificates or tokens.
+generate alerts for stale devices or expiring certificates or tokens.
+
+The server schedules one warning per check exception during the seven days
+before it expires. It checks for new warnings every minute and processes up to
+20 queued warnings per pass. PostgreSQL retains pending warnings across server
+restarts; the in-memory store does not. If no channel matches, the server keeps
+the warning pending. Delivery failures and quiet hours are retried after five
+minutes until the exception expires. Removing an exception cancels its warning
+in the scheduler and skips it in a queued digest. A delivery already in flight
+may still arrive. If the exception expires before the next daily digest, its warning is
+sent individually instead, subject to quiet hours. A retry or a server
+interruption can cause duplicate deliveries,
+including when another channel already accepted the same warning. Completed
+warning records become eligible for removal 30 days after the exception expires.
 
 Alert channels with `daily_digest` enabled batch device noncompliance and stale
 state, expiring exceptions, and expiring certificates or tokens if those event

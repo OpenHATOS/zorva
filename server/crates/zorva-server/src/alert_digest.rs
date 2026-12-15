@@ -207,6 +207,54 @@ async fn finish(
     Ok(())
 }
 
+// Discard scheduled exception warnings that became obsolete before digest delivery.
+async fn retain_current_exceptions(
+    store: &DeviceStore,
+    items: Vec<QueuedAlert>,
+    lease: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Vec<QueuedAlert>, String> {
+    let mut retained = Vec::with_capacity(items.len());
+    for item in items {
+        let source = if item.payload.event_kind == zorva_core::AlertEventKind::ExceptionExpiringSoon
+        {
+            item.payload.dedup_key.strip_prefix("exception:")
+        } else {
+            None
+        };
+        let active = if let Some(id) = source {
+            match store {
+                DeviceStore::Memory(mem) => mem.read().await.exceptions.exceptions.get(id).is_some_and(|e| e.expires_at > now),
+                DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM check_exceptions WHERE exception_id = $1 AND expires_at > $2)")
+                    .bind(id).bind(now).fetch_one(pool).await.map_err(|e| format!("failed to check digest exception: {e}"))?,
+            }
+        } else {
+            true
+        };
+        if active {
+            retained.push(item);
+        } else {
+            match store {
+                DeviceStore::Memory(mem) => mem
+                    .write()
+                    .await
+                    .alerts
+                    .digests
+                    .retain(|queued| queued.id != item.id || queued.lease_id != Some(lease)),
+                DeviceStore::Postgres(pool) => {
+                    sqlx::query("DELETE FROM alert_digest_queue WHERE id = $1 AND lease_id = $2")
+                        .bind(item.id)
+                        .bind(lease)
+                        .execute(pool)
+                        .await
+                        .map_err(|e| format!("failed to discard stale digest event: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(retained)
+}
+
 pub(crate) async fn flush(
     store: &DeviceStore,
     master_key: &[u8; 32],
@@ -238,6 +286,10 @@ pub(crate) async fn flush(
                 break;
             }
             batches += 1;
+            let items = retain_current_exceptions(store, items, lease, now).await?;
+            if items.is_empty() {
+                continue;
+            }
             let events: Vec<_> = items.iter().map(|item| &item.payload).collect();
             let title = format!("Zorva daily digest: {} alerts", events.len());
             let message = events
@@ -526,6 +578,53 @@ mod tests {
     #[tokio::test]
     async fn digest_batches_deduplicates_and_retries() {
         exercise(&AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_discards_deleted_exception_digest() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            unreachable!()
+        };
+        let channel = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO alert_channels (channel_id, name, kind, target, event_filters, daily_digest, dedup_window_secs, enabled, created_at) VALUES ($1, 'fixture', 'webhook', 'http://127.0.0.1:1', '[\"exception_expiring_soon\"]'::jsonb, true, 0, true, now())")
+            .bind(&channel).execute(pool).await.unwrap();
+        let now = Utc::now();
+        let payload = AlertPayload {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: AlertEventKind::ExceptionExpiringSoon,
+            title: "fixture".into(),
+            message: "fixture".into(),
+            device_id: None,
+            dedup_key: format!("exception:{}", Uuid::new_v4()),
+            occurred_at: now,
+        };
+        enqueue(&state.store, &channel, &payload, now - Duration::days(2), 0)
+            .await
+            .unwrap();
+        let lease = Uuid::new_v4();
+        let items = claim(&state.store, &channel, now, lease).await.unwrap();
+        assert_eq!(items.len(), 1);
+        let retained = retain_current_exceptions(&state.store, items, lease, now)
+            .await
+            .unwrap();
+        assert_eq!(retained.len(), 0);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM alert_digest_queue WHERE channel_id = $1")
+                .bind(&channel)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        sqlx::query("DELETE FROM alert_channels WHERE channel_id = $1")
+            .bind(channel)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

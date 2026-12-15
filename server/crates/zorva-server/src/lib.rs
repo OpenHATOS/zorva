@@ -6,6 +6,7 @@
 
 pub mod admin_auth;
 mod alert_digest;
+mod alert_schedule;
 mod alerts;
 mod api_schema;
 pub mod backup;
@@ -1040,6 +1041,7 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
         webhook_outbox::start(state.store.clone(), webhook);
     }
     alert_digest::start(state.store.clone(), state.escrow_master_key);
+    alert_schedule::start(state.store.clone(), state.escrow_master_key);
     let mut app = build_router(state, &config.cors_origins);
     if let Some(directory) = &config.console_dir {
         app = with_console(app, directory);
