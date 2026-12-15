@@ -94,6 +94,13 @@ cargo test -p zorva-server --lib synthetic_fleet_events_pass_official_ocsf_valid
 The test sends only synthetic events to `schema.ocsf.io`. It requires network
 access and is excluded from the normal offline test suite.
 
+On a system with RPM installed, compare the advisory version ordering with RPM:
+
+```sh
+cd client
+cargo test -p zorva-core --lib evr_order_agrees_with_system_rpm -- --ignored
+```
+
 Use Linux and install Rust through rustup. The root
 `rust-toolchain.toml` pins the development toolchain. Install
 `cargo-nextest`, `cargo-deny`, `cargo-audit` and `cargo-vet`.

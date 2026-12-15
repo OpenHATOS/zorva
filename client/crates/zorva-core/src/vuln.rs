@@ -233,6 +233,69 @@ mod tests {
         assert_eq!(rpm_vercmp("1.0", "1.0.0"), Ordering::Less);
     }
 
+    /// Compare against the RPM implementation when the `rpm` CLI is installed.
+    #[test]
+    #[ignore = "requires RPM with its Lua version-comparison function"]
+    fn evr_order_agrees_with_system_rpm() {
+        let versions = [
+            "0",
+            "00",
+            "1",
+            "1.0",
+            "1.0.0",
+            "1.0.1",
+            "1.0^git",
+            "1.0^git1",
+            "1.0~rc1",
+            "1.0a",
+            "1.0a1",
+            "1_0",
+            "1+0",
+            "1-0",
+            "1-1",
+            "1-2",
+            "1.0-1",
+            "1.0-2",
+            "1:1.0-1",
+            "0:1.0-1",
+            "2:0.1-1",
+            "1.0-0.1",
+            "1.0-1.fc45",
+            "1.0-1.fc46",
+            "1.0^git-1",
+            "1.0-1^git",
+            "1.0-1~rc",
+        ];
+        // The fixed fixtures contain no Lua metacharacters other than version
+        // operators. Do not interpolate package data from a user or feed.
+        let list = versions.join(",");
+        let expression = format!(
+            "%{{lua:for a in string.gmatch(\"{list}\",\"[^,]+\") do for b in string.gmatch(\"{list}\",\"[^,]+\") do print(rpm.vercmp(a,b)..\"\\n\") end end}}"
+        );
+        let output = std::process::Command::new("rpm")
+            .args(["--eval", &expression])
+            .output()
+            .expect("start rpm");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("RPM output is UTF-8");
+        let mut actual = stdout.split_whitespace();
+        for left in versions {
+            for right in versions {
+                let reference: i32 = actual.next().expect("RPM result").parse().expect("integer");
+                assert_eq!(
+                    rpm_evr_cmp(left, right),
+                    reference.cmp(&0),
+                    "RPM comparison for {left:?} and {right:?}"
+                );
+            }
+        }
+        assert!(actual.next().is_none(), "unexpected additional RPM results");
+    }
+
     #[test]
     fn matches_only_affected_versions_without_network() {
         let installed = [
