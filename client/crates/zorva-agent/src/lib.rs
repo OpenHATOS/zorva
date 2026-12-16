@@ -124,6 +124,8 @@ pub struct ServiceConfig {
     pub advisory_cache_path: PathBuf,
     /// Optional background sync interval in seconds (`0` disables background sync).
     pub sync_interval_secs: u64,
+    /// Maximum compressed telemetry queue size in bytes.
+    pub telemetry_spool_max_bytes: NonZeroU64,
     /// Trusted Ed25519 public keys used to verify signed policy bundles.
     pub trusted_policy_keys: Vec<TrustedPolicyKey>,
     /// Local offline reconciliation timer interval in seconds (`0` disables timer).
@@ -205,6 +207,8 @@ impl Default for ServiceConfig {
             collect_packages: false,
             advisory_cache_path: PathBuf::from("/var/lib/zorva/osv.json"),
             sync_interval_secs: 0,
+            telemetry_spool_max_bytes: NonZeroU64::new(64 * 1024 * 1024)
+                .expect("nonzero spool limit"),
             trusted_policy_keys: Vec::new(),
             reconcile_interval_secs: 0,
             apply_package_remediation: false,
@@ -378,7 +382,8 @@ impl InnerState {
         self.replace_spec(spec);
     }
 
-    fn replace_spec(&mut self, spec: DeviceSpec) {
+    fn replace_spec(&mut self, mut spec: DeviceSpec) {
+        discard_invalid_telemetry(&mut spec);
         // Evidence read before a policy change must not answer checks of the new policy.
         windows_native::invalidate_snapshot();
         if self.device.spec.checks != spec.checks {
@@ -391,10 +396,25 @@ impl InnerState {
     }
 }
 
+fn discard_invalid_telemetry(spec: &mut DeviceSpec) {
+    if let Some(Err(error)) = spec
+        .telemetry
+        .as_ref()
+        .map(zorva_core::TelemetryPolicy::validate)
+    {
+        tracing::warn!(%error, "ignoring invalid telemetry policy");
+        spec.telemetry = None;
+    }
+}
+
 /// Shared state for the local MDM daemon.
 #[derive(Debug, Clone)]
 pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
+    #[cfg(target_os = "linux")]
+    telemetry_runtime: Option<Arc<telemetry::runtime::TelemetryRuntime>>,
+    #[cfg(target_os = "linux")]
+    telemetry_init_error: Option<std::io::ErrorKind>,
     http: Client,
     management_ca: Option<Certificate>,
     protection: Option<zorva_protect::ServiceState>,
@@ -523,7 +543,9 @@ impl ServiceState {
             .is_some_and(|saved| saved.revoked && api_url.is_some() && saved.api_url == api_url);
         let enrollment = if revoked {
             EnrollmentState::Revoked
-        } else if config.platform == Platform::Windows && last_sync.is_some() {
+        } else if last_sync.is_some()
+            && (config.platform == Platform::Windows || client_cert.is_some())
+        {
             EnrollmentState::Enrolled
         } else {
             enrollment
@@ -533,6 +555,7 @@ impl ServiceState {
             initial_spec =
                 windows_baseline::standalone_spec(config.local_policy.as_ref(), config.platform);
         }
+        discard_invalid_telemetry(&mut initial_spec);
 
         let (local_checks, managed_checks, policy_exclusions) = if config.platform
             == Platform::Windows
@@ -703,6 +726,10 @@ impl ServiceState {
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
             enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             bootstrap_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(target_os = "linux")]
+            telemetry_runtime: None,
+            #[cfg(target_os = "linux")]
+            telemetry_init_error: None,
             state_path: config.state_path.clone(),
             state_db,
             persistence_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1337,6 +1364,7 @@ pub fn build_router(state: ServiceState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/status", get(get_status))
+        .route("/v1/telemetry/metrics", get(get_local_telemetry_metrics))
         .route("/v1/usb-policy", post(update_usb_policy))
         .route("/v1/usb-policy/preview", post(preview_usb_policy))
         .route("/v1/mesh/status", get(get_mesh_status))
@@ -1444,6 +1472,8 @@ where
     } else {
         ServiceState::new(&config)
     };
+    #[cfg(target_os = "linux")]
+    initialize_telemetry(&mut state, &config).await;
     let device_id = state.inner.read().await.device.id;
     let protection = if let (Some(data_dir), Some(store)) =
         (&config.protection_data_dir, protection_store)
@@ -1538,6 +1568,63 @@ where
     result
 }
 
+#[cfg(target_os = "linux")]
+async fn initialize_telemetry(state: &mut ServiceState, config: &ServiceConfig) {
+    if let Some(path) = config.state_path.as_deref().and_then(Path::parent) {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        if let Err(error) = prepare_telemetry_directory(path) {
+            tracing::warn!(%error, "telemetry directory is unavailable or unsafe");
+            state.telemetry_init_error = Some(error.kind());
+            return;
+        }
+        state.telemetry_init_error = None;
+        let runtime = Arc::new(telemetry::runtime::TelemetryRuntime::new(
+            &path.join("telemetry").join("spool"),
+            config.telemetry_spool_max_bytes.get(),
+        ));
+        if let Err(error) = runtime.refresh(state, false).await {
+            tracing::warn!(%error, "could not start telemetry runtime");
+        }
+        state.telemetry_runtime = Some(runtime);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_telemetry_directory(state_dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let unsafe_directory = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "telemetry parent is not safely owned",
+        )
+    };
+    let state_metadata = std::fs::symlink_metadata(state_dir)?;
+    if !state_metadata.file_type().is_dir()
+        || state_metadata.uid() != nix::unistd::geteuid().as_raw()
+        || state_metadata.mode() & 0o022 != 0
+    {
+        return Err(unsafe_directory());
+    }
+    let telemetry = state_dir.join("telemetry");
+    match std::fs::DirBuilder::new().mode(0o700).create(&telemetry) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = std::fs::symlink_metadata(telemetry)?;
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(unsafe_directory());
+    }
+    Ok(())
+}
+
 /// Confirms that the device identity can be loaded before the service accepts requests.
 ///
 /// On Windows, a present key that cannot be read or unsealed stops startup. The key
@@ -1575,6 +1662,12 @@ async fn shutdown_runtime(
     protection: Option<zorva_protect::ProtectionRuntime>,
     mesh_owns_teardown: bool,
 ) {
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = &state.telemetry_runtime
+        && let Err(error) = runtime.shutdown().await
+    {
+        tracing::warn!(%error, "could not stop telemetry runtime");
+    }
     mesh_runtime::clear(state, true).await;
     if let Some(runtime) = protection {
         runtime.shutdown().await;
@@ -1900,12 +1993,95 @@ async fn get_device_certificate_status(
 }
 
 async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatus> {
+    #[cfg(target_os = "linux")]
+    let telemetry_status = if let Some(runtime) = &state.telemetry_runtime {
+        Some(runtime.status().await)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let telemetry_status = None;
     let guard = state.inner.read().await;
+    let mut device = guard.device.clone();
+    device.status.telemetry = if guard.device.enrollment == EnrollmentState::Enrolled
+        && guard.device.spec.telemetry.is_some()
+    {
+        telemetry_status
+    } else {
+        None
+    };
     Json(LocalServiceStatus {
-        device: guard.device.clone(),
+        device,
         api_url: guard.api_url.clone(),
         last_sync: guard.last_sync,
     })
+}
+
+#[cfg(target_os = "linux")]
+async fn get_local_telemetry_metrics() -> axum::response::Response {
+    use telemetry::metrics::HostSource as _;
+    static SAMPLER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(permit) = SAMPLER.try_acquire() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "A local metrics sample is already running.",
+        )
+            .into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut source = telemetry::metrics::SysinfoSource::default();
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        let sample = source.sample();
+        zorva_ipc::LocalTelemetryMetrics {
+            cpu_utilization: sample.cpu_utilization,
+            memory_total: sample.memory_total,
+            memory_used: sample.memory_used,
+            swap_total: sample.swap_total,
+            swap_used: sample.swap_used,
+            filesystems: sample
+                .filesystems
+                .into_iter()
+                .map(|fs| zorva_ipc::LocalTelemetryFilesystem {
+                    device: fs.device,
+                    mount: fs.mount,
+                    total: fs.total,
+                    free: fs.free,
+                    available: fs.available,
+                })
+                .collect(),
+            load: sample.load,
+            network: sample
+                .network
+                .into_iter()
+                .map(|net| zorva_ipc::LocalTelemetryNetwork {
+                    name: net.name,
+                    received: net.received,
+                    transmitted: net.transmitted,
+                })
+                .collect(),
+            uptime_secs: sample.uptime_secs,
+            sampled_at: sample.at.into(),
+        }
+    })
+    .await;
+    match result {
+        Ok(sample) => Json(sample).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not collect local metrics.",
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn get_local_telemetry_metrics() -> axum::response::Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "Local metrics are not available on this platform.",
+    )
+        .into_response()
 }
 
 async fn get_packages(
@@ -2516,8 +2692,9 @@ async fn enroll(
             guard.pending_bootstrap = None;
             guard.management_bootstrap = None;
             guard.last_management_peer = None;
-            guard.last_sync = None;
         }
+        // Enrollment needs a fresh verified policy before telemetry can resume.
+        guard.last_sync = None;
         guard.api_url = Some(trimmed.to_owned());
         if req.enrollment_token.is_some() {
             guard.enrollment_token = req.enrollment_token;
@@ -2533,6 +2710,12 @@ async fn enroll(
             endpoint_changed,
         )
     };
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = &state.telemetry_runtime
+        && let Err(error) = runtime.refresh(&state, false).await
+    {
+        tracing::warn!(%error, "could not stop telemetry during enrollment change");
+    }
     if endpoint_changed {
         mesh_runtime::clear(&state, false).await;
     }
@@ -2675,6 +2858,21 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.device.status.applied_policy_sequence = None;
         guard.device.status.facts.remove("cert_serial");
     }
+    #[cfg(target_os = "linux")]
+    let cleanup_failed = if state.telemetry_init_error.is_some() {
+        true
+    } else if let Some(runtime) = &state.telemetry_runtime {
+        if let Err(error) = runtime.refresh(state, false).await {
+            tracing::warn!(%error, "could not delete telemetry during unenrollment");
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cleanup_failed = false;
     state.apply_protection_policy().await;
     mesh_runtime::clear(state, false).await;
     if let Some(ref id_store) = state.identity_store {
@@ -2687,7 +2885,11 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         Json(UnenrollOutcome {
             unenrolled: true,
             enrollment: EnrollmentState::Revoked,
-            message: "Device unenrolled with server authorization.".to_owned(),
+            message: if cleanup_failed {
+                "Device unenrolled, but queued telemetry could not be deleted. Check the agent log and restart the agent after fixing the storage error.".to_owned()
+            } else {
+                "Device unenrolled with server authorization.".to_owned()
+            },
             timestamp: now,
         }),
     )
@@ -2916,6 +3118,12 @@ async fn revoke_current_connection(state: &ServiceState, manager: &str, serial: 
         }
         guard.device.enrollment = EnrollmentState::Revoked;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = &state.telemetry_runtime
+        && let Err(error) = runtime.refresh(state, false).await
+    {
+        tracing::warn!(%error, "could not delete telemetry after management revocation");
+    }
     state.persist_state(false).await;
     mesh_runtime::clear(state, false).await;
 }
@@ -3079,6 +3287,14 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         None => (None, None),
     };
     let mesh_state = mesh_runtime::configuration_state(state).await;
+    #[cfg(target_os = "linux")]
+    let telemetry_status = if let Some(runtime) = &state.telemetry_runtime {
+        Some(runtime.status().await)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let telemetry_status = None;
     let guard = state.inner.read().await;
     let fresh = guard.check_results_fresh
         && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks);
@@ -3111,6 +3327,13 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
             protection_state,
             protection_summary,
             mesh_state: Some(mesh_state),
+            telemetry: if guard.device.enrollment == EnrollmentState::Enrolled
+                && guard.device.spec.telemetry.is_some()
+            {
+                telemetry_status
+            } else {
+                None
+            },
             agent: windows_native::agent_details(guard.device.platform, windows_snapshot.as_ref()),
             // A Windows evaluation with no results is not a complete assessment.
             check_results_complete: Some(fresh && (!windows || !check_results.is_empty())),
@@ -3374,6 +3597,12 @@ async fn apply_signed_sync_response(
         if verified_peer.is_some() && guard.api_url.as_deref() == Some(api_url) {
             guard.last_management_peer = verified_peer;
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = &state.telemetry_runtime
+        && let Err(error) = runtime.refresh(state, true).await
+    {
+        tracing::warn!(%error, "could not apply telemetry policy");
     }
     let _ = state.reconcile_now().await;
 
@@ -4067,6 +4296,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_telemetry_is_disabled_without_discarding_other_policy() {
+        let mut policy = DeviceSpec {
+            policies: BTreeMap::from([("keep".to_owned(), "enabled".to_owned())]),
+            telemetry: Some(zorva_core::TelemetryPolicy {
+                metrics: Some(zorva_core::MetricsPolicy { interval_secs: 14 }),
+                logs: None,
+            }),
+            ..DeviceSpec::default()
+        };
+        let state = ServiceState::new(&ServiceConfig {
+            local_policy: Some(policy.clone()),
+            ..ServiceConfig::default()
+        });
+        {
+            let mut guard = state.inner.write().await;
+            assert!(guard.device.spec.telemetry.is_none());
+            assert_eq!(
+                guard.device.spec.policies.get("keep").map(String::as_str),
+                Some("enabled")
+            );
+            guard.apply_signed_policy(policy.clone(), None);
+            assert!(guard.device.spec.telemetry.is_none());
+            policy
+                .telemetry
+                .as_mut()
+                .unwrap()
+                .metrics
+                .as_mut()
+                .unwrap()
+                .interval_secs = 60;
+            guard.apply_signed_policy(policy.clone(), None);
+            assert_eq!(guard.device.spec.telemetry, policy.telemetry);
+        }
+    }
+
+    #[tokio::test]
     async fn standalone_sync_succeeds_without_remote_api() {
         let state = test_state(&ServiceConfig::default());
         let app = build_router(state);
@@ -4091,6 +4356,32 @@ mod tests {
         assert_eq!(outcome.enrollment, EnrollmentState::Standalone);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_telemetry_metrics_work_without_enrollment() {
+        let state = test_state(&ServiceConfig::default());
+        assert_eq!(
+            state.inner.read().await.device.enrollment,
+            EnrollmentState::Standalone
+        );
+        let response = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/telemetry/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sample: zorva_ipc::LocalTelemetryMetrics = serde_json::from_slice(&body).unwrap();
+        assert!(sample.memory_total > 0);
+        assert!(sample.memory_used <= sample.memory_total);
+    }
+
     #[tokio::test]
     async fn enroll_rejects_empty_api_url() {
         let state = test_state(&ServiceConfig::default());
@@ -4109,6 +4400,32 @@ mod tests {
             .expect("send request");
 
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn re_enrollment_with_same_manager_requires_fresh_sync() {
+        let state = test_state(&ServiceConfig {
+            api_url: Some("https://manager.example".into()),
+            ..Default::default()
+        });
+        state.inner.write().await.last_sync = Some(Utc::now());
+        let response = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/enroll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"api_url":"https://manager.example","enrollment_token":null}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let guard = state.inner.read().await;
+        assert_eq!(guard.device.enrollment, EnrollmentState::Pending);
+        assert!(guard.last_sync.is_none());
     }
 
     #[tokio::test]
@@ -4995,6 +5312,96 @@ mod tests {
                 spec,
             })
             .expect("sign test bundle")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn verified_sync_alone_controls_telemetry_runtime_and_queue() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let directory = tempfile::tempdir().unwrap();
+        let queue = directory.path().join("telemetry");
+        let signing = zorva_core::PolicySigningKey::generate("telemetry-sync").unwrap();
+        let url = "https://manager.example";
+        let mut state = test_state(&ServiceConfig {
+            platform: Platform::Fedora,
+            api_url: Some(url.to_owned()),
+            trusted_policy_keys: vec![signing.public_key()],
+            ..Default::default()
+        });
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let public = STANDARD
+            .decode(state.identity_key.public_key_b64())
+            .unwrap();
+        let device = {
+            let mut guard = state.inner.write().await;
+            let device = guard.device.id;
+            guard.client_cert = Some(ca.issue_client_cert(device, &public, 3600).unwrap());
+            device
+        };
+        let runtime = Arc::new(telemetry::runtime::TelemetryRuntime::new(
+            &queue,
+            64 * 1024 * 1024,
+        ));
+        state.telemetry_runtime = Some(Arc::clone(&runtime));
+        let enabled = DeviceSpec {
+            telemetry: Some(zorva_core::TelemetryPolicy {
+                metrics: Some(zorva_core::MetricsPolicy::default()),
+                logs: None,
+            }),
+            ..Default::default()
+        };
+        let response = |bundle: SignedPolicyBundle, spec: DeviceSpec| SyncResponse {
+            enrollment: EnrollmentState::Enrolled,
+            spec,
+            synced_at: Utc::now(),
+            signed_bundle: Some(bundle),
+            pending_commands: Vec::new(),
+            protection_events_ack: None,
+        };
+        let mut invalid = sign_test_bundle(&signing, device, 1, enabled.clone());
+        invalid.signature_b64 = "AAAA".to_owned();
+        assert!(
+            apply_signed_sync_response(
+                &state,
+                url,
+                device,
+                0,
+                response(invalid, enabled.clone()),
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert!(!queue.exists());
+        let bundle = sign_test_bundle(&signing, device, 1, enabled.clone());
+        apply_signed_sync_response(&state, url, device, 0, response(bundle, enabled), None)
+            .await
+            .unwrap();
+        assert!(queue.join("manifest.json").exists());
+        assert!(
+            build_sync_payload(&state)
+                .await
+                .0
+                .status
+                .telemetry
+                .is_some()
+        );
+        let disabled = DeviceSpec::default();
+        let bundle = sign_test_bundle(&signing, device, 2, disabled.clone());
+        apply_signed_sync_response(&state, url, device, 1, response(bundle, disabled), None)
+            .await
+            .unwrap();
+        assert!(!queue.join("manifest.json").exists());
+        assert!(
+            build_sync_payload(&state)
+                .await
+                .0
+                .status
+                .telemetry
+                .is_none()
+        );
+        runtime.shutdown().await.unwrap();
     }
 
     #[test]
@@ -5924,9 +6331,11 @@ mod tests {
             trusted_policy_keys: vec![key.public_key()],
             token: "unused".into(),
         };
+        state.inner.write().await.last_sync = Some(Utc::now());
         enrollment_code::stage_pending_bootstrap(&state, &bundle, &enrolled)
             .await
             .unwrap();
+        assert!(state.inner.read().await.last_sync.is_none());
         drop(state);
 
         let reloaded = ServiceState::new(&config);
@@ -6034,6 +6443,7 @@ mod tests {
         enrollment_code::stage_pending_bootstrap(&state, &bundle, &enrolled)
             .await
             .unwrap();
+        state.inner.write().await.last_sync = Some(Utc::now());
         let response = enrollment_code::finish_enrollment(
             &state,
             bundle,
@@ -6042,6 +6452,7 @@ mod tests {
             "https://enroll.example",
         )
         .await;
+        assert!(state.inner.read().await.last_sync.is_none());
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert!(
             state.inner.read().await.device.status.facts["wireguard_bootstrap"]

@@ -1068,10 +1068,16 @@ after enrolment. It retains its last verified policy while offline.
 
 ## Standalone device policy
 
-The device spec accepts an optional `telemetry` section for future metrics and
-log collection. Telemetry collection is not yet available. Leave the section
-absent until the telemetry service and agent collectors are complete. Invalid
-sampling intervals or excluded unit names are rejected when policy is saved.
+The device spec accepts an optional `telemetry` section. Signed policy can
+enable host metrics on an enrolled Linux device. Log collection and telemetry
+views are still under development. Leave the section absent until the complete
+service is available. Invalid settings are rejected when policy is saved.
+
+The Linux agent limits its compressed queue to 64 MiB by default. It stores
+the queue under `telemetry/spool/` in the agent state directory. Set
+`ZORVA_TELEMETRY_SPOOL_MAX_BYTES` to a positive number of bytes to change the
+limit. When the queue is full, the agent removes the oldest batches and counts
+their records as dropped. Batches and retry deadlines survive a restart.
 
 The server can check a private OpenObserve store when `ZORVA_O2_URL`,
 `ZORVA_O2_USER` and `ZORVA_O2_PASSWORD` are set. Keep these credentials
@@ -1080,8 +1086,7 @@ authenticated `GET /api/v1/telemetry/status` endpoint reports whether the
 store is configured and reachable, and the configured retention period from
 `ZORVA_TELEMETRY_RETENTION_DAYS` (14 days by default). Store availability does
 not affect server readiness. The server accepts telemetry from authenticated
-devices only when the effective policy enables the signal. Agent collection
-and the telemetry views are still under development.
+devices only when the effective policy enables the signal.
 
 Save the device spec as JSON. Use the default path for your system.
 
@@ -1382,6 +1387,10 @@ not yet been revalidated; this does not mean the management tunnel is active.
 For server-authorized unenrolment, a PostgreSQL failure before the device
 update commits leaves the single-use token unused. The operator can retry it
 until it expires. A successful unenrolment consumes the token.
+
+If queued telemetry could not be deleted, the device is still unenrolled and
+the token is consumed. Check the agent log, fix the storage or spool-lock
+error, and restart the agent to retry deletion. Do not retry the consumed token.
 
 ## Enrol with a CA-pinned code
 

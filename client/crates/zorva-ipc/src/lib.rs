@@ -64,6 +64,49 @@ pub struct LocalServiceStatus {
     pub last_sync: Option<DateTime<Utc>>,
 }
 
+/// A user-requested local host sample. It is not uploaded by this request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalTelemetryMetrics {
+    /// CPU utilization as a fraction, absent if it cannot be measured.
+    pub cpu_utilization: Option<f64>,
+    /// Physical memory totals in bytes.
+    pub memory_total: u64,
+    /// Physical memory used in bytes.
+    pub memory_used: u64,
+    /// Swap totals in bytes.
+    pub swap_total: u64,
+    /// Swap used in bytes.
+    pub swap_used: u64,
+    /// Device-backed filesystem observations.
+    pub filesystems: Vec<LocalTelemetryFilesystem>,
+    /// One, five and fifteen minute load averages.
+    pub load: [f64; 3],
+    /// Bytes received and sent on physical interfaces.
+    pub network: Vec<LocalTelemetryNetwork>,
+    /// System uptime in seconds.
+    pub uptime_secs: u64,
+    /// Time this sample was captured.
+    pub sampled_at: DateTime<Utc>,
+}
+
+/// Filesystem observations in bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTelemetryFilesystem {
+    pub device: String,
+    pub mount: String,
+    pub total: u64,
+    pub free: u64,
+    pub available: u64,
+}
+
+/// Network interface byte counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTelemetryNetwork {
+    pub name: String,
+    pub received: u64,
+    pub transmitted: u64,
+}
+
 /// Local package inventory with collection availability from newer agents.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalPackageInventory {
@@ -375,6 +418,15 @@ impl LocalServiceClient {
         let url = format!("{}/v1/status", self.base_url);
         let resp = self.http.get(url).send().await?;
         parse_json_response(resp).await
+    }
+
+    /// Capture current local metrics, independently of enrollment.
+    ///
+    /// # Errors
+    /// Returns an IPC error if the local agent cannot supply the sample.
+    pub async fn telemetry_metrics(&self) -> Result<LocalTelemetryMetrics, IpcError> {
+        let url = format!("{}/v1/telemetry/metrics", self.base_url);
+        parse_json_response(self.http.get(url).send().await?).await
     }
 
     /// Fetches local vulnerability matches from the agent's cached OSV feed.

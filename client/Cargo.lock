@@ -4943,6 +4943,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
+ "flate2",
  "nix",
  "opentelemetry-proto",
  "prost",
