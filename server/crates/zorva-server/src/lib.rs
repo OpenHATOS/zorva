@@ -3849,6 +3849,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logout_reports_postgres_storage_failure() {
+        // Reserve a loopback port but do not answer PostgreSQL's handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(250))
+            .connect_lazy(&format!("postgres://test:test@{address}/test"))
+            .unwrap();
+        let state = AppState {
+            store: DeviceStore::Postgres(pool),
+            ..AppState::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_static("mdm_session=test"));
+        let now = Utc::now();
+        let session = zorva_core::AdminSessionInfo {
+            user: zorva_core::AdminUser {
+                id: Uuid::new_v4(),
+                email: "viewer@example.invalid".into(),
+                display_name: "Viewer".into(),
+                role: zorva_core::AdminRole::Viewer,
+                created_at: now,
+            },
+            csrf_token: "test".into(),
+            expires_at: now,
+        };
+        let result = admin_auth::logout(State(state), headers, Extension(session)).await;
+        assert!(matches!(result, Err(ApiError::Internal)));
+    }
+
+    #[tokio::test]
     async fn openapi_methods_match_router_allow_headers() {
         let state = AppState::default();
         let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Admin).await;
