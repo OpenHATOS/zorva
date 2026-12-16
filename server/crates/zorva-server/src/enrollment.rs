@@ -460,6 +460,38 @@ async fn issue_bootstrap(
         ));
     }
     let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device_id));
+    if crate::mesh::literal_management_address(&config.private_management_url) == Some(ipv4.into())
+    {
+        return Err(ApiError::BadRequest(
+            "bootstrap address conflicts with the private management address".to_owned(),
+        ));
+    }
+    let (address_in_use, key_in_use) = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let nodes = &guard.mesh.nodes;
+            (nodes.values().any(|node| node.ipv4_cgnat == ipv4),
+             nodes.values().any(|node| node.wireguard_pubkey == public_key.trim()))
+        }
+        DeviceStore::Postgres(pool) => sqlx::query_as::<_, (bool, bool)>(
+            "SELECT EXISTS (SELECT 1 FROM mesh_nodes WHERE ipv4_cgnat = $1), EXISTS (SELECT 1 FROM mesh_nodes WHERE wireguard_pubkey = $2)",
+        )
+        .bind(ipv4.to_string())
+        .bind(public_key.trim())
+        .fetch_one(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?,
+    };
+    if address_in_use {
+        return Err(ApiError::BadRequest(
+            "bootstrap address conflicts with a registered mesh node".to_owned(),
+        ));
+    }
+    if key_in_use {
+        return Err(ApiError::BadRequest(
+            "bootstrap public key conflicts with a registered mesh node".to_owned(),
+        ));
+    }
     let payload = WireGuardBootstrap {
         device_id,
         device_public_key_b64: public_key.trim().to_owned(),
@@ -1015,6 +1047,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bootstrap_rejects_the_literal_management_address() {
+        let mut state = public_enroll_state();
+        let device = DeviceId::new();
+        let (address, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let mut config = state.public_enroll().unwrap().clone();
+        config.private_management_url = format!("https://{address}:8443");
+        state.set_public_enroll(std::sync::Arc::new(config));
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("management address")
+        ));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_an_existing_mesh_address() {
+        let state = public_enroll_state();
+        let device = DeviceId::new();
+        let (ipv4, ipv6) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let DeviceStore::Memory(memory) = &state.store else {
+            panic!("memory store required")
+        };
+        let owner = DeviceId::new();
+        memory.write().await.mesh.nodes.insert(
+            owner,
+            zorva_core::MeshNodeConfig {
+                device_id: owner,
+                ipv4_cgnat: ipv4,
+                ipv6_ula: Some(ipv6),
+                wireguard_pubkey: String::new(),
+                endpoints: Vec::new(),
+                advertised_subnets: Vec::new(),
+                magic_dns_label: "existing".to_owned(),
+            },
+        );
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("registered mesh node")
+        ));
+        {
+            let mut guard = memory.write().await;
+            let node = guard.mesh.nodes.get_mut(&owner).unwrap();
+            node.ipv4_cgnat = "192.0.2.1".parse().unwrap();
+            node.wireguard_pubkey = "ZGV2aWNlLWtleQ==".to_owned();
+        }
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("public key")
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_bootstrap_rejects_an_existing_mesh_address() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let mut state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        state.set_public_enroll(std::sync::Arc::new(
+            public_enroll_state().public_enroll().unwrap().clone(),
+        ));
+        let device = DeviceId::new();
+        let owner = DeviceId::new();
+        let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL required")
+        };
+        sqlx::query("INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status) VALUES ($1, 'owner', 'linux', 'desktop', 'enrolled', '{}'::jsonb, '{}'::jsonb)")
+            .bind(owner.as_uuid()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO mesh_nodes (device_id, ipv4_cgnat, wireguard_pubkey, magic_dns_label, config, updated_at) VALUES ($1, $2, 'fixture', 'fixture', '{}'::jsonb, now())")
+            .bind(owner.as_uuid()).bind(ipv4.to_string()).execute(pool).await.unwrap();
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("registered mesh node")
+        ));
+        sqlx::query("UPDATE mesh_nodes SET ipv4_cgnat = '192.0.2.1', wireguard_pubkey = 'ZGV2aWNlLWtleQ==' WHERE device_id = $1")
+            .bind(owner.as_uuid()).execute(pool).await.unwrap();
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("public key")
+        ));
+    }
+
+    #[tokio::test]
     async fn rejected_enrollment_never_provisions_a_peer() {
         let mut state = AppState::default();
         state.set_public_enroll(std::sync::Arc::new(crate::PublicEnrollConfig {
@@ -1066,6 +1181,138 @@ mod tests {
             enroll_code_csr(&state, "expired-token", &pin, request()).await,
             Err(ApiError::Forbidden(_))
         ));
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a disposable user and network namespace with ip, wg, and WireGuard"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests public enrollment and real peer state together"
+    )]
+    async fn public_router_rejected_codes_do_not_change_real_wireguard_peers() {
+        async fn send(
+            app: &axum::Router,
+            token: &str,
+            pin: &str,
+            request: &zorva_core::CsrEnrollRequest,
+        ) -> StatusCode {
+            app.clone()
+                .oneshot(
+                    Request::post("/api/v1/enroll/csr")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-enrollment-token", token)
+                        .header("x-enrollment-ca-pin", pin)
+                        .body(Body::from(serde_json::to_vec(request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        assert!(
+            std::process::Command::new("ip")
+                .args(["link", "add", "zv-enroll", "type", "wireguard"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let peers = || {
+            let output = std::process::Command::new("wg")
+                .args(["show", "zv-enroll", "peers"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let mut state = public_enroll_state();
+        let mut config = state.public_enroll().unwrap().clone();
+        config.wireguard_interface = Some("zv-enroll".to_owned());
+        state.set_public_enroll(std::sync::Arc::new(config));
+        let app = crate::build_public_enroll_router(state.clone());
+        for (method, uri) in [("GET", "/api/v1/devices"), ("POST", "/api/v1/sync")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let pin = sha256_fingerprint_hex(state.device_ca.ca_cert_der());
+        let make_request = |key_byte| {
+            let id = DeviceId::new();
+            let identity = zorva_core::DeviceIdentityKey::generate(false).unwrap();
+            let key = STANDARD.encode([key_byte; 32]);
+            zorva_core::CsrEnrollRequest {
+                hostname: "namespace-test".to_owned(),
+                platform: Platform::Fedora,
+                form_factor: FormFactor::Desktop,
+                csr: identity.sign_csr(id),
+                wireguard_key_signature_b64: Some(
+                    identity.sign_wireguard_binding(id, &key).unwrap(),
+                ),
+                wireguard_pubkey_b64: Some(key),
+            }
+        };
+        let DeviceStore::Memory(memory) = &state.store else {
+            panic!("memory store required")
+        };
+        for (token, used, expires) in [
+            ("expired-token", 0, Utc::now() - ChronoDuration::minutes(1)),
+            ("used-token", 1, Utc::now() + ChronoDuration::minutes(5)),
+            ("valid-token", 0, Utc::now() + ChronoDuration::minutes(5)),
+        ] {
+            memory.write().await.enrollment.codes.insert(
+                token.to_owned(),
+                StoredEnrollmentCode {
+                    code_hash: hash_token_hex(token),
+                    view: EnrollmentCodeView {
+                        code_id: token.to_owned(),
+                        max_uses: 1,
+                        used_count: used,
+                        default_pack_id: None,
+                        created_by: "test".to_owned(),
+                        created_at: Utc::now() - ChronoDuration::hours(1),
+                        expires_at: expires,
+                        revoked_at: None,
+                        compact_code: None,
+                    },
+                },
+            );
+        }
+        assert_eq!(
+            send(&app, "unknown-token", &pin, &make_request(1)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        for token in ["expired-token", "used-token"] {
+            assert_eq!(
+                send(&app, token, &pin, &make_request(1)).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(peers(), Vec::<u8>::new());
+        assert_eq!(
+            send(&app, "valid-token", &pin, &make_request(1)).await,
+            StatusCode::CREATED
+        );
+        let expected = peers();
+        assert_ne!(expected, Vec::<u8>::new());
+        assert_eq!(
+            send(&app, "valid-token", &pin, &make_request(2)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(peers(), expected);
     }
 
     #[tokio::test]

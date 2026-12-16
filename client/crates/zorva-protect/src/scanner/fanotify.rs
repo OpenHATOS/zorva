@@ -264,6 +264,25 @@ mod linux_impl {
     use crate::scanner::yara::YaraRuleSet;
     use crate::store::Store;
 
+    pub(crate) async fn scan_with_deadline<T, F, Fut>(
+        deadline: tokio::time::Instant,
+        threats: &RwLock<ThreatIndex>,
+        scan: F,
+    ) -> Option<(T, ThreatIndex)>
+    where
+        F: FnOnce(ThreatIndex) -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        tokio::time::timeout_at(deadline, async {
+            let index = threats.read().await.clone();
+            let result = scan(index.clone()).await?;
+            Some((result, index))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     struct FanotifyCleanupGuard {
         active_flag: Arc<AtomicBool>,
         fanotify: Arc<Fanotify>,
@@ -590,9 +609,33 @@ mod linux_impl {
         }
     }
 
+    fn respond_to_inspection_error(
+        fanotify: &Fanotify,
+        event: &FanotifyEvent,
+        path: &Path,
+        error: &std::io::Error,
+        policy: FanotifyPolicy,
+        audit_tx: &std::sync::mpsc::SyncSender<SecurityEvent>,
+    ) {
+        warn!(%error, path = %path.display(), "could not inspect execution event");
+        let (decision, _) = evaluate_timed_scan(None, &policy, &|_| false);
+        respond_and_record(
+            fanotify,
+            event,
+            path,
+            &decision,
+            policy.audit_only,
+            audit_tx,
+        );
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "handles exemptions and cache hits inline while offloading cache misses"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps permission-event failures and dispatch in one control flow"
     )]
     fn dispatch_event(
         fanotify: &Arc<Fanotify>,
@@ -620,28 +663,53 @@ mod linux_impl {
 
         // 2. Scope blocking to watched directories immediately without blocking intake.
         let proc_link = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
-        let Ok(resolved_path) = std::fs::read_link(&proc_link) else {
-            let _ = fanotify.write_response(FanotifyResponse::new(fd, Response::FAN_ALLOW));
-            return;
+        let resolved_path = match std::fs::read_link(&proc_link) {
+            Ok(path) => path,
+            Err(error) => {
+                respond_to_inspection_error(
+                    fanotify,
+                    &event,
+                    Path::new("<unresolved>"),
+                    &error,
+                    policy,
+                    audit_tx,
+                );
+                return;
+            }
         };
         if !is_within_watched_dirs(&resolved_path, watch_dirs) {
             let _ = fanotify.write_response(FanotifyResponse::new(fd, Response::FAN_ALLOW));
             return;
         }
 
-        let Ok(owned_fd) = fd.try_clone_to_owned() else {
-            let resp = if policy.fail_closed {
-                Response::FAN_DENY
-            } else {
-                Response::FAN_ALLOW
-            };
-            let _ = fanotify.write_response(FanotifyResponse::new(fd, resp));
-            return;
+        let owned_fd = match fd.try_clone_to_owned() {
+            Ok(fd) => fd,
+            Err(error) => {
+                respond_to_inspection_error(
+                    fanotify,
+                    &event,
+                    &resolved_path,
+                    &error,
+                    policy,
+                    audit_tx,
+                );
+                return;
+            }
         };
         let file = File::from(owned_fd);
-        let Ok(meta) = file.metadata() else {
-            let _ = fanotify.write_response(FanotifyResponse::new(fd, Response::FAN_ALLOW));
-            return;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                respond_to_inspection_error(
+                    fanotify,
+                    &event,
+                    &resolved_path,
+                    &error,
+                    policy,
+                    audit_tx,
+                );
+                return;
+            }
         };
 
         let cache_key = CacheKey {
@@ -678,11 +746,9 @@ mod linux_impl {
         let deadline = tokio::time::Instant::now() + policy.timeout;
 
         runtime_handle.spawn(async move {
-            let allow_index = threats_c.read().await.clone();
-            let timed = tokio::time::timeout_at(deadline, async {
+            let scan_path = resolved_path.clone();
+            let timed = scan_with_deadline(deadline, &threats_c, |scan_index| async move {
                 let permit = slots_c.acquire_owned().await.ok()?;
-                let scan_index = allow_index.clone();
-                let scan_path = resolved_path.clone();
                 let scan_res = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     scan_reader_with_yara(file, file_size, &scan_path, &scan_index, &yara_c)
@@ -691,12 +757,14 @@ mod linux_impl {
                 .ok()?;
                 Some(scan_res)
             })
-            .await
-            .ok()
-            .flatten();
+            .await;
 
-            let (decision, cacheable) =
-                evaluate_timed_scan(timed, &policy, &|sha| allow_index.is_hash_allowlisted(sha));
+            let (decision, cacheable) = match timed {
+                Some((result, index)) => evaluate_timed_scan(Some(result), &policy, &|sha| {
+                    index.is_hash_allowlisted(sha)
+                }),
+                None => evaluate_timed_scan(None, &policy, &|_| false),
+            };
             if cacheable && let Ok(mut guard) = cache_c.lock() {
                 guard.insert(cache_key, decision.clone());
             }
@@ -955,6 +1023,28 @@ pub fn start_fanotify_monitor(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn threat_lock_wait_obeys_scan_deadline() {
+        let threats = tokio::sync::RwLock::new(crate::feeds::ThreatIndex::default());
+        let guard = threats.write().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::linux_impl::scan_with_deadline(deadline, &threats, |_| async { Some(()) }),
+        )
+        .await
+        .expect("deadline must include threat lock wait");
+        assert!(result.is_none());
+        drop(guard);
+        let result = super::linux_impl::scan_with_deadline(
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            &threats,
+            |_| async { Some(()) },
+        )
+        .await;
+        assert!(result.is_some());
+    }
 
     #[test]
     fn verdict_cache_evicts_oldest_and_separates_policy_gen_and_ext() {

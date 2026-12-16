@@ -701,7 +701,8 @@ queries back to the Zorva filter.
 Set `ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000` to enable the Linux execution
 guard in the configured download directories. The guard blocks files
 that match a blocking rule. It allows execution if a scan times out or
-fails. It needs a Linux kernel with fanotify permission events and the
+fails. The timeout includes waiting for threat rules and a scan worker.
+It needs a Linux kernel with fanotify permission events and the
 permission to use them.
 
 Set `ZORVA_PROTECTION_AUDIT_ONLY=true` to record blocked verdicts without
@@ -741,6 +742,11 @@ described in [Watch download directories](#watch-download-directories). To
 watch the system `/tmp`, add a unit drop-in with `PrivateTmp=no`. Confirm the
 agent can see each selected directory after a restart. The standalone protection service uses
 `EEP_FANOTIFY_ALLOWLIST_REQUIRED` and `EEP_WATCH_DIRS` instead.
+
+The standalone service can set `EEP_FANOTIFY_FAIL_CLOSED=true` to deny an
+execution request when it cannot inspect the file or a scan fails or times
+out. If the guard cannot resolve the event path, it records `<unresolved>` as
+the target. Audit mode still permits the request and records the verdict.
 
 An active fanotify status means the guard started; it does not prove that
 every configured directory and subdirectory is covered. The guard skips
@@ -867,7 +873,7 @@ between scans can be missed. The read-only decision includes mass storage
 identified by an interface class. In read-only mode, when no observed class
 identifies mass storage, the decision is `unknown` if the device class is missing
 or invalid, or if not every interface in the active configuration has a readable
-class. The event records
+and valid class. An empty interface-class list is also `unknown`. The event records
 whether interface class information is complete. The agent records another event if device or
 interface class information changes after the first scan. The standalone
 service uses `EEP_USB_MODE`, `EEP_USB_ALLOWLIST` and `EEP_USB_INTERVAL_SECS`.
@@ -1174,8 +1180,13 @@ The current public bootstrap derives a tunnel address from the device identifier
 Different devices can receive the same address, and mesh registration can select
 a different address. When the configured private management origin has a literal
 IP address, mesh registration reserves that address. An existing conflicting node
-is reported and keeps its address. DNS names and bootstrap allocations are not yet
-covered by that reservation. Do not rely on public bootstrap for multiple devices until
+is reported and keeps its address. DNS names and bootstrap assignments do not use
+that reservation. Bootstrap enrollment rejects an address that equals the literal
+private management IP or an already registered mesh address, but does not select
+a replacement. It also rejects a public key already used by a registered mesh node.
+These checks do not cover unmanaged peers and are not atomic with peer setup, so
+concurrent changes can still conflict. Do not rely
+on public bootstrap for multiple devices until
 the server has a shared, collision-safe allocation and recovery mechanism.
 The agent pauses mesh updates for a device with a saved or pending management
 bootstrap. The mesh status explains why. This prevents a mesh update from
@@ -1217,6 +1228,10 @@ recovery limitations described above.
 The server requests termination of a peer command
 that runs longer than ten seconds. A timeout can leave the peer changed even though enrollment
 failed. Check the server interface and resolve any conflict before a retry.
+The legacy shared-token CSR enrollment path can also leave a provisioned peer
+if the later device or certificate storage step fails. Before a retry, inspect
+the interface and verify peer ownership; do not remove an unfamiliar peer based
+on its address alone.
 Without the setting, add the returned public key and address to the server
 WireGuard configuration by hand.
 
