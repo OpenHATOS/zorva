@@ -841,6 +841,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             get(packs::get_device_assignment).put(packs::assign_device_pack),
         )
         .route(
+            "/api/v1/devices/{id}/assignment/preview",
+            post(packs::preview_device_assignment),
+        )
+        .route(
             "/api/v1/devices/{id}/spec",
             axum::routing::put(packs::update_device_spec),
         )
@@ -896,6 +900,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/groups/{group_id}",
             axum::routing::delete(fleet::delete_group),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/assignment-preview",
+            get(fleet::preview_group_assignment),
         )
         .route(
             "/api/v1/rollouts",
@@ -1326,6 +1334,7 @@ async fn healthz() -> &'static str {
     fleet::list_groups,
     fleet::upsert_group,
     fleet::delete_group,
+    fleet::preview_group_assignment,
     fleet::list_rollouts,
     fleet::create_rollout,
     fleet::advance_rollout,
@@ -1352,6 +1361,7 @@ async fn healthz() -> &'static str {
     packs::delete_pack,
     packs::get_device_assignment,
     packs::assign_device_pack,
+    packs::preview_device_assignment,
     packs::update_device_spec,
     packs::confirm_enforcement,
     alerts::list_deliveries,
@@ -2302,7 +2312,7 @@ async fn sync_device(
             .collect();
     let status_times = checks_store::status_times(&state.store, Some(req.device_id)).await?;
     let (computed_state, _) = checks_store::score_device_results(
-        req.device_id,
+        (req.device_id, req.platform),
         &check_results,
         &status_times,
         &catalog_snapshot,
@@ -3683,8 +3693,11 @@ mod tests {
 
     #[tokio::test]
     async fn device_projections_mark_old_complete_snapshots_stale() {
-        let store = AppState::default().store;
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let store = state.store.clone();
         let id = DeviceId::new();
+        register_test_device(&app, id, "test-device").await;
         let mut status = build_test_sync_req(id, "test-device").status;
         status.last_seen = Utc::now() - chrono::Duration::days(8);
         status.state = zorva_core::DeviceState::Compliant;
@@ -5613,7 +5626,7 @@ mod tests {
         let override_wire = serde_json::json!({"check_id":"boot.secure_boot", "mode":"report", "severity":"high", "params":{"flag":true}});
         let resolved = serde_json::json!({"check_id":"boot.secure_boot", "mode":"report", "params":{}, "auto_confirm":false, "confirmed":false, "opt_in_fix":false, "settings_key":"pack:1", "excepted_until":"2027-01-01T00:00:00Z"});
         let request = serde_json::json!({"pack_id":"recommended", "overrides":[override_wire.clone()], "maintenance_window_utc":"02:00-04:00"});
-        let response = serde_json::json!({"device_id":"00000000-0000-0000-0000-000000000001", "pack_id":"recommended", "pack_version":"1", "overrides":[override_wire.clone()], "maintenance_window_utc":"02:00-04:00", "resolved_checks":[resolved.clone()], "updated_at":"2026-12-01T00:00:00Z"});
+        let response = serde_json::json!({"device_id":"00000000-0000-0000-0000-000000000001", "pack_id":"recommended", "pack_version":"1", "overrides":[override_wire.clone()], "maintenance_window_utc":"02:00-04:00", "resolved_checks":[resolved.clone()], "excluded_checks":[{"check_id":"windows.firewall.enabled", "reason":"unqualified_edition"}], "updated_at":"2026-12-01T00:00:00Z"});
         let request = serde_json::to_value(
             serde_json::from_value::<zorva_core::DeviceAssignmentRequest>(request).unwrap(),
         )
@@ -5627,6 +5640,7 @@ mod tests {
             ("DeviceAssignmentSchema", &response),
             ("CheckOverrideSchema", &response["overrides"][0]),
             ("ResolvedCheckSchema", &response["resolved_checks"][0]),
+            ("ExclusionSchema", &response["excluded_checks"][0]),
         ] {
             let properties = spec["components"]["schemas"][name]["properties"]
                 .as_object()

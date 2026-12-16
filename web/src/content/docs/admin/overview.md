@@ -534,6 +534,11 @@ save a desired state in the device specification. The current agent does not
 apply that field. A successful response from those endpoints does not mean the
 device is isolated or released. Use the signed commands above for remote action.
 
+The agent checks its own capabilities before it acts on a signed host isolation command. A
+Windows agent refuses the command and returns a failed result. A Linux agent keeps the
+enforcement that earlier releases allowed. Refused commands are recorded in the administrator
+audit log with the action `remote_command_denied`.
+
 ### Register a mesh node
 
 To enable the agent’s mesh, set `ZORVA_MESH_ENDPOINT` in the systemd

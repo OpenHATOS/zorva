@@ -1043,6 +1043,8 @@ async fn redeem_code(
                     overrides: Vec::new(),
                     resolved_checks,
                     maintenance_window_utc: None,
+                    // Recomputed for each read of the assignment.
+                    excluded_checks: Vec::new(),
                     updated_at: now,
                 };
                 guard.packs.assignments.insert(record.id, assignment);

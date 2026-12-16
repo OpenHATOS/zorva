@@ -1,4 +1,4 @@
-use crate::{ApiError, AppState, DeviceStore, admin_auth, checks_store};
+use crate::{ApiError, AppState, DeviceStore, admin_auth, agent_details, checks_store};
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
@@ -6,6 +6,7 @@ use chrono::Utc;
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
+use zorva_core::assignment_compat::{AssignmentPreview, review_checks};
 use zorva_core::{
     AdminSessionInfo, CheckDefinition, CheckId, CheckMode, CheckOverride, CheckPack,
     ConfirmEnforcementRequest, ConfirmEnforcementResponse, DeviceAssignment,
@@ -36,7 +37,13 @@ impl Default for MemoryPacksState {
 /// Returns the three built-in check packs (`essentials`, `recommended`, `strict`).
 #[must_use]
 pub(crate) fn builtin_packs() -> Vec<StoredCheckPack> {
-    zorva_core::builtin_check_packs()
+    let mut packs = zorva_core::builtin_check_packs();
+    // The Windows baseline is a server pack. Each device receives only the checks it qualifies for.
+    packs.push(StoredCheckPack {
+        pack: zorva_core::windows_baseline::report_pack(),
+        builtin: true,
+    });
+    packs
 }
 
 pub(crate) async fn seed_postgres_packs(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
@@ -158,6 +165,17 @@ fn validate_check_params(
     params: &BTreeMap<String, ParamValue>,
     catalog: &BTreeMap<CheckId, CheckDefinition>,
 ) -> Result<(), ApiError> {
+    // Windows baseline checks are defined by this server, so a Linux device catalog cannot
+    // reject them. They take no parameters.
+    if zorva_core::windows_baseline::is_baseline_check(check_id) {
+        return if params.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::Unprocessable(format!(
+                "params: the Windows baseline check '{check_id}' takes no parameters"
+            )))
+        };
+    }
     if catalog.is_empty() {
         return Ok(());
     }
@@ -581,6 +599,7 @@ pub(crate) async fn get_device_assignment(
     let uuid = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);
+    let facts = agent_details::device_facts(&state.store, device_id).await?;
     let assignment = match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
@@ -622,6 +641,8 @@ pub(crate) async fn get_device_assignment(
                         .try_get("maintenance_window_utc")
                         .map_err(|_| ApiError::Internal)?,
                     resolved_checks: spec.0.checks,
+                    // Filled in from the device facts by the caller.
+                    excluded_checks: Vec::new(),
                     updated_at: row.try_get("updated_at").map_err(|_| ApiError::Internal)?,
                 })
             } else {
@@ -629,7 +650,76 @@ pub(crate) async fn get_device_assignment(
             }
         }
     };
+    let assignment = assignment.map(|mut assignment| {
+        assignment.excluded_checks = review_checks(&facts, &assignment.resolved_checks).excluded;
+        assignment
+    });
     Ok(Json(assignment))
+}
+
+/// `POST /api/v1/devices/{id}/assignment/preview`
+#[utoipa::path(post, path = "/api/v1/devices/{id}/assignment/preview", security(("admin_session" = [])),
+    params(("id" = String, Path, format = "uuid", description = "Device identifier")),
+    request_body = crate::api_schema::DeviceAssignmentRequestSchema, responses(
+        (status = 200, description = "Checks the device would receive and the checks it would not, with reasons. Nothing is saved.", body = crate::api_schema::AssignmentPreviewSchema),
+        (status = 400, description = "Invalid device identifier"),
+        (status = 401, description = "Missing administrator session"),
+        (status = 404, description = "Device or pack not found"),
+        (status = 422, description = "Invalid override or parameters"),
+        (status = 500, description = "Database failure")
+    )
+)]
+pub(crate) async fn preview_device_assignment(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<DeviceAssignmentRequest>,
+) -> Result<Json<AssignmentPreview>, ApiError> {
+    let uuid = Uuid::parse_str(&raw_id)
+        .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
+    let device_id = DeviceId::from_uuid(uuid);
+    let facts = agent_details::device_facts(&state.store, device_id).await?;
+    let (pack, resolved) = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            if !guard.devices.contains_key(&device_id) {
+                return Err(ApiError::NotFound(format!("device {device_id} not found")));
+            }
+            let pack = guard
+                .packs
+                .packs
+                .get(&req.pack_id)
+                .ok_or_else(|| ApiError::NotFound(format!("pack '{}' not found", req.pack_id)))?
+                .pack
+                .clone();
+            let catalog = guard
+                .checks
+                .device_catalogs
+                .get(&device_id)
+                .unwrap_or(&guard.checks.catalog);
+            let resolved = resolve_checks(&pack, &req.overrides, catalog)?;
+            (pack, resolved)
+        }
+        DeviceStore::Postgres(pool) => {
+            let mut connection = pool.acquire().await.map_err(|_| ApiError::Internal)?;
+            let pack = load_postgres_pack(&mut connection, &req.pack_id)
+                .await?
+                .pack;
+            let catalog = checks_store::postgres_device_catalog(&mut connection, device_id).await?;
+            let resolved = resolve_checks(&pack, &req.overrides, &catalog)?;
+            (pack, resolved)
+        }
+    };
+    let review = review_checks(&facts, &resolved);
+    let policy_fingerprint = review.fingerprint().map_err(|_| ApiError::Internal)?;
+    Ok(Json(AssignmentPreview {
+        device_id,
+        platform: facts.platform(),
+        pack_id: pack.id,
+        pack_version: pack.version,
+        compatible_checks: review.compatible,
+        excluded_checks: review.excluded,
+        policy_fingerprint,
+    }))
 }
 
 /// `PUT /api/v1/devices/{id}/assignment`
@@ -679,6 +769,8 @@ pub(crate) async fn assign_device_pack(
                 .get(&device_id)
                 .unwrap_or(&guard.checks.catalog);
             let mut resolved = resolve_checks(&pack.pack, &req.overrides, catalog)?;
+            let facts = agent_details::device_facts_in(&guard, device_id)?;
+            let excluded_checks = review_checks(&facts, &resolved).excluded;
 
             if let Some(stored) = guard.devices.get_mut(&device_id) {
                 retain_matching_confirmations(&stored.record.spec.checks, &mut resolved);
@@ -695,6 +787,7 @@ pub(crate) async fn assign_device_pack(
                 overrides: req.overrides,
                 maintenance_window_utc: req.maintenance_window_utc,
                 resolved_checks: resolved,
+                excluded_checks,
                 updated_at: now,
             };
             guard
@@ -711,7 +804,11 @@ pub(crate) async fn assign_device_pack(
         Some(&session.user.email),
         "device_assignment_update",
         "success",
-        &format!("assigned pack {} to device {device_id}", assignment.pack_id),
+        &format!(
+            "assigned pack {} to device {device_id}; {} check(s) excluded for this device",
+            assignment.pack_id,
+            assignment.excluded_checks.len()
+        ),
     )
     .await;
     Ok(Json(assignment))
@@ -765,8 +862,10 @@ pub(crate) async fn assign_postgres_pack_on(
 ) -> Result<DeviceAssignment, ApiError> {
     let pack = load_postgres_pack(connection, &request.pack_id).await?.pack;
     let mut spec = lock_device_spec(connection, device_id).await?;
-    let catalog = checks_store::postgres_device_catalog(connection, device_id).await?;
+    let catalog = checks_store::postgres_device_catalog(&mut *connection, device_id).await?;
     let mut resolved = resolve_checks(&pack, &request.overrides, &catalog)?;
+    let facts = agent_details::device_facts_pg(&mut *connection, device_id).await?;
+    let excluded_checks = review_checks(&facts, &resolved).excluded;
     retain_matching_confirmations(&spec.checks, &mut resolved);
     spec.checks.clone_from(&resolved);
     set_assignment_window(&mut spec, request.maintenance_window_utc.as_deref());
@@ -794,6 +893,7 @@ pub(crate) async fn assign_postgres_pack_on(
         overrides: request.overrides,
         maintenance_window_utc: request.maintenance_window_utc,
         resolved_checks: resolved,
+        excluded_checks,
         updated_at: now,
     })
 }
@@ -1488,5 +1588,398 @@ mod tests {
                 .iter()
                 .any(|entry| entry.check_id.as_str() == check && entry.confirmed)
         );
+    }
+}
+
+#[cfg(test)]
+mod windows_assignment_tests {
+    use super::*;
+    use crate::tests::{build_test_sync_req, enroll_test_peer, test_sync};
+    use axum::{
+        body::Body,
+        http::{Request, header},
+    };
+    use std::collections::BTreeSet;
+    use tower::ServiceExt as _;
+    use zorva_core::assignment_compat::ExclusionReason;
+    use zorva_core::{
+        AGENT_PROTOCOL_VERSION, AgentDetails, DeviceGroup, EnqueueCommandRequest, Platform,
+        RemoteCommandKind, windows_baseline,
+    };
+
+    fn owner_session() -> AdminSessionInfo {
+        AdminSessionInfo {
+            user: zorva_core::AdminUser {
+                id: Uuid::new_v4(),
+                email: "windows-pack@example.test".to_owned(),
+                display_name: "Windows pack test owner".to_owned(),
+                role: zorva_core::AdminRole::Owner,
+                created_at: Utc::now(),
+            },
+            csrf_token: String::new(),
+            expires_at: Utc::now() + chrono::Duration::minutes(5),
+        }
+    }
+
+    fn baseline_request() -> DeviceAssignmentRequest {
+        DeviceAssignmentRequest {
+            pack_id: windows_baseline::PACK_ID.to_owned(),
+            overrides: Vec::new(),
+            maintenance_window_utc: None,
+        }
+    }
+
+    fn windows_details(edition: &str, build: u32) -> AgentDetails {
+        AgentDetails {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            observed_at: Utc::now(),
+            edition: Some(edition.to_owned()),
+            build: Some(build),
+            revision: Some(1),
+            architecture: Some("x64".to_owned()),
+            report_capabilities: BTreeSet::from(["checks.evaluate".to_owned()]),
+            enforcement_capabilities: BTreeSet::new(),
+        }
+    }
+
+    async fn register_windows(app: &axum::Router, device: DeviceId, edition: &str, build: u32) {
+        let peer = enroll_test_peer(app, device, "windows-fixture").await;
+        let mut req = build_test_sync_req(device, "windows-fixture");
+        req.platform = Platform::Windows;
+        req.status.agent = Some(windows_details(edition, build));
+        let response = test_sync(app, peer, &req).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    fn stored_spec(state: &AppState, device: DeviceId) -> DeviceSpec {
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("memory store expected");
+        };
+        let guard = mem.try_read().expect("store is not locked");
+        guard
+            .devices
+            .get(&device)
+            .expect("device")
+            .record
+            .spec
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn windows_baseline_is_previewed_without_saving() {
+        let (state, pro, server, linux) = mixed_devices().await;
+        let Json(preview) = preview_device_assignment(
+            State(state.clone()),
+            Path(pro.to_string()),
+            Json(baseline_request()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.compatible_checks.len(), 4);
+        assert_eq!(preview.excluded_checks, []);
+        assert_ne!(preview.policy_fingerprint, "");
+        let Json(saved) = get_device_assignment(State(state.clone()), Path(pro.to_string()))
+            .await
+            .unwrap();
+        assert!(saved.is_none(), "a preview must not save an assignment");
+
+        let Json(preview) = preview_device_assignment(
+            State(state.clone()),
+            Path(server.to_string()),
+            Json(baseline_request()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.compatible_checks, []);
+        assert_eq!(preview.excluded_checks.len(), 4);
+        assert!(
+            preview
+                .excluded_checks
+                .iter()
+                .all(|e| e.reason == ExclusionReason::UnqualifiedEdition)
+        );
+
+        let Json(preview) = preview_device_assignment(
+            State(state.clone()),
+            Path(linux.to_string()),
+            Json(baseline_request()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.compatible_checks, []);
+        assert!(
+            preview
+                .excluded_checks
+                .iter()
+                .all(|e| e.reason == ExclusionReason::PlatformMismatch)
+        );
+    }
+
+    async fn mixed_devices() -> (AppState, DeviceId, DeviceId, DeviceId) {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let pro = DeviceId::new();
+        register_windows(&app, pro, "Professional", 22631).await;
+        let server = DeviceId::new();
+        register_windows(&app, server, "ServerStandard", 22631).await;
+        let linux = DeviceId::new();
+        crate::tests::register_test_device(&app, linux, "fedora-windows-pack").await;
+
+        (state, pro, server, linux)
+    }
+
+    #[tokio::test]
+    async fn windows_baseline_is_signed_only_for_qualified_devices() {
+        let (state, pro, server, linux) = mixed_devices().await;
+        let Json(assigned) = assign_device_pack(
+            State(state.clone()),
+            Extension(owner_session()),
+            Path(server.to_string()),
+            Json(baseline_request()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(assigned.excluded_checks.len(), 4);
+        let Json(read) = get_device_assignment(State(state.clone()), Path(server.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(read.expect("saved").excluded_checks.len(), 4);
+
+        for device in [pro, server, linux] {
+            let _ = assign_device_pack(
+                State(state.clone()),
+                Extension(owner_session()),
+                Path(device.to_string()),
+                Json(baseline_request()),
+            )
+            .await
+            .unwrap();
+        }
+        let spec_for = |device| {
+            let state = state.clone();
+            async move {
+                let record_spec = stored_spec(&state, device);
+                crate::fleet::effective_policy_without_exceptions(
+                    &state.store,
+                    device,
+                    &record_spec,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let pro_spec = spec_for(pro).await;
+        assert_eq!(
+            pro_spec.checks.len(),
+            4,
+            "qualified device receives the baseline"
+        );
+        assert!(pro_spec.checks.iter().all(|c| c.mode == CheckMode::Report));
+        assert_eq!(spec_for(server).await.checks, []);
+        assert_eq!(spec_for(linux).await.checks, []);
+
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("memory store expected");
+        };
+        let audit = mem
+            .read()
+            .await
+            .admin_auth
+            .audit_events
+            .iter()
+            .filter(|event| event.action == "device_assignment_update")
+            .map(|event| event.detail.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            audit
+                .iter()
+                .any(|detail| detail.contains("4 check(s) excluded")),
+            "saved exclusions are audited: {audit:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_assignment_keeps_every_check_and_reports_no_exclusion() {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "fedora-essentials").await;
+        let Json(assigned) = assign_device_pack(
+            State(state.clone()),
+            Extension(owner_session()),
+            Path(device.to_string()),
+            Json(DeviceAssignmentRequest {
+                pack_id: "essentials".to_owned(),
+                overrides: Vec::new(),
+                maintenance_window_utc: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(assigned.excluded_checks, []);
+        assert_ne!(assigned.resolved_checks, []);
+        let spec = crate::fleet::effective_policy_without_exceptions(
+            &state.store,
+            device,
+            &stored_spec(&state, device),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spec.checks.len(), assigned.resolved_checks.len());
+    }
+
+    #[tokio::test]
+    async fn preview_route_requires_an_admin_session() {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "preview-route").await;
+        let uri = format!("/api/v1/devices/{device}/assignment/preview");
+        let body = serde_json::to_vec(&baseline_request()).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // The preview is a POST because it carries overrides. The admin middleware gives every
+        // POST the same role and CSRF rules, so a viewer is refused and an admin needs the token.
+        let (viewer_cookie, _) =
+            crate::tests::create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let viewer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::COOKIE, viewer_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer.status(), StatusCode::FORBIDDEN);
+        let (cookie, csrf) =
+            crate::tests::create_test_admin_session(&state, zorva_core::AdminRole::Admin).await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::COOKIE, cookie)
+                    .header("x-csrf-token", csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn group_baseline_preview_lists_each_member_and_signs_only_qualified_checks() {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let pro = DeviceId::new();
+        register_windows(&app, pro, "Professional", 22631).await;
+        let linux = DeviceId::new();
+        crate::tests::register_test_device(&app, linux, "fedora-group").await;
+        let group_id = format!("windows-group-{}", Uuid::new_v4());
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("memory store expected");
+        };
+        mem.write().await.fleet.groups.insert(
+            group_id.clone(),
+            DeviceGroup {
+                group_id: group_id.clone(),
+                name: "Mixed fleet".to_owned(),
+                priority: 100,
+                tags: Vec::new(),
+                spec: DeviceSpec::default(),
+                pack_id: Some(windows_baseline::PACK_ID.to_owned()),
+                pack_version: None,
+                check_overrides: Vec::new(),
+                device_ids: vec![pro, linux],
+                created_at: Utc::now(),
+            },
+        );
+
+        let Json(preview) =
+            crate::fleet::preview_group_assignment(State(state.clone()), Path(group_id.clone()))
+                .await
+                .unwrap();
+        assert_eq!(preview.members.len(), 2);
+        let pro_row = preview
+            .members
+            .iter()
+            .find(|m| m.device_id == pro)
+            .expect("windows member");
+        assert_eq!(pro_row.compatible_check_count, 4);
+        let linux_row = preview
+            .members
+            .iter()
+            .find(|m| m.device_id == linux)
+            .expect("linux member");
+        assert_eq!(linux_row.compatible_check_count, 0);
+        assert_eq!(linux_row.excluded_checks.len(), 4);
+
+        let pro_spec = crate::fleet::effective_policy_without_exceptions(
+            &state.store,
+            pro,
+            &stored_spec(&state, pro),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pro_spec.checks.len(), 4);
+        let linux_spec = crate::fleet::effective_policy_without_exceptions(
+            &state.store,
+            linux,
+            &stored_spec(&state, linux),
+        )
+        .await
+        .unwrap();
+        assert_eq!(linux_spec.checks, []);
+    }
+
+    #[tokio::test]
+    async fn denied_remote_command_is_refused_and_audited() {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        register_windows(&app, device, "Professional", 22631).await;
+        let result = crate::commands::enqueue_device_command(
+            State(state.clone()),
+            Extension(owner_session()),
+            Path(device.to_string()),
+            Json(EnqueueCommandRequest {
+                kind: RemoteCommandKind::Lock,
+                expires_in_secs: None,
+                wipe_confirm_hostname: None,
+                wipe_target_device: None,
+                wipe_passkey_assertion: None,
+            }),
+        )
+        .await;
+        assert!(matches!(result, Err(ApiError::Unprocessable(_))));
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("memory store expected");
+        };
+        let denied = mem
+            .read()
+            .await
+            .admin_auth
+            .audit_events
+            .iter()
+            .any(|event| event.action == "remote_command_denied" && event.outcome == "denied");
+        assert!(denied, "the refused command is audited");
     }
 }

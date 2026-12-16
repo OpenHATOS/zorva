@@ -1,4 +1,4 @@
-use crate::{ApiError, AppState, DeviceStore, packs};
+use crate::{ApiError, AppState, DeviceStore, agent_details, packs};
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -8,8 +8,11 @@ use chrono::Utc;
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
+use zorva_core::assignment_compat::{
+    DeviceFacts, GroupAssignmentPreview, GroupMemberPreview, review_checks,
+};
 use zorva_core::{
-    AdminSessionInfo, AuditSinkConfig, AuditSinkKind, CheckResult, CheckStatus,
+    AdminSessionInfo, AuditSinkConfig, AuditSinkKind, CheckOverride, CheckResult, CheckStatus,
     CreateAuditSinkRequest, CreateRolloutRequest, DeviceGroup, DeviceId, DeviceSpec,
     EnforcementOutcome, FleetAuditEvent, RolloutRing, RolloutStage, UpsertGroupRequest,
     format_rfc5425_syslog, merge_device_spec, resolve_group_and_device_assignment,
@@ -154,7 +157,18 @@ pub(crate) async fn effective_policy_without_exceptions(
     } else {
         None
     };
-    Ok(merge_group_policy(device_spec, &groups, resolved))
+    let facts = agent_details::device_facts(store, device_id).await?;
+    Ok(filter_policy_checks(
+        &facts,
+        merge_group_policy(device_spec, &groups, resolved),
+    ))
+}
+
+/// Keeps only the checks that apply to the device, so that the signed policy never carries an
+/// excluded check (`#60`). The agent applies the same rules again.
+pub(crate) fn filter_policy_checks(facts: &DeviceFacts, mut spec: DeviceSpec) -> DeviceSpec {
+    spec.checks = review_checks(facts, &spec.checks).compatible;
+    spec
 }
 
 fn ordered_groups(mut groups: Vec<DeviceGroup>) -> Vec<DeviceGroup> {
@@ -225,7 +239,100 @@ pub(crate) fn memory_policy_without_exceptions(
     } else {
         None
     };
-    Ok(merge_group_policy(device_spec, &groups, resolved))
+    let facts = agent_details::device_facts_in(guard, device_id)?;
+    Ok(filter_policy_checks(
+        &facts,
+        merge_group_policy(device_spec, &groups, resolved),
+    ))
+}
+
+/// `GET /api/v1/groups/{group_id}/assignment-preview`
+#[utoipa::path(get, path = "/api/v1/groups/{group_id}/assignment-preview", security(("admin_session" = [])),
+    params(("group_id" = String, Path, description = "Group identifier")), responses(
+        (status = 200, description = "Checks each member device would receive from the group pack, with reasons for exclusions. Nothing is saved.", body = crate::api_schema::GroupAssignmentPreviewSchema),
+        (status = 401, description = "Missing administrator session"),
+        (status = 404, description = "Group or pack not found"),
+        (status = 500, description = "Database failure")
+    )
+)]
+pub(crate) async fn preview_group_assignment(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+) -> Result<Json<GroupAssignmentPreview>, ApiError> {
+    let (pack_id, overrides, members) = load_group_for_preview(&state.store, &group_id).await?;
+    let checks = match &pack_id {
+        Some(pack_id) => {
+            packs::resolve_pack_checks_for_store(&state.store, pack_id, &overrides).await?
+        }
+        None => Vec::new(),
+    };
+    let mut rows = Vec::with_capacity(members.len());
+    for device_id in members {
+        let facts = agent_details::device_facts(&state.store, device_id).await?;
+        let review = review_checks(&facts, &checks);
+        rows.push(GroupMemberPreview {
+            device_id,
+            platform: facts.platform(),
+            compatible_check_count: review.compatible.len(),
+            excluded_checks: review.excluded,
+        });
+    }
+    rows.sort_by_key(|row| row.device_id.to_string());
+    Ok(Json(GroupAssignmentPreview {
+        group_id,
+        pack_id,
+        members: rows,
+    }))
+}
+
+/// Loads a group's pack, overrides and member devices for a preview.
+async fn load_group_for_preview(
+    store: &DeviceStore,
+    group_id: &str,
+) -> Result<(Option<String>, Vec<CheckOverride>, Vec<DeviceId>), ApiError> {
+    match store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let group = guard
+                .fleet
+                .groups
+                .get(group_id)
+                .ok_or_else(|| ApiError::NotFound(format!("group {group_id} not found")))?;
+            Ok((
+                group.pack_id.clone(),
+                group.check_overrides.clone(),
+                group.device_ids.clone(),
+            ))
+        }
+        DeviceStore::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT pack_id, check_overrides FROM device_groups WHERE group_id = $1",
+            )
+            .bind(group_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or_else(|| ApiError::NotFound(format!("group {group_id} not found")))?;
+            let pack_id: Option<String> = row.try_get("pack_id").map_err(|_| ApiError::Internal)?;
+            let overrides: sqlx::types::Json<Vec<CheckOverride>> =
+                row.try_get("check_overrides")
+                    .map_err(|_| ApiError::Internal)?;
+            let members =
+                sqlx::query("SELECT device_id FROM device_group_members WHERE group_id = $1")
+                    .bind(group_id)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|_| ApiError::Internal)?
+                    .iter()
+                    .map(|row| {
+                        row.try_get::<Uuid, _>("device_id")
+                            .map(DeviceId::from_uuid)
+                            .map_err(|_| ApiError::Internal)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            Ok((pack_id, overrides.0, members))
+        }
+    }
 }
 
 /// Returns group IDs that `device_id` belongs to.
@@ -1069,7 +1176,12 @@ mod tests {
     )]
     async fn exercise_ungrouped_check_exceptions(state: &AppState) {
         use zorva_core::{CheckException, ExceptionScope, ResolvedCheck};
+        // Policy is filtered by the device facts, so both devices must exist (`#60`).
+        let app = crate::build_router(state.clone(), &[]);
         let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "fixture-device").await;
+        let other_device = DeviceId::new();
+        crate::tests::register_test_device(&app, other_device, "fixture-other").await;
         let id =
             CheckId::parse(&format!("fixture.check_{}", uuid::Uuid::new_v4().simple())).unwrap();
         let now = chrono::DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
@@ -1119,7 +1231,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(policy.checks[0].excepted_until, Some(expiry));
-        let other = super::apply_group_inheritance(&state.store, DeviceId::new(), &spec)
+        let other = super::apply_group_inheritance(&state.store, other_device, &spec)
             .await
             .unwrap();
         assert_eq!(other.checks[0].excepted_until, None);
@@ -1163,7 +1275,7 @@ mod tests {
                     .bind(&exception.exception_id).bind(expiry).execute(pool).await.unwrap();
             }
         }
-        let fleet = super::apply_group_inheritance(&state.store, DeviceId::new(), &spec)
+        let fleet = super::apply_group_inheritance(&state.store, other_device, &spec)
             .await
             .unwrap();
         assert_eq!(fleet.checks[0].excepted_until, Some(expiry));

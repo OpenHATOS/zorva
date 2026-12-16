@@ -221,16 +221,11 @@ impl NativeSnapshot {
 /// that this function does not know give `Unrecognized`, which never passes.
 #[must_use]
 pub fn edition_from(edition_id: &str, installation_type: &str) -> WindowsEdition {
-    if installation_type.starts_with("Server") || edition_id.starts_with("Server") {
+    if installation_type.starts_with("Server") {
         return WindowsEdition::Server;
     }
-    match edition_id {
-        "Core" | "CoreN" | "CoreCountrySpecific" | "CoreSingleLanguage" => WindowsEdition::Home,
-        "Professional" | "ProfessionalN" => WindowsEdition::Pro,
-        "Enterprise" | "EnterpriseN" => WindowsEdition::Enterprise,
-        "Education" | "EducationN" => WindowsEdition::Education,
-        _ => WindowsEdition::Unrecognized,
-    }
+    // The mapping is shared with the server, so both sides agree on each edition.
+    WindowsEdition::from_edition_id(edition_id)
 }
 
 /// Maps the `AMRunningMode` text to a Defender mode. Unknown text gives `None`.

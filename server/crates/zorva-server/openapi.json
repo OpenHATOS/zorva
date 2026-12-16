@@ -303,6 +303,50 @@
         ],
         "type": "object"
       },
+      "AssignmentPreviewSchema": {
+        "properties": {
+          "compatible_checks": {
+            "items": {
+              "$ref": "#/components/schemas/ResolvedCheckSchema"
+            },
+            "type": "array"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "excluded_checks": {
+            "items": {
+              "$ref": "#/components/schemas/ExclusionSchema"
+            },
+            "type": "array"
+          },
+          "pack_id": {
+            "type": "string"
+          },
+          "pack_version": {
+            "type": "string"
+          },
+          "platform": {
+            "description": "Platform label that the server used, for example `windows`.",
+            "type": "string"
+          },
+          "policy_fingerprint": {
+            "description": "Fingerprint of the compatible checks, for comparison with the agent.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "platform",
+          "pack_id",
+          "pack_version",
+          "compatible_checks",
+          "excluded_checks",
+          "policy_fingerprint"
+        ],
+        "type": "object"
+      },
       "BootstrapCompleteSchema": {
         "properties": {
           "credential_id": {
@@ -1036,6 +1080,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "excluded_checks": {
+            "description": "Checks that this device does not receive, with the reasons. Recomputed on each read.",
+            "items": {
+              "$ref": "#/components/schemas/ExclusionSchema"
+            },
+            "type": "array"
+          },
           "maintenance_window_utc": {
             "type": [
               "string",
@@ -1609,6 +1660,34 @@
         ],
         "type": "string"
       },
+      "ExclusionReasonSchema": {
+        "enum": [
+          "platform_mismatch",
+          "linux_only_control",
+          "unknown_check",
+          "capability_missing",
+          "unknown_build_identity",
+          "unqualified_edition",
+          "unqualified_build",
+          "enforcement_unsupported"
+        ],
+        "type": "string"
+      },
+      "ExclusionSchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/ExclusionReasonSchema"
+          }
+        },
+        "required": [
+          "check_id",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ExecutionOutcomeSchema": {
         "enum": [
           "blocked",
@@ -1785,6 +1864,30 @@
         ],
         "type": "object"
       },
+      "GroupAssignmentPreviewSchema": {
+        "properties": {
+          "group_id": {
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/GroupMemberPreviewSchema"
+            },
+            "type": "array"
+          },
+          "pack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "group_id",
+          "members"
+        ],
+        "type": "object"
+      },
       "GroupCreateSchema": {
         "properties": {
           "check_overrides": {
@@ -1837,6 +1940,35 @@
         "required": [
           "name",
           "spec"
+        ],
+        "type": "object"
+      },
+      "GroupMemberPreviewSchema": {
+        "properties": {
+          "compatible_check_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "excluded_checks": {
+            "items": {
+              "$ref": "#/components/schemas/ExclusionSchema"
+            },
+            "type": "array"
+          },
+          "platform": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "platform",
+          "compatible_check_count",
+          "excluded_checks"
         ],
         "type": "object"
       },
@@ -6070,6 +6202,69 @@
         ]
       }
     },
+    "/api/v1/devices/{id}/assignment/preview": {
+      "post": {
+        "operationId": "preview_device_assignment",
+        "parameters": [
+          {
+            "description": "Device identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceAssignmentRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssignmentPreviewSchema"
+                }
+              }
+            },
+            "description": "Checks the device would receive and the checks it would not, with reasons. Nothing is saved."
+          },
+          "400": {
+            "description": "Invalid device identifier"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "404": {
+            "description": "Device or pack not found"
+          },
+          "422": {
+            "description": "Invalid override or parameters"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`POST /api/v1/devices/{id}/assignment/preview`",
+        "tags": [
+          "packs"
+        ]
+      }
+    },
     "/api/v1/devices/{id}/checks": {
       "get": {
         "operationId": "get_device_checks",
@@ -8071,6 +8266,52 @@
           }
         ],
         "summary": "Deletes a device group (admin-only).",
+        "tags": [
+          "fleet"
+        ]
+      }
+    },
+    "/api/v1/groups/{group_id}/assignment-preview": {
+      "get": {
+        "operationId": "preview_group_assignment",
+        "parameters": [
+          {
+            "description": "Group identifier",
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupAssignmentPreviewSchema"
+                }
+              }
+            },
+            "description": "Checks each member device would receive from the group pack, with reasons for exclusions. Nothing is saved."
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "404": {
+            "description": "Group or pack not found"
+          },
+          "500": {
+            "description": "Database failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "`GET /api/v1/groups/{group_id}/assignment-preview`",
         "tags": [
           "fleet"
         ]

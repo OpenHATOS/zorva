@@ -301,9 +301,45 @@ struct InnerState {
     code_policy_keys: Vec<TrustedPolicyKey>,
     pending_bootstrap: Option<zorva_core::enrollment::SignedWireGuardBootstrap>,
     management_bootstrap: Option<zorva_core::enrollment::SignedWireGuardBootstrap>,
+    /// Windows only: checks that no signed assignment names. They stay in force (`#60`).
+    local_checks: Vec<zorva_core::ResolvedCheck>,
+    /// Windows only: signed checks that apply to this computer. The server fingerprint covers them.
+    managed_checks: Vec<zorva_core::ResolvedCheck>,
+    /// Windows only: signed checks that do not apply to this computer, with the reasons.
+    policy_exclusions: Vec<zorva_core::assignment_compat::Exclusion>,
 }
 
 impl InnerState {
+    /// Applies a signed policy. Windows checks it against this computer and keeps local checks.
+    fn apply_signed_policy(
+        &mut self,
+        signed: DeviceSpec,
+        local_details: Option<&zorva_core::AgentDetails>,
+    ) {
+        if self.device.platform == Platform::Windows {
+            let split = split_windows_policy(&signed.checks, &self.local_checks, local_details);
+            self.managed_checks = split.managed;
+            self.policy_exclusions = split.excluded;
+            let mut spec = signed;
+            spec.checks = split.checks;
+            self.replace_spec(spec);
+        } else {
+            self.managed_checks.clear();
+            self.policy_exclusions.clear();
+            self.replace_spec(signed);
+        }
+    }
+
+    /// Applies a local spec, such as the standalone baseline or a local policy file.
+    fn apply_local_spec(&mut self, spec: DeviceSpec) {
+        if self.device.platform == Platform::Windows {
+            self.local_checks.clone_from(&spec.checks);
+        }
+        self.managed_checks.clear();
+        self.policy_exclusions.clear();
+        self.replace_spec(spec);
+    }
+
     fn replace_spec(&mut self, spec: DeviceSpec) {
         // Evidence read before a policy change must not answer checks of the new policy.
         windows_native::invalidate_snapshot();
@@ -446,6 +482,24 @@ impl ServiceState {
                 windows_baseline::standalone_spec(config.local_policy.as_ref(), config.platform);
         }
 
+        let (local_checks, managed_checks, policy_exclusions) = if config.platform
+            == Platform::Windows
+        {
+            let local =
+                windows_baseline::standalone_spec(config.local_policy.as_ref(), config.platform)
+                    .checks;
+            if active_bundle.is_some() {
+                let details = local_windows_details();
+                let split = split_windows_policy(&initial_spec.checks, &local, details.as_ref());
+                initial_spec.checks = split.checks;
+                (local, split.managed, split.excluded)
+            } else {
+                (local, Vec::new(), Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
         let cached_checks = persisted
             .and_then(|saved| saved.check_snapshot.as_ref())
             .filter(|snapshot| snapshot.configuration == initial_spec.checks);
@@ -573,6 +627,9 @@ impl ServiceState {
                 code_policy_keys,
                 pending_bootstrap,
                 management_bootstrap,
+                local_checks,
+                managed_checks,
+                policy_exclusions,
             })),
             http,
             management_ca: config.management_ca.clone(),
@@ -983,6 +1040,39 @@ fn build_initial_facts(
         facts.insert("cert_serial".to_owned(), cert.serial_hex.clone());
     }
     facts
+}
+
+/// Result of checking a signed Windows policy on this computer (`#60`).
+struct WindowsPolicySplit {
+    /// Checks that run: the signed checks that apply, plus the local checks.
+    checks: Vec<zorva_core::ResolvedCheck>,
+    /// Signed checks that apply to this computer.
+    managed: Vec<zorva_core::ResolvedCheck>,
+    /// Signed checks that do not apply to this computer, with the reasons.
+    excluded: Vec<zorva_core::assignment_compat::Exclusion>,
+}
+
+/// Checks a signed Windows policy against this computer and keeps the local checks (`#60`).
+fn split_windows_policy(
+    signed: &[zorva_core::ResolvedCheck],
+    local: &[zorva_core::ResolvedCheck],
+    details: Option<&zorva_core::AgentDetails>,
+) -> WindowsPolicySplit {
+    use zorva_core::assignment_compat::{DeviceFacts, merge_windows_policy, review_checks};
+    let facts = DeviceFacts::new(Platform::Windows, details);
+    let merged = merge_windows_policy(&facts, signed, local);
+    let managed = review_checks(&facts, signed).compatible;
+    WindowsPolicySplit {
+        checks: merged.compatible,
+        managed,
+        excluded: merged.excluded,
+    }
+}
+
+/// Returns the edition, build and capabilities of this computer, or `None` if it cannot read them.
+fn local_windows_details() -> Option<zorva_core::AgentDetails> {
+    let snapshot = windows_native::current();
+    windows_native::agent_details(Platform::Windows, Some(&snapshot))
 }
 
 fn restore_cached_bundle(
@@ -2478,7 +2568,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.active_bundle = None;
         guard.client_cert = None;
         let platform = guard.device.platform;
-        guard.replace_spec(windows_baseline::standalone_spec(
+        guard.apply_local_spec(windows_baseline::standalone_spec(
             state.local_policy.as_ref(),
             platform,
         ));
@@ -2813,6 +2903,28 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
     };
     let mesh_state = mesh_runtime::configuration_state(state).await;
     let guard = state.inner.read().await;
+    let fresh = guard.check_results_fresh
+        && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks);
+    let windows = guard.device.platform == Platform::Windows;
+    let assigned = if windows {
+        &guard.managed_checks
+    } else {
+        &guard.device.spec.checks
+    };
+    // The server validates the result set against the same checks as the fingerprint.
+    // Unassigned Windows checks stay on the computer.
+    let mut check_results = if fresh {
+        guard.device.status.check_results.clone()
+    } else {
+        Vec::new()
+    };
+    if windows {
+        check_results.retain(|result| {
+            assigned
+                .iter()
+                .any(|check| check.check_id == result.check_id)
+        });
+    }
     let payload = SyncRequest {
         device_id: guard.device.id,
         hostname: guard.device.hostname.clone(),
@@ -2824,24 +2936,13 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
             mesh_state: Some(mesh_state),
             agent: windows_native::agent_details(guard.device.platform, windows_snapshot.as_ref()),
             // A Windows evaluation with no results is not a complete assessment.
-            check_results_complete: Some(
-                guard.check_results_fresh
-                    && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks)
-                    && (guard.device.platform != Platform::Windows
-                        || !guard.device.status.check_results.is_empty()),
-            ),
-            check_policy_fingerprint: guard
-                .evaluated_checks
-                .as_ref()
-                .filter(|checks| guard.check_results_fresh && *checks == &guard.device.spec.checks)
-                .and_then(|checks| zorva_core::check_policy_fingerprint(checks).ok()),
-            check_results: if guard.check_results_fresh
-                && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks)
-            {
-                guard.device.status.check_results.clone()
+            check_results_complete: Some(fresh && (!windows || !check_results.is_empty())),
+            check_policy_fingerprint: if fresh {
+                zorva_core::check_policy_fingerprint(assigned).ok()
             } else {
-                Vec::new()
+                None
             },
+            check_results,
             ..guard.device.status.clone()
         },
         check_catalog: state.check_engine.catalog().to_vec(),
@@ -3021,10 +3122,18 @@ async fn apply_signed_sync_response(
         }
     };
 
+    let local_details = if state.inner.read().await.device.platform == Platform::Windows {
+        tokio::task::spawn_blocking(local_windows_details)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     {
         let mut guard = state.inner.write().await;
         guard.device.enrollment = sync_resp.enrollment;
-        guard.replace_spec(verified.spec);
+        guard.apply_signed_policy(verified.spec, local_details.as_ref());
         guard.device.status.applied_policy_sequence = Some(verified.sequence);
         guard.device.status.tamper_events.clear();
         guard.active_bundle = Some(bundle);
@@ -6047,6 +6156,34 @@ mod windows_rules_tests {
     }
 
     #[tokio::test]
+    async fn windows_sync_only_sends_results_for_assigned_checks() {
+        let managed = checks_policy(&["windows.firewall.enabled"]).checks;
+        let state = state_for(
+            Platform::Windows,
+            Some(checks_policy(&[
+                "windows.firewall.enabled",
+                "windows.disk.protected",
+            ])),
+        );
+        state
+            .inner
+            .write()
+            .await
+            .managed_checks
+            .clone_from(&managed);
+        state.reconcile_now().await;
+        let status = build_sync_payload(&state).await.0.status;
+        assert_eq!(status.check_results_complete, Some(true));
+        assert_eq!(status.check_results.len(), 1);
+        assert_eq!(status.check_results[0].check_id, managed[0].check_id);
+        assert_eq!(
+            status.check_policy_fingerprint,
+            Some(zorva_core::check_policy_fingerprint(&managed).unwrap())
+        );
+        assert_eq!(build_local_checks_response(&state).await.results.len(), 2);
+    }
+
+    #[tokio::test]
     async fn windows_empty_assessment_is_not_compliant_and_scores_zero() {
         let state = state_for(Platform::Windows, Some(DeviceSpec::default()));
         state.reconcile_now().await;
@@ -6101,5 +6238,121 @@ mod windows_rules_tests {
             .expect("line for the other check");
         assert_eq!(other.summary, None);
         assert_eq!(other.status, CheckStatus::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod windows_policy_split_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use zorva_core::{
+        AGENT_PROTOCOL_VERSION, AgentDetails, CAPABILITY_CHECKS_EVALUATE, CheckId, CheckMode,
+        ResolvedCheck,
+    };
+
+    fn check(id: &str, mode: CheckMode) -> ResolvedCheck {
+        ResolvedCheck {
+            check_id: CheckId::parse(id).expect("valid check id"),
+            mode,
+            params: std::collections::BTreeMap::new(),
+            auto_confirm: false,
+            confirmed: false,
+            opt_in_fix: false,
+            settings_key: None,
+            excepted_until: None,
+        }
+    }
+
+    fn details(edition: &str, build: u32) -> AgentDetails {
+        AgentDetails {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            observed_at: Utc::now(),
+            edition: Some(edition.to_owned()),
+            build: Some(build),
+            revision: None,
+            architecture: Some("x64".to_owned()),
+            report_capabilities: BTreeSet::from([CAPABILITY_CHECKS_EVALUATE.to_owned()]),
+            enforcement_capabilities: BTreeSet::new(),
+        }
+    }
+
+    const FIREWALL: &str = "windows.firewall.enabled";
+    const DEFENDER: &str = "windows.defender.realtime";
+    const DISK: &str = "windows.disk.protected";
+
+    fn ids(checks: &[ResolvedCheck]) -> Vec<&str> {
+        checks.iter().map(|c| c.check_id.as_str()).collect()
+    }
+
+    #[test]
+    fn signed_checks_replace_local_ones_and_unassigned_local_checks_stay() {
+        let signed = [
+            check(FIREWALL, CheckMode::Report),
+            check(DISK, CheckMode::Report),
+            check("packages.repo_signatures", CheckMode::Report),
+        ];
+        let local = [
+            check(FIREWALL, CheckMode::Off),
+            check(DEFENDER, CheckMode::Report),
+        ];
+        let split = split_windows_policy(&signed, &local, Some(&details("Professional", 22631)));
+        // The signed firewall entry replaces the local one. The Linux control is excluded.
+        assert_eq!(ids(&split.checks), [FIREWALL, DISK, DEFENDER]);
+        assert_eq!(split.checks[0].mode, CheckMode::Report);
+        assert_eq!(ids(&split.managed), [FIREWALL, DISK]);
+        assert_eq!(split.excluded.len(), 1);
+        assert_eq!(
+            split.excluded[0].reason,
+            zorva_core::assignment_compat::ExclusionReason::LinuxOnlyControl
+        );
+    }
+
+    #[test]
+    fn managed_control_for_an_unqualified_edition_never_falls_back_to_local() {
+        let signed = [check(FIREWALL, CheckMode::Report)];
+        let local = [check(FIREWALL, CheckMode::Report)];
+        let split = split_windows_policy(&signed, &local, Some(&details("ServerStandard", 22631)));
+        assert_eq!(split.managed, []);
+        assert_eq!(split.checks, []);
+        assert_eq!(
+            split.excluded[0].reason,
+            zorva_core::assignment_compat::ExclusionReason::UnqualifiedEdition
+        );
+    }
+
+    #[test]
+    fn missing_build_identity_excludes_the_signed_baseline_and_keeps_local_checks() {
+        let signed = [check(FIREWALL, CheckMode::Report)];
+        let local = [check(DEFENDER, CheckMode::Report)];
+        let split = split_windows_policy(&signed, &local, None);
+        assert_eq!(split.managed, []);
+        assert_eq!(ids(&split.checks), [DEFENDER]);
+        assert_eq!(
+            split.excluded[0].reason,
+            zorva_core::assignment_compat::ExclusionReason::UnknownBuildIdentity
+        );
+    }
+
+    #[test]
+    fn managed_fingerprint_covers_only_the_signed_compatible_checks() {
+        let signed = [check(FIREWALL, CheckMode::Report)];
+        let local = [check(DEFENDER, CheckMode::Report)];
+        let split = split_windows_policy(&signed, &local, Some(&details("Professional", 22631)));
+        let server_view = zorva_core::assignment_compat::review_checks(
+            &zorva_core::assignment_compat::DeviceFacts::new(
+                Platform::Windows,
+                Some(&details("Professional", 22631)),
+            ),
+            &signed,
+        );
+        assert_eq!(
+            zorva_core::check_policy_fingerprint(&split.managed).unwrap(),
+            server_view.fingerprint().unwrap()
+        );
+        assert_ne!(
+            zorva_core::check_policy_fingerprint(&split.checks).unwrap(),
+            server_view.fingerprint().unwrap(),
+            "local checks are not part of the managed fingerprint"
+        );
     }
 }

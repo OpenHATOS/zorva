@@ -80,6 +80,17 @@ pub(crate) async fn enqueue_device_command(
     let hostname = lookup_device_hostname(&state.store, device_id).await?;
     let effective = agent_details::effective_capabilities(&state.store, device_id).await?;
     if !effective.allows(req.kind.required_capability()) {
+        admin_auth::record_admin_audit(
+            &state.store,
+            Some(&session.user.email),
+            "remote_command_denied",
+            "denied",
+            &format!(
+                "{:?} for device {device_id} refused: the device does not declare its required capability",
+                req.kind
+            ),
+        )
+        .await;
         return Err(ApiError::Unprocessable(format!(
             "device does not declare the capability required for {:?}",
             req.kind

@@ -4,6 +4,7 @@ use crate::{ApiError, DeviceStore, deserialize_enum};
 use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Row as _, Transaction};
 use std::collections::BTreeSet;
+use zorva_core::assignment_compat::DeviceFacts;
 use zorva_core::{AgentDetails, DeviceId, EffectiveCapabilities, Platform};
 
 /// Returns the capabilities that apply to a device right now.
@@ -53,6 +54,69 @@ pub(crate) async fn effective_capabilities(
             ))
         }
     }
+}
+
+/// Returns the facts that decide which checks a device can receive (`#60`).
+///
+/// # Errors
+///
+/// Returns [`ApiError::NotFound`] if the device does not exist, or [`ApiError::Internal`] on
+/// a store or decoding failure.
+pub(crate) async fn device_facts(
+    store: &DeviceStore,
+    device_id: DeviceId,
+) -> Result<DeviceFacts, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => device_facts_pg(pool, device_id).await,
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            device_facts_in(&guard, device_id)
+        }
+    }
+}
+
+/// Returns the facts of a device from a Postgres connection or pool.
+pub(crate) async fn device_facts_pg<'e, E>(
+    executor: E,
+    device_id: DeviceId,
+) -> Result<DeviceFacts, ApiError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let row = sqlx::query(
+        r"
+        SELECT d.platform, a.protocol_version, a.observed_at, a.edition, a.build,
+               a.revision, a.architecture, a.report_capabilities,
+               a.enforcement_capabilities
+        FROM devices AS d
+        LEFT JOIN device_agent_details AS a ON a.device_id = d.id
+        WHERE d.id = $1
+        ",
+    )
+    .bind(device_id.as_uuid())
+    .fetch_optional(executor)
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+    let platform: String = row.try_get("platform").map_err(|_| ApiError::Internal)?;
+    let platform: Platform = deserialize_enum(&platform)?;
+    let details = details_from_row(&row)?;
+    Ok(DeviceFacts::new(platform, details.as_ref()))
+}
+
+/// Returns the facts of a device from the in-memory store.
+pub(crate) fn device_facts_in(
+    guard: &crate::MemoryStore,
+    device_id: DeviceId,
+) -> Result<DeviceFacts, ApiError> {
+    let device = guard
+        .devices
+        .get(&device_id)
+        .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+    Ok(DeviceFacts::new(
+        device.record.platform,
+        device.record.status.agent.as_ref(),
+    ))
 }
 
 fn details_from_row(row: &sqlx::postgres::PgRow) -> Result<Option<AgentDetails>, ApiError> {

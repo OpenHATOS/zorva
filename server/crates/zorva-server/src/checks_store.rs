@@ -366,7 +366,7 @@ pub(crate) async fn status_times(
 
 /// Computes `(DeviceState, score)` for a device given its results and catalog severities.
 pub(crate) fn score_device_results(
-    device: DeviceId,
+    (device, platform): (DeviceId, zorva_core::Platform),
     results: &[CheckResult],
     status_times: &StatusTimes,
     catalog: &BTreeMap<CheckId, CheckDefinition>,
@@ -374,10 +374,17 @@ pub(crate) fn score_device_results(
     last_seen: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> (DeviceState, u8) {
-    let severities: BTreeMap<CheckId, Severity> = catalog
+    let mut severities: BTreeMap<CheckId, Severity> = catalog
         .iter()
         .map(|(id, def)| (id.clone(), def.severity))
         .collect();
+    let windows = platform == zorva_core::Platform::Windows;
+    if windows {
+        // The baseline defines severity even if an agent omits or changes the catalog.
+        for def in zorva_core::windows_baseline::definitions() {
+            severities.insert(def.id, def.severity);
+        }
+    }
     let mut scoring_results = results.to_vec();
     for result in &mut scoring_results {
         if unavailable(result.status, result.mode) {
@@ -387,14 +394,19 @@ pub(crate) fn score_device_results(
                 .map_or(now, |(_, _, since)| *since);
         }
     }
-    compute_device_compliance(
+    let (state, score) = compute_device_compliance(
         &scoring_results,
         &severities,
         excepted_ids,
         last_seen,
         now,
         DEFAULT_STALE_DEVICE_DAYS,
-    )
+    );
+    if windows {
+        zorva_core::windows_baseline::assess(state, score, results, excepted_ids)
+    } else {
+        (state, score)
+    }
 }
 
 /// `GET /api/v1/checks` — returns the catalog of known check definitions.
@@ -493,7 +505,7 @@ pub(crate) async fn get_device_checks(
                 &results
             };
             let (mut dev_state, score) = score_device_results(
-                device_id,
+                (device_id, device.platform),
                 effective,
                 &status_times,
                 &catalog,
@@ -564,7 +576,7 @@ pub(crate) async fn get_device_checks(
                 results.clone_from(&device.status.check_results);
             }
             let (mut dev_state, score) = score_device_results(
-                device_id,
+                (device_id, device.platform),
                 &results,
                 &status_times,
                 &catalog,
@@ -738,17 +750,23 @@ pub(crate) async fn build_compliance_report_input_for_records(
         .map(|device| {
             (
                 device.id,
-                (device.status.check_results_complete != Some(false))
-                    .then_some(device.status.check_results),
+                (
+                    device.platform,
+                    (device.status.check_results_complete != Some(false))
+                        .then_some(device.status.check_results),
+                ),
             )
         })
         .collect();
     let mut devices = Vec::new();
     let mut add_device = |mut device: FleetInput| {
-        if let Some(Some(snapshot)) = current_policies.get(&DeviceId::from_uuid(device.id)) {
-            device.results.0.clone_from(snapshot);
-        }
         let id = DeviceId::from_uuid(device.id);
+        let Some((platform, snapshot)) = current_policies.get(&id) else {
+            return;
+        };
+        if let Some(current) = snapshot {
+            device.results.0.clone_from(current);
+        }
         let active_exceptions: Vec<_> = exceptions
             .iter()
             .filter(|exception| {
@@ -777,7 +795,7 @@ pub(crate) async fn build_compliance_report_input_for_records(
             }
         }
         let (mut device_state, score) = score_device_results(
-            id,
+            (id, *platform),
             &device.results.0,
             &status_times,
             &device_catalog,
@@ -785,7 +803,7 @@ pub(crate) async fn build_compliance_report_input_for_records(
             device.last_seen,
             now,
         );
-        if !device.checks_complete || !current_policies.get(&id).is_some_and(Option::is_some) {
+        if !device.checks_complete || snapshot.is_none() {
             device_state = DeviceState::Stale;
         }
         devices.push(ComplianceReportDeviceRow {
@@ -907,6 +925,95 @@ async fn postgres_fleet_inputs(pool: &sqlx::PgPool) -> Result<Vec<FleetInput>, A
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn windows_needs_observed_results_even_during_the_linux_grace_period() {
+        use zorva_core::Platform;
+        let now = Utc::now();
+        let id = DeviceId::new();
+        let score = |platform, results: &[CheckResult]| {
+            score_device_results(
+                (id, platform),
+                results,
+                &StatusTimes::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                now,
+                now,
+            )
+        };
+        assert_eq!(score(Platform::Fedora, &[]), (DeviceState::Compliant, 100));
+        assert_eq!(score(Platform::Windows, &[]), (DeviceState::AtRisk, 0));
+        let mut result = CheckResult {
+            check_id: CheckId::parse("windows.firewall.enabled").unwrap(),
+            status: CheckStatus::Unknown,
+            mode: CheckMode::Report,
+            enforcement: zorva_core::EnforcementOutcome::NotAttempted,
+            summary: String::new(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: now,
+            duration_ms: 0,
+        };
+        for status in [
+            CheckStatus::Unknown,
+            CheckStatus::Error,
+            CheckStatus::NotApplicable,
+        ] {
+            result.status = status;
+            assert_eq!(
+                score(Platform::Windows, std::slice::from_ref(&result)),
+                (DeviceState::AtRisk, 0)
+            );
+        }
+        result.status = CheckStatus::Fail;
+        assert_eq!(
+            score(Platform::Windows, std::slice::from_ref(&result)).0,
+            DeviceState::NonCompliant
+        );
+        result.status = CheckStatus::Pass;
+        assert_eq!(
+            score(Platform::Windows, &[result]),
+            (DeviceState::Compliant, 100)
+        );
+    }
+
+    async fn exercise_empty_windows_report(state: &AppState) {
+        let app = crate::build_router(state.clone(), &[]);
+        let id = DeviceId::new();
+        let peer = crate::tests::enroll_test_peer(&app, id, "windows-empty").await;
+        let mut request = crate::tests::build_test_sync_req(id, "windows-empty");
+        request.platform = zorva_core::Platform::Windows;
+        request.status.check_results_complete = Some(true);
+        request.status.compliant = true;
+        request.status.state = DeviceState::Compliant;
+        let response = crate::tests::test_sync(&app, peer, &request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let record = crate::raw_device(&state.store, id).await.unwrap();
+        assert!(!record.status.compliant);
+        let Json(checks) = get_device_checks(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        assert_eq!((checks.state, checks.score), (DeviceState::AtRisk, 0));
+        let (fleet, _) = build_compliance_report_input(state).await.unwrap();
+        let row = fleet.devices.iter().find(|d| d.device_id == id).unwrap();
+        assert_eq!((row.state, row.score), (DeviceState::AtRisk, 0));
+    }
+
+    #[tokio::test]
+    async fn empty_windows_report_cannot_claim_compliance() {
+        exercise_empty_windows_report(&AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_empty_windows_report_cannot_claim_compliance() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        exercise_empty_windows_report(&state).await;
+    }
 
     async fn exercise_device_specific_severity(state: &AppState) {
         let app = crate::build_router(state.clone(), &[]);
