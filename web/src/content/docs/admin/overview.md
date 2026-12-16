@@ -25,6 +25,7 @@ An empty list of checks gives no evidence that the computer complies with policy
 6. Run `sc.exe start ZorvaAgent`.
 7. Run `sc.exe query ZorvaAgent` to check the service status.
 
+To preview baseline assignments, see [Windows fleet](/zorva/admin/windows-fleet/).
 To enrol a Windows computer with a manager, see [Enrol a Windows computer](/zorva/admin/windows-enrolment/).
 
 Windows starts the service at boot under the built-in `LocalService` account.

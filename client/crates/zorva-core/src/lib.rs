@@ -386,6 +386,9 @@ pub struct DeviceStatus {
     pub compliant: bool,
     /// Timestamp of the last successful telemetry report.
     pub last_seen: DateTime<Utc>,
+    /// Server time of the last full sync. Absent for older records and local snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_contact: Option<DateTime<Utc>>,
     /// Compact package and security patch counts.
     #[serde(default)]
     pub package_summary: PackageSummary,
@@ -711,6 +714,7 @@ mod tests {
                 os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),
                 compliant: false,
                 last_seen: Utc::now(),
+                last_contact: None,
                 package_summary: PackageSummary {
                     installed_count: 1200,
                     updates_available_count: 3,

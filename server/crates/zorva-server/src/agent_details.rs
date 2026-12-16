@@ -287,6 +287,64 @@ mod tests {
         test_sync(app, peer.clone(), req).await.status()
     }
 
+    async fn verify_overlapping_contacts(store: &DeviceStore) {
+        let device = DeviceId::new();
+        let newest = chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap();
+        for received in [newest, newest - chrono::Duration::seconds(1)] {
+            let mut req = windows_sync(device, "overlap", None);
+            req.status.last_contact = Some(received);
+            crate::upsert_synced_device(
+                store,
+                device,
+                req.hostname,
+                req.platform,
+                req.form_factor,
+                req.status,
+                None,
+                None,
+                None,
+                received,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            crate::raw_device(store, device)
+                .await
+                .unwrap()
+                .status
+                .last_contact,
+            Some(newest)
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_sync_keeps_newest_contact() {
+        verify_overlapping_contacts(&AppState::default().store).await;
+    }
+
+    #[tokio::test]
+    async fn windows_contact_uses_server_time_independent_of_evidence_age() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        let peer = enroll_test_peer(&app, device, "contact").await;
+        let mut agent = details(&[]);
+        let before = Utc::now();
+        agent.observed_at = before - chrono::Duration::days(2);
+        let mut request = windows_sync(device, "contact", Some(agent.clone()));
+        request.status.last_contact = Some(before + chrono::Duration::days(1));
+        request.status.last_seen = before - chrono::Duration::hours(1);
+        assert_eq!(sync(&app, &peer, &request).await, StatusCode::OK);
+        let status = crate::raw_device(&state.store, device)
+            .await
+            .unwrap()
+            .status;
+        assert!((before..=Utc::now()).contains(&status.last_contact.unwrap()));
+        assert_eq!(status.last_seen, request.status.last_seen);
+        assert_eq!(status.agent.unwrap().observed_at, agent.observed_at);
+    }
+
     #[tokio::test]
     async fn legacy_windows_device_runs_report_commands_but_refuses_lock() {
         let state = AppState::default();
@@ -610,6 +668,8 @@ mod tests {
         let app = build_router(state.clone(), &[]);
         let (cookie, csrf) = create_test_admin_session(&state, AdminRole::Owner).await;
         let device = DeviceId::new();
+
+        verify_overlapping_contacts(&state.store).await;
 
         // A legacy Windows row written before the details table existed has no detail row.
         let legacy_peer = enroll_test_peer(&app, device, "pg-legacy").await;

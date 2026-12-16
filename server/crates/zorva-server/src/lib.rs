@@ -2278,6 +2278,8 @@ async fn sync_device(
     }
 
     let synced_at = Utc::now();
+    // Only the receiving server can attest to contact. Offline replay must not refresh it.
+    status.last_contact = Some(synced_at);
     let claimed_complete = status
         .check_results_complete
         .unwrap_or(!status.check_results.is_empty());
@@ -2483,7 +2485,9 @@ async fn upsert_synced_device(
                     platform = EXCLUDED.platform,
                     form_factor = EXCLUDED.form_factor,
                     enrollment = EXCLUDED.enrollment,
-                    status = EXCLUDED.status,
+                    status = CASE WHEN (devices.status->>'last_contact')::timestamptz > $11
+                        THEN jsonb_set(EXCLUDED.status, '{last_contact}', devices.status->'last_contact')
+                        ELSE EXCLUDED.status END,
                     packages = COALESCE(EXCLUDED.packages, devices.packages),
                     flatpak = COALESCE(EXCLUDED.flatpak, devices.flatpak),
                     firmware = COALESCE(EXCLUDED.firmware, devices.firmware),
@@ -2567,7 +2571,10 @@ async fn upsert_synced_device(
                     existing.record.platform = platform;
                     existing.record.form_factor = form_factor;
                     existing.record.enrollment = EnrollmentState::Enrolled;
+                    let latest_contact =
+                        existing.record.status.last_contact.max(status.last_contact);
                     existing.record.status = status.clone();
+                    existing.record.status.last_contact = latest_contact;
                     existing.last_confirmed_check_state = confirmed;
                     if packages.is_some() {
                         existing.packages.clone_from(&packages);
@@ -6983,6 +6990,7 @@ mod tests {
                     os_version: "45".to_owned(),
                     compliant: true,
                     last_seen: Utc::now(),
+                    last_contact: None,
                     package_summary: PackageSummary::default(),
                     facts: BTreeMap::new(),
                     policy_statuses: Vec::new(),
@@ -7067,6 +7075,7 @@ mod tests {
                 os_version: "45".to_owned(),
                 compliant: true,
                 last_seen: Utc::now(),
+                last_contact: None,
                 package_summary: PackageSummary::default(),
                 facts: BTreeMap::new(),
                 policy_statuses: Vec::new(),
@@ -7117,6 +7126,7 @@ mod tests {
                 os_version: "45".to_owned(),
                 compliant: true,
                 last_seen: Utc::now(),
+                last_contact: None,
                 package_summary: PackageSummary::default(),
                 facts: BTreeMap::new(),
                 policy_statuses: Vec::new(),

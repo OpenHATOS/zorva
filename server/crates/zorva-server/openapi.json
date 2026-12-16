@@ -3684,6 +3684,15 @@
               }
             ]
           },
+          "last_contact": {
+            "description": "Time of the last full sync on the server. The server ignores values from the client.",
+            "format": "date-time",
+            "readOnly": true,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_seen": {
             "format": "date-time",
             "type": "string"

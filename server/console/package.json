@@ -8,6 +8,7 @@
     "build": "nuxt build",
     "generate": "nuxt generate",
     "test:assignment": "node --test tests/assignment.test.mjs",
+    "test:windows": "node --test tests/windowsFleet.test.mjs",
     "preview": "nuxt preview",
     "postinstall": "nuxt prepare"
   },

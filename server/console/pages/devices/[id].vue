@@ -89,7 +89,7 @@
         </ul>
       </div>
 
-      <div v-if="packs && packs.length > 0" class="card table-card" role="region" aria-label="Check pack assignment" tabindex="0">
+      <div v-if="packs && packs.length > 0" class="card table-card" id="assignment" role="region" aria-label="Check pack assignment" tabindex="0">
         <h2>Check Pack Assignment</h2>
         <div class="pack-controls">
           <label>

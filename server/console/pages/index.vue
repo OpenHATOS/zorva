@@ -6,6 +6,9 @@
         <NuxtLink to="/fleet" class="button-link">
           Fleet Ops (Groups, Rollouts &amp; Audit)
         </NuxtLink>
+        <NuxtLink to="/windows" class="button-link">
+          Windows Fleet
+        </NuxtLink>
         <NuxtLink to="/mesh" class="button-link">
           Private Access Mesh
         </NuxtLink>

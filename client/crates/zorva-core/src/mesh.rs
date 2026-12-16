@@ -556,6 +556,7 @@ mod tests {
             os_version: "45".to_owned(),
             compliant: true,
             last_seen: now,
+            last_contact: None,
             package_summary: crate::PackageSummary::default(),
             facts: std::collections::BTreeMap::new(),
             policy_statuses: Vec::new(),
