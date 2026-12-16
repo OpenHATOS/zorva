@@ -289,6 +289,8 @@ After the first administrator is created, all other setup codes are rejected.
 Every administrator, including a Viewer, can sign out of their own session.
 The authenticated sign-in key registration API also permits Viewers to register a key for their own account.
 If the server cannot end the session, sign-out fails and can be retried.
+If PostgreSQL cannot renew a session, the request fails instead of reporting an
+extended session. Check the database connection and retry the request.
 The server rejects a sign-in key registration if its credential ID is already registered.
 On PostgreSQL, a failed account or sign-in key write leaves the setup code
 available for retry until it expires.

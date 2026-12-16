@@ -1374,23 +1374,17 @@ async fn load_and_extend_session(
         }
         DeviceStore::Postgres(pool) => {
             let row = sqlx::query(
-                "SELECT s.csrf_token, s.expires_at, u.id, u.email, u.display_name, u.role, u.created_at FROM admin_sessions s JOIN admin_users u ON u.id = s.user_id WHERE s.session_token_hash = $1 AND s.expires_at > $2",
+                "UPDATE admin_sessions AS s SET expires_at = $3 FROM admin_users AS u WHERE s.user_id = u.id AND s.session_token_hash = $1 AND s.expires_at > $2 RETURNING s.csrf_token, u.id, u.email, u.display_name, u.role, u.created_at",
             )
             .bind(token_hash)
             .bind(now)
+            .bind(new_expiry)
             .fetch_optional(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
             let Some(row) = row else {
                 return Ok(None);
             };
-            let _ = sqlx::query(
-                "UPDATE admin_sessions SET expires_at = $2 WHERE session_token_hash = $1",
-            )
-            .bind(token_hash)
-            .bind(new_expiry)
-            .execute(pool)
-            .await;
             let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
             Ok(Some(AdminSessionInfo {
                 user: AdminUser {

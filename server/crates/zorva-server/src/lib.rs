@@ -3886,6 +3886,45 @@ mod tests {
         assert!(matches!(result, Err(ApiError::Internal)));
     }
 
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn session_renewal_requires_a_successful_database_update() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let (cookie, _) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let DeviceStore::Postgres(pool) = &state.store else {
+            unreachable!()
+        };
+        sqlx::query("CREATE FUNCTION test_reject_session_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test renewal failure'; END $$")
+            .execute(pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER test_reject_session_renewal BEFORE UPDATE ON admin_sessions FOR EACH ROW EXECUTE FUNCTION test_reject_session_renewal()")
+            .execute(pool).await.unwrap();
+        let app = build_router(state.clone(), &[]);
+        let request = || {
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let failed = app.clone().oneshot(request()).await.unwrap().status();
+        sqlx::query("DROP TRIGGER test_reject_session_renewal ON admin_sessions")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION test_reject_session_renewal()")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            app.oneshot(request()).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
     async fn check_duplicate_sign_in_key_registration(state: AppState) {
         let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
         let app = build_router(state.clone(), &[]);
