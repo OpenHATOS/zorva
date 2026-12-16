@@ -8298,6 +8298,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oidc_rejects_insecure_or_ambiguous_endpoint_configuration() {
+        let valid = OidcConfig {
+            client_id: "client".into(),
+            client_secret: "secret".into(),
+            auth_url: "https://identity.example.test/auth".into(),
+            token_url: "https://identity.example.test/token".into(),
+            userinfo_url: "https://identity.example.test/userinfo".into(),
+            redirect_uri: "https://console.example.test/api/v1/auth/oidc/callback".into(),
+        };
+        for index in 0..4 {
+            let mut config = valid.clone();
+            match index {
+                0 => config.auth_url = "http://identity.example.test/auth".into(),
+                1 => config.token_url = "http://identity.example.test/token".into(),
+                2 => config.userinfo_url = "http://identity.example.test/userinfo".into(),
+                _ => config.redirect_uri = "http://console.example.test/callback".into(),
+            }
+            let response = build_router(AppState::in_memory_with_oidc(config), &[])
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/oidc/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "endpoint {index}"
+            );
+        }
+        for url in [
+            "https://user:password@identity.example.test/auth",
+            "https://identity.example.test/auth#fragment",
+            "http://localhost/auth",
+        ] {
+            let mut config = valid.clone();
+            config.auth_url = url.into();
+            let response = build_router(AppState::in_memory_with_oidc(config), &[])
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/oidc/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
     #[expect(
         clippy::too_many_lines,

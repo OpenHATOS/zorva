@@ -160,6 +160,34 @@ impl OidcConfig {
             redirect_uri: std::env::var("MDM_OIDC_REDIRECT_URI").ok()?,
         })
     }
+
+    fn validate_endpoints(&self) -> Result<(), ApiError> {
+        for endpoint in [
+            &self.auth_url,
+            &self.token_url,
+            &self.userinfo_url,
+            &self.redirect_uri,
+        ] {
+            let url = reqwest::Url::parse(endpoint)
+                .map_err(|_| ApiError::BadRequest("invalid OIDC endpoint URL".to_owned()))?;
+            let loopback = url.host_str().is_some_and(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            });
+            if url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+                || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            {
+                return Err(ApiError::BadRequest(
+                    "OIDC endpoints require HTTPS except on loopback".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -701,6 +729,7 @@ pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Re
             "OIDC provider not configured".to_owned(),
         ));
     };
+    oidc.validate_endpoints()?;
     let mut url = reqwest::Url::parse(&oidc.auth_url)
         .map_err(|_| ApiError::BadRequest("invalid OIDC authorization URL".to_owned()))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
@@ -864,6 +893,7 @@ pub(crate) async fn oidc_callback(
             "OIDC provider not configured".to_owned(),
         ));
     };
+    oidc.validate_endpoints()?;
     if !oidc_state_matches_browser(&headers, &query.state) {
         return Err(ApiError::Unauthorized(
             "OIDC state does not match browser".to_owned(),

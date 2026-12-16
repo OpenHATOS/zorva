@@ -327,6 +327,9 @@ and subject. Use a trusted provider and restrict its account provisioning.
 The server does not follow redirects from the token or user-info endpoints.
 Each request has a 10-second timeout, and each response is limited to 1 MiB.
 Configure the final provider endpoint URLs directly.
+Authorization, token, user-info, and callback URLs require HTTPS. HTTP is
+accepted only for a literal loopback IP address in local tests. URLs with
+embedded credentials or fragments are rejected.
 
 For a source deployment, build the console with Node.js 24 and set
 `ZORVA_CONSOLE_DIR` to the absolute path to the generated directory.
