@@ -1069,6 +1069,14 @@ log collection. Telemetry collection is not yet available. Leave the section
 absent until the telemetry service and agent collectors are complete. Invalid
 sampling intervals or excluded unit names are rejected when policy is saved.
 
+The server can check a private OpenObserve store when `ZORVA_O2_URL`,
+`ZORVA_O2_USER` and `ZORVA_O2_PASSWORD` are set. Keep these credentials
+private. If `ZORVA_O2_URL` is absent, the store is not configured. The
+authenticated `GET /api/v1/telemetry/status` endpoint reports whether the
+store is configured and reachable, and the configured retention period from
+`ZORVA_TELEMETRY_RETENTION_DAYS` (14 days by default). Store availability does
+not affect server readiness. Telemetry ingestion is still under development.
+
 Save the device spec as JSON. Use the default path for your system.
 
 - On Fedora, use `/etc/zorva/agent-policy.json`.

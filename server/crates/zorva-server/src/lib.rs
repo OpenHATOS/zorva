@@ -24,6 +24,7 @@ pub mod mesh;
 mod packs;
 mod protection_events;
 mod reports;
+mod telemetry;
 mod tls;
 mod webhook_outbox;
 mod webhooks;
@@ -202,6 +203,7 @@ pub struct AppState {
     oidc: Option<OidcConfig>,
     relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
     public_enroll: Option<Arc<PublicEnrollConfig>>,
+    telemetry: Option<Arc<telemetry::o2::O2Client>>,
 }
 
 /// Settings for the enrollment-only public listener and `WireGuard` bootstrap.
@@ -457,6 +459,7 @@ impl AppState {
             oidc: OidcConfig::from_env(),
             relay_signer: None,
             public_enroll: None,
+            telemetry: None,
         }
     }
 
@@ -502,6 +505,7 @@ impl AppState {
             oidc: OidcConfig::from_env(),
             relay_signer: None,
             public_enroll: None,
+            telemetry: None,
         })
     }
 
@@ -792,6 +796,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
 
     let admin_router = Router::new()
         .route("/api/v1/auth/me", get(admin_auth::get_me))
+        .route("/api/v1/telemetry/status", get(telemetry_status))
         .route(
             "/api/v1/protection/webhook-dead-letters",
             get(webhook_outbox::list_dead),
@@ -1179,6 +1184,10 @@ fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
 /// # Errors
 ///
 /// Returns an error if database connection/migration or socket binding fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Configures the API and optional public enrollment listeners"
+)]
 pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(public) = &config.public_enroll {
         public.validate().map_err(std::io::Error::other)?;
@@ -1206,6 +1215,11 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
     };
 
     state.relay_signer = config.relay_signer.clone();
+    state.telemetry = telemetry::o2::O2Config::from_env()
+        .map_err(std::io::Error::other)?
+        .map(telemetry::o2::O2Client::new)
+        .transpose()?
+        .map(Arc::new);
     if let Some(public) = &config.public_enroll {
         state.set_public_enroll(Arc::new(public.clone()));
     }
@@ -1288,12 +1302,40 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+struct TelemetryStoreStatus {
+    configured: bool,
+    reachable: bool,
+    retention_days: Option<u32>,
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/telemetry/status", security(("admin_session" = [])),
+    responses((status = 200, description = "Telemetry store availability", body = TelemetryStoreStatus),
+              (status = 401, description = "Admin session required"))
+)]
+async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreStatus> {
+    let Some(client) = &state.telemetry else {
+        return Json(TelemetryStoreStatus {
+            configured: false,
+            reachable: false,
+            retention_days: None,
+        });
+    };
+    Json(TelemetryStoreStatus {
+        configured: true,
+        reachable: client.healthy().await,
+        retention_days: Some(client.retention_days()),
+    })
+}
+
 /// `OpenAPI` document for the annotated routes.
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(
     healthz,
     openapi_document,
     admin_auth::get_me,
+    telemetry_status,
     admin_auth::logout,
     admin_auth::list_admin_users,
     admin_auth::update_admin_role,
@@ -3499,6 +3541,29 @@ mod tests {
     use zorva_core::{
         AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
     };
+
+    #[tokio::test]
+    async fn telemetry_status_is_optional_and_does_not_control_readiness() {
+        let mut state = AppState::default();
+        let Json(status) = telemetry_status(State(state.clone())).await;
+        assert!(!status.configured && !status.reachable && status.retention_days.is_none());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let config = telemetry::o2::O2Config::from_values(
+            Some(&format!("http://{addr}")),
+            Some("user"),
+            Some("password"),
+            Some("14"),
+        )
+        .unwrap()
+        .unwrap();
+        state.telemetry = Some(Arc::new(telemetry::o2::O2Client::new(config).unwrap()));
+        let Json(status) = telemetry_status(State(state.clone())).await;
+        assert!(status.configured && !status.reachable);
+        assert_eq!(status.retention_days, Some(14));
+        assert!(readyz(State(state)).await.is_ok());
+    }
 
     #[tokio::test]
     #[expect(

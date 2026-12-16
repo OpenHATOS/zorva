@@ -1974,6 +1974,7 @@ const ROUTES: &[(&str, RouteZone)] = &[
     ("/api/v1/auth/oidc/login", RouteZone::Auth),
     ("/api/v1/auth/oidc/callback", RouteZone::Auth),
     ("/api/v1/auth/me", RouteZone::Admin),
+    ("/api/v1/telemetry/status", RouteZone::Admin),
     ("/api/v1/auth/logout", RouteZone::Admin),
     ("/api/v1/auth/passkey/register/start", RouteZone::Admin),
     ("/api/v1/auth/passkey/register/finish", RouteZone::Admin),

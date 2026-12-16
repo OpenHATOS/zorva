@@ -5119,6 +5119,29 @@
         ],
         "type": "object"
       },
+      "TelemetryStoreStatus": {
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "reachable": {
+            "type": "boolean"
+          },
+          "retention_days": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "reachable"
+        ],
+        "type": "object"
+      },
       "TrustedPolicyKeySchema": {
         "properties": {
           "key_id": {
@@ -10189,6 +10212,32 @@
           }
         ],
         "summary": "Exchanges device inventory and protection events for signed policy and queued commands.",
+        "tags": []
+      }
+    },
+    "/api/v1/telemetry/status": {
+      "get": {
+        "operationId": "telemetry_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelemetryStoreStatus"
+                }
+              }
+            },
+            "description": "Telemetry store availability"
+          },
+          "401": {
+            "description": "Admin session required"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
         "tags": []
       }
     },
