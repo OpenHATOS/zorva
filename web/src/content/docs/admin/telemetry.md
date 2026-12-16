@@ -11,8 +11,17 @@ the store is unavailable. An authenticated administrator can check
 `GET /api/v1/telemetry/status`. This endpoint reports the configured retention
 period and the result of the store's HTTP health check.
 
-Telemetry collection and ingestion are not yet available. Leave device
-telemetry policy off until those components are complete.
+The server accepts device metrics and logs over the management connection.
+Agent collection and the telemetry views are still under development. Leave
+device telemetry policy off until those components are complete.
+
+The ingest endpoints require a current device certificate and an effective
+policy that enables the signal. The server replaces device identity fields
+with the authenticated device ID and hostname before it forwards a batch.
+Each device can send at most 120 requests in a rolling minute. A batch can
+contain at most 4 MiB compressed and 16 MiB after decompression. If the store
+is unavailable, the server returns HTTP 503 for telemetry requests; other
+server functions remain available.
 
 ### Compose
 

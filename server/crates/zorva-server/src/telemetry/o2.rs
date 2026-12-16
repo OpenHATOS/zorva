@@ -162,7 +162,11 @@ impl O2Client {
             Err(_) => false,
         }
     }
-    pub(crate) async fn ingest(&self, signal: &'static str, body: Vec<u8>) -> Result<(), O2Error> {
+    pub(crate) async fn ingest(
+        &self,
+        signal: &'static str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, O2Error> {
         if !matches!(signal, "metrics" | "logs") {
             return Err(O2Error::Request);
         }
@@ -176,8 +180,7 @@ impl O2Client {
             req = req.header("stream-name", "device_logs");
         }
         let response = req.body(body).send().await.map_err(|_| O2Error::Request)?;
-        self.response(response).await?;
-        Ok(())
+        self.response(response).await
     }
     pub(crate) async fn search(
         &self,
