@@ -1355,7 +1355,7 @@ and other unsupported ecosystem ranges are not ordered as RPM versions. Reports
 list affected advisory IDs as incomplete coverage. Explicit OSV `versions`
 entries still match exactly, and valid `SEMVER` ranges use semantic version
 ordering. For these supported range types, OSV `limit` events bound the affected
-versions. Unscoped `ECOSYSTEM`, `GIT`, and unrecognized ranges are also reported
+versions. A limit does not identify a fixed version. Unscoped `ECOSYSTEM`, `GIT`, and unrecognized ranges are also reported
 as unsupported. A report also lists advisory IDs when an installed version or
 cached range bound cannot be parsed as `SEMVER`, when an RPM version has an invalid epoch or format,
 or when range events are malformed.

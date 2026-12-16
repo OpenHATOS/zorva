@@ -26,6 +26,9 @@ pub struct VulnAdvisory {
     /// Last known affected version, inclusive, when no fixed version is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_affected: Option<String>,
+    /// Exclusive upper bound of the advisory's documented scope, not a fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_version: Option<String>,
     /// Exact affected version, when the OSV record enumerates versions directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_version: Option<String>,
@@ -277,6 +280,10 @@ fn rpm_range_is_comparable(advisory: &VulnAdvisory) -> bool {
             .last_affected
             .as_deref()
             .is_none_or(crate::vuln::rpm_evr_is_comparable)
+        && advisory
+            .limit_version
+            .as_deref()
+            .is_none_or(crate::vuln::rpm_evr_is_comparable)
         && (advisory.fixed_version.is_empty()
             || crate::vuln::rpm_evr_is_comparable(&fixed_evr(advisory)))
 }
@@ -288,6 +295,10 @@ fn semver_range_is_comparable(advisory: &VulnAdvisory) -> bool {
         .is_none_or(|version| semver::Version::parse(version).is_ok())
         && advisory
             .last_affected
+            .as_deref()
+            .is_none_or(|version| semver::Version::parse(version).is_ok())
+        && advisory
+            .limit_version
             .as_deref()
             .is_none_or(|version| semver::Version::parse(version).is_ok())
         && (advisory.fixed_version.is_empty()
@@ -329,6 +340,11 @@ pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
     }
     if let Some(start) = &advisory.introduced_version
         && !matches!(compare(start), Some(Ordering::Equal | Ordering::Greater))
+    {
+        return false;
+    }
+    if let Some(limit) = &advisory.limit_version
+        && compare(limit) != Some(Ordering::Less)
     {
         return false;
     }
@@ -769,17 +785,7 @@ fn cap_osv_ranges(
         {
             continue;
         }
-        let fixed_before_limit = !advisory.fixed_version.is_empty()
-            && compare_osv_versions(&advisory.fixed_version, limit, scheme)
-                .is_some_and(|ordering| ordering != Ordering::Greater);
-        let last_before_limit = advisory
-            .last_affected
-            .as_deref()
-            .is_some_and(|last| compare_osv_versions(last, limit, scheme) == Some(Ordering::Less));
-        if !fixed_before_limit && !last_before_limit {
-            limit.clone_into(&mut advisory.fixed_version);
-            advisory.last_affected = None;
-        }
+        advisory.limit_version = Some(limit.to_owned());
         ranges.push(advisory);
     }
 }
@@ -877,6 +883,7 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                 introduced_version: (start != "0").then(|| start.to_owned()),
                 fixed_version: fixed.to_owned(),
                 last_affected: last.map(str::to_owned),
+                limit_version: None,
                 exact_version: None,
                 version_scheme,
                 severity: severity.clone(),
@@ -1078,6 +1085,7 @@ mod tests {
             introduced_version: None,
             fixed_version: fixed_version.to_owned(),
             last_affected: None,
+            limit_version: None,
             exact_version: None,
             version_scheme: VersionScheme::Rpm,
             severity: Some("important".to_owned()),
@@ -1404,6 +1412,8 @@ mod tests {
             advisories_from_osv_json(&record.to_string()).unwrap()
         };
         let feed = make_feed(serde_json::json!([{"limit":"2.0.0"}, {"limit":"3.0.0"}]));
+        assert_eq!(feed[0].fixed_version, "");
+        assert_eq!(feed[0].limit_version.as_deref(), Some("3.0.0"));
         assert!(feed.iter().any(|item| advisory_applies("2.5.0", item)));
         assert!(!feed.iter().any(|item| advisory_applies("3.0.0", item)));
         let unlimited = make_feed(serde_json::json!([{"limit":"2.0.0"}, {"limit":"*"}]));
@@ -1417,12 +1427,16 @@ mod tests {
             (serde_json::json!({"last_affected":"3.0.0"}), "2.0.0", false),
             (serde_json::json!({"last_affected":"2.0.0"}), "3.0.0", true),
             (serde_json::json!({"fixed":"2.0.0"}), "3.0.0", false),
+            (serde_json::json!({"fixed":"4.0.0"}), "2.0.0", false),
         ] {
             let document = serde_json::json!({"id":"TEST-END", "affected":[{
                 "package":{"name":"app","ecosystem":"Flatpak"},
                 "ranges":[{"type":"SEMVER","events":[{"introduced":"1.0.0"},end,{"limit":limit}]}]
             }]});
             let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+            if limit == "2.0.0" && !feed[0].fixed_version.is_empty() {
+                assert_eq!(feed[0].fixed_version, "4.0.0");
+            }
             assert_eq!(
                 feed.iter().any(|item| advisory_applies("2.0.0", item)),
                 expected
@@ -1534,7 +1548,12 @@ mod tests {
                 source: source.clone(),
             }]
         };
-        for field in ["introduced_version", "fixed_version", "last_affected"] {
+        for field in [
+            "introduced_version",
+            "fixed_version",
+            "last_affected",
+            "limit_version",
+        ] {
             let mut record = serde_json::json!({
                 "id": "TEST-1", "package": "org.example.App", "ecosystem": "Flatpak",
                 "version_scheme": "semver", "fixed_version": "2.0.0"
