@@ -1348,6 +1348,9 @@ does not list Fedora or Flatpak; use a suitable export and the Fedora package
 manager's own advisory results for those packages.
 The agent associates a Fedora advisory with an update by exact package name
 and, when the advisory includes an architecture, the update's architecture.
+For a versioned advisory, the available update must also reach its listed
+version, and a known installed version must be older. A name-only advisory does
+not provide a version to compare.
 To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The refresh rejects invalid CVE

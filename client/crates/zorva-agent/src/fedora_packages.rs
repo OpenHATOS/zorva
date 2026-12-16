@@ -658,7 +658,16 @@ pub fn correlate_updates_with_advisories(
                 let Some((name, version)) = name_version.rsplit_once('-') else {
                     return false;
                 };
-                name == update.name && !version.is_empty() && !release.is_empty()
+                if name != update.name || version.is_empty() || release.is_empty() {
+                    return false;
+                }
+                let fixed = format!("{version}-{release}");
+                let compare = zorva_core::protection::advisories::evr_cmp;
+                compare(&update.available_version, &fixed) != std::cmp::Ordering::Less
+                    && update
+                        .current_version
+                        .as_ref()
+                        .is_none_or(|current| compare(current, &fixed) == std::cmp::Ordering::Less)
             });
             if matches_pkg {
                 let replace = update.severity.is_none_or(|cur| adv.severity > cur);
@@ -836,6 +845,28 @@ mod tests {
                 Some("FEDORA-TEST"),
                 "{package}"
             );
+        }
+        for (available, package, expected) in [
+            ("1-9.fc45", "example-2-1.fc45.x86_64", false),
+            ("2-1.fc45", "example-2-1.fc45.x86_64", true),
+            ("2-2.fc45", "example-2-1.fc45.x86_64", true),
+            ("1:1-1.fc45", "example-2-1.fc45.x86_64", true),
+            ("2-1.fc45", "example-1:1-1.fc45.x86_64", false),
+        ] {
+            let mut updates = [update()];
+            updates[0].available_version = available.to_owned();
+            correlate_updates_with_advisories(&mut updates, &[advisory(package)]);
+            assert_eq!(
+                updates[0].advisory_id.is_some(),
+                expected,
+                "{available} / {package}"
+            );
+        }
+        for (current, expected) in [("1-1.fc45", true), ("2-1.fc45", false), ("3-1.fc45", false)] {
+            let mut updates = [update()];
+            updates[0].current_version = Some(current.to_owned());
+            correlate_updates_with_advisories(&mut updates, &[advisory("example-2-1.fc45.x86_64")]);
+            assert_eq!(updates[0].advisory_id.is_some(), expected, "{current}");
         }
     }
 
