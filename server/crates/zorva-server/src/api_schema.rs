@@ -907,8 +907,36 @@ pub(crate) struct SyncDeviceStatusSchema {
     protection_state: Option<SyncProtectionStatusSchema>,
     protection_summary: Option<SyncProtectionSummarySchema>,
     mesh_state: Option<SyncMeshStateSchema>,
+    /// Agent build identity and capability declarations. Absent on older agents.
+    agent: Option<SyncAgentDetailsSchema>,
     #[serde(default)]
     state: DeviceStateSchema,
+}
+
+/// Agent build identity and capability declarations (`#58`).
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes agent details in device status")]
+pub(crate) struct SyncAgentDetailsSchema {
+    /// Sync protocol revision that the agent speaks. Required. Revisions this server does not
+    /// know grant no capabilities.
+    protocol_version: u32,
+    /// When the agent observed these facts. Required.
+    #[schema(format = DateTime)]
+    observed_at: String,
+    /// Operating system edition label.
+    edition: Option<String>,
+    /// Operating system build number; non-zero when present.
+    build: Option<u32>,
+    /// Operating system revision within the build.
+    revision: Option<u32>,
+    /// Processor architecture label.
+    architecture: Option<String>,
+    /// Capability tokens for evaluating and reporting checks.
+    #[serde(default)]
+    report_capabilities: Vec<String>,
+    /// Capability tokens for remote enforcement. Windows devices never receive enforcement.
+    #[serde(default)]
+    enforcement_capabilities: Vec<String>,
 }
 
 #[derive(utoipa::ToSchema)]

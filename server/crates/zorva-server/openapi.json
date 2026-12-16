@@ -2943,6 +2943,73 @@
         ],
         "type": "string"
       },
+      "SyncAgentDetailsSchema": {
+        "description": "Agent build identity and capability declarations (`#58`).",
+        "properties": {
+          "architecture": {
+            "description": "Processor architecture label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "build": {
+            "description": "Operating system build number; non-zero when present.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "edition": {
+            "description": "Operating system edition label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enforcement_capabilities": {
+            "description": "Capability tokens for remote enforcement. Windows devices never receive enforcement.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "observed_at": {
+            "description": "When the agent observed these facts. Required.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "protocol_version": {
+            "description": "Sync protocol revision that the agent speaks. Required. Revisions this server does not\nknow grant no capabilities.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "report_capabilities": {
+            "description": "Capability tokens for evaluating and reporting checks.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "Operating system revision within the build.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "protocol_version",
+          "observed_at"
+        ],
+        "type": "object"
+      },
       "SyncAvailableUpdateSchema": {
         "properties": {
           "advisory_id": {
@@ -3134,6 +3201,17 @@
       "SyncDeviceStatusSchema": {
         "description": "Device status reported by the client.",
         "properties": {
+          "agent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncAgentDetailsSchema",
+                "description": "Agent build identity and capability declarations. Absent on older agents."
+              }
+            ]
+          },
           "applied_policy_sequence": {
             "format": "int64",
             "minimum": 0,
@@ -6170,6 +6248,9 @@
           "404": {
             "description": "Device not found"
           },
+          "422": {
+            "description": "The device does not declare the capability this command requires"
+          },
           "500": {
             "description": "Store failure"
           }
@@ -6413,6 +6494,9 @@
           "404": {
             "description": "Device not found"
           },
+          "422": {
+            "description": "Device does not support host isolation"
+          },
           "500": {
             "description": "Store failure"
           }
@@ -6483,6 +6567,9 @@
           },
           "404": {
             "description": "Device not found"
+          },
+          "422": {
+            "description": "Device does not support host isolation"
           },
           "500": {
             "description": "Store failure"
@@ -9177,6 +9264,9 @@
           },
           "403": {
             "description": "Certificate or device is revoked, expired, or belongs to another device"
+          },
+          "422": {
+            "description": "Agent details are malformed or incomplete"
           },
           "500": {
             "description": "Storage, policy signing, or synchronization failure"

@@ -869,6 +869,7 @@ fn build_enrolled_device_record(
             protection_state: None,
             protection_summary: None,
             mesh_state: None,
+            agent: None,
             state: DeviceState::Stale,
         },
     }

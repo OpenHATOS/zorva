@@ -1,5 +1,6 @@
 //! Shared domain models and declarative state types for `OpenHATOS` MDM.
 
+pub mod agent_capabilities;
 pub mod alerts;
 pub mod auth;
 pub mod builtin_packs;
@@ -23,6 +24,7 @@ pub mod storage;
 pub mod vuln;
 pub mod windows_baseline;
 
+pub use agent_capabilities::*;
 pub use alerts::*;
 pub use auth::*;
 pub use builtin_packs::*;
@@ -430,6 +432,9 @@ pub struct DeviceStatus {
     /// Last mesh configuration state reported by the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_state: Option<MeshConfigurationState>,
+    /// Agent build identity and capability declarations (`#58`). Absent on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentDetails>,
     /// Aggregate compliance state computed from active check results.
     #[serde(default)]
     pub state: DeviceState,
@@ -727,6 +732,7 @@ mod tests {
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,
+                agent: None,
                 state: DeviceState::Stale,
             },
         };

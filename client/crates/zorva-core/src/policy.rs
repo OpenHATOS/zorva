@@ -534,6 +534,44 @@ mod tests {
     }
 
     #[test]
+    fn legacy_signed_payload_bytes_verify_and_parse_unchanged() {
+        // A bundle signed before device status gained agent details. Its bytes must still verify.
+        let seed = [9; 32];
+        let signer = PolicySigningKey::from_seed_bytes("legacy", &seed).expect("valid key");
+        let payload = br#"{"version":1,"device_id":"00000000-0000-4000-8000-000000000058","sequence":7,"issued_at":"2026-12-16T09:00:00Z","spec":{"target_os_version":"windows-11","policies":{},"packages":[],"managed_repos":[],"flatpak":null,"require_disk_encryption":true,"checks":[],"protection":null,"host_isolation":null}}"#;
+        let bundle = SignedPolicyBundle {
+            key_id: "legacy".to_owned(),
+            payload_b64: BASE64_STANDARD.encode(payload),
+            signature_b64: signer.sign_raw(payload),
+        };
+        let ring = PolicyKeyRing::from_keys(&[signer.public_key()]).expect("keyring");
+        let device_id = DeviceId::from_uuid(
+            uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000058").expect("uuid"),
+        );
+
+        // Fixed verification time: the fixture is dated 2026-12-16 and must not expire later.
+        let verified_at = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 16, 9, 30, 0)
+            .single()
+            .expect("valid fixed time");
+        let verified = ring
+            .verify(&bundle, device_id, 0, verified_at)
+            .expect("legacy bundle verifies");
+
+        assert_eq!(verified.sequence, 7);
+        assert!(verified.spec.require_disk_encryption);
+    }
+
+    #[test]
+    fn policy_payload_serialization_gains_no_agent_fields() {
+        let payload = sample_payload(DeviceId::new(), 3);
+        let wire = serde_json::to_value(&payload).expect("serialize");
+
+        assert!(wire["spec"].get("agent").is_none(), "{wire}");
+        assert!(wire.get("agent").is_none(), "{wire}");
+        assert_eq!(payload.version, POLICY_BUNDLE_SCHEMA_VERSION);
+    }
+
+    #[test]
     fn sign_and_verify_round_trip() {
         let key = PolicySigningKey::generate("k1").expect("generate key");
         let ring = PolicyKeyRing::from_keys(&[key.public_key()]).expect("build keyring");

@@ -495,6 +495,7 @@ impl ServiceState {
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,
+                agent: None,
                 state: DeviceState::Stale,
             },
         };
@@ -2767,6 +2768,15 @@ async fn management_unavailable(
 }
 
 async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<ClientCertBundle>) {
+    // The native reader runs PowerShell and can block for seconds. It runs off the async
+    // runtime and before any lock is taken. Only Windows builds have a reader.
+    let windows_snapshot = if cfg!(windows) {
+        tokio::task::spawn_blocking(windows_native::current)
+            .await
+            .ok()
+    } else {
+        None
+    };
     let (protection_state, protection_summary) = match &state.protection {
         Some(protection) => {
             let status = protection.status().await;
@@ -2791,6 +2801,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
             protection_state,
             protection_summary,
             mesh_state: Some(mesh_state),
+            agent: windows_native::agent_details(guard.device.platform, windows_snapshot.as_ref()),
             // A Windows evaluation with no results is not a complete assessment.
             check_results_complete: Some(
                 guard.check_results_fresh

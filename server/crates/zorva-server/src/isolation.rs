@@ -34,6 +34,7 @@ struct HostIsolationRequestSchema {
               (status = 401, description = "Missing administrator session"),
               (status = 403, description = "Insufficient role or invalid CSRF token"),
               (status = 404, description = "Device not found"),
+              (status = 422, description = "Device does not support host isolation"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn isolate_device(
     State(state): State<AppState>,
@@ -54,6 +55,13 @@ pub(crate) async fn isolate_device(
     let uuid = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);
+    let capabilities =
+        crate::agent_details::effective_capabilities(&state.store, device_id).await?;
+    if !capabilities.allows(zorva_core::RemoteCommandKind::IsolateHost.required_capability()) {
+        return Err(ApiError::Unprocessable(
+            "device does not support host isolation".to_owned(),
+        ));
+    }
     let now = Utc::now();
 
     let isolation = FirewallIsolationState {
@@ -143,6 +151,7 @@ pub(crate) async fn isolate_device(
               (status = 401, description = "Missing administrator session"),
               (status = 403, description = "Insufficient role or invalid CSRF token"),
               (status = 404, description = "Device not found"),
+              (status = 422, description = "Device does not support host isolation"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn release_isolation(
     State(state): State<AppState>,
@@ -158,6 +167,13 @@ pub(crate) async fn release_isolation(
     let uuid = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);
+    let capabilities =
+        crate::agent_details::effective_capabilities(&state.store, device_id).await?;
+    if !capabilities.allows(zorva_core::RemoteCommandKind::IsolateHost.required_capability()) {
+        return Err(ApiError::Unprocessable(
+            "device does not support host isolation".to_owned(),
+        ));
+    }
     let now = Utc::now();
 
     let released = FirewallIsolationState {

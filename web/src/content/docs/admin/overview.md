@@ -495,8 +495,38 @@ agent cannot report a saved result and receives the command again, it retries
 the report. A local root operator can also release isolation with the command
 above if the management server is unreachable.
 
+### Agent capabilities and command refusals
+
+Each authenticated sync can include an `agent` object in the device status. It
+reports the operating system edition, build, revision and architecture, the
+observation time, the sync protocol revision, and two lists of capability
+tokens: `report_capabilities` for checks and `enforcement_capabilities` for
+remote actions. The server stores the latest object for each device. A sync
+without the object removes the earlier claims, so a device that downgrades
+loses them.
+
+The server checks the capability before it queues a remote command. If the
+device does not declare it, the server returns `422 Unprocessable Entity` and
+does not queue the command. The rules are:
+
+- A Windows device never receives remote enforcement. Lock, reboot, console
+  lockdown, disk wipe and host isolation are Linux-only actions. A Windows
+  device that claims them is still refused.
+- A device that reports a protocol revision this server does not know gets no
+  capabilities. Its commands are refused, even when it claims the tokens.
+- A device that omits the `agent` object is a legacy peer. A legacy Windows
+  peer can receive check re-evaluation only. Legacy Linux and other peers keep
+  the remote actions that earlier releases allowed.
+- The server checks queued commands again at each sync. If a device narrows
+  or withdraws a claim, the queued command is not included in the sync
+  response until the claim is restored.
+
+The `agent` object is required to include `protocol_version` and
+`observed_at`. A sync that omits either field, or that has a malformed label or
+capability token, is rejected with `422` and the stored status is not changed.
+
 The separate `/api/v1/devices/{id}/isolate` and `/isolate/release` endpoints
-save a desired state in the device specification. The current agent does not
+also require host isolation support. They save a desired state in the device specification. The current agent does not
 apply that field. A successful response from those endpoints does not mean the
 device is isolated or released. Use the signed commands above for remote action.
 

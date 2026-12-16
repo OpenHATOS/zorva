@@ -1,6 +1,6 @@
 use crate::{
-    ApiError, AppState, DeviceStore, admin_auth, parse_device_id, require_device_tls_identity,
-    tls::TlsPeer,
+    ApiError, AppState, DeviceStore, admin_auth, agent_details, parse_device_id,
+    require_device_tls_identity, tls::TlsPeer,
 };
 use axum::{
     Extension, Json,
@@ -68,6 +68,7 @@ struct CommandExecutionResultSchema {
               (status = 401, description = "Missing administrator session"),
               (status = 403, description = "Insufficient role, invalid CSRF token, or failed re-authentication"),
               (status = 404, description = "Device not found"),
+              (status = 422, description = "The device does not declare the capability this command requires"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn enqueue_device_command(
     State(state): State<AppState>,
@@ -77,6 +78,13 @@ pub(crate) async fn enqueue_device_command(
 ) -> Result<(StatusCode, Json<SignedRemoteCommand>), ApiError> {
     let device_id = parse_device_id(&id)?;
     let hostname = lookup_device_hostname(&state.store, device_id).await?;
+    let effective = agent_details::effective_capabilities(&state.store, device_id).await?;
+    if !effective.allows(req.kind.required_capability()) {
+        return Err(ApiError::Unprocessable(format!(
+            "device does not declare the capability required for {:?}",
+            req.kind
+        )));
+    }
 
     if req.kind == RemoteCommandKind::CryptographicWipe {
         if req.wipe_confirm_hostname.as_deref() != Some(hostname.as_str()) {

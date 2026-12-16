@@ -11,6 +11,11 @@ release.
 
 ### Added
 
+- Optional `agent` object in device status. It carries the Windows edition,
+  build, revision and architecture, the observation time, the sync protocol
+  revision, and separate report and enforcement capability tokens. The server
+  stores it in the additive `device_agent_details` table and refuses remote
+  commands that the device does not declare, with `422`.
 - Mission, vision and design principles in `docs/MISSION.md`.
 - Guidance for contributors and AI agents in `AGENTS.md`.
 - PRD, RFC and ADR (MADR 4.0.0) templates in `docs/templates/`.
