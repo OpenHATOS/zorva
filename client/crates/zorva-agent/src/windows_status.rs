@@ -445,7 +445,7 @@ mod tests {
             "url-secret",
             "enrol-secret",
         ] {
-            assert!(!json.contains(secret), "snapshot leaked {secret}: {json}");
+            assert!(!json.contains(secret), "snapshot included a private field");
         }
     }
 
