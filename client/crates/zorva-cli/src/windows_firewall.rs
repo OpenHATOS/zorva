@@ -250,7 +250,7 @@ pub(crate) async fn enable_through_mailbox(
             return Err(err);
         }
     };
-    let (session, review) = match answer {
+    let (session, mut review) = match answer {
         FirewallResponse::Review { session, review } => (session, review),
         FirewallResponse::Failed { detail } => return Err(CliError::Firewall(detail)),
         FirewallResponse::Refused { detail, .. } => return Err(CliError::Firewall(detail)),
@@ -281,18 +281,25 @@ pub(crate) async fn enable_through_mailbox(
         return Err(CliError::Firewall(reason));
     };
 
-    let managed = if review.enrolled {
-        let json = serde_json::to_string(&review)
-            .map_err(|_| CliError::Firewall("Cannot display review.".into()))?;
-        eprintln!("Paste the following review in Windows Fleet on your management server.\n{json}");
-        let response = prompt_line(console, "Paste the signed approval: ")?;
-        Some(
-            serde_json::from_str(&response)
-                .map_err(|_| CliError::Firewall("Invalid approval JSON.".into()))?,
-        )
-    } else {
-        None
-    };
+    let managed: Option<Box<zorva_core::windows_firewall_change::SignedManagedAuthorization>> =
+        if review.enrolled {
+            let json = serde_json::to_string(&review)
+                .map_err(|_| CliError::Firewall("Cannot display review.".into()))?;
+            eprintln!(
+                "Paste the following review in Windows Fleet on your management server.\n{json}"
+            );
+            let response = prompt_line(console, "Paste the signed approval: ")?;
+            Some(
+                serde_json::from_str(&response)
+                    .map_err(|_| CliError::Firewall("Invalid approval JSON.".into()))?,
+            )
+        } else {
+            None
+        };
+    if let Some(authorization) = &managed {
+        // The service validates this exact signed payload before returning the grant.
+        review.expires_at = review.expires_at.min(authorization.payload.expires_at);
+    }
     let typed_profile = prompt_line(console, "Type the profile name to confirm: ")?;
     let typed_code = prompt_line(console, "Type the review code to confirm: ")?;
     let approve_id = write_request(

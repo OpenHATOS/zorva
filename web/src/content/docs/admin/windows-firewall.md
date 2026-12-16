@@ -127,8 +127,9 @@ earlier. Leave time for the sync and the final check. Keep the client installed 
 Zorva checks the deadline immediately before it asks Windows to commit the confirmation.
 Windows can finish that operation after the deadline.
 
-If you do not type the code in time, if you restart the computer first, or if the console stops,
-Zorva turns the profile back to its previous value. It changes only the value that it wrote. If
+If you close the console or it stops, the scheduled task restores the previous value at the
+deadline or at the next boot, whichever comes first. If the console stays open and you miss
+the deadline, the CLI also starts recovery. It changes only the value that it wrote. If
 someone changed the profile after the trial, Zorva keeps that change and writes nothing.
 
 The trial data is in `C:\Program Files\Zorva\firewall-trial`. Only administrators and SYSTEM can

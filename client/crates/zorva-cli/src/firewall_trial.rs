@@ -170,7 +170,11 @@ pub(crate) fn acl_is_admin_only(reparse: bool, owner: &str, sids: &[String]) -> 
     const ADMINS: &str = "S-1-5-32-544";
     const SYSTEM: &str = "S-1-5-18";
     let allowed = |sid: &str| sid == ADMINS || sid == SYSTEM;
-    !reparse && allowed(owner) && !sids.is_empty() && sids.iter().all(|sid| allowed(sid))
+    !reparse
+        && allowed(owner)
+        && sids.iter().any(|sid| sid == SYSTEM)
+        && sids.iter().any(|sid| sid == ADMINS)
+        && sids.iter().all(|sid| allowed(sid))
 }
 
 /// What to do with the trial folder before use.
@@ -234,6 +238,23 @@ pub(crate) fn persistent_write_script(profile: FirewallProfile, value: bool) -> 
     )
 }
 
+/// Keep the journal armed until the last read completes. Commit the write
+/// intent and request the change in the same process, with no intervening probe.
+pub(crate) fn guarded_enable_script(profile: FirewallProfile) -> String {
+    let read = read_values_script(profile);
+    let commit = zorva_core::windows_firewall_change::REPLACE_DURABLE;
+    let write = persistent_write_script(profile, true);
+    format!(
+        r"
+        $ErrorActionPreference = 'Stop'
+        $values = (& {{ {read} }}) | ConvertFrom-Json
+        if ($values.active -ne 'False' -or $values.persistent -ne 'False') {{ throw 'Firewall changed' }}
+        {commit}
+        if ([DateTimeOffset]::UtcNow -ge [DateTimeOffset]::Parse($env:ZORVA_TRIAL_END)) {{ throw 'Approval expired' }}
+        {write}"
+    )
+}
+
 /// Fixed script that registers the boot and deadline recovery tasks. The binary and the deadline
 /// come in as environment variables. The principal is the SYSTEM SID, so no account name is used.
 /// Both tasks repeat for one hour, so a busy lock or a failed run retries.
@@ -272,6 +293,7 @@ pub(crate) const fn verify_dir_script() -> &'static str {
      $item = Get-Item -LiteralPath $env:ZORVA_TRIAL_DIR -Force; \
      $acl = Get-Acl -LiteralPath $env:ZORVA_TRIAL_DIR; \
      $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value; \
+     foreach ($ace in $acl.Access) { if ($ace.AccessControlType -ne 'Allow' -or $ace.FileSystemRights -ne 'FullControl' -or [int]$ace.InheritanceFlags -ne 3 -or [int]$ace.PropagationFlags -ne 0) { throw 'Trial access is incomplete' } }; \
      $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }); \
      [pscustomobject]@{ reparse = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint); owner = $owner; sids = $sids } | ConvertTo-Json -Compress"
 }
@@ -323,6 +345,12 @@ pub(crate) trait TrialHost {
     }
     /// Writes the persistent store. The active store is never written.
     fn write_persistent(&self, profile: FirewallProfile, value: bool) -> Result<(), String>;
+    fn enable(
+        &self,
+        dir: &TrialDir,
+        writing: &TrialJournal,
+        end: DateTime<Utc>,
+    ) -> Result<(), String>;
     /// Registers the boot and deadline recovery tasks.
     fn schedule_recovery(&self, deadline: DateTime<Utc>) -> Result<(), String>;
     /// Removes the recovery tasks. A missing task is not an error.
@@ -468,12 +496,7 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// Writes a file through a temporary file, so a crash never leaves a half-written file.
-fn write_atomically(
-    path: &Path,
-    bytes: &[u8],
-    _deadline: Option<DateTime<Utc>>,
-) -> Result<(), String> {
+fn stage_record(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let tmp = path.with_extension("tmp");
     refuse_reparse(&tmp)?;
     let mut file = std::fs::File::create(&tmp)
@@ -482,6 +505,16 @@ fn write_atomically(
         .and_then(|()| file.sync_all())
         .map_err(|err| format!("The firewall trial file could not be written: {err}"))?;
     drop(file);
+    Ok(tmp)
+}
+
+/// Writes a file through a temporary file, so a crash never leaves a half-written file.
+fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    _deadline: Option<DateTime<Utc>>,
+) -> Result<(), String> {
+    let tmp = stage_record(path, bytes)?;
     #[cfg(windows)]
     if path.parent() == Some(Path::new(TRIAL_DIR)) {
         let src = tmp.to_string_lossy();
@@ -632,9 +665,16 @@ fn cleanup_message(host: &dyn TrialHost, mut outcome: String) -> String {
 
 /// Writes the persistent store and reads back both stores. The active store is the resulting policy,
 /// so the trial counts as written only when it shows the Zorva value.
-fn write_and_verify(host: &dyn TrialHost, profile: FirewallProfile) -> Result<(), String> {
-    host.write_persistent(profile, ZORVA_VALUE.persistent)?;
-    let values = host.read_values(profile)?;
+fn write_and_verify(
+    host: &dyn TrialHost,
+    dir: &TrialDir,
+    journal: &TrialJournal,
+    end: DateTime<Utc>,
+) -> Result<(), String> {
+    let mut writing = journal.clone();
+    writing.state = TrialState::Writing;
+    host.enable(dir, &writing, end)?;
+    let values = host.read_values(journal.profile)?;
     if values == ZORVA_VALUE {
         Ok(())
     } else {
@@ -687,7 +727,7 @@ pub(crate) fn execute_with_manager(
     dir.prepare(host)?;
     // One lock covers arming, the write and the applied save. A timer cannot recover in between.
     let journal = dir.with_lock(|| {
-        let mut armed = arm(review, host, dir, clock())?;
+        let armed = arm(review, host, dir, clock())?;
         if host.read_facts(armed.profile).as_ref() != Ok(&review.facts)
             || clock() >= armed.deadline
             || clock() >= review.expires_at
@@ -700,20 +740,17 @@ pub(crate) fn execute_with_manager(
                 "Approval expired or evidence changed. No write was attempted.".to_owned(),
             ));
         }
-        armed.state = TrialState::Writing;
-        dir.save_journal(&armed)?;
-        if host.read_facts(armed.profile).as_ref() != Ok(&review.facts)
-            || clock() >= armed.deadline
-            || clock() >= review.expires_at
-        {
-            armed.state = TrialState::Recovered;
-            dir.save_journal(&armed)?;
-            return Err(cleanup_message(
-                host,
-                "Approval expired or evidence changed. No write was attempted.".into(),
-            ));
-        }
-        if let Err(reason) = write_and_verify(host, armed.profile) {
+        let end = armed.deadline.min(review.expires_at);
+        if let Err(reason) = write_and_verify(host, dir, &armed, end) {
+            if dir.load_journal()?.as_ref() == Some(&armed) {
+                let mut cancelled = armed;
+                cancelled.state = TrialState::Recovered;
+                dir.save_journal(&cancelled)?;
+                return Err(cleanup_message(
+                    host,
+                    format!("No write was attempted. {reason}"),
+                ));
+            }
             let note = recover_report(host, dir, clock());
             return Err(format!("The firewall write failed: {reason}. {note}"));
         }
@@ -880,6 +917,13 @@ fn recover_locked(
                     .ok_or("Missing persistent setting")?,
             });
             dir.save_journal(&journal)?;
+            let latest = host.recovery_facts(profile)?;
+            if latest.group_policy_controlled != Some(false)
+                || latest.other_management != Some(false)
+                || plan_recovery(&journal, &latest) != RecoveryAction::RestorePrevious
+            {
+                return Err("The firewall changed during recovery. No write was made. Check the profile and retry recovery.".into());
+            }
             let restored = host
                 .write_persistent(profile, journal.previous.persistent)
                 .and_then(|()| host.read_values(profile));
@@ -1125,6 +1169,30 @@ impl TrialHost for WindowsHost {
         Ok(facts)
     }
 
+    fn enable(
+        &self,
+        dir: &TrialDir,
+        writing: &TrialJournal,
+        end: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let path = dir.file(JOURNAL_FILE);
+        let bytes = serde_json::to_vec_pretty(writing).map_err(|err| err.to_string())?;
+        let tmp = stage_record(&path, &bytes)?;
+        let script = guarded_enable_script(writing.profile);
+        let output = powershell(
+            &script,
+            &[
+                ("ZORVA_TEMP_PATH", &tmp.to_string_lossy()),
+                ("ZORVA_FINAL_PATH", &path.to_string_lossy()),
+                ("ZORVA_TRIAL_END", &end.to_rfc3339()),
+            ],
+        )?;
+        if output != "committed" {
+            return Err("Windows did not acknowledge the firewall write.".into());
+        }
+        Ok(())
+    }
+
     fn write_persistent(&self, profile: FirewallProfile, value: bool) -> Result<(), String> {
         powershell(&persistent_write_script(profile, value), &[]).map(|_| ())
     }
@@ -1342,6 +1410,15 @@ mod tests {
                 ..off_facts(profile)
             })
         }
+        fn enable(
+            &self,
+            dir: &TrialDir,
+            writing: &TrialJournal,
+            _: DateTime<Utc>,
+        ) -> Result<(), String> {
+            dir.save_journal(writing)?;
+            self.write_persistent(writing.profile, true)
+        }
         fn write_persistent(&self, _: FirewallProfile, value: bool) -> Result<(), String> {
             let mut s = self.state.borrow_mut();
             s.writes += 1;
@@ -1391,7 +1468,7 @@ mod tests {
     ) -> TrialJournal {
         dir.with_lock(|| {
             let armed = arm(review, host, dir, now)?;
-            write_and_verify(host, armed.profile)?;
+            write_and_verify(host, dir, &armed, armed.deadline)?;
             mark_applied(dir, &armed)
         })
         .expect("applied")
@@ -1896,6 +1973,11 @@ mod tests {
 
     #[test]
     fn the_only_persistent_write_is_the_persistent_store() {
+        let guarded = guarded_enable_script(FirewallProfile::Public);
+        let intent = guarded.find("if (-not [Zorva.FileCommit]").expect("commit");
+        assert!(guarded.find("$values.active").expect("read") < intent);
+        let expiry = guarded.rfind("UtcNow").expect("expiry");
+        assert!(intent < expiry && expiry < guarded.find("Set-NetFirewallProfile").expect("write"));
         let script = persistent_write_script(FirewallProfile::Public, true);
         assert!(script.contains("-PolicyStore PersistentStore"));
         assert!(
@@ -1989,6 +2071,16 @@ mod tests {
             true,
             &admins,
             std::slice::from_ref(&admins)
+        ));
+        assert!(!acl_is_admin_only(
+            false,
+            &admins,
+            std::slice::from_ref(&admins)
+        ));
+        assert!(!acl_is_admin_only(
+            false,
+            &system,
+            std::slice::from_ref(&system)
         ));
         assert!(!acl_is_admin_only(false, &admins, &[]));
     }

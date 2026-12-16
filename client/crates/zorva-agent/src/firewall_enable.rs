@@ -365,6 +365,8 @@ fn handle_approve(
                 if !reviewed.enrolled {
                     return None;
                 }
+                let mut reviewed = reviewed;
+                reviewed.expires_at = reviewed.expires_at.min(managed?.payload.expires_at);
                 Some(ManagedTrial {
                     origin: inner.api_url.clone()?,
                     review: reviewed,
