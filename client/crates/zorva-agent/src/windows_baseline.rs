@@ -1,10 +1,10 @@
 //! Built-in Windows baseline in report mode (`windows.*` checks).
 //!
 //! The four checks read Windows state through [`WindowsEvidence`]. On Windows,
-//! [`NativeEvidence`] reads the edition, build, firewall profiles and Defender
-//! status through [`windows_native`]. Disk protection and the restart state
-//! have no reader yet (#57), so those checks give `Unknown`. Typed fixtures
-//! drive the same rules in tests on any host.
+//! [`NativeEvidence`] reads the edition, build, firewall profiles, Defender
+//! status, system volume protection and the restart state through
+//! [`windows_native`]. On a build without a reader, those checks give `Unknown`.
+//! Typed fixtures drive the same rules in tests on any host.
 //!
 //! Rules for every check:
 //! - Missing evidence gives `Unknown`. It never gives `Pass`.
@@ -37,8 +37,11 @@ pub enum EvidenceGap {
     NotImplemented,
     /// The reader lacks the access rights that the probe needs.
     AccessDenied,
-    /// The reader ran but could not read a usable value, for example a missing
-    /// service, a timeout or output in an unexpected form.
+    /// The computer does not provide the feature or the provider that gives the value,
+    /// for example a computer without device encryption support. The reader did not fail.
+    Missing,
+    /// The reader ran but could not read a usable value, for example a timeout or
+    /// output in an unexpected form.
     Failed,
 }
 
@@ -162,9 +165,8 @@ pub trait WindowsEvidence: Send + Sync {
     fn update(&self) -> Probe<UpdateState>;
 }
 
-/// Native reader. The host, firewall and Defender probes read the device through
-/// [`windows_native`]. Disk protection and the restart state have no reader yet (#57),
-/// so their probes are gaps.
+/// Native reader. Every probe reads the device through [`windows_native`], in one
+/// read-only snapshot.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeEvidence;
 
@@ -182,11 +184,11 @@ impl WindowsEvidence for NativeEvidence {
     }
 
     fn disk(&self) -> Probe<DiskState> {
-        Probe::Gap(EvidenceGap::NotImplemented)
+        windows_native::current().disk
     }
 
     fn update(&self) -> Probe<UpdateState> {
-        Probe::Gap(EvidenceGap::NotImplemented)
+        windows_native::current().update
     }
 }
 
@@ -239,6 +241,11 @@ fn gap_verdict(gap: EvidenceGap, what: &str) -> Verdict {
             CheckStatus::Error,
             format!("Zorva lacks access to read {what}."),
             "Run the Zorva service with its installed account, then run the check again.",
+        ),
+        EvidenceGap::Missing => Verdict::new(
+            CheckStatus::Unknown,
+            format!("This computer does not provide {what}."),
+            "Check this setting in Windows Settings on this computer. Zorva cannot read it here.",
         ),
         EvidenceGap::Failed => Verdict::new(
             CheckStatus::Unknown,
@@ -396,15 +403,27 @@ fn disk_verdict(probe: Probe<DiskState>) -> Verdict {
     }
 }
 
+/// Text that names the time of the last Windows Update assessment, or nothing when it is unknown.
+fn assessment_note(assessed_at: Option<DateTime<Utc>>) -> String {
+    match assessed_at {
+        Some(time) => format!(
+            " Windows Update last checked for updates at {}.",
+            time.format("%Y-%m-%d %H:%M UTC")
+        ),
+        None => String::new(),
+    }
+}
+
 fn update_verdict(probe: Probe<UpdateState>) -> Verdict {
     let state = match probe {
         Probe::Gap(gap) => return gap_verdict(gap, "the restart state"),
         Probe::Observed(state) => state,
     };
+    let checked = assessment_note(state.assessed_at);
     if state.restart_required {
         return Verdict::new(
             CheckStatus::Fail,
-            "A restart is pending to finish installed updates.",
+            format!("A restart is pending to finish installed updates.{checked}"),
             "Restart this computer to finish installing updates.",
         );
     }
@@ -417,7 +436,9 @@ fn update_verdict(probe: Probe<UpdateState>) -> Verdict {
     }
     Verdict::new(
         CheckStatus::Pass,
-        "No restart is pending. This does not prove that every update is installed.",
+        format!(
+            "No restart is pending.{checked} This does not prove that every update is installed."
+        ),
         "Check Windows Update for missing updates.",
     )
 }
@@ -602,6 +623,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::{FixtureEvidence, all_profiles, healthy, with_edition};
     use super::*;
+    use chrono::TimeZone;
     use std::time::Duration as StdDuration;
     use zorva_core::{DeviceState, RemediationKind};
 
@@ -678,19 +700,77 @@ mod tests {
         );
     }
 
+    /// On Windows, the probes read the live device, and a cache expiry between two reads
+    /// can change the result. The Windows wiring is covered by the native runner test instead.
+    #[cfg(not(windows))]
     #[test]
-    fn disk_and_restart_have_no_native_reader_yet() {
+    fn disk_and_restart_come_from_the_native_snapshot_and_have_no_reader_here() {
         let reader = NativeEvidence;
+        assert_eq!(reader.disk(), windows_native::current().disk);
+        assert_eq!(reader.update(), windows_native::current().update);
+        assert_eq!(reader.disk(), Probe::Gap(EvidenceGap::NotImplemented));
+        assert_eq!(reader.update(), Probe::Gap(EvidenceGap::NotImplemented));
+    }
+
+    #[test]
+    fn a_missing_probe_is_unknown_and_says_the_computer_does_not_provide_it() {
+        let missing = gap_verdict(EvidenceGap::Missing, "disk protection");
+        assert_eq!(missing.status, CheckStatus::Unknown);
         assert_eq!(
-            reader.disk(),
-            Probe::Gap(EvidenceGap::NotImplemented),
-            "disk protection is read in #57"
+            missing.summary,
+            "This computer does not provide disk protection."
+        );
+        let failed = gap_verdict(EvidenceGap::Failed, "disk protection");
+        assert_ne!(
+            missing.summary, failed.summary,
+            "a missing provider and a failed read have different texts"
         );
         assert_eq!(
-            reader.update(),
-            Probe::Gap(EvidenceGap::NotImplemented),
-            "restart state is read in #57"
+            disk_verdict(Probe::Gap(EvidenceGap::Missing)).status,
+            CheckStatus::Unknown,
+            "absent encryption support is not a pass"
         );
+        assert_eq!(
+            update_verdict(Probe::Gap(EvidenceGap::Missing)).status,
+            CheckStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn the_restart_summary_shows_the_assessment_time_in_both_states() {
+        let assessed_at = Some(Utc.with_ymd_and_hms(2026, 12, 14, 9, 0, 0).unwrap());
+        let clear = update_verdict(Probe::Observed(UpdateState {
+            restart_required: false,
+            assessed_at,
+        }));
+        assert_eq!(clear.status, CheckStatus::Pass);
+        assert!(
+            clear
+                .summary
+                .contains("Windows Update last checked for updates at 2026-12-14 09:00 UTC."),
+            "{}",
+            clear.summary
+        );
+        let pending = update_verdict(Probe::Observed(UpdateState {
+            restart_required: true,
+            assessed_at,
+        }));
+        assert_eq!(pending.status, CheckStatus::Fail);
+        assert!(
+            pending.summary.ends_with("2026-12-14 09:00 UTC."),
+            "{}",
+            pending.summary
+        );
+    }
+
+    #[test]
+    fn a_missing_assessment_time_is_not_shown_as_a_time() {
+        let verdict = update_verdict(Probe::Observed(UpdateState {
+            restart_required: false,
+            assessed_at: None,
+        }));
+        assert_eq!(verdict.status, CheckStatus::Unknown);
+        assert!(!verdict.summary.contains("UTC"), "{}", verdict.summary);
     }
 
     #[test]

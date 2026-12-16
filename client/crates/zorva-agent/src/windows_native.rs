@@ -1,16 +1,22 @@
 //! Native reader for the Windows baseline. It reads the host edition and build,
-//! the Windows Firewall profiles and the Defender status. It changes nothing.
+//! the Windows Firewall profiles, the Defender status, the protection of the
+//! operating system volume and the Windows Update restart state. It changes nothing.
 //!
 //! The reader runs one fixed, read-only Windows PowerShell script with
 //! `-EncodedCommand`. No value from the device, the policy or the environment
 //! is placed in the script. Firewall profiles come from the `INetFwPolicy2`
 //! COM object (`HNetCfg.FwPolicy2`). Defender status comes from
-//! `Get-MpComputerStatus`. The edition and build come from the `CurrentVersion`
-//! registry key. The process has a deadline and its output has a size limit.
+//! `Get-MpComputerStatus`. The volume status comes from the two get methods of
+//! `Win32_EncryptableVolume`, for the operating system volume only. The restart
+//! flag and the last search time come from the Windows Update Agent COM objects.
+//! The edition and build come from the `CurrentVersion` registry key. The process
+//! has a deadline and its output has a size limit.
 //!
-//! Each section of the script output is read on its own. A failed section gives
-//! a gap for its probes only. Output that does not match the expected shape gives
-//! a gap for every probe. This module contains no `unsafe` code.
+//! Each section of the script output is read on its own. A missing section gives
+//! a missing gap, a denied section an access gap, and any other failed section a
+//! failed gap, each only for its own probes. Output that does not match the
+//! expected shape gives a failed gap for every probe. This module contains no
+//! `unsafe` code.
 
 use std::io::{self, Read};
 use std::sync::Mutex;
@@ -19,11 +25,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Datelike, Utc};
 use serde::Deserialize;
 use zorva_core::windows_baseline::{WindowsEdition, WindowsHost};
 
 use crate::windows_baseline::{
-    DefenderMode, DefenderState, EvidenceGap, FirewallProfile, FirewallProfileState, Probe,
+    DefenderMode, DefenderState, DiskProtection, DiskState, EncryptionProgress, EvidenceGap,
+    FirewallProfile, FirewallProfileState, Probe, UpdateState,
 };
 
 /// Longest time that one script run may take. The child process is killed after it.
@@ -42,7 +50,12 @@ const SNAPSHOT_TTL: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Read-only script. It prints one JSON object with one section per probe group.
-/// A failed section prints `{"error":"denied"}` or `{"error":"failed"}`.
+/// A failed section prints `{"error":"denied"}`, `{"error":"missing"}` or `{"error":"failed"}`.
+///
+/// The disk section reads only the operating system volume, with the two get methods of
+/// `Win32_EncryptableVolume`. It never reads key protectors or recovery keys. The update
+/// section reads the restart flag and the last successful search time from the Windows
+/// Update Agent. It never starts a search, a download or an installation.
 #[cfg(any(windows, test))]
 const SCRIPT: &str = r"
 $ErrorActionPreference = 'Stop'
@@ -50,8 +63,13 @@ function Get-Section([scriptblock]$read) {
     try {
         & $read
     } catch {
+        # E_ACCESSDENIED
         if ($_.Exception.HResult -eq -2147024891) {
             return @{ error = 'denied' }
+        }
+        # REGDB_E_CLASSNOTREG: the COM class is not registered on this computer
+        if ($_.Exception.HResult -eq -2147221164) {
+            return @{ error = 'missing' }
         }
         return @{ error = 'failed' }
     }
@@ -81,7 +99,51 @@ $defender = Get-Section {
         signature_age_days = $status.AntivirusSignatureAge
     }
 }
-@{ host = $hostInfo; firewall = $firewall; defender = $defender } | ConvertTo-Json -Compress -Depth 4
+$disk = Get-Section {
+    $encryptionNamespace = @(Get-CimInstance -Namespace 'root\cimv2\security' -ClassName __NAMESPACE -ErrorAction Stop | Where-Object { $_.Name -eq 'microsoftvolumeencryption' })
+    if ($encryptionNamespace.Count -eq 0) {
+        return @{ error = 'missing' }
+    }
+    if ($env:SystemDrive -notmatch '^[A-Za-z]:$') {
+        return @{ error = 'failed' }
+    }
+    $filter = 'DriveLetter = ''{0}''' -f $env:SystemDrive
+    $volumes = @(Get-CimInstance -Namespace 'root\cimv2\security\microsoftvolumeencryption' -ClassName Win32_EncryptableVolume -Filter $filter -Property DriveLetter -ErrorAction Stop)
+    if ($volumes.Count -eq 0) {
+        return @{ error = 'missing' }
+    }
+    if ($volumes.Count -ne 1) {
+        return @{ error = 'failed' }
+    }
+    $protection = Invoke-CimMethod -InputObject $volumes[0] -MethodName GetProtectionStatus -ErrorAction Stop
+    $conversion = Invoke-CimMethod -InputObject $volumes[0] -MethodName GetConversionStatus -ErrorAction Stop
+    if ($protection.ReturnValue -ne 0 -or $conversion.ReturnValue -ne 0) {
+        return @{ error = 'failed' }
+    }
+    @{
+        protection_status = $protection.ProtectionStatus
+        conversion_status = $conversion.ConversionStatus
+    }
+}
+$update = Get-Section {
+    $system = New-Object -ComObject Microsoft.Update.SystemInfo
+    $lastSearch = $null
+    try {
+        $auto = New-Object -ComObject Microsoft.Update.AutoUpdate
+        $searched = $auto.Results.LastSearchSuccessDate
+        if ($null -ne $searched) {
+            $lastSearch = ([DateTime]$searched).ToUniversalTime().ToString('o')
+        }
+    } catch {
+        # A missing search history must not hide a pending restart.
+        $lastSearch = $null
+    }
+    @{
+        reboot_required = $system.RebootRequired
+        last_search_utc = $lastSearch
+    }
+}
+@{ host = $hostInfo; firewall = $firewall; defender = $defender; disk = $disk; update = $update } | ConvertTo-Json -Compress -Depth 4
 ";
 
 /// Typed result of one reader run. Each probe has its own observation or gap.
@@ -93,6 +155,10 @@ pub struct NativeSnapshot {
     pub firewall: Probe<Vec<FirewallProfileState>>,
     /// Defender status.
     pub defender: Probe<DefenderState>,
+    /// Protection and encryption progress of the operating system volume.
+    pub disk: Probe<DiskState>,
+    /// Restart state and the time of the last Windows Update assessment.
+    pub update: Probe<UpdateState>,
 }
 
 impl NativeSnapshot {
@@ -103,6 +169,8 @@ impl NativeSnapshot {
             host: Probe::Gap(gap),
             firewall: Probe::Gap(gap),
             defender: Probe::Gap(gap),
+            disk: Probe::Gap(gap),
+            update: Probe::Gap(gap),
         }
     }
 }
@@ -144,6 +212,8 @@ struct RawSnapshot {
     host: Section<RawHost>,
     firewall: Section<RawFirewall>,
     defender: Section<RawDefender>,
+    disk: Section<RawDisk>,
+    update: Section<RawUpdate>,
 }
 
 /// One section of the script output: its values, or the error that the script reported.
@@ -183,13 +253,82 @@ struct RawDefender {
     signature_age_days: Option<u32>,
 }
 
+/// Raw `ProtectionStatus` (0 off, 1 on, 2 unknown) and `ConversionStatus` (0 fully
+/// decrypted, 1 fully encrypted, 2 encryption in progress, 3 decryption in progress,
+/// 4 encryption paused, 5 decryption paused) of the operating system volume.
+#[derive(Deserialize, Clone, Copy)]
+struct RawDisk {
+    protection_status: Option<u32>,
+    conversion_status: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct RawUpdate {
+    reboot_required: Option<bool>,
+    /// UTC time in the RFC 3339 form that the script prints. `null` means no assessment time.
+    last_search_utc: Option<String>,
+}
+
 /// Turns one section into its probe. A section that reports an error gives a gap.
 fn section<T, U>(section: Section<T>, to_probe: impl FnOnce(T) -> Probe<U>) -> Probe<U> {
     match section {
         Section::Value(value) => to_probe(value),
         Section::Error { error } if error == "denied" => Probe::Gap(EvidenceGap::AccessDenied),
+        Section::Error { error } if error == "missing" => Probe::Gap(EvidenceGap::Missing),
         Section::Error { .. } => Probe::Gap(EvidenceGap::Failed),
     }
+}
+
+/// Maps the volume statuses to a disk probe.
+///
+/// Windows does not report a suspended state directly. Protection that is off on a
+/// volume that is encrypted, or whose encryption is paused, is reported as suspended.
+/// Protection that is off on a volume that is not encrypted is reported as unprotected.
+/// Recovery keys are never read.
+fn disk_probe(raw: RawDisk) -> Probe<DiskState> {
+    let conversion = match raw.conversion_status {
+        None => None,
+        Some(value @ 0..=5) => Some(value),
+        Some(_) => return Probe::Gap(EvidenceGap::Failed),
+    };
+    let progress = match conversion {
+        None | Some(0) => EncryptionProgress::NotReported,
+        Some(1) => EncryptionProgress::Complete,
+        Some(_) => EncryptionProgress::InProgress,
+    };
+    let protection = match (raw.protection_status, conversion) {
+        (None | Some(2), _) | (Some(0), None) => DiskProtection::NotReported,
+        (Some(1), _) => DiskProtection::Protected,
+        (Some(0), Some(1 | 2 | 4)) => DiskProtection::Suspended,
+        (Some(0), Some(_)) => DiskProtection::Unprotected,
+        (Some(_), _) => return Probe::Gap(EvidenceGap::Failed),
+    };
+    Probe::Observed(DiskState {
+        protection,
+        progress,
+    })
+}
+
+/// Maps the restart flag and the assessment time to an update probe.
+///
+/// A `null` restart flag is a failed read. A `null` assessment time is not reported.
+/// Windows reports a date near 1899 when no search has succeeded, so a date before
+/// 2000 is also not reported.
+fn update_probe(raw: RawUpdate) -> Probe<UpdateState> {
+    let Some(restart_required) = raw.reboot_required else {
+        return Probe::Gap(EvidenceGap::Failed);
+    };
+    let assessed_at = match raw.last_search_utc {
+        None => None,
+        Some(text) => match DateTime::parse_from_rfc3339(&text) {
+            Ok(time) => Some(time.with_timezone(&Utc)).filter(|utc| utc.year() >= 2000),
+            Err(_) => return Probe::Gap(EvidenceGap::Failed),
+        },
+    };
+    Probe::Observed(UpdateState {
+        restart_required,
+        assessed_at,
+    })
 }
 
 fn host_probe(raw: RawHost) -> Probe<WindowsHost> {
@@ -255,6 +394,8 @@ pub fn parse_snapshot(text: &str) -> NativeSnapshot {
         host: section(raw.host, host_probe),
         firewall: section(raw.firewall, firewall_probe),
         defender: section(raw.defender, defender_probe),
+        disk: section(raw.disk, disk_probe),
+        update: section(raw.update, update_probe),
     }
 }
 
@@ -446,7 +587,7 @@ fn run_script(script: &str) -> Result<String, ()> {
 mod tests {
     use super::*;
 
-    const HEALTHY: &str = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":1}}"#;
+    const HEALTHY: &str = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":1},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
 
     #[test]
     fn client_editions_map_to_the_qualified_editions() {
@@ -529,7 +670,7 @@ mod tests {
 
     #[test]
     fn each_firewall_profile_keeps_its_own_state_in_order() {
-        let text = r#"{"host":{"edition_id":"Core","installation_type":"Client","build":"19045"},"firewall":{"domain":true,"private":false,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        let text = r#"{"host":{"edition_id":"Core","installation_type":"Client","build":"19045"},"firewall":{"domain":true,"private":false,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         let snapshot = parse_snapshot(text);
         assert_eq!(
             snapshot.firewall,
@@ -552,7 +693,7 @@ mod tests {
 
     #[test]
     fn a_missing_firewall_profile_key_is_a_failed_read_and_not_a_disabled_profile() {
-        let text = r#"{"host":{"edition_id":"Core","installation_type":"Client","build":"19045"},"firewall":{"domain":true,"private":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        let text = r#"{"host":{"edition_id":"Core","installation_type":"Client","build":"19045"},"firewall":{"domain":true,"private":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         let snapshot = parse_snapshot(text);
         assert_eq!(snapshot.firewall, Probe::Gap(EvidenceGap::Failed));
         assert!(matches!(snapshot.host, Probe::Observed(_)));
@@ -560,7 +701,7 @@ mod tests {
 
     #[test]
     fn denied_and_failed_sections_stay_separate() {
-        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"error":"denied"},"defender":{"error":"failed"}}"#;
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"error":"denied"},"defender":{"error":"failed"},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         let snapshot = parse_snapshot(text);
         assert!(matches!(snapshot.host, Probe::Observed(_)));
         assert_eq!(snapshot.firewall, Probe::Gap(EvidenceGap::AccessDenied));
@@ -569,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_null_signature_age_is_not_reported_and_not_zero() {
-        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":null}}"#;
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":null},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         let snapshot = parse_snapshot(text);
         assert_eq!(
             snapshot.defender,
@@ -584,7 +725,7 @@ mod tests {
 
     #[test]
     fn unknown_defender_mode_text_is_a_failed_read() {
-        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Disabled","realtime":false,"antivirus":true,"signature_age_days":0}}"#;
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Disabled","realtime":false,"antivirus":true,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         assert_eq!(
             parse_snapshot(text).defender,
             Probe::Gap(EvidenceGap::Failed)
@@ -593,7 +734,7 @@ mod tests {
 
     #[test]
     fn a_build_that_is_not_a_number_is_a_failed_read() {
-        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"twenty"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"twenty"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         assert_eq!(parse_snapshot(text).host, Probe::Gap(EvidenceGap::Failed));
     }
 
@@ -669,7 +810,7 @@ mod tests {
 
     #[test]
     fn antivirus_enabled_false_is_observed_as_antivirus_off() {
-        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":false,"signature_age_days":0}}"#;
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":false,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         assert_eq!(
             parse_snapshot(text).defender,
             Probe::Observed(DefenderState {
@@ -683,7 +824,7 @@ mod tests {
 
     #[test]
     fn a_null_antivirus_state_is_a_failed_read_and_not_antivirus_off() {
-        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":null,"signature_age_days":0}}"#;
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":null,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         assert_eq!(
             parse_snapshot(text).defender,
             Probe::Gap(EvidenceGap::Failed)
@@ -692,7 +833,7 @@ mod tests {
 
     #[test]
     fn a_null_realtime_state_is_a_failed_read_and_not_realtime_off() {
-        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":null,"antivirus":true,"signature_age_days":0}}"#;
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":null,"antivirus":true,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         assert_eq!(
             parse_snapshot(text).defender,
             Probe::Gap(EvidenceGap::Failed)
@@ -701,7 +842,7 @@ mod tests {
 
     #[test]
     fn a_null_firewall_state_is_a_failed_read_and_not_a_disabled_profile() {
-        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":null},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":null},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         assert_eq!(
             parse_snapshot(text).firewall,
             Probe::Gap(EvidenceGap::Failed)
@@ -710,15 +851,304 @@ mod tests {
 
     #[test]
     fn a_null_edition_or_installation_type_is_a_failed_read() {
-        let null_installation = r#"{"host":{"edition_id":"Professional","installation_type":null,"build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        let null_installation = r#"{"host":{"edition_id":"Professional","installation_type":null,"build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         assert_eq!(
             parse_snapshot(null_installation).host,
             Probe::Gap(EvidenceGap::Failed)
         );
-        let null_edition = r#"{"host":{"edition_id":null,"installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        let null_edition = r#"{"host":{"edition_id":null,"installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         assert_eq!(
             parse_snapshot(null_edition).host,
             Probe::Gap(EvidenceGap::Failed)
+        );
+    }
+
+    /// Healthy host, firewall and Defender sections, for tests of the disk and restart sections.
+    const HOST_FIREWALL_DEFENDER: &str = r#""host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":1}"#;
+    const DISK_ENCRYPTED: &str = r#"{"protection_status":1,"conversion_status":1}"#;
+    const CLEAR_UPDATE: &str =
+        r#"{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}"#;
+
+    /// Builds script output with the given disk and update sections.
+    fn snapshot_with(disk: &str, update: &str) -> NativeSnapshot {
+        parse_snapshot(&format!(
+            "{{{HOST_FIREWALL_DEFENDER},\"disk\":{disk},\"update\":{update}}}"
+        ))
+    }
+
+    fn utc(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("a valid RFC 3339 time")
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn the_disk_and_restart_probes_carry_their_observed_values() {
+        let snapshot = parse_snapshot(HEALTHY);
+        assert_eq!(
+            snapshot.disk,
+            Probe::Observed(DiskState {
+                protection: DiskProtection::Protected,
+                progress: EncryptionProgress::Complete,
+            })
+        );
+        assert_eq!(
+            snapshot.update,
+            Probe::Observed(UpdateState {
+                restart_required: false,
+                assessed_at: Some(utc("2026-12-14T09:00:00Z")),
+            })
+        );
+    }
+
+    #[test]
+    fn disk_protection_and_encryption_states_are_told_apart() {
+        // (protection status, conversion status, expected protection, expected progress)
+        let cases = [
+            (
+                "1",
+                "1",
+                DiskProtection::Protected,
+                EncryptionProgress::Complete,
+            ),
+            (
+                "1",
+                "2",
+                DiskProtection::Protected,
+                EncryptionProgress::InProgress,
+            ),
+            (
+                "0",
+                "1",
+                DiskProtection::Suspended,
+                EncryptionProgress::Complete,
+            ),
+            (
+                "0",
+                "4",
+                DiskProtection::Suspended,
+                EncryptionProgress::InProgress,
+            ),
+            (
+                "0",
+                "0",
+                DiskProtection::Unprotected,
+                EncryptionProgress::NotReported,
+            ),
+            (
+                "0",
+                "3",
+                DiskProtection::Unprotected,
+                EncryptionProgress::InProgress,
+            ),
+            (
+                "2",
+                "1",
+                DiskProtection::NotReported,
+                EncryptionProgress::Complete,
+            ),
+            (
+                "1",
+                "null",
+                DiskProtection::Protected,
+                EncryptionProgress::NotReported,
+            ),
+            (
+                "null",
+                "null",
+                DiskProtection::NotReported,
+                EncryptionProgress::NotReported,
+            ),
+            (
+                "0",
+                "null",
+                DiskProtection::NotReported,
+                EncryptionProgress::NotReported,
+            ),
+        ];
+        for (protection, conversion, expected_protection, expected_progress) in cases {
+            let disk =
+                format!(r#"{{"protection_status":{protection},"conversion_status":{conversion}}}"#);
+            assert_eq!(
+                snapshot_with(&disk, CLEAR_UPDATE).disk,
+                Probe::Observed(DiskState {
+                    protection: expected_protection,
+                    progress: expected_progress,
+                }),
+                "protection {protection}, conversion {conversion}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disk_status_outside_the_documented_range_is_a_failed_read() {
+        for disk in [
+            r#"{"protection_status":7,"conversion_status":1}"#,
+            r#"{"protection_status":1,"conversion_status":9}"#,
+        ] {
+            assert_eq!(
+                snapshot_with(disk, CLEAR_UPDATE).disk,
+                Probe::Gap(EvidenceGap::Failed),
+                "{disk}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_denied_and_failed_disk_reads_stay_separate() {
+        let missing = snapshot_with(r#"{"error":"missing"}"#, CLEAR_UPDATE);
+        assert_eq!(
+            missing.disk,
+            Probe::Gap(EvidenceGap::Missing),
+            "no encryption support is missing, not failed"
+        );
+        assert_eq!(
+            snapshot_with(r#"{"error":"denied"}"#, CLEAR_UPDATE).disk,
+            Probe::Gap(EvidenceGap::AccessDenied)
+        );
+        let failed = snapshot_with(r#"{"error":"failed"}"#, CLEAR_UPDATE);
+        assert_eq!(failed.disk, Probe::Gap(EvidenceGap::Failed));
+        assert!(matches!(failed.host, Probe::Observed(_)));
+    }
+
+    #[test]
+    fn a_pending_restart_keeps_its_assessment_time() {
+        let snapshot = snapshot_with(
+            DISK_ENCRYPTED,
+            r#"{"reboot_required":true,"last_search_utc":"2026-12-14T09:00:00Z"}"#,
+        );
+        assert_eq!(
+            snapshot.update,
+            Probe::Observed(UpdateState {
+                restart_required: true,
+                assessed_at: Some(utc("2026-12-14T09:00:00Z")),
+            })
+        );
+    }
+
+    #[test]
+    fn a_null_restart_flag_is_a_failed_read_and_not_a_clear_restart() {
+        let snapshot = snapshot_with(
+            DISK_ENCRYPTED,
+            r#"{"reboot_required":null,"last_search_utc":"2026-12-14T09:00:00Z"}"#,
+        );
+        assert_eq!(snapshot.update, Probe::Gap(EvidenceGap::Failed));
+    }
+
+    #[test]
+    fn a_null_assessment_time_is_not_reported_and_is_not_a_failed_read() {
+        let snapshot = snapshot_with(
+            DISK_ENCRYPTED,
+            r#"{"reboot_required":false,"last_search_utc":null}"#,
+        );
+        assert_eq!(
+            snapshot.update,
+            Probe::Observed(UpdateState {
+                restart_required: false,
+                assessed_at: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_zero_assessment_date_means_that_no_search_has_succeeded() {
+        let snapshot = snapshot_with(
+            DISK_ENCRYPTED,
+            r#"{"reboot_required":false,"last_search_utc":"1899-12-30T00:00:00.0000000Z"}"#,
+        );
+        assert_eq!(
+            snapshot.update,
+            Probe::Observed(UpdateState {
+                restart_required: false,
+                assessed_at: None,
+            })
+        );
+    }
+
+    #[test]
+    fn an_assessment_time_with_an_offset_is_kept_in_utc() {
+        let snapshot = snapshot_with(
+            DISK_ENCRYPTED,
+            r#"{"reboot_required":false,"last_search_utc":"2026-12-14T04:00:00-05:00"}"#,
+        );
+        assert_eq!(
+            snapshot.update,
+            Probe::Observed(UpdateState {
+                restart_required: false,
+                assessed_at: Some(utc("2026-12-14T09:00:00Z")),
+            })
+        );
+    }
+
+    #[test]
+    fn a_malformed_assessment_time_is_a_failed_read() {
+        let snapshot = snapshot_with(
+            DISK_ENCRYPTED,
+            r#"{"reboot_required":false,"last_search_utc":"yesterday"}"#,
+        );
+        assert_eq!(snapshot.update, Probe::Gap(EvidenceGap::Failed));
+    }
+
+    #[test]
+    fn the_script_reads_only_the_operating_system_volume_with_two_get_methods() {
+        let methods: Vec<&str> = SCRIPT
+            .split("-MethodName ")
+            .skip(1)
+            .map(|rest| rest.split_whitespace().next().unwrap_or_default())
+            .collect();
+        assert_eq!(methods, ["GetProtectionStatus", "GetConversionStatus"]);
+        assert!(
+            SCRIPT.contains("Win32_EncryptableVolume -Filter $filter -Property DriveLetter"),
+            "only the operating system volume is read"
+        );
+    }
+
+    #[test]
+    fn the_script_never_reads_recovery_key_material() {
+        let lower = SCRIPT.to_ascii_lowercase();
+        for term in [
+            "keyprotector",
+            "recoverypassword",
+            "recoverykey",
+            "getkeyprotectors",
+            "get-bitlockervolume",
+            "manage-bde",
+            "bitlocker",
+        ] {
+            assert!(!lower.contains(term), "script must not contain {term}");
+        }
+    }
+
+    #[test]
+    fn the_script_never_starts_an_update_search_or_download() {
+        let lower = SCRIPT.to_ascii_lowercase();
+        for term in [
+            "detectnow",
+            ".search(",
+            "usoclient",
+            "wuauclt",
+            "downloadupdate",
+            "installupdate",
+            "updatesession",
+        ] {
+            assert!(!lower.contains(term), "script must not contain {term}");
+        }
+        assert!(SCRIPT.contains("RebootRequired"));
+        assert!(SCRIPT.contains("LastSearchSuccessDate"));
+        assert!(SCRIPT.contains("Microsoft.Update.SystemInfo"));
+        assert!(SCRIPT.contains("Microsoft.Update.AutoUpdate"));
+    }
+
+    #[test]
+    fn the_script_maps_a_missing_com_class_to_missing_and_not_to_failed() {
+        assert!(
+            SCRIPT.contains("-2147221164"),
+            "REGDB_E_CLASSNOTREG must map to missing"
+        );
+        assert!(SCRIPT.contains("error = 'missing'"));
+        assert!(
+            SCRIPT.contains("-2147024891"),
+            "access denied must stay denied"
         );
     }
 
@@ -794,6 +1224,17 @@ mod tests {
                 edition,
                 build: expected_build,
             }),
+            "{snapshot:?}"
+        );
+        // The disk and restart probes must read the runner or give a stated gap. Never NotImplemented.
+        assert_ne!(
+            snapshot.disk,
+            Probe::Gap(EvidenceGap::NotImplemented),
+            "{snapshot:?}"
+        );
+        assert_ne!(
+            snapshot.update,
+            Probe::Gap(EvidenceGap::NotImplemented),
             "{snapshot:?}"
         );
         if edition == WindowsEdition::Server {
