@@ -1454,15 +1454,21 @@ async fn run_telemetry(
             "enrollment": status.device.enrollment,
             "policy": policy,
             "runtime": runtime,
+            "spool_limit_bytes": status.telemetry_spool_limit_bytes,
         }))?);
     }
-    Ok(format_telemetry_detail(policy, runtime))
+    Ok(format_telemetry_detail(
+        policy,
+        runtime,
+        status.telemetry_spool_limit_bytes,
+    ))
 }
 
 #[cfg(not(windows))]
 fn format_telemetry_detail(
     policy: Option<&zorva_core::TelemetryPolicy>,
     runtime: Option<&zorva_core::TelemetryStatus>,
+    spool_limit: Option<u64>,
 ) -> String {
     let configured = policy.is_some_and(|value| value.metrics.is_some() || value.logs.is_some());
     if !configured {
@@ -1470,6 +1476,25 @@ fn format_telemetry_detail(
     }
     let mut output = "Telemetry: configured\n".to_owned();
     output.push_str(format_telemetry_status(policy, runtime).trim_start());
+    if let Some(runtime) = runtime {
+        if let Some(time) = runtime.last_upload_at {
+            let instant: std::time::SystemTime = time.into();
+            let _ = write!(output, "\n  Last upload: {time}");
+            if let Ok(elapsed) = std::time::SystemTime::now().duration_since(instant) {
+                let _ = write!(output, " ({} s ago)", elapsed.as_secs());
+            }
+        } else {
+            output.push_str("\n  Last upload: none reported");
+        }
+        let _ = write!(
+            output,
+            "\n  Waiting to send: {}",
+            format_bytes(runtime.spool_bytes)
+        );
+        if let Some(limit) = spool_limit {
+            let _ = write!(output, " (limit {})", format_bytes(limit));
+        }
+    }
     if policy.and_then(|value| value.metrics.as_ref()).is_some() {
         output.push_str("\n  CPU, memory, swap, disk use, load, network bytes, uptime");
     }
@@ -1496,6 +1521,22 @@ fn format_telemetry_detail(
 }
 
 #[cfg(not(windows))]
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut divisor = 1_u64;
+    let mut unit = 0;
+    while bytes / divisor >= 1024 && unit + 1 < UNITS.len() {
+        divisor *= 1024;
+        unit += 1;
+    }
+    let tenths = (u128::from(bytes) * 10 + u128::from(divisor) / 2) / u128::from(divisor);
+    format!("{}.{:01} {}", tenths / 10, tenths % 10, UNITS[unit])
+}
+
+#[cfg(not(windows))]
 fn format_local_metrics(metrics: &zorva_ipc::LocalTelemetryMetrics) -> String {
     fn percent(used: u64, total: u64) -> String {
         if total == 0 {
@@ -1514,18 +1555,26 @@ fn format_local_metrics(metrics: &zorva_ipc::LocalTelemetryMetrics) -> String {
         .find(|fs| fs.mount == "/")
         .map_or_else(
             || "unknown".to_owned(),
-            |fs| percent(fs.total.saturating_sub(fs.free), fs.total),
+            |fs| {
+                format!(
+                    "{} ({} of {})",
+                    percent(fs.total.saturating_sub(fs.free), fs.total),
+                    format_bytes(fs.total.saturating_sub(fs.free)),
+                    format_bytes(fs.total)
+                )
+            },
         );
+    let days = metrics.uptime_secs / 86_400;
+    let hours = metrics.uptime_secs % 86_400 / 3600;
     format!(
-        "CPU        {cpu}\nMemory     {} ({} of {} bytes)\nSwap       {}\nDisk /     {disk}\nLoad       {:.2} {:.2} {:.2}\nUptime     {} s",
+        "CPU        {cpu}\nMemory     {} ({} of {})\nSwap       {}\nDisk /     {disk}\nLoad       {:.2} {:.2} {:.2}\nUptime     {days} d {hours} h",
         percent(metrics.memory_used, metrics.memory_total),
-        metrics.memory_used,
-        metrics.memory_total,
+        format_bytes(metrics.memory_used),
+        format_bytes(metrics.memory_total),
         percent(metrics.swap_used, metrics.swap_total),
         metrics.load[0],
         metrics.load[1],
-        metrics.load[2],
-        metrics.uptime_secs
+        metrics.load[2]
     )
 }
 
@@ -2222,12 +2271,12 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn telemetry_details_explain_collection_and_user_logs() {
-        assert!(format_telemetry_detail(None, None).contains("Telemetry: off"));
+        assert!(format_telemetry_detail(None, None, None).contains("Telemetry: off"));
         let policy = zorva_core::TelemetryPolicy {
             metrics: Some(zorva_core::MetricsPolicy::default()),
             logs: Some(zorva_core::LogsPolicy::default()),
         };
-        let text = format_telemetry_detail(Some(&policy), None);
+        let text = format_telemetry_detail(Some(&policy), None, None);
         assert!(text.contains("CPU, memory, swap, disk use, load, network bytes, uptime"));
         assert!(text.contains("Configured log priority: info and higher"));
         assert!(text.contains("User session logs: not sent"));
@@ -2235,9 +2284,31 @@ mod tests {
         let logs = inclusive.logs.as_mut().unwrap();
         logs.include_user_sessions = true;
         logs.exclude_units.push("private.service".to_owned());
-        let text = format_telemetry_detail(Some(&inclusive), None);
+        let text = format_telemetry_detail(Some(&inclusive), None, None);
         assert!(text.contains("Excluded units: private.service"));
         assert!(text.contains("User session logs: configured to include user sessions"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn telemetry_detail_shows_reported_queue_limit() {
+        let policy = zorva_core::TelemetryPolicy {
+            metrics: Some(zorva_core::MetricsPolicy::default()),
+            logs: None,
+        };
+        let status = zorva_core::TelemetryStatus {
+            metrics_on: true,
+            logs_on: false,
+            last_upload_at: None,
+            spool_bytes: 1024 * 1024,
+            dropped_records: 0,
+            last_error: None,
+        };
+        let text = format_telemetry_detail(Some(&policy), Some(&status), Some(64 * 1024 * 1024));
+        assert!(text.contains("Waiting to send: 1.0 MiB (limit 64.0 MiB)"));
+        let text = format_telemetry_detail(Some(&policy), Some(&status), None);
+        assert!(text.contains("Waiting to send: 1.0 MiB"));
+        assert!(!text.contains("(limit"));
     }
 
     #[test]

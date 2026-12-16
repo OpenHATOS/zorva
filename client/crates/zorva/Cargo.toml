@@ -17,10 +17,12 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+clap.workspace = true
 zorva-core.workspace = true
+zorva-cli = { version = "0.2.0", path = "../zorva-cli" }
 iced.workspace = true
 zorva-ipc.workspace = true
+tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tokio.workspace = true
 zbus.workspace = true

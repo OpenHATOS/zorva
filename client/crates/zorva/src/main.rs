@@ -1,5 +1,6 @@
 //! Entry point for the `zorva` desktop application.
 
+use clap::Parser as _;
 use zorva::{App, resolve_service_url};
 
 #[cfg(target_os = "linux")]
@@ -16,8 +17,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return notifier::run();
     }
 
+    let args: Vec<_> = std::env::args_os().collect();
+    if is_cli_request(&args) {
+        let cli = zorva_cli::Cli::parse_from(args);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        println!("{}", runtime.block_on(zorva_cli::run(cli))?);
+        return Ok(());
+    }
+
     run_window()?;
     Ok(())
+}
+
+fn is_cli_request(args: &[std::ffi::OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|arg| arg == "telemetry" || arg == "status")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cli_request;
+    use std::ffi::OsString;
+
+    #[test]
+    fn desktop_startup_and_telemetry_cli_are_distinct() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!is_cli_request(&args(&["zorva"])));
+        assert!(!is_cli_request(&args(&["zorva", "--notifier"])));
+        assert!(is_cli_request(&args(&[
+            "zorva",
+            "telemetry",
+            "metrics",
+            "--json"
+        ])));
+        assert!(is_cli_request(&args(&["zorva", "--json", "status"])));
+    }
 }
 
 fn run_window() -> iced::Result {

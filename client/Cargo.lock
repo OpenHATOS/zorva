@@ -4926,9 +4926,11 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 name = "zorva"
 version = "0.2.0"
 dependencies = [
+ "clap",
  "iced",
  "tokio",
  "zbus",
+ "zorva-cli",
  "zorva-core",
  "zorva-ipc",
 ]

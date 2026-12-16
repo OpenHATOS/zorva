@@ -282,6 +282,7 @@ pub(super) async fn finish_enrollment(
         device: guard.device.clone(),
         api_url: guard.api_url.clone(),
         last_sync: guard.last_sync,
+        telemetry_spool_limit_bytes: None,
     };
     drop(guard);
     #[cfg(target_os = "linux")]
@@ -478,6 +479,7 @@ async fn retry_pending_bootstrap(
                 device: guard.device.clone(),
                 api_url: guard.api_url.clone(),
                 last_sync: guard.last_sync,
+                telemetry_spool_limit_bytes: None,
             };
             drop(guard);
             if let Err(detail) = persist_completed_handoff(state, pending).await {

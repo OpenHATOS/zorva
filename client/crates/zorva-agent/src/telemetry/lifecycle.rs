@@ -46,6 +46,11 @@ impl Lifecycle {
             state: Mutex::new(State::default()),
         }
     }
+    /// Maximum compressed queue size in bytes.
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
     /// Return a start token. The caller must obtain it only while its signed policy is current.
     pub async fn epoch(&self) -> u64 {
         self.state.lock().await.epoch

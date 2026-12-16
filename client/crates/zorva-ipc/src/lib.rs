@@ -62,6 +62,9 @@ pub struct LocalServiceStatus {
     pub api_url: Option<String>,
     /// Timestamp of the last successful sync with the remote Web API.
     pub last_sync: Option<DateTime<Utc>>,
+    /// Configured local telemetry queue limit, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_spool_limit_bytes: Option<u64>,
 }
 
 /// A user-requested local host sample. It is not uploaded by this request.

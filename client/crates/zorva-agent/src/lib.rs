@@ -2014,6 +2014,13 @@ async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatu
         device,
         api_url: guard.api_url.clone(),
         last_sync: guard.last_sync,
+        #[cfg(target_os = "linux")]
+        telemetry_spool_limit_bytes: state
+            .telemetry_runtime
+            .as_ref()
+            .map(|runtime| runtime.spool_limit_bytes()),
+        #[cfg(not(target_os = "linux"))]
+        telemetry_spool_limit_bytes: None,
     })
 }
 
@@ -2706,6 +2713,7 @@ async fn enroll(
                 device: guard.device.clone(),
                 api_url: guard.api_url.clone(),
                 last_sync: guard.last_sync,
+                telemetry_spool_limit_bytes: None,
             },
             endpoint_changed,
         )
@@ -4357,6 +4365,35 @@ mod tests {
         let sample: zorva_ipc::LocalTelemetryMetrics = serde_json::from_slice(&body).unwrap();
         assert!(sample.memory_total > 0);
         assert!(sample.memory_used <= sample.memory_total);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_status_reports_queue_limit_and_accepts_older_status() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = ServiceConfig {
+            state_path: Some(dir.path().join("state.json")),
+            telemetry_spool_max_bytes: NonZeroU64::new(8192).unwrap(),
+            ..Default::default()
+        };
+        let mut state = test_state(&config);
+        initialize_telemetry(&mut state, &config).await;
+        assert!(
+            state.telemetry_runtime.is_some(),
+            "telemetry init: {:?}",
+            state.telemetry_init_error
+        );
+        let status = get_status(State(state)).await.0;
+        assert_eq!(status.telemetry_spool_limit_bytes, Some(8192));
+        let mut legacy = serde_json::to_value(&status).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("telemetry_spool_limit_bytes");
+        let decoded: LocalServiceStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.telemetry_spool_limit_bytes, None);
     }
 
     #[tokio::test]

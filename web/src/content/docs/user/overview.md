@@ -11,7 +11,7 @@ These commands apply to development builds that include the local protection eng
 
 ## Check telemetry on a Linux device
 
-Run `zorva-cli status` to see whether the applied policy enables metrics or
+Use `zorva status` to see if the applied policy enables metrics or
 logs, whether collection is running, and whether data is waiting to send.
 Metrics can include CPU, memory, swap, disk space, load, network byte counts,
 and uptime. A managed device can send these metrics to its administrator when

@@ -45,6 +45,11 @@ impl std::fmt::Debug for TelemetryRuntime {
 }
 
 impl TelemetryRuntime {
+    /// Maximum compressed queue size in bytes.
+    #[must_use]
+    pub const fn spool_limit_bytes(&self) -> u64 {
+        self.lifecycle.max_bytes()
+    }
     /// Construct an inactive controller.
     #[must_use]
     pub fn new(path: &Path, max_bytes: u64) -> Self {
