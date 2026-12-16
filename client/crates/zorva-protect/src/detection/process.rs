@@ -713,10 +713,11 @@ pub struct ProcessMonitorHandle {
 impl ProcessMonitorHandle {
     /// Signals the background process monitor to stop and disables its `tracefs` instance.
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.active.store(false, Ordering::Relaxed);
-        #[cfg(target_os = "linux")]
-        disable_trace_instance(&self.instance_dir);
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            self.active.store(false, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            disable_trace_instance(&self.instance_dir);
+        }
     }
 
     pub(crate) async fn shutdown_and_wait(self) {
@@ -841,12 +842,13 @@ pub(crate) async fn spawn_process_monitor_with_activity(
         let rt_handle = tokio::runtime::Handle::current();
         let active_bg = Arc::clone(&active);
         let instance_bg = instance_dir.clone();
+        let activity_stop = Arc::clone(&stop);
         active.store(true, Ordering::Relaxed);
 
         let thread = match std::thread::Builder::new()
             .name("eep-proc-monitor".to_owned())
             .spawn(move || {
-                let _activity = MonitorActivity(active_bg, instance_bg);
+                let _activity = MonitorActivity(active_bg, instance_bg, activity_stop);
                 run_trace_loop(pipe_file, &store, &cache, &stop_bg, &rt_handle);
             }) {
             Ok(thread) => thread,
@@ -870,13 +872,15 @@ pub(crate) async fn spawn_process_monitor_with_activity(
 }
 
 #[cfg(target_os = "linux")]
-struct MonitorActivity(Arc<AtomicBool>, std::path::PathBuf);
+struct MonitorActivity(Arc<AtomicBool>, std::path::PathBuf, Arc<AtomicBool>);
 
 #[cfg(target_os = "linux")]
 impl Drop for MonitorActivity {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
-        disable_trace_instance(&self.1);
+        if !self.2.swap(true, Ordering::AcqRel) {
+            self.0.store(false, Ordering::Relaxed);
+            disable_trace_instance(&self.1);
+        }
     }
 }
 
@@ -987,7 +991,7 @@ mod tests {
         let active_bg = Arc::clone(&active);
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            let _activity = MonitorActivity(active_bg, instance_path);
+            let _activity = MonitorActivity(active_bg, instance_path, Arc::clone(&stop));
             run_trace_loop(file, &store, &cache, &stop, &runtime);
         })
         .await
@@ -1054,6 +1058,34 @@ mod tests {
         };
         handle.shutdown_and_wait().await;
         assert!(finished.load(Ordering::Relaxed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopped_reader_does_not_clean_up_a_restarted_monitor() {
+        let instance = tempfile::tempdir().unwrap();
+        let tracing = instance.path().join("tracing_on");
+        std::fs::write(&tracing, "1").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let activity = MonitorActivity(
+            Arc::clone(&active),
+            instance.path().to_owned(),
+            Arc::clone(&stop),
+        );
+        let handle = ProcessMonitorHandle {
+            stop,
+            active: Arc::clone(&active),
+            instance_dir: instance.path().to_owned(),
+            thread: std::thread::spawn(|| {}),
+        };
+        handle.shutdown();
+        std::fs::write(&tracing, "1").unwrap();
+        active.store(true, Ordering::Relaxed);
+        drop(activity);
+        assert_eq!(std::fs::read_to_string(tracing).unwrap(), "1");
+        assert!(active.load(Ordering::Relaxed));
+        handle.thread.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]
