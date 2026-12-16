@@ -844,7 +844,8 @@ agent to scan `/sys/bus/usb/devices`. The agent also polls that directory every
 `ZORVA_PROTECTION_USB_INTERVAL_SECS` seconds (default 5), including when the
 hotplug subscription is unavailable. It writes a
 `usb_device_attached` event for each new device with its serial, device class
-and decision (`observe`, `allow`, `block`, `read_only` or `unknown`). Events identify the
+and decision (`observe`, `allow`, `block`, `read_only` or `unknown`). Event text
+escapes special and non-ASCII characters in device serials. Events identify the
 USB port and report interface classes. Devices with the same `VID:PID` on
 different ports are reported separately. The agent reports a reconnection when
 it observes the device absent during an earlier scan; a disconnect and reconnect

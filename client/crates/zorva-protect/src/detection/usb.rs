@@ -145,7 +145,14 @@ fn record_observations(
         });
         let decision = policy.evaluate(&device);
         tracing::info!(identity = %identity, decision = decision.as_str(), "USB device observed");
-        let serial = device.serial.as_deref().unwrap_or("-");
+        // USB serials come from the device. Escape control characters in the
+        // human-readable event so they cannot alter terminal or log output.
+        let serial = device
+            .serial
+            .as_deref()
+            .unwrap_or("-")
+            .escape_default()
+            .to_string();
         let class = device.class.as_deref().unwrap_or("-");
         let event = SecurityEvent {
             network_src_ip: None,
@@ -212,6 +219,30 @@ mod tests {
         std::fs::write(dir.join("idVendor"), "058f").unwrap();
         std::fs::write(dir.join("idProduct"), "6387").unwrap();
         std::fs::write(dir.join("serial"), "same-serial").unwrap();
+    }
+
+    #[test]
+    fn event_text_escapes_device_serial_control_characters() {
+        let store = Store::open_in_memory().unwrap();
+        let policy = UsbPolicy {
+            mode: UsbMode::Audit,
+            allowlist: vec![],
+        };
+        let device = UsbDevice {
+            location: "1-1".into(),
+            vid: "1234".into(),
+            pid: "5678".into(),
+            serial: Some("unit\n\u{1b}[31m".into()),
+            class: None,
+            interface_classes: vec![],
+            interface_classes_complete: false,
+        };
+        record_observations(&store, &policy, &mut BTreeSet::new(), vec![device]);
+        let events = store.list_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].summary.contains(r"serial unit\n\u{1b}[31m"));
+        assert!(!events[0].summary.contains('\n'));
+        assert!(!events[0].summary.contains('\u{1b}'));
     }
 
     #[test]
