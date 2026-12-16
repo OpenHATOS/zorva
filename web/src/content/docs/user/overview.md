@@ -35,7 +35,9 @@ other antivirus app. Zorva cannot confirm that app protects the computer. These 
 
 If the device encryption or restart check shows Unknown, the check lacks evidence or encryption is incomplete.
 Check **Device encryption** and **Windows Update** in Settings. Unknown is not a pass.
-If the restart check shows that the Windows Update time is in the future, the computer date or time is wrong. Correct it, then run the check again.
+Windows Update can record a future time if the clock was ahead during its last check.
+Check the date and time on the computer. Correct them only if necessary.
+Check for updates in Windows Update, then run the Zorva check again.
 
 ## Remove Zorva from a Windows computer
 
