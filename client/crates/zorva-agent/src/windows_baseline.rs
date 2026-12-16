@@ -1019,6 +1019,11 @@ mod tests {
         let excepted: BTreeSet<CheckId> = [CheckId::parse(DEFENDER_REALTIME).expect("id")]
             .into_iter()
             .collect();
+        let unknown_only = [result(DEFENDER_REALTIME, CheckStatus::Unknown)];
+        assert_eq!(
+            assess(DeviceState::Compliant, 100, &unknown_only, &excepted),
+            (DeviceState::AtRisk, 0)
+        );
         let results = [
             result(FIREWALL_ENABLED, CheckStatus::Pass),
             result(DEFENDER_REALTIME, CheckStatus::Unknown),

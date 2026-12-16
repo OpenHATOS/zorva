@@ -104,7 +104,7 @@ Deleting it removes the identity. The device then needs enrolment again. Do this
 
 ## Built-in Windows baseline
 
-When no local policy file exists at `%ProgramData%\Zorva\agent-policy.json`, the agent starts with a built-in
+A standalone agent without a policy file at `%ProgramData%\Zorva\agent-policy.json` uses the built-in
 Windows baseline. The baseline runs in report mode. It reads settings only and never changes them.
 
 | Check | Setting | Result in this release |
@@ -126,10 +126,12 @@ Check the settings in Windows Security. The status view shows a next step for ea
 The baseline targets Home, Pro and Enterprise on Windows 10 22H2 (build 19045) and Windows 11
 (build 22000 and later). These rules describe applicability. Client testing is still in progress.
 
-A computer with no assessed check, or with an Unknown or Error check, is never reported as compliant.
-Its score is 0 until at least one check gives Pass or Fail.
+The local score is 0 until at least one active check gives Pass or Fail.
+An Unknown or Error result puts the device at risk unless the check has an active exception.
+An exception does not change the underlying result or count as evidence.
 
-A local policy file replaces the baseline. Zorva then runs only the checks that the file lists.
+On a standalone device, a local policy file replaces the baseline. Zorva runs only the checks in the file.
+A managed device uses the verified policy from its manager. While it waits for its first policy, it does not select the standalone baseline.
 
 ## Check the result
 

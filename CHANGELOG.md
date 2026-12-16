@@ -40,7 +40,7 @@ release.
 - Built-in Windows baseline in report mode with four checks:
   `windows.firewall.enabled`, `windows.defender.realtime`,
   `windows.disk.protected` and `windows.update.restart`. The agent applies it
-  on a Windows computer when no local policy file exists. Every check reports
+  on a standalone Windows computer without a local policy file. Every check reports
   Unknown in this release because no native reader exists yet. Unknown is never
   a pass. The status view shows each result with a local next step.
 

@@ -219,10 +219,10 @@ pub fn default_checks() -> Vec<ResolvedCheck> {
 /// The RFC-0002 § 8 scoring gives a 24-hour grace to `Unknown` and `Error`, and
 /// gives a score of 100 when there is no weight. Windows does neither:
 /// - A check that is not resolved (`Unknown` or `Error`, not excepted) is at risk at once.
-/// - With no assessed check (no `Pass`, `Fail` or excepted result), the device is
+/// - With no assessed check (no `Pass` or `Fail`), the device is
 ///   at risk and its score is 0.
 ///
-/// `Pass` and `Fail` results, and excepted results, count as assessed.
+/// An exception can excuse a missing result, but cannot supply evidence.
 /// Other platforms do not use this function.
 #[must_use]
 pub fn assess(
@@ -231,37 +231,21 @@ pub fn assess(
     results: &[CheckResult],
     excepted: &BTreeSet<CheckId>,
 ) -> (DeviceState, u8) {
-    let mut assessed: u32 = 0;
+    let mut assessed = false;
     let mut unresolved = false;
-    for result in results {
-        if result.mode == CheckMode::Off || result.status == CheckStatus::NotApplicable {
-            continue;
-        }
-        let accepted = excepted.contains(&result.check_id);
+    for result in results.iter().filter(|r| r.mode != CheckMode::Off) {
         match result.status {
-            CheckStatus::Pass | CheckStatus::Fail => assessed = assessed.saturating_add(1),
-            CheckStatus::Unknown | CheckStatus::Error if accepted => {
-                assessed = assessed.saturating_add(1);
+            CheckStatus::Pass | CheckStatus::Fail => assessed = true,
+            CheckStatus::Unknown | CheckStatus::Error => {
+                unresolved |= !excepted.contains(&result.check_id);
             }
-            CheckStatus::Unknown | CheckStatus::Error => unresolved = true,
             CheckStatus::NotApplicable => {}
         }
     }
-    if assessed == 0 {
-        let state = match base_state {
-            DeviceState::Stale => DeviceState::Stale,
-            DeviceState::NonCompliant => DeviceState::NonCompliant,
-            DeviceState::Compliant | DeviceState::AtRisk => DeviceState::AtRisk,
-        };
-        return (state, 0);
-    }
-    if unresolved {
-        let state = match base_state {
-            DeviceState::Stale => DeviceState::Stale,
-            DeviceState::NonCompliant => DeviceState::NonCompliant,
-            DeviceState::Compliant | DeviceState::AtRisk => DeviceState::AtRisk,
-        };
-        return (state, base_score);
-    }
-    (base_state, base_score)
+    let state = if (!assessed || unresolved) && base_state == DeviceState::Compliant {
+        DeviceState::AtRisk
+    } else {
+        base_state
+    };
+    (state, if assessed { base_score } else { 0 })
 }
