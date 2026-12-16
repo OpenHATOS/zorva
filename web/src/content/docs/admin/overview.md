@@ -1666,6 +1666,9 @@ queued delivery in the same transaction as its protection event. Pending and
 dead deliveries survive server restarts. The development-only in-memory store
 loses its queue when the server stops.
 
+If a stored event cannot be decoded, delivery retries and then moves to the
+dead-letter list. The original event remains stored for investigation.
+
 Delivery is at least once: a server restart after the receiver accepts an
 event but before the server records success can cause a duplicate. Receivers
 should deduplicate events by device ID and event ID. Events received while
