@@ -1186,7 +1186,30 @@ mod tests {
     #[tokio::test]
     #[cfg(target_os = "linux")]
     #[ignore = "requires a disposable user and network namespace with ip, wg, and WireGuard"]
-    async fn invalid_codes_do_not_change_real_wireguard_peers() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests public enrollment and real peer state together"
+    )]
+    async fn public_router_rejected_codes_do_not_change_real_wireguard_peers() {
+        async fn send(
+            app: &axum::Router,
+            token: &str,
+            pin: &str,
+            request: &zorva_core::CsrEnrollRequest,
+        ) -> StatusCode {
+            app.clone()
+                .oneshot(
+                    Request::post("/api/v1/enroll/csr")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-enrollment-token", token)
+                        .header("x-enrollment-ca-pin", pin)
+                        .body(Body::from(serde_json::to_vec(request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
         let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
         assert_ne!(
             std::path::PathBuf::from(parent),
@@ -1211,6 +1234,21 @@ mod tests {
         let mut config = state.public_enroll().unwrap().clone();
         config.wireguard_interface = Some("zv-enroll".to_owned());
         state.set_public_enroll(std::sync::Arc::new(config));
+        let app = crate::build_public_enroll_router(state.clone());
+        for (method, uri) in [("GET", "/api/v1/devices"), ("POST", "/api/v1/sync")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
         let pin = sha256_fingerprint_hex(state.device_ca.ca_cert_der());
         let make_request = |key_byte| {
             let id = DeviceId::new();
@@ -1253,28 +1291,27 @@ mod tests {
                 },
             );
         }
-        assert!(matches!(
-            enroll_code_csr(&state, "unknown-token", &pin, make_request(1)).await,
-            Err(ApiError::Unauthorized(_))
-        ));
+        assert_eq!(
+            send(&app, "unknown-token", &pin, &make_request(1)).await,
+            StatusCode::UNAUTHORIZED
+        );
         for token in ["expired-token", "used-token"] {
-            assert!(matches!(
-                enroll_code_csr(&state, token, &pin, make_request(1)).await,
-                Err(ApiError::Forbidden(_))
-            ));
+            assert_eq!(
+                send(&app, token, &pin, &make_request(1)).await,
+                StatusCode::FORBIDDEN
+            );
         }
         assert_eq!(peers(), Vec::<u8>::new());
-        assert!(
-            enroll_code_csr(&state, "valid-token", &pin, make_request(1))
-                .await
-                .is_ok()
+        assert_eq!(
+            send(&app, "valid-token", &pin, &make_request(1)).await,
+            StatusCode::CREATED
         );
         let expected = peers();
         assert_ne!(expected, Vec::<u8>::new());
-        assert!(matches!(
-            enroll_code_csr(&state, "valid-token", &pin, make_request(2)).await,
-            Err(ApiError::Forbidden(_))
-        ));
+        assert_eq!(
+            send(&app, "valid-token", &pin, &make_request(2)).await,
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(peers(), expected);
     }
 
