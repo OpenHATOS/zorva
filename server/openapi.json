@@ -5337,6 +5337,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Browser-bound OIDC state cookie",
+            "in": "cookie",
+            "name": "__Host-zorva_oidc_state",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -5357,6 +5366,9 @@
                 }
               }
             }
+          },
+          "303": {
+            "description": "Browser sign-in completed; redirect to console"
           },
           "400": {
             "description": "OIDC provider not configured"
@@ -5385,7 +5397,15 @@
                 }
               }
             },
-            "description": "Authorization URL and single-use state"
+            "description": "Authorization URL and single-use state",
+            "headers": {
+              "Set-Cookie": {
+                "description": "Short-lived browser-bound login state",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "description": "OIDC provider not configured or authorization URL invalid"

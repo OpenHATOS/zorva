@@ -89,8 +89,8 @@ export function useMdmApi() {
     return info
   }
 
-  async function startOidcLogin(): Promise<{ auth_url: string; state: string }> {
-    return apiFetch<{ auth_url: string; state: string }>('/api/v1/auth/oidc/login')
+  async function startOidcLogin(): Promise<{ authorize_url: string; state: string }> {
+    return apiFetch<{ authorize_url: string; state: string }>('/api/v1/auth/oidc/login')
   }
 
   async function logout(): Promise<void> {

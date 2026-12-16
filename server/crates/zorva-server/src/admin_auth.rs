@@ -20,6 +20,7 @@ use zorva_core::{
 
 /// Cookie name holding the opaque admin session token.
 pub const SESSION_COOKIE_NAME: &str = "mdm_session";
+const OIDC_STATE_COOKIE_NAME: &str = "__Host-zorva_oidc_state";
 /// Idle timeout for admin sessions (30 minutes).
 const SESSION_IDLE_MINUTES: i64 = 30;
 /// Bootstrap setup token lifetime (1 hour).
@@ -687,12 +688,11 @@ pub(crate) struct OidcLoginStartResponse {
 }
 
 #[utoipa::path(get, path = "/api/v1/auth/oidc/login",
-    responses((status = 200, description = "Authorization URL and single-use state", body = OidcLoginStartSchema),
+    responses((status = 200, description = "Authorization URL and single-use state", body = OidcLoginStartSchema,
+               headers(("Set-Cookie" = String, description = "Short-lived browser-bound login state"))),
               (status = 400, description = "OIDC provider not configured or authorization URL invalid"),
               (status = 500, description = "State or random generation failure")))]
-pub(crate) async fn oidc_login_start(
-    State(state): State<AppState>,
-) -> Result<Json<OidcLoginStartResponse>, ApiError> {
+pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Response, ApiError> {
     let Some(ref oidc) = state.oidc else {
         return Err(ApiError::BadRequest(
             "OIDC provider not configured".to_owned(),
@@ -738,10 +738,20 @@ pub(crate) async fn oidc_login_start(
         .append_pair("redirect_uri", &oidc.redirect_uri)
         .append_pair("scope", "openid email profile")
         .append_pair("state", &nonce);
-    Ok(Json(OidcLoginStartResponse {
+    let cookie = HeaderValue::from_str(&format!(
+        "{OIDC_STATE_COOKIE_NAME}={nonce}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"
+    ))
+    .map_err(|_| ApiError::Internal)?;
+    let mut response = Json(OidcLoginStartResponse {
         authorize_url: url.into(),
         state: nonce,
-    }))
+    })
+    .into_response();
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -758,16 +768,58 @@ struct OidcUserInfoResponse {
     name: Option<String>,
 }
 
+fn oidc_state_matches_browser(headers: &HeaderMap, state: &str) -> bool {
+    let mut cookies = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .filter(|(name, _)| name.trim() == OIDC_STATE_COOKIE_NAME)
+        .map(|(_, value)| value.trim());
+    cookies.next() == Some(state) && cookies.next().is_none()
+}
+
+fn oidc_browser_response(headers: &HeaderMap, mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "__Host-zorva_oidc_state=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+        ),
+    );
+    if headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|item| item.trim().split(';').next() == Some("text/html"))
+        })
+    {
+        *response.status_mut() = StatusCode::SEE_OTHER;
+        response
+            .headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static("/"));
+    }
+    response
+}
+
 #[utoipa::path(get, path = "/api/v1/auth/oidc/callback",
     params(("code" = String, Query, description = "Provider authorization code"),
-           ("state" = String, Query, description = "Single-use login state")),
+           ("state" = String, Query, description = "Single-use login state"),
+           ("__Host-zorva_oidc_state" = String, Cookie, description = "Browser-bound OIDC state cookie")),
     responses((status = 200, description = "Administrator session issued", body = AdminSessionSchema,
                headers(("Set-Cookie" = String, description = "Secure administrator session cookie"))),
+              (status = 303, description = "Browser sign-in completed; redirect to console"),
               (status = 400, description = "OIDC provider not configured"),
               (status = 401, description = "Invalid state, token exchange or user information"),
               (status = 500, description = "Store or session failure")))]
 pub(crate) async fn oidc_callback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
 ) -> Result<Response, ApiError> {
     let Some(ref oidc) = state.oidc else {
@@ -775,6 +827,11 @@ pub(crate) async fn oidc_callback(
             "OIDC provider not configured".to_owned(),
         ));
     };
+    if !oidc_state_matches_browser(&headers, &query.state) {
+        return Err(ApiError::Unauthorized(
+            "OIDC state does not match browser".to_owned(),
+        ));
+    }
     let expiry = match &state.store {
         DeviceStore::Memory(mem) => mem
             .write()
@@ -847,7 +904,8 @@ pub(crate) async fn oidc_callback(
         "OIDC sign-in",
     )
     .await;
-    issue_session_response(&state.store, user, StatusCode::OK).await
+    let response = issue_session_response(&state.store, user, StatusCode::OK).await?;
+    Ok(oidc_browser_response(&headers, response))
 }
 
 async fn upsert_oidc_admin(

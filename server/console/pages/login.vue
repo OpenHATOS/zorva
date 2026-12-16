@@ -57,7 +57,7 @@ async function signInWithOidc() {
   errorMessage.value = null
   try {
     const res = await startOidcLogin()
-    window.location.href = res.auth_url
+    window.location.href = res.authorize_url
   } catch (err: unknown) {
     errorMessage.value = err instanceof Error ? err.message : 'Unable to start OIDC login.'
   } finally {

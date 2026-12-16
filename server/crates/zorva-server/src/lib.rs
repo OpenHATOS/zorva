@@ -4458,7 +4458,7 @@ mod tests {
         let params = spec["paths"]["/api/v1/auth/oidc/callback"]["get"]["parameters"]
             .as_array()
             .unwrap();
-        for name in ["code", "state"] {
+        for name in ["code", "state", "__Host-zorva_oidc_state"] {
             assert!(
                 params
                     .iter()
@@ -7962,6 +7962,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests the complete OIDC browser callback flow"
+    )]
     async fn oidc_login_against_mock_provider_creates_session() {
         let mock_app = Router::new()
             .route(
@@ -8008,6 +8012,16 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(start.status(), StatusCode::OK);
+        let set_cookie = start.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.contains("HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"));
+        assert_eq!(start.headers()[header::CACHE_CONTROL], "no-store");
+        let state_cookie = start.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
         let start_val: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(start.into_body(), 16 * 1024)
                 .await
@@ -8029,19 +8043,55 @@ mod tests {
         assert_eq!(params.get("scope").unwrap(), "openid email profile");
         assert_eq!(params.get("state").unwrap(), state_nonce);
 
-        let cb = app
+        let missing_cookie = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!(
                         "/api/v1/auth/oidc/callback?code=abc&state={state_nonce}"
                     ))
                     .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_cookie.status(), StatusCode::UNAUTHORIZED);
+        for cookie in [
+            "__Host-zorva_oidc_state=wrong".to_owned(),
+            format!("{state_cookie}; {state_cookie}"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/v1/auth/oidc/callback?code=abc&state={state_nonce}"
+                        ))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let cb = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/auth/oidc/callback?code=abc&state={state_nonce}"
+                    ))
+                    .header(header::COOKIE, state_cookie)
+                    .header(header::ACCEPT, "text/html,application/xhtml+xml")
+                    .body(Body::empty())
                     .expect("req"),
             )
             .await
             .expect("call");
-        assert_eq!(cb.status(), StatusCode::OK);
+        assert_eq!(cb.status(), StatusCode::SEE_OTHER);
+        assert_eq!(cb.headers()[header::LOCATION], "/");
         assert!(cb.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(cb.headers().get_all(header::SET_COOKIE).iter().count(), 2);
     }
 
     #[tokio::test]
@@ -8126,6 +8176,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let state_cookie = start.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
             let body = axum::body::to_bytes(start.into_body(), 16 * 1024)
                 .await
                 .unwrap();
@@ -8137,6 +8194,7 @@ mod tests {
                         .uri(format!(
                             "/api/v1/auth/oidc/callback?code=test&state={nonce}"
                         ))
+                        .header(header::COOKIE, state_cookie)
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -8234,6 +8292,7 @@ mod tests {
                 .uri(format!(
                     "/api/v1/auth/oidc/callback?code=test&state={nonce}"
                 ))
+                .header(header::COOKIE, format!("__Host-zorva_oidc_state={nonce}"))
                 .body(Body::empty())
                 .unwrap()
         };
