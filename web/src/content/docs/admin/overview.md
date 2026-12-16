@@ -314,6 +314,11 @@ OIDC sign-in requires HTTPS and a browser that accepts the short-lived secure
 state cookie. The callback must return to the same browser that started sign-in.
 Starting another OIDC sign-in in that browser replaces the pending state cookie.
 After a successful browser callback, the server redirects to the console.
+The provider must support PKCE with the `S256` challenge method. The verifier
+is stored with the single-use login state, which expires after ten minutes.
+Expired records are removed when the next sign-in starts.
+Database migration 32 adds the verifier field; sign-ins started before the
+upgrade must start again.
 The provider's user-info response must succeed and include a non-empty email
 with `email_verified: true`; otherwise sign-in fails. Configure the provider
 to supply that claim before upgrading. Accounts are currently matched by email,

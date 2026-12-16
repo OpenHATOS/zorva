@@ -6,6 +6,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -195,7 +196,7 @@ pub(crate) struct AdminAuthMemory {
     pub sessions: HashMap<String, StoredSession>,
     pub bootstrap_tokens: HashMap<String, StoredBootstrapToken>,
     pub challenges: HashMap<String, StoredChallenge>,
-    pub oidc_states: HashMap<String, DateTime<Utc>>,
+    pub oidc_states: HashMap<String, (DateTime<Utc>, String)>,
     pub audit_events: Vec<AdminAuditEvent>,
 }
 
@@ -708,6 +709,9 @@ pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Re
         ));
     }
     let nonce = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let verifier = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
     let expires_at = Utc::now() + ChronoDuration::minutes(10);
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -715,20 +719,21 @@ pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Re
             guard
                 .admin_auth
                 .oidc_states
-                .retain(|_, expiry| *expiry > Utc::now());
+                .retain(|_, (expiry, _)| *expiry > Utc::now());
             guard
                 .admin_auth
                 .oidc_states
-                .insert(nonce.clone(), expires_at);
+                .insert(nonce.clone(), (expires_at, verifier.clone()));
         }
         DeviceStore::Postgres(pool) => {
             sqlx::query("DELETE FROM admin_oidc_states WHERE expires_at <= now()")
                 .execute(pool)
                 .await
                 .map_err(|_| ApiError::Internal)?;
-            sqlx::query("INSERT INTO admin_oidc_states (state_hash, expires_at) VALUES ($1, $2)")
+            sqlx::query("INSERT INTO admin_oidc_states (state_hash, expires_at, code_verifier) VALUES ($1, $2, $3)")
                 .bind(hash_token_hex(&nonce))
                 .bind(expires_at)
+                .bind(&verifier)
                 .execute(pool)
                 .await
                 .map_err(|_| ApiError::Internal)?;
@@ -739,7 +744,9 @@ pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Re
         .append_pair("client_id", &oidc.client_id)
         .append_pair("redirect_uri", &oidc.redirect_uri)
         .append_pair("scope", "openid email profile")
-        .append_pair("state", &nonce);
+        .append_pair("state", &nonce)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
     let cookie = HeaderValue::from_str(&format!(
         "{OIDC_STATE_COOKIE_NAME}={nonce}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"
     ))
@@ -862,26 +869,27 @@ pub(crate) async fn oidc_callback(
             "OIDC state does not match browser".to_owned(),
         ));
     }
-    let expiry = match &state.store {
+    let login_state = match &state.store {
         DeviceStore::Memory(mem) => mem
             .write()
             .await
             .admin_auth
             .oidc_states
             .remove(&query.state),
-        DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, DateTime<Utc>>(
-            "DELETE FROM admin_oidc_states WHERE state_hash = $1 RETURNING expires_at",
+        DeviceStore::Postgres(pool) => sqlx::query_as::<_, (DateTime<Utc>, Option<String>)>(
+            "DELETE FROM admin_oidc_states WHERE state_hash = $1 RETURNING expires_at, code_verifier",
         )
         .bind(hash_token_hex(&query.state))
         .fetch_optional(pool)
         .await
-        .map_err(|_| ApiError::Internal)?,
+        .map_err(|_| ApiError::Internal)?
+        .and_then(|(expires, verifier)| verifier.map(|verifier| (expires, verifier))),
     };
-    if expiry.is_none_or(|expires| expires <= Utc::now()) {
+    let Some((_, verifier)) = login_state.filter(|(expires, _)| *expires > Utc::now()) else {
         return Err(ApiError::Unauthorized(
             "invalid or expired OIDC state".to_owned(),
         ));
-    }
+    };
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -896,6 +904,7 @@ pub(crate) async fn oidc_callback(
             ("redirect_uri", oidc.redirect_uri.as_str()),
             ("client_id", oidc.client_id.as_str()),
             ("client_secret", oidc.client_secret.as_str()),
+            ("code_verifier", verifier.as_str()),
         ])
         .send()
         .await

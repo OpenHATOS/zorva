@@ -7967,10 +7967,23 @@ mod tests {
         reason = "tests the complete OIDC browser callback flow"
     )]
     async fn oidc_login_against_mock_provider_creates_session() {
+        use base64::Engine as _;
+        let seen_verifier = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let captured = seen_verifier.clone();
         let mock_app = Router::new()
             .route(
                 "/token",
-                post(|| async { Json(serde_json::json!({ "access_token": "tok-123" })) }),
+                post(
+                    move |axum::extract::Form(form): axum::extract::Form<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let captured = captured.clone();
+                        async move {
+                            *captured.lock().unwrap() = form.get("code_verifier").cloned();
+                            Json(serde_json::json!({ "access_token": "tok-123" }))
+                        }
+                    },
+                ),
             )
             .route(
                 "/userinfo",
@@ -8042,6 +8055,7 @@ mod tests {
         );
         assert_eq!(params.get("scope").unwrap(), "openid email profile");
         assert_eq!(params.get("state").unwrap(), state_nonce);
+        assert_eq!(params.get("code_challenge_method").unwrap(), "S256");
 
         let missing_cookie = app
             .clone()
@@ -8092,6 +8106,15 @@ mod tests {
         assert_eq!(cb.headers()[header::LOCATION], "/");
         assert!(cb.headers().contains_key(header::SET_COOKIE));
         assert_eq!(cb.headers().get_all(header::SET_COOKIE).iter().count(), 2);
+        let verifier = seen_verifier
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("PKCE verifier");
+        assert_ne!(verifier, state_nonce);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
+        assert_eq!(params.get("code_challenge"), Some(&challenge));
     }
 
     #[tokio::test]
@@ -8276,6 +8299,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests OIDC state replay, expiry and migration together"
+    )]
     async fn postgres_oidc_state_is_single_use_and_expires() {
         let email = format!("{}@example.test", Uuid::new_v4());
         let mock_app = Router::new()
@@ -8369,6 +8396,17 @@ mod tests {
         };
         sqlx::query("UPDATE admin_oidc_states SET expires_at = now() - interval '1 second' WHERE state_hash = $1")
             .bind(hash_token_hex(expired)).execute(pool).await.unwrap();
+        let legacy = "pre-pkce-state";
+        sqlx::query("INSERT INTO admin_oidc_states (state_hash, expires_at) VALUES ($1, now() + interval '5 minutes')")
+            .bind(hash_token_hex(legacy)).execute(pool).await.unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(callback(legacy))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             app.oneshot(callback(expired)).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
