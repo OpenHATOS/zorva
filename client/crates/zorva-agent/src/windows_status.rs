@@ -63,6 +63,9 @@ fn shared_categories(state: &ServiceState, guard: &InnerState) -> Vec<String> {
         "device status and facts".to_owned(),
         "check results".to_owned(),
     ];
+    if guard.device.platform == zorva_core::Platform::Windows {
+        shared.push("Windows edition, build, architecture and agent capabilities".to_owned());
+    }
     if host::runs_linux_providers(host::detect_platform()) {
         if guard.packages.is_some() {
             shared.push("package inventory".to_owned());

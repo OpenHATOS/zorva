@@ -18,6 +18,7 @@
 //! expected shape gives a failed gap for every probe. This module contains no
 //! `unsafe` code.
 
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -28,6 +29,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Datelike, Utc};
 use serde::Deserialize;
 use zorva_core::windows_baseline::{WindowsEdition, WindowsHost};
+use zorva_core::{AGENT_PROTOCOL_VERSION, AgentDetails, CAPABILITY_CHECKS_EVALUATE, Platform};
 
 use crate::windows_baseline::{
     DefenderMode, DefenderState, DiskProtection, DiskState, EncryptionProgress, EvidenceGap,
@@ -80,6 +82,8 @@ $hostInfo = Get-Section {
         edition_id = $v.EditionID
         installation_type = $v.InstallationType
         build = $v.CurrentBuildNumber
+        ubr = $v.UBR
+        architecture = $(if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE })
     }
 }
 $firewall = Get-Section {
@@ -159,6 +163,40 @@ pub struct NativeSnapshot {
     pub disk: Probe<DiskState>,
     /// Restart state and the time of the last Windows Update assessment.
     pub update: Probe<UpdateState>,
+    /// Build identity for the agent details. It does not change the baseline `host` probe.
+    /// `None` when the host section did not give a complete identity.
+    pub identity: Option<HostIdentity>,
+    /// Time at which the reader started the script run. `None` when no script ran.
+    pub observed_at: Option<DateTime<Utc>>,
+}
+
+/// Build identity of the Windows host, read from the same registry key as the baseline.
+///
+/// The edition is kept as the raw `EditionID`, for example `EnterpriseS` for LTSC. The
+/// baseline maps editions to its own labels, and that mapping is not changed here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostIdentity {
+    /// Raw `EditionID` from the registry.
+    pub edition_id: String,
+    /// Build number, from `CurrentBuildNumber`.
+    pub build: u32,
+    /// Revision within the build, from `UBR`. `None` when the registry has no value.
+    pub revision: Option<u32>,
+    /// Processor architecture label: `x64`, `arm64` or `x86`. `None` for any other text.
+    pub architecture: Option<String>,
+}
+
+/// Maps the processor architecture text from the environment to a label.
+///
+/// Only the three recognized processor types give a label. Any other text gives `None`.
+#[must_use]
+pub fn architecture_label(text: &str) -> Option<&'static str> {
+    match text {
+        "AMD64" => Some("x64"),
+        "ARM64" => Some("arm64"),
+        "x86" => Some("x86"),
+        _ => None,
+    }
 }
 
 impl NativeSnapshot {
@@ -171,6 +209,8 @@ impl NativeSnapshot {
             defender: Probe::Gap(gap),
             disk: Probe::Gap(gap),
             update: Probe::Gap(gap),
+            identity: None,
+            observed_at: None,
         }
     }
 }
@@ -235,6 +275,12 @@ struct RawHost {
     edition_id: Option<String>,
     installation_type: Option<String>,
     build: Option<String>,
+    /// Revision (`UBR`). Optional, so an older registry layout does not fail the baseline.
+    #[serde(default)]
+    ubr: Option<u32>,
+    /// Processor architecture text. Optional, like the revision.
+    #[serde(default)]
+    architecture: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -348,6 +394,22 @@ fn host_probe(raw: RawHost) -> Probe<WindowsHost> {
     })
 }
 
+/// Build identity from the host section. Any missing required value gives `None`.
+fn identity_from(raw: &RawHost) -> Option<HostIdentity> {
+    let edition_id = raw.edition_id.clone()?;
+    let build = raw.build.as_deref()?.trim().parse::<u32>().ok()?;
+    Some(HostIdentity {
+        edition_id,
+        build,
+        revision: raw.ubr,
+        architecture: raw
+            .architecture
+            .as_deref()
+            .and_then(architecture_label)
+            .map(str::to_owned),
+    })
+}
+
 fn firewall_probe(raw: RawFirewall) -> Probe<Vec<FirewallProfileState>> {
     let (Some(domain), Some(private), Some(public)) = (raw.domain, raw.private, raw.public) else {
         return Probe::Gap(EvidenceGap::Failed);
@@ -392,7 +454,13 @@ pub fn parse_snapshot(text: &str) -> NativeSnapshot {
     let Ok(raw) = serde_json::from_str::<RawSnapshot>(text) else {
         return NativeSnapshot::all_gaps(EvidenceGap::Failed);
     };
+    let identity = match &raw.host {
+        Section::Value(host) => identity_from(host),
+        Section::Error { .. } => None,
+    };
     NativeSnapshot {
+        identity,
+        observed_at: None,
         host: section(raw.host, host_probe),
         firewall: section(raw.firewall, firewall_probe),
         defender: section(raw.defender, defender_probe),
@@ -504,18 +572,61 @@ pub fn invalidate_snapshot() {
 }
 
 /// Runs the script on Windows. Any failure gives a gap for every probe.
+///
+/// The observation time is taken before the script starts, so it is never later than
+/// the facts that the script read.
 #[cfg(windows)]
 fn read_device() -> NativeSnapshot {
-    match run_script(SCRIPT) {
+    let observed_at = Utc::now();
+    let mut snapshot = match run_script(SCRIPT) {
         Ok(text) => parse_snapshot(&text),
         Err(()) => NativeSnapshot::all_gaps(EvidenceGap::Failed),
-    }
+    };
+    snapshot.observed_at = Some(observed_at);
+    snapshot
 }
 
 /// This build is not Windows, so no reader exists.
 #[cfg(not(windows))]
 fn read_device() -> NativeSnapshot {
     NativeSnapshot::all_gaps(EvidenceGap::NotImplemented)
+}
+
+/// Agent details for a device, from a native snapshot.
+///
+/// Only a Windows device gets details, and only when the snapshot has a complete host
+/// identity and an observation time. The agent reports the checks it evaluates and
+/// advertises no enforcement. Without a snapshot, or on any other platform, the result
+/// is `None`, and the device is treated as a legacy peer.
+///
+/// A label that the server would refuse is dropped, and the rest is still sent. A value
+/// that fails validation with no label is not sent.
+#[must_use]
+pub fn agent_details(
+    platform: Platform,
+    snapshot: Option<&NativeSnapshot>,
+) -> Option<AgentDetails> {
+    if platform != Platform::Windows {
+        return None;
+    }
+    let snapshot = snapshot?;
+    let identity = snapshot.identity.as_ref()?;
+    let observed_at = snapshot.observed_at?;
+    let mut details = AgentDetails {
+        protocol_version: AGENT_PROTOCOL_VERSION,
+        observed_at,
+        edition: Some(identity.edition_id.clone()),
+        build: Some(identity.build),
+        revision: identity.revision,
+        architecture: identity.architecture.clone(),
+        report_capabilities: BTreeSet::from([CAPABILITY_CHECKS_EVALUATE.to_owned()]),
+        enforcement_capabilities: BTreeSet::new(),
+    };
+    if details.validate().is_err() {
+        details.edition = None;
+    }
+    details.validate().ok()?;
+    Some(details)
 }
 
 /// Runs the fixed script with Windows PowerShell from the system folder.
@@ -1234,6 +1345,12 @@ mod tests {
             }),
             "{snapshot:?}"
         );
+        let details = super::agent_details(zorva_core::Platform::Windows, Some(&snapshot))
+            .expect("native Windows inventory");
+        assert_eq!(details.build, Some(expected_build));
+        assert!(details.edition.is_some() && details.revision.is_some());
+        assert_eq!(details.architecture.as_deref(), Some("x64"));
+        assert!(details.enforcement_capabilities.is_empty());
         // The disk and restart probes must read the runner or give a stated gap. Never NotImplemented.
         assert_ne!(
             snapshot.disk,
@@ -1260,5 +1377,155 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_identity_tests {
+    use super::*;
+    use chrono::TimeZone as _;
+    use zorva_core::{AGENT_PROTOCOL_VERSION, CAPABILITY_CHECKS_EVALUATE, Platform};
+
+    /// Windows 10 Enterprise LTSC 2021 (build 19044). `EnterpriseS` is the raw edition ID.
+    const LTSC: &str = r#"{"host":{"edition_id":"EnterpriseS","installation_type":"Client","build":"19044","ubr":4946,"architecture":"AMD64"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":1},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":null}}"#;
+
+    fn observed() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap()
+    }
+
+    fn snapshot_at(text: &str) -> NativeSnapshot {
+        let mut snapshot = parse_snapshot(text);
+        snapshot.observed_at = Some(observed());
+        snapshot
+    }
+
+    #[test]
+    fn host_identity_keeps_the_raw_edition_id_revision_and_architecture() {
+        let snapshot = snapshot_at(LTSC);
+
+        assert_eq!(
+            snapshot.identity,
+            Some(HostIdentity {
+                edition_id: "EnterpriseS".to_owned(),
+                build: 19044,
+                revision: Some(4946),
+                architecture: Some("x64".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn baseline_host_probe_is_unchanged_by_the_identity_fields() {
+        // EnterpriseS is not a qualified baseline edition, so the baseline still reports it
+        // as unrecognized, exactly as before the identity fields existed.
+        assert_eq!(
+            parse_snapshot(LTSC).host,
+            Probe::Observed(WindowsHost {
+                edition: WindowsEdition::Unrecognized,
+                build: 19044,
+            })
+        );
+    }
+
+    #[test]
+    fn missing_revision_and_architecture_stay_absent() {
+        let text = LTSC
+            .replace(r#""ubr":4946"#, r#""ubr":null"#)
+            .replace(r#","architecture":"AMD64""#, "");
+        let snapshot = snapshot_at(&text);
+
+        let identity = snapshot.identity.expect("identity still observed");
+        assert_eq!(identity.revision, None);
+        assert_eq!(identity.architecture, None);
+    }
+
+    #[test]
+    fn unknown_architecture_text_is_not_reported() {
+        let text = LTSC.replace(r#""architecture":"AMD64""#, r#""architecture":"IA64""#);
+
+        assert_eq!(
+            snapshot_at(&text).identity.and_then(|i| i.architecture),
+            None
+        );
+    }
+
+    #[test]
+    fn architecture_labels_map_the_three_supported_processors() {
+        assert_eq!(architecture_label("AMD64"), Some("x64"));
+        assert_eq!(architecture_label("ARM64"), Some("arm64"));
+        assert_eq!(architecture_label("x86"), Some("x86"));
+        assert_eq!(architecture_label("IA64"), None);
+        assert_eq!(architecture_label(""), None);
+    }
+
+    #[test]
+    fn failed_host_section_gives_no_identity() {
+        let text = LTSC.replace(
+            r#""host":{"edition_id":"EnterpriseS","installation_type":"Client","build":"19044","ubr":4946,"architecture":"AMD64"}"#,
+            r#""host":{"error":"failed"}"#,
+        );
+
+        assert!(snapshot_at(&text).identity.is_none());
+    }
+
+    #[test]
+    fn windows_snapshot_becomes_report_only_agent_details_with_the_read_time() {
+        let snapshot = snapshot_at(LTSC);
+
+        let details = agent_details(Platform::Windows, Some(&snapshot))
+            .expect("a Windows snapshot with a host identity gives details");
+
+        assert_eq!(details.protocol_version, AGENT_PROTOCOL_VERSION);
+        assert_eq!(details.observed_at, observed());
+        assert_eq!(details.edition.as_deref(), Some("EnterpriseS"));
+        assert_eq!(details.build, Some(19044));
+        assert_eq!(details.revision, Some(4946));
+        assert_eq!(details.architecture.as_deref(), Some("x64"));
+        assert_eq!(
+            details.report_capabilities,
+            BTreeSet::from([CAPABILITY_CHECKS_EVALUATE.to_owned()])
+        );
+        assert!(
+            details.enforcement_capabilities.is_empty(),
+            "the Windows agent advertises no enforcement"
+        );
+        assert_eq!(details.validate(), Ok(()));
+    }
+
+    #[test]
+    fn non_windows_platform_sends_no_agent_details() {
+        let snapshot = snapshot_at(LTSC);
+
+        assert_eq!(agent_details(Platform::Fedora, Some(&snapshot)), None);
+        assert_eq!(agent_details(Platform::Hatos, Some(&snapshot)), None);
+    }
+
+    #[test]
+    fn missing_snapshot_sends_no_agent_details() {
+        assert_eq!(agent_details(Platform::Windows, None), None);
+    }
+
+    #[test]
+    fn missing_observation_time_sends_no_agent_details() {
+        let mut snapshot = parse_snapshot(LTSC);
+        snapshot.observed_at = None;
+
+        assert_eq!(agent_details(Platform::Windows, Some(&snapshot)), None);
+    }
+
+    #[test]
+    fn invalid_edition_label_is_omitted_and_the_rest_is_still_sent() {
+        let text = LTSC.replace(
+            r#""edition_id":"EnterpriseS""#,
+            r#""edition_id":"Enter prise!""#,
+        );
+        let snapshot = snapshot_at(&text);
+
+        let details = agent_details(Platform::Windows, Some(&snapshot))
+            .expect("details still sent without the edition label");
+
+        assert_eq!(details.edition, None);
+        assert_eq!(details.build, Some(19044));
+        assert_eq!(details.validate(), Ok(()));
     }
 }

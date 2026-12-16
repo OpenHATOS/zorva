@@ -16,6 +16,8 @@ Run `zorva-cli status` to see this information again.
 If the service is unavailable, ask your administrator to check `ZorvaAgent`.
 An empty list of checks does not mean that your computer complies with policy.
 
+On a managed Windows computer, the agent can share the Windows edition, build, revision, processor architecture, observation time and supported actions with the manager.
+
 On a standalone computer, the built-in baseline checks the firewall, Microsoft Defender, device encryption
 and Windows Update restarts. It names each firewall profile that is off. If Defender is passive, check your
 other antivirus app. Zorva cannot confirm that app protects the computer. These checks do not change your settings.

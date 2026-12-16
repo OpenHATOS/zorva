@@ -102,6 +102,14 @@ Delete `%ProgramData%\Zorva` only when you no longer need the device identity or
 Deleting it removes the identity. The device then needs enrolment again. Do this after removal, as an administrator.
 :::
 
+## Remote commands on Windows
+
+The Windows agent does not run remote enforcement commands. Lock, reboot,
+console lockdown, disk wipe and host isolation are Linux-only actions. The
+management server returns `422` when you try to queue one for a Windows
+device, even if the device claims the capability. Check re-evaluation remains
+available. See "Agent capabilities and command refusals" in the administrator overview.
+
 ## Built-in Windows baseline
 
 A standalone agent without a local policy file uses the built-in Windows baseline. The agent looks for the

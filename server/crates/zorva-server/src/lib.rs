@@ -5,6 +5,7 @@
 //! and processing sync requests from `mdm-serviced`.
 
 pub mod admin_auth;
+mod agent_details;
 mod alert_digest;
 mod alert_schedule;
 mod alerts;
@@ -2210,6 +2211,7 @@ async fn get_recovery_key_audit(
         (status = 400, description = "Invalid hostname or protection event page"),
         (status = 401, description = "Missing or unrecognized device certificate"),
         (status = 403, description = "Certificate or device is revoked, expired, or belongs to another device"),
+        (status = 422, description = "Agent details are malformed or incomplete"),
         (status = 500, description = "Storage, policy signing, or synchronization failure")
     )
 )]
@@ -2227,11 +2229,19 @@ async fn sync_device(
         .and_then(|Extension(ConnectInfo(peer))| peer.fingerprint.clone());
     require_device_tls_identity(&state.store, req.device_id, peer).await?;
     protection_events::validate_page(req.protection_events.as_ref())?;
+    if let Some(details) = req.status.agent.as_ref() {
+        details
+            .validate()
+            .map_err(|err| ApiError::Unprocessable(err.to_string()))?;
+    }
 
     let hostname = validate_hostname(&req.hostname)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?
         .to_owned();
 
+    // Use this authenticated request. A concurrent sync may replace the stored claims.
+    let effective =
+        zorva_core::EffectiveCapabilities::for_device(req.platform, req.status.agent.as_ref());
     let mut status = req.status;
     if let Some(ref fp) = req.flatpak {
         status.flatpak_summary = Some(fp.summary.clone());
@@ -2377,7 +2387,13 @@ async fn sync_device(
 
     let spec = fleet::apply_group_inheritance(&state.store, req.device_id, &spec).await?;
     let bundle = sign_device_bundle(&state, req.device_id, sequence, synced_at, &spec).await?;
-    let pending_commands = commands::load_pending_commands(&state.store, req.device_id).await?;
+    // Re-check queued commands against the capabilities declared by this sync, so that a
+    // downgrade withdraws commands that were queued under an earlier claim.
+    let pending_commands: Vec<_> = commands::load_pending_commands(&state.store, req.device_id)
+        .await?
+        .into_iter()
+        .filter(|command| effective.allows(command.payload.kind.required_capability()))
+        .collect();
 
     Ok(Json(SyncResponse {
         enrollment,
@@ -2470,6 +2486,8 @@ async fn upsert_synced_device(
                 tracing::error!(%err, "failed to upsert device in PostgreSQL");
                 ApiError::Internal
             })?;
+            agent_details::store_postgres(&mut transaction, device_id, status.agent.as_ref())
+                .await?;
 
             let enrolled_str: String = row.try_get("enrollment").map_err(|_| ApiError::Internal)?;
             let enrollment: EnrollmentState = deserialize_enum(&enrolled_str)?;
@@ -6924,6 +6942,7 @@ mod tests {
                     protection_state: None,
                     protection_summary: None,
                     mesh_state: None,
+                    agent: None,
                     state: zorva_core::DeviceState::Stale,
                 },
                 packages: None,
@@ -7007,6 +7026,7 @@ mod tests {
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,
+                agent: None,
                 state: zorva_core::DeviceState::Stale,
             },
             packages: None,
@@ -7056,6 +7076,7 @@ mod tests {
                 protection_state: None,
                 protection_summary: None,
                 mesh_state: None,
+                agent: None,
                 state: zorva_core::DeviceState::Stale,
             },
             packages: None,
@@ -7067,7 +7088,7 @@ mod tests {
         }
     }
 
-    async fn enroll_test_peer(
+    pub(crate) async fn enroll_test_peer(
         app: &Router,
         device_id: DeviceId,
         hostname: &str,
@@ -7353,7 +7374,7 @@ mod tests {
         post_json_with_peer(app, uri, body, None).await
     }
 
-    async fn post_json_with_peer<T: serde::Serialize>(
+    pub(crate) async fn post_json_with_peer<T: serde::Serialize>(
         app: &Router,
         uri: &str,
         body: &T,

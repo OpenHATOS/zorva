@@ -34,6 +34,7 @@ struct HostIsolationRequestSchema {
               (status = 401, description = "Missing administrator session"),
               (status = 403, description = "Insufficient role or invalid CSRF token"),
               (status = 404, description = "Device not found"),
+              (status = 422, description = "Device does not support host isolation"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn isolate_device(
     State(state): State<AppState>,
@@ -54,6 +55,13 @@ pub(crate) async fn isolate_device(
     let uuid = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);
+    let capabilities =
+        crate::agent_details::effective_capabilities(&state.store, device_id).await?;
+    if !capabilities.allows(zorva_core::RemoteCommandKind::IsolateHost.required_capability()) {
+        return Err(ApiError::Unprocessable(
+            "device does not support host isolation".to_owned(),
+        ));
+    }
     let now = Utc::now();
 
     let isolation = FirewallIsolationState {
@@ -143,6 +151,7 @@ pub(crate) async fn isolate_device(
               (status = 401, description = "Missing administrator session"),
               (status = 403, description = "Insufficient role or invalid CSRF token"),
               (status = 404, description = "Device not found"),
+              (status = 422, description = "Device does not support host isolation"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn release_isolation(
     State(state): State<AppState>,
@@ -158,6 +167,8 @@ pub(crate) async fn release_isolation(
     let uuid = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);
+    let capabilities =
+        crate::agent_details::effective_capabilities(&state.store, device_id).await?;
     let now = Utc::now();
 
     let released = FirewallIsolationState {
@@ -185,6 +196,7 @@ pub(crate) async fn release_isolation(
                 .devices
                 .get_mut(&device_id)
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+            check_release(&stored.record.spec, &capabilities)?;
             stored.record.spec.host_isolation = Some(released.clone());
             guard
                 .isolation
@@ -194,21 +206,23 @@ pub(crate) async fn release_isolation(
                 .push(event);
         }
         DeviceStore::Postgres(pool) => {
-            let row = sqlx::query("SELECT spec FROM devices WHERE id = $1")
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            let row = sqlx::query("SELECT spec FROM devices WHERE id = $1 FOR UPDATE")
                 .bind(uuid)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(|_| ApiError::Internal)?
                 .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
             let mut spec: zorva_core::DeviceSpec =
                 serde_json::from_value(row.try_get("spec").map_err(|_| ApiError::Internal)?)
                     .map_err(|_| ApiError::Internal)?;
+            check_release(&spec, &capabilities)?;
             spec.host_isolation = Some(released.clone());
             let spec_json = serde_json::to_value(&spec).map_err(|_| ApiError::Internal)?;
             sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
                 .bind(uuid)
                 .bind(spec_json)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|_| ApiError::Internal)?;
             sqlx::query(
@@ -220,9 +234,10 @@ pub(crate) async fn release_isolation(
             .bind(&event.actor)
             .bind(&event.reason)
             .bind(event.timestamp)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
 
@@ -235,4 +250,24 @@ pub(crate) async fn release_isolation(
     )
     .await;
     Ok(Json(released))
+}
+
+/// Administrators must be able to clear an existing isolation after a downgrade.
+fn check_release(
+    spec: &zorva_core::DeviceSpec,
+    capabilities: &zorva_core::EffectiveCapabilities,
+) -> Result<(), ApiError> {
+    if spec
+        .host_isolation
+        .as_ref()
+        .is_some_and(|state| state.isolated)
+        || capabilities
+            .allows(zorva_core::RemoteCommandKind::ReleaseIsolation.required_capability())
+    {
+        Ok(())
+    } else {
+        Err(ApiError::Unprocessable(
+            "device does not support host isolation".to_owned(),
+        ))
+    }
 }
