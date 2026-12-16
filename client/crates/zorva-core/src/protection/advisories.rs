@@ -281,6 +281,19 @@ fn rpm_range_is_comparable(advisory: &VulnAdvisory) -> bool {
             || crate::vuln::rpm_evr_is_comparable(&fixed_evr(advisory)))
 }
 
+fn semver_range_is_comparable(advisory: &VulnAdvisory) -> bool {
+    advisory
+        .introduced_version
+        .as_deref()
+        .is_none_or(|version| semver::Version::parse(version).is_ok())
+        && advisory
+            .last_affected
+            .as_deref()
+            .is_none_or(|version| semver::Version::parse(version).is_ok())
+        && (advisory.fixed_version.is_empty()
+            || semver::Version::parse(&advisory.fixed_version).is_ok())
+}
+
 /// Returns `true` when the installed version is in the affected version range.
 #[must_use]
 pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
@@ -294,6 +307,9 @@ pub fn advisory_applies(installed_evr: &str, advisory: &VulnAdvisory) -> bool {
         && (!crate::vuln::rpm_evr_is_comparable(installed_evr)
             || !rpm_range_is_comparable(advisory))
     {
+        return false;
+    }
+    if advisory.version_scheme == VersionScheme::Semver && !semver_range_is_comparable(advisory) {
         return false;
     }
     let compare = |bound: &str| match advisory.version_scheme {
@@ -414,7 +430,9 @@ pub fn ecosystem_coverage(
     for advisory in advisories {
         if (advisory.version_scheme == VersionScheme::Unsupported
             || (advisory.version_scheme == VersionScheme::Rpm
-                && !rpm_range_is_comparable(advisory)))
+                && !rpm_range_is_comparable(advisory))
+            || (advisory.version_scheme == VersionScheme::Semver
+                && !semver_range_is_comparable(advisory)))
             && advisory.exact_version.is_none()
             && advisory.ecosystem.as_deref().is_none_or(|ecosystem| {
                 sources
@@ -1363,6 +1381,37 @@ mod tests {
         super::include_uncheckable_versions(&mut coverage, &software("1.0.0"), &feed);
         assert_eq!(coverage.unsupported_range_advisories, Vec::<String>::new());
         assert_eq!(match_scoped_advisories(software("1.0.0"), &feed).len(), 1);
+    }
+
+    #[test]
+    fn malformed_cached_semver_bounds_are_reported_as_incomplete_coverage() {
+        let source = PackageSource::Flatpak;
+        let installed = || {
+            vec![InstalledSoftware {
+                name: "org.example.App".into(),
+                version: "1.0.0".into(),
+                source: source.clone(),
+            }]
+        };
+        for field in ["introduced_version", "fixed_version", "last_affected"] {
+            let mut record = serde_json::json!({
+                "id": "TEST-1", "package": "org.example.App", "ecosystem": "Flatpak",
+                "version_scheme": "semver", "fixed_version": "2.0.0"
+            });
+            record[field] = serde_json::json!("not-semver");
+            let advisory: super::VulnAdvisory = serde_json::from_value(record).unwrap();
+            let feed = [advisory];
+            assert_eq!(
+                ecosystem_coverage(&feed, std::slice::from_ref(&source))
+                    .unsupported_range_advisories,
+                ["TEST-1"],
+                "{field}"
+            );
+            assert!(
+                match_scoped_advisories(installed(), &feed).is_empty(),
+                "{field}"
+            );
+        }
     }
 
     #[test]
