@@ -614,6 +614,9 @@ access to `/proc/<pid>/exe` while the process is present. The monitor does not
 periodically recheck running executables, so deleting a file after its execution
 event can go undetected. An unlinked executable is not proof of malicious
 activity. The process record includes `executable_unlinked` when known.
+The monitor also reports executions with a `memfd:` or `/memfd:` executable
+path as critical unless it can confirm the executable still has filesystem links.
+This path-based signal is not proof that an execution is malicious.
 
 ### Enable Btrfs rollback
 

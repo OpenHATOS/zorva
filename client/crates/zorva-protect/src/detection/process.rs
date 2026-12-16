@@ -368,7 +368,7 @@ impl ProcessLineageCache {
     }
 
     fn hash_executable(&mut self, path: &str) -> Option<String> {
-        if path.starts_with("memfd:") || path.contains("/memfd:") {
+        if is_memfd_path(path) {
             return None;
         }
         let meta = std::fs::metadata(path).ok()?;
@@ -599,6 +599,10 @@ fn normalized_name(node: &ProcessNode) -> String {
     base.to_ascii_lowercase()
 }
 
+fn is_memfd_path(path: &str) -> bool {
+    path.starts_with("memfd:") || path.starts_with("/memfd:")
+}
+
 fn is_shell_or_net_tool(node: &ProcessNode) -> bool {
     let name = normalized_name(node);
     let comm_lower = node.comm.to_ascii_lowercase();
@@ -625,7 +629,7 @@ pub fn detect_suspicious_chain(
     let child = &ctx.process;
     let exe = child.exe.as_deref().unwrap_or("");
 
-    if exe.starts_with("memfd:") || exe.contains("/memfd:") {
+    if is_memfd_path(exe) && child.executable_unlinked != Some(false) {
         return Some((
             "memfd_execution",
             AlertSeverity::Critical,
@@ -1270,5 +1274,25 @@ mod tests {
             lineage_complete: None,
         };
         assert!(detect_suspicious_chain(&benign_ctx).is_none());
+    }
+
+    #[test]
+    fn memfd_detection_does_not_match_regular_paths() {
+        let context = |path: &str, unlinked| {
+            let mut process = node(123, 1, "test", Some(path), None);
+            process.executable_unlinked = unlinked;
+            ProcessContext {
+                process,
+                ancestors: Vec::new(),
+                lineage: "test (123)".to_owned(),
+                lineage_complete: None,
+            }
+        };
+        assert_eq!(
+            detect_suspicious_chain(&context("/memfd:fixture", Some(true))).map(|rule| rule.0),
+            Some("memfd_execution")
+        );
+        assert!(detect_suspicious_chain(&context("/opt/memfd:fixture", Some(false))).is_none());
+        assert!(detect_suspicious_chain(&context("/memfd:fixture", Some(false))).is_none());
     }
 }
