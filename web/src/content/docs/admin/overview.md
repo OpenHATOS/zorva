@@ -622,6 +622,11 @@ activity. The process record includes `executable_unlinked` when known.
 The monitor also reports executions with a `memfd:` or `/memfd:` executable
 path as critical unless it can confirm the executable still has filesystem links.
 This path-based signal is not proof that an execution is malicious.
+The monitor uses scheduler tracepoints; it does not currently monitor
+`memfd_create`, `execveat`, `ptrace`, or `process_vm_writev` syscalls. An active
+process monitor therefore does not establish coverage for memory injection or
+every fileless execution. Issue [#13](https://github.com/OpenHATOS/zorva/issues/13)
+tracks that work.
 
 ### Enable Btrfs rollback
 
