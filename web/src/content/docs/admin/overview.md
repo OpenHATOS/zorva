@@ -641,8 +641,9 @@ During shutdown, the service waits up to two seconds for the reader and logs a
 warning if it has not stopped.
 When protection event sync is enabled, the management server receives the
 suspicious process alert. Process arguments and lineage stay local.
-Executable digests are collected from the running process when available. If
-the process cannot be inspected, the digest is left unknown.
+Executable digests are collected from the running process when available. The
+monitor leaves the digest unknown if it cannot inspect the executable, if it
+exceeds 32 MiB, or if the monitor detects a change during the read.
 If a tracked parent exits and its process ID is reused or evicted from the
 cache, the monitor stops the lineage at that point and marks it incomplete.
 

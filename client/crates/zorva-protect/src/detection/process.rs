@@ -8,6 +8,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,6 +102,10 @@ struct HashCacheKey {
     len: u64,
     mtime_secs: u64,
     mtime_nanos: u32,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
 }
 
 /// Bounded in-memory process lineage cache correlating `PID`, `PPID`, `UID`, executable path,
@@ -371,7 +377,18 @@ impl ProcessLineageCache {
         if is_memfd_path(path) {
             return None;
         }
-        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(target_os = "linux")]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(path)
+                .ok()?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_HASH_FILE_BYTES {
             return None;
         }
@@ -381,10 +398,7 @@ impl ProcessLineageCache {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
         #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
+        let (dev, ino) = (meta.dev(), meta.ino());
         #[cfg(not(unix))]
         let (dev, ino) = (0_u64, 0_u64);
         let key = HashCacheKey {
@@ -394,24 +408,27 @@ impl ProcessLineageCache {
             len: meta.len(),
             mtime_secs,
             mtime_nanos,
+            #[cfg(unix)]
+            ctime_secs: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nanos: meta.ctime_nsec(),
         };
         if let Some(cached) = self.hash_cache.get(&key) {
             return Some(cached.clone());
         }
 
-        let mut file = File::open(path).ok()?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0_u8; 8192];
-        loop {
-            let n = file.read(&mut buf).ok()?;
-            if n == 0 {
-                break;
-            }
-            if let Some(chunk) = buf.get(..n) {
-                hasher.update(chunk);
-            }
+        let (digest, bytes_read) = hash_bounded(&mut file, MAX_HASH_FILE_BYTES)?;
+        let after = file.metadata().ok()?;
+        if bytes_read != meta.len()
+            || after.len() != meta.len()
+            || after.modified().ok()? != meta.modified().ok()?
+        {
+            return None;
         }
-        let digest = hex_lower(&hasher.finalize());
+        #[cfg(unix)]
+        if after.ctime() != meta.ctime() || after.ctime_nsec() != meta.ctime_nsec() {
+            return None;
+        }
 
         if self.hash_order.len() >= MAX_HASH_CACHE_ENTRIES
             && let Some(evicted) = self.hash_order.pop_front()
@@ -422,6 +439,25 @@ impl ProcessLineageCache {
         self.hash_cache.insert(key, digest.clone());
         Some(digest)
     }
+}
+
+fn hash_bounded(reader: &mut impl Read, limit: u64) -> Option<(String, u64)> {
+    let mut reader = reader.take(limit.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 8192];
+    let mut total = 0_u64;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total += u64::try_from(n).ok()?;
+        if total > limit {
+            return None;
+        }
+        hasher.update(buf.get(..n)?);
+    }
+    Some((hex_lower(&hasher.finalize()), total))
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -977,6 +1013,36 @@ fn run_trace_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_hash_read_is_bounded_and_rejects_oversized_input() {
+        let mut exact = std::io::Cursor::new(b"abcd".to_vec());
+        let (digest, count) = hash_bounded(&mut exact, 4).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(digest, hex_lower(&Sha256::digest(b"abcd")));
+
+        let mut growing = std::io::Cursor::new(b"abcdefghi".to_vec());
+        assert!(hash_bounded(&mut growing, 4).is_none());
+        assert_eq!(growing.position(), 5);
+    }
+
+    #[test]
+    fn executable_hash_cache_tracks_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture");
+        std::fs::write(&path, b"first").unwrap();
+        let mut cache = ProcessLineageCache::new();
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            cache.hash_executable(path),
+            Some(hex_lower(&Sha256::digest(b"first")))
+        );
+        std::fs::write(path, b"second").unwrap();
+        assert_eq!(
+            cache.hash_executable(path),
+            Some(hex_lower(&Sha256::digest(b"second")))
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
