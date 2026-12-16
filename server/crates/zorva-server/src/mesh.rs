@@ -1372,7 +1372,7 @@ mod tests {
         device.record.spec.checks = vec![zorva_core::ResolvedCheck {
             check_id: check_id.clone(),
             mode: CheckMode::Report,
-            params: Default::default(),
+            params: std::collections::BTreeMap::default(),
             auto_confirm: false,
             confirmed: false,
             opt_in_fix: false,

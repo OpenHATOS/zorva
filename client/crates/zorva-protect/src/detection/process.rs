@@ -1018,7 +1018,7 @@ mod tests {
 
         writer.write_all(b"parent-1 [000] d..1. 1.0: sched_process_fork: comm=parent pid=1 child_comm=child ").unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert!(cache.read().await.snapshot(10).is_empty());
+        assert_eq!(cache.read().await.snapshot(10).len(), 0);
         writer.write_all(b"child_pid=12345\n").unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while cache.read().await.snapshot(10).is_empty() {
@@ -1289,7 +1289,7 @@ mod tests {
         assert!(!cache.exited_order.contains(&123));
 
         cache.on_exit(123);
-        assert!(cache.snapshot(10).is_empty());
+        assert_eq!(cache.snapshot(10).len(), 0);
         assert_eq!(cache.lookup_any(123).unwrap().comm, "new");
         assert_eq!(
             cache.exited_order.iter().filter(|pid| **pid == 123).count(),
@@ -1329,7 +1329,7 @@ mod tests {
         }
         cache.upsert(node(10, 1, "replacement", None, None));
         let context = cache.build_context(20).unwrap();
-        assert!(context.ancestors.is_empty());
+        assert_eq!(context.ancestors.len(), 0);
         assert_eq!(context.lineage_complete, Some(false));
     }
 

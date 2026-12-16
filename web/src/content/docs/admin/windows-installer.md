@@ -28,6 +28,7 @@ with the attestations described below.
 
 Each release file has a build attestation from the release workflow. Install
 [GitHub CLI](https://cli.github.com/) and run these commands on a computer you trust.
+Run `gh auth status` first. If you have no active account on GitHub.com, run `gh auth login --hostname github.com` as a standard user.
 Replace `<version>` with the release version, for example `0.1.0`.
 
 ```

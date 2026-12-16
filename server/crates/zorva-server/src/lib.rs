@@ -3375,6 +3375,28 @@ mod tests {
         AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
     };
 
+    async fn assert_at_risk_in_both_views(state: AppState, id: DeviceId, check_complete: bool) {
+        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        let Json(list) = list_devices(
+            State(state),
+            Query(DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
+        for status in [&detail.status, &listed.status] {
+            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
+            assert!(!status.compliant);
+            if check_complete {
+                assert_eq!(status.check_results_complete, Some(true));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn device_views_recalculate_aging_check_state() {
         let state = AppState::default();
@@ -3392,7 +3414,7 @@ mod tests {
             record.spec.checks = vec![zorva_core::ResolvedCheck {
                 check_id: check_id.clone(),
                 mode: zorva_core::CheckMode::Report,
-                params: Default::default(),
+                params: BTreeMap::default(),
                 auto_confirm: false,
                 confirmed: false,
                 opt_in_fix: false,
@@ -3425,23 +3447,7 @@ mod tests {
                 ),
             );
         }
-        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
-            .await
-            .unwrap();
-        let Json(list) = list_devices(
-            State(state.clone()),
-            Query(DevicesQuery {
-                needs_security_patches: false,
-            }),
-        )
-        .await
-        .unwrap();
-        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
-        for status in [&detail.status, &listed.status] {
-            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
-            assert!(!status.compliant);
-            assert_eq!(status.check_results_complete, Some(true));
-        }
+        assert_at_risk_in_both_views(state.clone(), id, true).await;
         {
             let mut guard = memory.write().await;
             guard
@@ -3478,22 +3484,7 @@ mod tests {
             .get_mut("temporary")
             .unwrap()
             .expires_at = now - chrono::Duration::seconds(1);
-        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
-            .await
-            .unwrap();
-        let Json(list) = list_devices(
-            State(state),
-            Query(DevicesQuery {
-                needs_security_patches: false,
-            }),
-        )
-        .await
-        .unwrap();
-        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
-        for status in [&detail.status, &listed.status] {
-            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
-            assert!(!status.compliant);
-        }
+        assert_at_risk_in_both_views(state, id, false).await;
     }
 
     #[tokio::test]
