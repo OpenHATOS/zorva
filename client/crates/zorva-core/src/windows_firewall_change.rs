@@ -621,7 +621,10 @@ $firewallControl = Get-Section {
     $initialState = $policy.LocalPolicyModifyState
     $activeRows = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
     $persistentRows = @(Get-NetFirewallProfile -PolicyStore PersistentStore)
-    $inboundRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
+    $inboundRules = @()
+    if (-not $ZorvaRecoveryOnly) {
+        $inboundRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
+    }
     # Windows creates enrollment registry entries even on unmanaged Home computers.
     # Ask only for registration state. Do not request a user principal name.
     Add-Type -Namespace Zorva -Name Management -MemberDefinition @'

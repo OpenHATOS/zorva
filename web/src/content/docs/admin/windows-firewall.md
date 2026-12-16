@@ -25,8 +25,8 @@ Use a disposable test computer with local access. Do not upgrade or remove Zorva
 
 Run the command with the profile name: `domain`, `private` or `public`.
 
-```text
-zorva-cli enable-firewall private
+```powershell
+& "C:\Program Files\Zorva\zorva-cli.exe" enable-firewall private
 ```
 
 The review appears on the console. It lists:
@@ -45,8 +45,8 @@ A value that Zorva cannot read is shown as `unknown`. Zorva never treats an unkn
 
 To request a one-time approval, run the following command for your profile.
 
-```text
-zorva-cli enable-firewall private --request-approval
+```powershell
+& "C:\Program Files\Zorva\zorva-cli.exe" enable-firewall private --request-approval
 ```
 
 If the change can be confirmed, the review shows a **review code**. Type the profile name and the
@@ -105,8 +105,8 @@ Use a trial when you want to turn on one profile and keep it on only after you c
 is separate from the review and needs its own explicit command. It does not change the
 report-only baseline.
 
-```text
-zorva-cli firewall-trial enable public
+```powershell
+& "C:\Program Files\Zorva\zorva-cli.exe" firewall-trial enable public
 ```
 
 Use the installed CLI in an elevated console. This trial requires Windows on drive C and the default MSI paths.
@@ -149,20 +149,34 @@ A write that sets the same value again cannot be distinguished from the original
 
 To revert an unconfirmed trial now, run the following command in an elevated console.
 
-```text
-zorva-cli firewall-trial recover
+```powershell
+& "C:\Program Files\Zorva\zorva-cli.exe" firewall-trial recover
 ```
 
-If the result says the profile could not be verified, check the profile with
-`Get-NetFirewallProfile` and correct it. Zorva does not guess.
+If verification fails, keep local access and open PowerShell as an administrator.
+Read the saved profile and its previous values. Compare them with the current stores.
+
+```powershell
+$trial = Get-Content -Raw 'C:\Program Files\Zorva\firewall-trial\journal.json' | ConvertFrom-Json
+$trial.profile
+$trial.previous
+Get-NetFirewallProfile -Name $trial.profile -PolicyStore ActiveStore | Select-Object Name,Enabled
+Get-NetFirewallProfile -Name $trial.profile -PolicyStore PersistentStore | Select-Object Name,Enabled
+```
+
+If Windows cannot read a store, resolve the access or policy error first.
+If another administrator changed the profile, preserve that change.
+Contact the policy owner if Group Policy or another manager controls the value.
+Run the recovery command again and compare both stores with the saved values.
+Keep the journal and the scheduled tasks until recovery finishes.
 
 ### Suspension
 
 Two trials that end in recovery suspend new trials. A confirmed trial resets the count. After you
 check the computer, clear the suspension.
 
-```text
-zorva-cli firewall-trial clear-suspension
+```powershell
+& "C:\Program Files\Zorva\zorva-cli.exe" firewall-trial clear-suspension
 ```
 
 Each trial writes an event line to `trial.log` in the trial folder. The line never contains the typed

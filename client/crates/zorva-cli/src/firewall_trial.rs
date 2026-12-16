@@ -248,6 +248,7 @@ pub(crate) fn schedule_script() -> String {
          $action = New-ScheduledTaskAction -Execute $env:ZORVA_TRIAL_BINARY -Argument '{args}'; \
          $deadline = New-ScheduledTaskTrigger -Once -At $at; \
          $deadline.Repetition = (New-ScheduledTaskTrigger -Once -At $at -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Hours 1)).Repetition; \
+         $deadline.StartBoundary = ([DateTimeOffset]::Parse($env:ZORVA_TRIAL_DEADLINE, [Globalization.CultureInfo]::InvariantCulture)).UtcDateTime.AddSeconds(1).ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); \
          $boot = New-ScheduledTaskTrigger -AtStartup; \
          $boot.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Hours 1)).Repetition; \
          Register-ScheduledTask -TaskName '{BOOT_TASK}' -Action $action -Trigger $boot -Principal $principal -Settings $settings -Force | Out-Null; \
@@ -317,6 +318,9 @@ pub(crate) trait TrialHost {
     fn read_values(&self, profile: FirewallProfile) -> Result<StoreValues, String>;
     /// Reads the facts that a review needs.
     fn read_facts(&self, profile: FirewallProfile) -> Result<ProfileFacts, String>;
+    fn recovery_facts(&self, profile: FirewallProfile) -> Result<ProfileFacts, String> {
+        self.read_facts(profile)
+    }
     /// Writes the persistent store. The active store is never written.
     fn write_persistent(&self, profile: FirewallProfile, value: bool) -> Result<(), String>;
     /// Registers the boot and deadline recovery tasks.
@@ -698,12 +702,15 @@ pub(crate) fn execute_with_manager(
         }
         armed.state = TrialState::Writing;
         dir.save_journal(&armed)?;
-        if clock() >= armed.deadline || clock() >= review.expires_at {
+        if host.read_facts(armed.profile).as_ref() != Ok(&review.facts)
+            || clock() >= armed.deadline
+            || clock() >= review.expires_at
+        {
             armed.state = TrialState::Recovered;
             dir.save_journal(&armed)?;
             return Err(cleanup_message(
                 host,
-                "Approval expired. No write was attempted.".into(),
+                "Approval expired or evidence changed. No write was attempted.".into(),
             ));
         }
         if let Err(reason) = write_and_verify(host, armed.profile) {
@@ -853,7 +860,7 @@ fn recover_locked(
     }
     let profile = journal.profile;
     let current = host
-        .read_facts(profile)
+        .recovery_facts(profile)
         .unwrap_or_else(|_| facts_of(profile, None));
     let (state, message) = match plan_recovery(&journal, &current) {
         RecoveryAction::RestorePrevious
@@ -1109,6 +1116,13 @@ impl TrialHost for WindowsHost {
     fn read_facts(&self, profile: FirewallProfile) -> Result<ProfileFacts, String> {
         let text = powershell(&read_facts_script(profile), &[])?;
         parse_local_facts(profile, &text)
+    }
+
+    fn recovery_facts(&self, profile: FirewallProfile) -> Result<ProfileFacts, String> {
+        let script = format!("$ZorvaRecoveryOnly = $true; {}", read_facts_script(profile));
+        let mut facts = parse_local_facts(profile, &powershell(&script, &[])?)?;
+        facts.inbound_allow_rules = None;
+        Ok(facts)
     }
 
     fn write_persistent(&self, profile: FirewallProfile, value: bool) -> Result<(), String> {
@@ -1912,6 +1926,8 @@ mod tests {
         );
         assert!(schedule_script().contains(BOOT_TASK) && schedule_script().contains(DEADLINE_TASK));
         assert!(!schedule_script().contains("ProgramData"));
+        assert!(schedule_script().contains("$deadline.StartBoundary"));
+        assert!(schedule_script().contains("UtcDateTime.AddSeconds(1).ToString"));
     }
 
     #[test]
