@@ -11,6 +11,13 @@ release.
 
 ### Added
 
+- Windows pilot release decision and rollout guide (issue #67). The guide records the pilot
+  prerelease `windows-v0.2.0`, the results by stage, the open limits and the stop rules for
+  loss of access, false passes, duplicate identities and results, unexplained report loss,
+  failed release checks, firewall trials that do not recover and changed identity or policy.
+  It explains rollback from the manager and the computer, and states that no earlier attested
+  Windows client is published, so the rollback to a previous signed client has not been tested.
+  General availability remains on hold.
 - Administrators can select **No default pack** in Fleet Operations to issue a recovery code
   without a new assignment. The default selection remains Recommended (issue #66).
 - Windows quick start and recovery documentation (issue #66). The website now has a support status
@@ -132,6 +139,10 @@ release.
 
 ### Changed
 
+- The Windows release workflow publishes each `windows-v*.*.*` tag as a GitHub prerelease that is
+  not marked as the latest release, with the MSI and both executables. It still runs the MSI
+  lifecycle test and the attestation check before it publishes (issue #67). The release notes
+  link to the rollout guide and say that general availability is on hold.
 - On Windows, `zorva-cli enroll` takes the code only from standard input
   (`enroll -`). A code given as an argument, or `--api-url`, is refused, because
   other users can see command-line arguments.

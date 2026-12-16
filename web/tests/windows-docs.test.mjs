@@ -16,6 +16,7 @@ const NEW_PAGES = {
 	'admin/windows-quick-start.md': 'Windows quick start for administrators',
 	'admin/windows-pilot-ca.md': 'Trust a private HTTPS certificate for a pilot',
 	'admin/windows-recovery.md': 'Recover, roll back and remove the Windows agent',
+	'admin/windows-rollout.md': 'Windows pilot rollout, stop rules and rollback',
 	'user/windows-quick-start.md': 'Windows quick start for device users',
 };
 
@@ -123,4 +124,77 @@ test('each download has a verification command with a pinned workflow and tag', 
 test('the recovery and enrollment guides describe a code without an assignment', () => {
 	assert.match(read('admin/windows-quick-start.md'), /No default pack/);
 	assert.match(read('admin/windows-recovery.md'), /without a default pack/);
+});
+
+test('the rollout page records the release decision as a prerelease that is not the latest release', () => {
+	const text = read('admin/windows-rollout.md');
+	assert.match(text, /^## Release decision$/m);
+	assert.match(text, /windows-v0\.2\.0/);
+	assert.match(text, /marked as a prerelease/);
+	assert.match(text, /not marked as the latest release/);
+	assert.match(text, /General availability[^\n]*On hold|General availability is on hold/);
+});
+
+test('the rollout page names the commit that the live tests used and says the release build is a later commit', () => {
+	const text = read('admin/windows-rollout.md');
+	assert.match(text, /9efabbd/);
+	assert.match(text, /9c7961e/);
+	assert.match(text, /[Rr]un the offline install check on its MSI/);
+});
+
+test('the rollout page lists the stop rules and the actions that follow them', () => {
+	const text = read('admin/windows-rollout.md');
+	assert.match(text, /^## Stop rules$/m);
+	for (const rule of ['Loss of access', 'False pass', 'Duplicate identity', 'Duplicate result', 'Unexplained loss', 'Failed release file check', 'Firewall trial does not recover', 'Changed identity or policy']) {
+		assert.ok(text.includes(`**${rule}.**`), `stop rule "${rule}" is listed`);
+	}
+	assert.match(text, /Unknown is never a pass/);
+	assert.match(text, /96 reports, 512 KiB and 7 days/);
+});
+
+test('the rollout page documents the rollback and the missing earlier signed client', () => {
+	const text = read('admin/windows-rollout.md');
+	assert.match(text, /^## Rollback$/m);
+	assert.match(text, /^## No earlier attested client$/m);
+	assert.match(text, /did not run/);
+	assert.match(text, /CI artifacts, not release files/);
+	assert.match(text, /Do not delete `%ProgramData%\\Zorva`/);
+	assert.match(text, /audit log/);
+	assert.match(text, /downgrade and mixed-version tests/);
+});
+
+test('the rollout page keeps every open limit visible before general availability', () => {
+	const text = read('admin/windows-rollout.md');
+	assert.match(text, /^## Open limits before general availability$/m);
+	for (const limit of ['Windows 10 22H2 and Enterprise', 'Sleep and standby', 'Mixed-version tests', 'Certificate renewal', 'fixture coverage only']) {
+		assert.ok(text.includes(limit), `open limit "${limit}" is listed`);
+	}
+});
+
+test('the rollout page points to the verification commands and the support page', () => {
+	const text = read('admin/windows-rollout.md');
+	assert.match(text, /\/zorva\/admin\/windows-installer\//);
+	assert.match(text, /\/zorva\/reference\/windows-support-matrix\//);
+	assert.match(text, /\/zorva\/admin\/windows-recovery\//);
+});
+
+test('the support page links to the rollout page and states the release decision', () => {
+	const text = read('reference/windows-support-matrix.md');
+	assert.match(text, /## Release decision/);
+	assert.match(text, /\/zorva\/admin\/windows-rollout\//);
+	assert.match(text, /General availability is on hold/);
+	assert.match(text, /9efabbd/);
+});
+
+test('the installer page says the pilot build is a prerelease that is not the latest release', () => {
+	const text = read('admin/windows-installer.md');
+	assert.match(text, /prerelease/);
+	assert.match(text, /not marked as the latest release/);
+	assert.match(text, /\/zorva\/admin\/windows-rollout\//);
+});
+
+test('the recovery guide says no earlier attested client is published', () => {
+	const text = read('admin/windows-recovery.md');
+	assert.match(text, /No earlier attested Windows client is published/);
+	assert.match(text, /Do not install a test MSI on a managed computer/);
 });

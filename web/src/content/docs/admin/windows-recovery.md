@@ -32,7 +32,10 @@ The offline tests preserved the device ID, identity and local policy.
 
 In the downgrade test, the older MSI returned `1603`. The newer version stayed installed.
 
-Verify the earlier MSI and check data compatibility before you remove the current version.
+No earlier attested Windows client is published. The downgrade test used CI test MSIs, not release files.
+Do not install a test MSI on a managed computer. See [the pilot rollout page](/zorva/admin/windows-rollout/#no-earlier-attested-client).
+
+If you have an earlier release file from a published tag, verify it and check data compatibility before you remove the current version.
 If the versions are compatible, remove the newer version. Then install the older MSI.
 
 :::caution
