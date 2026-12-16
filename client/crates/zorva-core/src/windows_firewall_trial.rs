@@ -42,7 +42,7 @@ pub enum TrialState {
     /// A persistent write was requested. Readback is pending.
     Writing,
     /// A restore started. Verify both stores before recording recovery.
-    Restoring,
+    Restoring(StoreValues),
     /// The write finished. The trial waits for confirmation.
     Applied,
     /// Confirmation passed. The change stays. Recovery does nothing.
@@ -225,7 +225,7 @@ pub fn plan_start(
 pub fn recovery_due(journal: &TrialJournal, now: DateTime<Utc>, boot_id: &str) -> bool {
     matches!(
         journal.state,
-        TrialState::Armed | TrialState::Writing | TrialState::Restoring | TrialState::Applied
+        TrialState::Armed | TrialState::Writing | TrialState::Restoring(_) | TrialState::Applied
     ) && (now >= journal.deadline || boot_id != journal.boot_id)
 }
 
@@ -260,10 +260,14 @@ pub fn plan_recovery(journal: &TrialJournal, current: &ProfileFacts) -> Recovery
         RecoveryAction::AlreadyPrevious
     } else if journal.state == TrialState::Armed {
         RecoveryAction::PreserveExternal
-    } else if journal.state == TrialState::Restoring
-        && now.persistent == journal.previous.persistent
-    {
-        RecoveryAction::ManualRequired("the active store has not confirmed the restore")
+    } else if let TrialState::Restoring(before) = journal.state {
+        if now == before {
+            RecoveryAction::RestorePrevious
+        } else if now.persistent == journal.previous.persistent {
+            RecoveryAction::ManualRequired("the active store has not confirmed the restore")
+        } else {
+            RecoveryAction::PreserveExternal
+        }
     } else if now == ZORVA_VALUE
         || (journal.state == TrialState::Writing && now.persistent == ZORVA_VALUE.persistent)
     {
@@ -585,7 +589,16 @@ mod tests {
             plan_recovery(&j, &enabled),
             RecoveryAction::PreserveExternal
         );
-        j.state = TrialState::Restoring;
+        j.state = TrialState::Restoring(StoreValues {
+            active: false,
+            persistent: true,
+        });
+        let partial = post(FirewallProfile::Public, Some(false), Some(true));
+        assert_eq!(plan_recovery(&j, &partial), RecoveryAction::RestorePrevious);
+        assert_eq!(
+            plan_recovery(&j, &enabled),
+            RecoveryAction::PreserveExternal
+        );
         let pending = post(FirewallProfile::Public, Some(true), Some(false));
         assert!(matches!(
             plan_recovery(&j, &pending),

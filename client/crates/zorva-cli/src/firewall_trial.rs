@@ -391,12 +391,16 @@ impl TrialDir {
     }
 
     fn save_journal(&self, journal: &TrialJournal) -> Result<(), String> {
+        self.commit(journal, None)
+    }
+
+    fn commit(
+        &self,
+        journal: &TrialJournal,
+        deadline: Option<DateTime<Utc>>,
+    ) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(journal).map_err(|err| err.to_string())?;
-        write_atomically(
-            &self.file(JOURNAL_FILE),
-            &bytes,
-            (journal.state == TrialState::Confirmed).then_some(journal.deadline),
-        )
+        write_atomically(&self.file(JOURNAL_FILE), &bytes, deadline)
     }
 
     fn load_ledger(&self) -> Result<SuspensionLedger, String> {
@@ -542,7 +546,10 @@ pub(crate) fn preflight(
     if dir.load_journal()?.is_some_and(|existing| {
         matches!(
             existing.state,
-            TrialState::Armed | TrialState::Writing | TrialState::Restoring | TrialState::Applied
+            TrialState::Armed
+                | TrialState::Writing
+                | TrialState::Restoring(_)
+                | TrialState::Applied
         )
     }) {
         return Err(
@@ -567,7 +574,10 @@ fn arm(
     if dir.load_journal()?.is_some_and(|existing| {
         matches!(
             existing.state,
-            TrialState::Armed | TrialState::Writing | TrialState::Restoring | TrialState::Applied
+            TrialState::Armed
+                | TrialState::Writing
+                | TrialState::Restoring(_)
+                | TrialState::Applied
         )
     }) {
         return Err(
@@ -591,14 +601,25 @@ fn arm(
         .log("armed")
         .and_then(|()| host.schedule_recovery(journal.deadline));
     if let Err(reason) = armed {
-        host.unschedule_recovery()?;
         journal.state = TrialState::Recovered;
         dir.save_journal(&journal)?;
-        return Err(format!(
-            "Recovery could not be armed, so nothing was changed: {reason}"
+        return Err(cleanup_message(
+            host,
+            format!("Recovery could not be armed, so nothing was changed: {reason}"),
         ));
     }
     Ok(journal)
+}
+
+fn cleanup_message(host: &dyn TrialHost, mut outcome: String) -> String {
+    if let Err(reason) = host.unschedule_recovery() {
+        use std::fmt::Write as _;
+        let _ = write!(
+            outcome,
+            " Task cleanup failed ({reason}). Run zorva-cli firewall-trial recover to retry cleanup."
+        );
+    }
+    outcome
 }
 
 /// Writes the persistent store and reads back both stores. The active store is the resulting policy,
@@ -666,16 +687,20 @@ pub(crate) fn execute_with_manager(
             let mut cancelled = armed;
             cancelled.state = TrialState::Recovered;
             dir.save_journal(&cancelled)?;
-            host.unschedule_recovery()?;
-            return Err("Approval expired or evidence changed. No write was attempted.".to_owned());
+            return Err(cleanup_message(
+                host,
+                "Approval expired or evidence changed. No write was attempted.".to_owned(),
+            ));
         }
         armed.state = TrialState::Writing;
         dir.save_journal(&armed)?;
         if clock() >= armed.deadline || clock() >= review.expires_at {
             armed.state = TrialState::Recovered;
             dir.save_journal(&armed)?;
-            host.unschedule_recovery()?;
-            return Err("Approval expired. No write was attempted.".into());
+            return Err(cleanup_message(
+                host,
+                "Approval expired. No write was attempted.".into(),
+            ));
         }
         if let Err(reason) = write_and_verify(host, armed.profile) {
             let note = recover_report(host, dir, clock());
@@ -710,10 +735,7 @@ pub(crate) fn execute_with_manager(
             return Err("The trial already ended or another trial started.".to_owned());
         }
         match acknowledgement.and_then(|()| finish_with_code(host, dir, typed.as_deref(), clock)) {
-            Ok(message) => {
-                host.unschedule_recovery()?;
-                Ok(message)
-            }
+            Ok(message) => Ok(cleanup_message(host, message)),
             Err(reason) => {
                 let note = recover_report(host, dir, clock());
                 Err(format!("{reason} {note}"))
@@ -740,7 +762,7 @@ fn finish_with_code(
         .map_err(|refusal| confirm_refusal_text(&refusal))?;
     journal.ledger.record(TrialOutcome::Confirmed);
     journal.state = TrialState::Confirmed;
-    dir.save_journal(&journal)?;
+    dir.commit(&journal, Some(journal.deadline))?;
     let _ = dir.log("confirmed");
     Ok(format!(
         "The Windows Firewall {} profile is on and was confirmed. Zorva will keep it on.",
@@ -807,7 +829,7 @@ fn recover_locked(
     };
     if !matches!(
         journal.state,
-        TrialState::Armed | TrialState::Writing | TrialState::Restoring | TrialState::Applied
+        TrialState::Armed | TrialState::Writing | TrialState::Restoring(_) | TrialState::Applied
     ) {
         host.unschedule_recovery()?;
         return Ok(NO_PENDING.to_owned());
@@ -830,7 +852,12 @@ fn recover_locked(
             )
         }
         RecoveryAction::RestorePrevious => {
-            journal.state = TrialState::Restoring;
+            journal.state = TrialState::Restoring(StoreValues {
+                active: current.active_enabled.ok_or("Missing active setting")?,
+                persistent: current
+                    .persistent_enabled
+                    .ok_or("Missing persistent setting")?,
+            });
             dir.save_journal(&journal)?;
             let restored = host
                 .write_persistent(profile, journal.previous.persistent)
@@ -880,8 +907,7 @@ fn recover_locked(
     journal.state = state;
     dir.save_journal(&journal)?;
     let _ = dir.log("recovered");
-    host.unschedule_recovery()?;
-    Ok(message)
+    Ok(cleanup_message(host, message))
 }
 
 /// Clears the suspension after repeated failed trials. An administrator runs this after checking the
@@ -897,6 +923,12 @@ pub(crate) fn clear_suspension(dir: &TrialDir) -> Result<String, String> {
     }
     dir.with_lock(|| {
         if let Some(mut journal) = dir.load_journal()? {
+            if !matches!(journal.state, TrialState::Confirmed | TrialState::Recovered) {
+                return Err("A trial is pending. Finish it before clearing suspension.".into());
+            }
+            if !journal.ledger.suspended {
+                return Ok("Trials are not suspended.".to_owned());
+            }
             journal.ledger.clear();
             dir.save_journal(&journal)?;
         }
@@ -960,7 +992,7 @@ fn bounded_output(command: &mut std::process::Command) -> Result<std::process::O
             }
             _ => {
                 let _ = child.kill();
-                let _ = child.wait();
+                // Closing the Windows process handle does not wait for pending I/O.
                 return Err("Windows command timed out or stopped responding.".into());
             }
         }
@@ -1208,6 +1240,7 @@ mod tests {
         boot_readable: bool,
         scheduled: bool,
         fail_schedule: bool,
+        fail_cleanup: bool,
         fail_next_write: bool,
         /// When false, a persistent write does not change the active store. This models a write
         /// that the resulting policy does not show.
@@ -1226,6 +1259,7 @@ mod tests {
                     boot_readable: true,
                     scheduled: false,
                     fail_schedule: false,
+                    fail_cleanup: false,
                     fail_next_write: false,
                     effective_follows: true,
                     writes: 0,
@@ -1294,6 +1328,9 @@ mod tests {
             Ok(())
         }
         fn unschedule_recovery(&self) -> Result<(), String> {
+            if self.state.borrow().fail_cleanup {
+                return Err("task busy".into());
+            }
             self.state.borrow_mut().scheduled = false;
             Ok(())
         }
@@ -1365,6 +1402,25 @@ mod tests {
         let journal = dir.load_journal().expect("load").expect("journal");
         assert_eq!(journal.state, TrialState::Confirmed);
         assert_eq!(dir.load_ledger().expect("ledger").consecutive_failures, 0);
+    }
+
+    #[test]
+    fn cleanup_error_preserves_confirmation_and_pending_clear_is_refused() {
+        let host = FakeHost::off();
+        host.state.borrow_mut().fail_cleanup = true;
+        let (_guard, dir) = scratch("cleanup");
+        let r = off_review(FirewallProfile::Public, start_time());
+        let result = execute(&r, &host, &dir, &start_time, |code, _| {
+            assert!(clear_suspension(&dir).is_err());
+            Some(code.to_owned())
+        })
+        .expect("confirmed");
+        assert!(result.contains("confirmed") && result.contains("cleanup failed"));
+        assert!(host.state.borrow().active);
+        host.state.borrow_mut().fail_cleanup = false;
+        recover(&host, &dir, start_time(), true).expect("cleanup");
+        assert!(!host.state.borrow().scheduled);
+        assert!(host.state.borrow().active);
     }
 
     #[test]
