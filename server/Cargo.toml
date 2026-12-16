@@ -9,8 +9,6 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-# Publish the unified crates after the import and VM verification.
-publish = false
 license = "AGPL-3.0-only"
 repository = "https://github.com/OpenHATOS/zorva"
 authors = ["OpenHATOS Contributors"]
