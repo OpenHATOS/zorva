@@ -27,6 +27,11 @@ class CapacityTests(unittest.TestCase):
         self.assertTrue(capacity.check_capacity(100 * capacity.GIB, 20 * capacity.GIB, 8 * capacity.GIB, 0, 2.1))
         self.assertTrue(capacity.check_capacity(100 * capacity.GIB, 20 * capacity.GIB, 8 * capacity.GIB, float("nan"), 0))
 
+    def test_two_guest_minimum_is_stricter(self):
+        args = (100 * capacity.GIB, 20 * capacity.GIB, 7 * capacity.GIB, 0, 0)
+        self.assertEqual(capacity.check_capacity(*args), [])
+        self.assertTrue(capacity.check_capacity(*args, min_memory=8 * capacity.GIB))
+
 
 if __name__ == "__main__":
     unittest.main()

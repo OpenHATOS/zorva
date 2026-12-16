@@ -1170,7 +1170,16 @@ existing interface. Recovery pauses while host isolation is active. Check the
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the
-code stays usable for a retry. The server requests termination of a peer command
+code stays usable for a retry. The packaged `mdm-api` systemd unit runs as a
+dynamic user without `CAP_NET_ADMIN`, so it cannot modify a host WireGuard
+interface with its default settings. A container also needs access to the host
+network namespace and the necessary network administration privilege to modify
+a host interface. Granting that privilege gives the server broad control over
+the host network. With the default unit, automatic peer provisioning is not
+available; leaving `ZORVA_WIREGUARD_INTERFACE` unset requires a separate method
+to add peers.
+
+The server requests termination of a peer command
 that runs longer than ten seconds. A timeout can leave the peer changed even though enrollment
 failed. Check the server interface and resolve any conflict before a retry.
 Without the setting, add the returned public key and address to the server
@@ -1190,12 +1199,14 @@ If the readiness check fails after the configuration succeeds, the interface
 remains for the retry. The agent records
 the outcome in the `wireguard_bootstrap` fact.
 
-If the bootstrap fails, the agent keeps the device certificate and the signed
+If the bootstrap fails, the enrolment command reports the failure. The agent keeps the device certificate and the signed
 payload, does not set a sync origin, and reports `failed: <reason>`. It saves
 the pending handoff before it applies WireGuard and checks readiness. If the
 agent restarts after that save, the handoff remains available for retry. Run the
 enrolment command again with the same code: the agent retries only the
 WireGuard apply and readiness check and does not redeem the code a second time.
+If the agent cannot save a completed handoff, it reports an error and keeps the
+handoff pending for another retry.
 After a successful handoff, the agent keeps the signed management bootstrap
 in its local state. After a restart, the status reports that the saved peer has
 not yet been revalidated; this does not mean the management tunnel is active.
