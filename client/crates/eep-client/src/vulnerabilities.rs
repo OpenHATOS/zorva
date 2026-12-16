@@ -132,11 +132,17 @@ impl VulnerabilityReports {
                 }
                 append_ecosystem_warnings(&mut lines, report);
                 for finding in &report.findings {
+                    let cves = if finding.advisory.cves.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (CVEs: {})", finding.advisory.cves.join(", "))
+                    };
                     lines.push(format!(
-                        "{} {}: {}{} — {}",
+                        "{} {}: {}{}{} — {}",
                         finding.package,
                         finding.installed,
                         finding.advisory.id,
+                        cves,
                         if finding.advisory.known_exploited {
                             " [known exploitation]"
                         } else {
@@ -208,6 +214,28 @@ fn append_fedora_lines(lines: &mut Vec<String>, fedora: &Result<LocalPackageAdvi
 mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::get};
+
+    #[test]
+    fn displays_osv_cve_aliases_and_known_exploitation() {
+        let report = serde_json::from_value(serde_json::json!({
+            "cache_updated_at":"2026-01-01T00:00:00Z", "flatpak_included":false,
+            "findings":[{
+                "package":"example", "installed":"1.0", "advisory":{
+                    "id":"GHSA-example", "package":"example", "fixed_version":"2.0",
+                    "cves":["CVE-2026-1234", "CVE-2026-5678"], "known_exploited":true
+                }
+            }]
+        }))
+        .unwrap();
+        let lines = VulnerabilityReports {
+            osv: Ok(report),
+            fedora: Err("unavailable".into()),
+        }
+        .lines();
+        assert!(lines.iter().any(|line| {
+            line.contains("GHSA-example (CVEs: CVE-2026-1234, CVE-2026-5678) [known exploitation]")
+        }));
+    }
 
     #[tokio::test]
     async fn keeps_fedora_results_when_osv_cache_is_unavailable() {

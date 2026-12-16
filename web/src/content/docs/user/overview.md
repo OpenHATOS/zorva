@@ -96,7 +96,8 @@ you run the inventory command to mark those matches.
 Open **Zorva** from your Fedora application menu to see enrolment status,
 cached device health checks, local protection status, and vulnerability
 matches in one window. The vulnerability section shows the cache update time
-and remediation hints. The package advisory section separately shows available
+and remediation hints. It also shows CVE identifiers supplied with each OSV
+advisory. The package advisory section separately shows available
 Fedora security advisories and their CVE identifiers, even without an OSV cache.
 Generated update commands are shown only when the package source is known and
 the package name can be used as a simple command argument. For other packages,
