@@ -9,7 +9,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use zorva_core::{
     AccessGrant, AdminSessionInfo, CheckId, CompiledPacketRule, DeviceId, DnsRecord,
     MESH_OVERLAY_HOST_COUNT, MeshCertRequest, MeshCertResponse, MeshNodeConfig, MeshProvider,
@@ -687,7 +687,6 @@ async fn compile_postgres_network_map(
     device_id: DeviceId,
     now: chrono::DateTime<Utc>,
 ) -> Result<NetworkMapPayload, ApiError> {
-    let (status, source_groups, excepted) = postgres_posture(store, device_id, now).await?;
     let nodes: Vec<sqlx::types::Json<MeshNodeConfig>> = sqlx::query_scalar(
         "SELECT m.config FROM mesh_nodes m JOIN devices d ON d.id = m.device_id WHERE d.enrollment = $1",
     ).bind(crate::serialize_enum(&zorva_core::EnrollmentState::Enrolled)?)
@@ -709,16 +708,29 @@ async fn compile_postgres_network_map(
             .collect(),
         ..MemoryMeshState::default()
     };
+    let inbound = inbound_grants(&mesh, device_id, now);
+    let mut scoring_devices = vec![device_id.as_uuid()];
+    if !inbound.is_empty() {
+        scoring_devices.extend(
+            mesh.nodes
+                .keys()
+                .filter(|id| **id != device_id)
+                .map(|id| id.as_uuid()),
+        );
+    }
+    let scoring = postgres_mesh_scoring(pool, &scoring_devices).await?;
+    let (status, source_groups, excepted) =
+        postgres_posture(store, device_id, now, &scoring).await?;
     let mut payload =
         compile_network_map(&mesh, device_id, &status, &source_groups, &excepted, now)?;
-    let inbound = inbound_grants(&mesh, device_id, now);
     if !inbound.is_empty() {
         for node in mesh
             .nodes
             .values()
             .filter(|node| node.device_id != device_id)
         {
-            let (status, groups, excepted) = postgres_posture(store, node.device_id, now).await?;
+            let (status, groups, excepted) =
+                postgres_posture(store, node.device_id, now, &scoring).await?;
             add_ingress(
                 &mut payload,
                 node,
@@ -733,10 +745,49 @@ async fn compile_postgres_network_map(
     Ok(payload)
 }
 
+struct PostgresMeshScoring {
+    catalogs: HashMap<DeviceId, BTreeMap<CheckId, zorva_core::CheckDefinition>>,
+    status_times: crate::checks_store::StatusTimes,
+}
+
+async fn postgres_mesh_scoring(
+    pool: &sqlx::PgPool,
+    devices: &[uuid::Uuid],
+) -> Result<PostgresMeshScoring, ApiError> {
+    let rows: Vec<(
+        uuid::Uuid,
+        sqlx::types::Json<Vec<zorva_core::CheckDefinition>>,
+    )> = sqlx::query_as(
+        "SELECT device_id, definitions FROM device_check_catalogs WHERE device_id = ANY($1)",
+    )
+    .bind(devices)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    let catalogs = rows
+        .into_iter()
+        .map(|(id, definitions)| {
+            (
+                DeviceId::from_uuid(id),
+                definitions
+                    .0
+                    .into_iter()
+                    .map(|definition| (definition.id.clone(), definition))
+                    .collect(),
+            )
+        })
+        .collect();
+    Ok(PostgresMeshScoring {
+        catalogs,
+        status_times: crate::checks_store::postgres_status_times_for_devices(pool, devices).await?,
+    })
+}
+
 async fn postgres_posture(
     store: &DeviceStore,
     device_id: DeviceId,
     now: chrono::DateTime<Utc>,
+    scoring: &PostgresMeshScoring,
 ) -> Result<Posture, ApiError> {
     let mut device = crate::raw_device(store, device_id).await?;
     crate::project_check_freshness(store, &mut device).await?;
@@ -747,13 +798,13 @@ async fn postgres_posture(
             .into_keys()
             .collect();
     if device.status.check_results_complete == Some(true) {
-        let catalog = crate::checks_store::device_catalog(store, device_id).await?;
-        let status_times = crate::checks_store::status_times(store, Some(device_id)).await?;
+        let empty_catalog = BTreeMap::new();
+        let catalog = scoring.catalogs.get(&device_id).unwrap_or(&empty_catalog);
         let (state, _) = crate::checks_store::score_device_results(
             device_id,
             &device.status.check_results,
-            &status_times,
-            &catalog,
+            &scoring.status_times,
+            catalog,
             &excepted,
             device.status.last_seen,
             now,
@@ -1781,7 +1832,22 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        let (posture, _, _) = postgres_posture(&state.store, first, now).await.unwrap();
+        let unrelated = postgres_mesh_scoring(pool, &[second.as_uuid()])
+            .await
+            .unwrap();
+        assert!(
+            !unrelated
+                .status_times
+                .keys()
+                .any(|(device, _)| *device == first)
+        );
+        assert!(!unrelated.catalogs.contains_key(&first));
+        let scoring = postgres_mesh_scoring(pool, &[first.as_uuid()])
+            .await
+            .unwrap();
+        let (posture, _, _) = postgres_posture(&state.store, first, now, &scoring)
+            .await
+            .unwrap();
         assert_eq!(posture.state, DeviceState::AtRisk);
         assert!(!posture.compliant);
         delete_grant(
