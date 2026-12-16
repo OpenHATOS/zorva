@@ -2278,6 +2278,8 @@ async fn sync_device(
     }
 
     let synced_at = Utc::now();
+    // Only the receiving server can attest to contact. Offline replay must not refresh it.
+    status.last_contact = Some(synced_at);
     let claimed_complete = status
         .check_results_complete
         .unwrap_or(!status.check_results.is_empty());
@@ -6983,6 +6985,7 @@ mod tests {
                     os_version: "45".to_owned(),
                     compliant: true,
                     last_seen: Utc::now(),
+                    last_contact: None,
                     package_summary: PackageSummary::default(),
                     facts: BTreeMap::new(),
                     policy_statuses: Vec::new(),
@@ -7067,6 +7070,7 @@ mod tests {
                 os_version: "45".to_owned(),
                 compliant: true,
                 last_seen: Utc::now(),
+                last_contact: None,
                 package_summary: PackageSummary::default(),
                 facts: BTreeMap::new(),
                 policy_statuses: Vec::new(),
@@ -7117,6 +7121,7 @@ mod tests {
                 os_version: "45".to_owned(),
                 compliant: true,
                 last_seen: Utc::now(),
+                last_contact: None,
                 package_summary: PackageSummary::default(),
                 facts: BTreeMap::new(),
                 policy_statuses: Vec::new(),

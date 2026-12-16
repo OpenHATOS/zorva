@@ -95,6 +95,9 @@ jobs:
       - name: Test assignment editing
         run: npm run test:assignment
 
+      - name: Test Windows fleet filters and previews
+        run: npm run test:windows
+
       - name: Generate the console
         run: npm run generate
 

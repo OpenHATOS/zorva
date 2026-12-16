@@ -991,6 +991,9 @@ pub(crate) struct SyncDeviceStatusSchema {
     compliant: bool,
     #[schema(format = DateTime)]
     last_seen: String,
+    /// Time of the last full sync on the server. The server ignores values from the client.
+    #[schema(format = DateTime, read_only)]
+    last_contact: Option<String>,
     #[serde(default)]
     package_summary: SyncPackageSummarySchema,
     #[serde(default)]

@@ -172,6 +172,58 @@ export interface DeviceStatus {
   disk_encryption?: DiskEncryptionPosture | null
   check_results?: CheckResult[]
   check_results_complete?: boolean | null
+  /** Last full sync measured by the server. Offline replay does not change it. Absent on older servers. */
+  last_contact?: string | null
+  /** Per-policy reconciliation results from the last sync. */
+  policy_statuses?: PolicyReconciliationStatusView[]
+  /** Agent build identity reported at the last sync. Absent on older agents. */
+  agent?: AgentDetailsView | null
+}
+
+export interface PolicyReconciliationStatusView {
+  domain: string
+  key: string
+  state: string
+  drifted: boolean
+  message: string
+  evaluated_at: string
+}
+
+export interface AgentDetailsView {
+  protocol_version: number
+  observed_at: string
+  edition?: string | null
+  build?: number | null
+  revision?: number | null
+  architecture?: string | null
+}
+
+export interface ExclusionView {
+  check_id: string
+  reason: string
+}
+
+export interface AssignmentPreview {
+  device_id: string
+  platform: Platform
+  pack_id: string
+  pack_version: string
+  compatible_checks: { check_id: string; mode: CheckMode; params: Record<string, unknown> }[]
+  excluded_checks: ExclusionView[]
+  policy_fingerprint: string
+}
+
+export interface GroupMemberPreview {
+  device_id: string
+  platform: Platform
+  compatible_check_count: number
+  excluded_checks: ExclusionView[]
+}
+
+export interface GroupAssignmentPreview {
+  group_id: string
+  pack_id: string | null
+  members: GroupMemberPreview[]
 }
 
 export type CheckStatus = 'pass' | 'fail' | 'error' | 'not_applicable' | 'unknown'

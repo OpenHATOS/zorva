@@ -176,6 +176,7 @@ mod tests {
             os_version: "Windows 11".to_owned(),
             compliant: false,
             last_seen: Utc.with_ymd_and_hms(2026, 12, 16, 8, 5, 0).unwrap(),
+            last_contact: None,
             package_summary: crate::PackageSummary::default(),
             facts: std::collections::BTreeMap::from([(
                 "private".to_owned(),

@@ -29,6 +29,13 @@ release.
   reason for each exclusion. A preview saves nothing. The agent checks each signed policy again.
   A signed check replaces a local check with the same ID. Unassigned local checks stay in force.
   Refused remote commands are recorded in the administrator audit log.
+- Administrator console Windows fleet view. The **Windows Fleet** page filters Windows computers
+  by edition and build, previews the baseline for filtered devices or a saved group pack with
+  the existing preview APIs, and shows the reason and next step for each excluded check. It shows
+  last full sync, policy check and evidence age as separate times, and it reports a health result
+  that is never healthy when a time, a result or a compliance flag is missing. It warns that Windows 10
+  22H2 standard support ended on 14 October 2025, shows ESU coverage as unknown, and handles LTSC
+  editions separately.
 - Windows enrolment with an enrolment code. Run `zorva-cli enroll -` in an
   administrator console and paste the code on standard input. The command shows
   the manager host, the CA fingerprint, the policy keys and the default pack

@@ -2,6 +2,8 @@ import type {
   AccessGrant,
   AdminSessionInfo,
   AlertChannelView,
+  AssignmentPreview,
+  GroupAssignmentPreview,
   BootstrapCompleteRequest,
   CheckDefinition,
   CheckException,
@@ -159,6 +161,24 @@ export function useMdmApi() {
       method: 'PUT',
       body: payload,
     })
+  }
+
+  /** Previews the checks a device would receive. Nothing is saved. */
+  async function previewDeviceAssignment(
+    id: string,
+    payload: DeviceAssignmentRequest,
+  ): Promise<AssignmentPreview> {
+    return apiFetch<AssignmentPreview>(
+      `/api/v1/devices/${encodeURIComponent(id)}/assignment/preview`,
+      { method: 'POST', body: payload },
+    )
+  }
+
+  /** Previews the checks each member of a group would receive. Nothing is saved. */
+  async function previewGroupAssignment(groupId: string): Promise<GroupAssignmentPreview> {
+    return apiFetch<GroupAssignmentPreview>(
+      `/api/v1/groups/${encodeURIComponent(groupId)}/assignment-preview`,
+    )
   }
 
   async function listGroups(): Promise<DeviceGroup[]> {
@@ -338,6 +358,8 @@ export function useMdmApi() {
     listPacks,
     getDeviceAssignment,
     assignDevicePack,
+    previewDeviceAssignment,
+    previewGroupAssignment,
     listGroups,
     createGroup,
     listRollouts,

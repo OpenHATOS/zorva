@@ -1199,6 +1199,7 @@ fn build_enrolled_device_record(
             os_version: "45".to_owned(),
             compliant: false,
             last_seen: now,
+            last_contact: None,
             package_summary: PackageSummary::default(),
             facts: BTreeMap::new(),
             policy_statuses: Vec::new(),

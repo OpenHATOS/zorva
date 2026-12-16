@@ -584,6 +584,7 @@ impl ServiceState {
                 os_version,
                 compliant: false,
                 last_seen: Utc::now(),
+                last_contact: None,
                 package_summary: PackageSummary::default(),
                 facts,
                 policy_statuses: Vec::new(),
