@@ -3775,7 +3775,14 @@ mod tests {
                 if spec["paths"][*path].get(method).is_none() {
                     continue;
                 }
-                if *path == "/api/v1/auth/logout" && method == "post" {
+                if method == "post"
+                    && matches!(
+                        *path,
+                        "/api/v1/auth/logout"
+                            | "/api/v1/auth/passkey/register/start"
+                            | "/api/v1/auth/passkey/register/finish"
+                    )
+                {
                     continue;
                 }
                 let response = app
@@ -3880,8 +3887,26 @@ mod tests {
     }
 
     async fn check_duplicate_sign_in_key_registration(state: AppState) {
-        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
         let app = build_router(state.clone(), &[]);
+        for path in [
+            "/api/v1/auth/passkey/register/start",
+            "/api/v1/auth/passkey/register/finish",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
         let original = zorva_core::DeviceIdentityKey::generate(false).unwrap();
         let duplicate = zorva_core::DeviceIdentityKey::generate(false).unwrap();
         let credential_id = format!("test-{}", Uuid::new_v4());

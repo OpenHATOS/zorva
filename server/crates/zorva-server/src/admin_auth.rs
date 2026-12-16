@@ -414,7 +414,7 @@ pub(crate) async fn passkey_login_start(
     params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
     responses((status = 200, description = "Single-use registration challenge", body = PasskeyChallengeSchema),
               (status = 401, description = "Missing administrator session"),
-              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 403, description = "Invalid CSRF token"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn passkey_register_start(
     State(state): State<AppState>,
@@ -474,7 +474,7 @@ async fn create_challenge(
     responses((status = 201, description = "Sign-in key registered"),
               (status = 400, description = "Sign-in key could not be registered"),
               (status = 401, description = "Missing session, invalid challenge or signature"),
-              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 403, description = "Invalid CSRF token"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn passkey_register_finish(
     State(state): State<AppState>,
@@ -1219,8 +1219,14 @@ pub(crate) async fn require_admin_session(
 
     let is_mutation = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if is_mutation {
-        let self_logout = req.method() == Method::POST && req.uri().path() == "/api/v1/auth/logout";
-        if !self_logout && !session.user.role.can_mutate() {
+        let self_service = req.method() == Method::POST
+            && matches!(
+                req.uri().path(),
+                "/api/v1/auth/logout"
+                    | "/api/v1/auth/passkey/register/start"
+                    | "/api/v1/auth/passkey/register/finish"
+            );
+        if !self_service && !session.user.role.can_mutate() {
             return Err(ApiError::Forbidden(
                 "viewer role cannot perform state-changing actions".to_owned(),
             ));
