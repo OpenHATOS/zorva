@@ -94,7 +94,7 @@ async fn sign(
         .ok_or_else(invalid)?;
     if !eligible
         || record.enrollment != EnrollmentState::Enrolled
-        || start > now
+        || start > now + Duration::seconds(fw::ISSUANCE_SKEW_SECS)
         || now >= review.expires_at
         || !matches!(review.outcome, fw::ReviewOutcome::Ready { .. })
         || *review != fw::review(device, true, review.check_mode, review.facts.clone(), start)
@@ -115,7 +115,9 @@ async fn sign(
             profile: review.facts.profile,
             review_digest: review.digest.clone(),
             issued_at: now,
-            expires_at: review.expires_at,
+            expires_at: review
+                .expires_at
+                .min(now + Duration::seconds(fw::REVIEW_LIFETIME_SECS)),
         },
     )
     .map_err(|_| ApiError::Internal)

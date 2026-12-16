@@ -84,12 +84,17 @@ For an enrolled computer, complete these steps within the five-minute review win
 
 1. Copy the review JSON from the CLI.
 2. Sign in to the correct manager as an administrator or owner.
-3. Open **Windows Fleet** and select **Approve a local Windows Firewall review**.
-4. Paste the review. Compare the device ID, profile and code with the CLI. Check that you have local access if remote access stops.
-5. Type the profile and code as shown. Select **Sign approval**.
-6. Copy the signed approval into the waiting CLI. Confirm the profile and code locally.
+3. Open **Windows Fleet**.
+4. Select **Approve a local Windows Firewall review**.
+5. Paste the review.
+6. Compare the device ID, profile and code with the CLI.
+7. Check that you have local access if remote access stops.
+8. Type the profile and code as shown.
+9. Select **Sign approval**.
+10. Copy the signed approval into the CLI.
+11. Confirm the profile and code locally.
 
-The server records the administrator and decision. The approval expires with the original review.
+The server records the administrator and decision. The approval expires within five minutes and never after the original review.
 Keep the review and response private. A new review needs a new signature.
 
 A confirmation is refused when the firewall state changes after the review, even if the change

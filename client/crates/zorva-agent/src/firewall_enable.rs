@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -55,6 +56,8 @@ pub struct ReviewContext {
 pub(crate) struct Deps<'a> {
     pub evidence: &'a dyn FirewallControlEvidence,
     pub keyring: &'a PolicyKeyRing,
+    pub live: Option<&'a crate::ServiceState>,
+    pub stopping: &'a AtomicBool,
 }
 
 struct PendingReview {
@@ -83,7 +86,38 @@ pub fn unreadable_facts(profile: FirewallProfile) -> ProfileFacts {
     }
 }
 
-/// Handles every request file in the mailbox once. Returns how many files it handled.
+/// Remove abandoned replies, never requests or the audit file. Limit work per sweep.
+fn expire_replies(dir: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix(zorva_ipc::windows_firewall::RESPONSE_FILE_PREFIX))
+                .and_then(|s| s.strip_suffix(".json"))
+            else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|time| {
+                        now.duration_since(time)
+                            .is_ok_and(|age| age >= SESSION_LIFETIME)
+                    })
+        })
+        .take(32)
+    {
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+/// Handle one request per poll so shutdown and enrollment changes can interrupt a backlog.
 pub(crate) fn process_pending(
     dir: &Path,
     context: ReviewContext,
@@ -95,6 +129,9 @@ pub(crate) fn process_pending(
     };
     let mut handled = 0;
     for entry in entries.flatten() {
+        if deps.stopping.load(Ordering::Acquire) || handled > 0 {
+            break;
+        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some(id) = name
@@ -165,6 +202,7 @@ fn handle_review(
     profile: FirewallProfile,
     now: DateTime<Utc>,
 ) -> FirewallResponse {
+    let expires = Instant::now() + SESSION_LIFETIME;
     let facts = deps.evidence.facts(profile);
     let reviewed = review(
         context.device_id,
@@ -181,7 +219,7 @@ fn handle_review(
                 session.clone(),
                 PendingReview {
                     review: reviewed.clone(),
-                    expires: Instant::now() + SESSION_LIFETIME,
+                    expires,
                 },
             );
             FirewallResponse::Review {
@@ -241,33 +279,43 @@ fn handle_approve(
     };
     let reviewed = pending.review;
     let profile = reviewed.facts.profile;
-    if Instant::now() >= pending.expires {
-        return refuse(
+    let reject = |reason| {
+        refuse(
             dir,
             context.device_id,
             profile,
             &reviewed.digest,
-            &Rejection::ReviewExpired,
-            now,
-        );
+            reason,
+            Utc::now(),
+        )
+    };
+    if Instant::now() >= pending.expires {
+        return reject(&Rejection::ReviewExpired);
     }
     if approval.profile != profile {
-        return refuse(
-            dir,
-            context.device_id,
-            profile,
-            &reviewed.digest,
-            &Rejection::ConfirmationMismatch,
-            now,
-        );
+        return reject(&Rejection::ConfirmationMismatch);
     }
 
     // The facts are read again at approval time, so a change since the review is stale.
+    let facts = deps.evidence.facts(profile);
+    // Keep enrollment and its trust anchors stable until the audit commit.
+    let guard = deps.live.map(|state| state.inner.blocking_read());
+    let current = guard.as_deref().map_or(context, review_context);
+    let keys = deps
+        .live
+        .zip(guard.as_deref())
+        .map(|(state, inner)| state.policy_keys_for(inner));
+    if current != context || deps.stopping.load(Ordering::Acquire) {
+        return reject(&Rejection::Stale);
+    }
+    if Instant::now() >= pending.expires {
+        return reject(&Rejection::ReviewExpired);
+    }
     let fresh = review(
         context.device_id,
         context.enrolled,
         context.check_mode,
-        deps.evidence.facts(profile),
+        facts,
         reviewed.expires_at
             - chrono::Duration::seconds(zorva_core::windows_firewall_change::REVIEW_LIFETIME_SECS),
     );
@@ -283,7 +331,7 @@ fn handle_approve(
         &fresh,
         Some(&consent),
         managed,
-        deps.keyring,
+        keys.as_ref().unwrap_or(deps.keyring),
         now,
     ) {
         Ok(authorized) => {
@@ -372,19 +420,37 @@ fn audit_event(
     }
 }
 
-/// Appends one audit record and flushes it to disk. It is written before the response is sent.
+/// Replace the single-writer log only after the entire new file is durable.
 fn write_audit(dir: &Path, event: &EnableAuditEvent) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    let mut line = serde_json::to_string(event).map_err(|error| error.to_string())?;
-    line.push('\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(audit_path(dir))
-        .map_err(|error| error.to_string())?;
-    file.write_all(line.as_bytes())
-        .and_then(|()| file.sync_data())
-        .map_err(|error| error.to_string())
+    commit_event(dir, event).map_err(|error| error.to_string())
+}
+
+fn commit_event(dir: &Path, event: &EnableAuditEvent) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = audit_path(dir);
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    match std::fs::File::open(&path) {
+        Ok(mut log) => {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            if log.metadata()?.len() > 0 {
+                log.seek(SeekFrom::End(-1))?;
+                let mut last = [0];
+                log.read_exact(&mut last)?;
+                if last != *b"\n" {
+                    return Err(std::io::Error::other("Incomplete firewall audit record"));
+                }
+                log.rewind()?;
+                std::io::copy(&mut log, &mut temp)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    serde_json::to_writer(&mut temp, event)?;
+    temp.write_all(b"\n")?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Evidence on Windows. It runs the firewall probe for every request, so an approval never
@@ -411,20 +477,32 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Polls the mailbox until the service stops. Runs inside the service runtime. The reads of
 /// the firewall state run on the blocking pool, never on an async worker.
 #[cfg(windows)]
-pub(crate) async fn run(state: crate::ServiceState, dir: std::path::PathBuf) {
+pub(crate) async fn run(
+    state: crate::ServiceState,
+    dir: std::path::PathBuf,
+    stopping: std::sync::Arc<AtomicBool>,
+) {
     let evidence: std::sync::Arc<dyn FirewallControlEvidence> =
         std::sync::Arc::new(NativeFirewallControl);
 
     let mut sessions = Sessions::default();
-    loop {
+    let mut sweep = Instant::now();
+    while !stopping.load(Ordering::Acquire) {
+        if Instant::now() >= sweep {
+            expire_replies(&dir, std::time::SystemTime::now());
+            sweep = Instant::now() + Duration::from_secs(60);
+        }
         if has_request(&dir) {
-            let context = review_context(&state).await;
-            let keyring = state.effective_policy_keyring().await;
+            let context = review_context(&*state.inner.read().await);
+            let live = state.clone();
+            let stop = stopping.clone();
             let (evidence, dir_for_task) = (evidence.clone(), dir.clone());
             sessions = tokio::task::spawn_blocking(move || {
                 let deps = Deps {
                     evidence: evidence.as_ref(),
-                    keyring: &keyring,
+                    live: Some(&live),
+                    stopping: &stop,
+                    keyring: &PolicyKeyRing::new(),
                 };
                 process_pending(&dir_for_task, context, &deps, &mut sessions);
                 sessions
@@ -449,9 +527,7 @@ fn has_request(dir: &Path) -> bool {
 }
 
 /// Reads the device facts that a review needs from the service state.
-#[cfg(windows)]
-async fn review_context(state: &crate::ServiceState) -> ReviewContext {
-    let inner = state.inner.read().await;
+fn review_context(inner: &crate::InnerState) -> ReviewContext {
     ReviewContext {
         device_id: inner.device.id,
         enrolled: inner.device.enrollment == zorva_core::EnrollmentState::Enrolled,
@@ -592,7 +668,12 @@ mod tests {
             *signed = managed.for_review(&pending.review).map(Box::new);
         }
         let id = write_request(dir, &request).expect("write request");
-        let deps = Deps { evidence, keyring };
+        let deps = Deps {
+            evidence,
+            keyring,
+            live: None,
+            stopping: &AtomicBool::new(false),
+        };
         process_pending(dir, context, &deps, sessions);
         take_response(dir, &id).expect("read").expect("answer")
     }
@@ -1135,6 +1216,8 @@ mod tests {
         let deps = Deps {
             evidence: &evidence,
             keyring: &ring,
+            live: None,
+            stopping: &AtomicBool::new(false),
         };
         process_pending(&dir, ctx(false, CheckMode::Enforce), &deps, &mut sessions);
         assert!(!path.exists());
@@ -1182,4 +1265,33 @@ mod tests {
         assert!(!text.contains("confirm"));
         std::fs::remove_dir_all(dir).ok();
     }
+}
+
+#[test]
+fn sweep_only_removes_expired_replies_and_partial_audits_block_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = uuid::Uuid::new_v4().to_string();
+    let reply = zorva_ipc::windows_firewall::response_path(path, &id);
+    let request = zorva_ipc::windows_firewall::request_path(path, &id);
+    for file in [&reply, &request] {
+        std::fs::write(file, b"test").unwrap();
+    }
+    let now = std::time::SystemTime::now();
+    expire_replies(path, now);
+    assert!(reply.exists());
+    expire_replies(path, now + SESSION_LIFETIME + Duration::from_secs(1));
+    assert!(!reply.exists() && request.exists());
+    std::fs::write(audit_path(path), b"partial").unwrap();
+    let event = audit_event(
+        DeviceId::new(),
+        FirewallProfile::Private,
+        AuditOutcome::Rejected,
+        "test",
+        None,
+        "digest",
+        Utc::now(),
+    );
+    assert!(write_audit(path, &event).is_err());
+    assert_eq!(std::fs::read(audit_path(path)).unwrap(), b"partial");
 }

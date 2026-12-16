@@ -29,6 +29,8 @@ const REVIEW_DOMAIN: &[u8] = b"zorva-firewall-enable-review-v1\0";
 pub const MANAGED_PURPOSE: &str = "windows-firewall-enable";
 /// Lifetime of a review and of its approvals, in seconds.
 pub const REVIEW_LIFETIME_SECS: i64 = 300;
+/// Tolerance for issuance only. Neither the review nor the signature expiry moves later.
+pub const ISSUANCE_SKEW_SECS: i64 = 30;
 /// Characters of the review digest that the administrator types to confirm the change.
 pub const CONFIRMATION_CHARS: usize = 8;
 
@@ -445,17 +447,17 @@ impl Rejection {
                     .to_owned()
             }
             Self::ManagedUnexpected => {
-                "A standalone computer takes no managed authorization. Remove it and try again."
+                "A standalone computer takes no managed authorization. Start a new review without a manager authorization."
                     .to_owned()
             }
             Self::ManagedMissing => {
-                "The manager has not authorized this change for this computer.".to_owned()
+                "Start a new review and ask the manager to sign that review.".to_owned()
             }
             Self::ManagedInvalid => {
-                "The manager authorization is not valid for this change.".to_owned()
+                "Invalid authorization. Start a new review and request a new signature.".to_owned()
             }
             Self::ManagedExpired => {
-                "The manager authorization expired. Ask the manager for a new one.".to_owned()
+                "The manager authorization expired. Start a new review and request a new signature.".to_owned()
             }
         }
     }
@@ -536,7 +538,7 @@ fn verify_managed(
     if payload.purpose != MANAGED_PURPOSE
         || payload.device_id != reviewed.device_id
         || payload.profile != reviewed.facts.profile
-        || payload.issued_at > now
+        || payload.issued_at > now + chrono::Duration::seconds(ISSUANCE_SKEW_SECS)
     {
         return Err(Rejection::ManagedInvalid);
     }
@@ -1058,7 +1060,20 @@ mod tests {
         let reviewed = review_for(true, ready_facts(FirewallProfile::Public));
         let consent = consent_for(&reviewed);
         let mut future = managed_for(&key, &reviewed, 60);
-        future.payload.issued_at = now() + chrono::Duration::seconds(30);
+        future.payload.issued_at = now() + chrono::Duration::seconds(20);
+        let skewed = sign_managed_authorization(&key, future.payload.clone()).unwrap();
+        assert!(
+            authorize(
+                &reviewed,
+                &reviewed,
+                Some(&consent),
+                Some(&skewed),
+                &ring,
+                now()
+            )
+            .is_ok()
+        );
+        future.payload.issued_at = now() + chrono::Duration::seconds(31);
         let resigned = sign_managed_authorization(&key, future.payload).expect("sign");
         assert_eq!(
             authorize(

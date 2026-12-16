@@ -175,6 +175,8 @@ function Get-Section([scriptblock]$read) {
 $firewallControl = Get-Section {
     # Reads only. It never changes a firewall setting, a rule or a policy.
     $policy = New-Object -ComObject HNetCfg.FwPolicy2
+    $initialMask = $policy.CurrentProfileTypes
+    $initialState = $policy.LocalPolicyModifyState
     $activeRows = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
     $persistentRows = @(Get-NetFirewallProfile -PolicyStore PersistentStore)
     $inboundRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
@@ -214,9 +216,13 @@ public static extern int IsDeviceRegisteredWithManagement(out int registered, ui
             inbound_allow_rules = $ruleCount
         }
     }
+    if ($null -eq $initialMask -or $null -eq $initialState -or
+        $initialState -ne $policy.LocalPolicyModifyState -or $initialMask -ne $policy.CurrentProfileTypes) {
+        throw 'Network profile changed during review'
+    }
     @{
-        current_profile_types = [int]$policy.CurrentProfileTypes
-        local_policy_modify = [int]$policy.LocalPolicyModifyState
+        current_profile_types = [int]$initialMask
+        local_policy_modify = [int]$initialState
         domain_joined = [bool]$computer.PartOfDomain
         other_management = $mdmEnrolled
         profiles = $profilesOut

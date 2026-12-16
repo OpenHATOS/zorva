@@ -745,6 +745,10 @@ impl ServiceState {
 
     async fn effective_policy_keyring(&self) -> PolicyKeyRing {
         let guard = self.inner.read().await;
+        self.policy_keys_for(&guard)
+    }
+
+    fn policy_keys_for(&self, guard: &InnerState) -> PolicyKeyRing {
         if !self.policy_keyring.is_empty() || guard.code_policy_keys.is_empty() {
             return self.policy_keyring.clone();
         }
@@ -1809,19 +1813,23 @@ where
             Some(Ok(task)) => Some(task),
             None => None,
         };
-        let firewall = config.firewall_mailbox.clone().map(|dir| {
-            std::fs::create_dir_all(&dir)
-                .map(|()| tokio::spawn(firewall_enable::run(_state.clone(), dir)))
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let firewall = config.firewall_mailbox.clone().and_then(|dir| {
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                tracing::warn!(%error, "firewall review unavailable");
+                return None;
+            }
+            Some(tokio::spawn(firewall_enable::run(
+                _state.clone(),
+                dir,
+                stopping.clone(),
+            )))
         });
-        let firewall = match firewall {
-            Some(Err(error)) => return Err(error),
-            Some(Ok(task)) => Some(task),
-            None => None,
-        };
         let result = windows_status::serve_status_pipe(&pipe, _state.clone(), shutdown).await;
         if let Some(task) = mailbox {
             task.abort();
         }
+        stopping.store(true, std::sync::atomic::Ordering::Release);
         if let Some(task) = firewall {
             task.abort();
         }
