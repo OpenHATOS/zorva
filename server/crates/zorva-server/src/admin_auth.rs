@@ -1661,6 +1661,51 @@ async fn issue_session_response(
 mod login_audit_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn best_effort_audit_failure_is_logged_without_sensitive_details() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Keep the port occupied without accepting PostgreSQL connections.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy(&format!("postgres://postgres@{address}/postgres"))
+            .unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&captured);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(Arc::clone(&writer)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        record_admin_audit(
+            &DeviceStore::Postgres(pool),
+            Some("private@example.test"),
+            "logout",
+            "success",
+            "private detail",
+        )
+        .await;
+        let output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("failed to record administrator audit event"));
+        assert!(output.contains("logout"));
+        assert!(!output.contains("private@example.test"));
+        assert!(!output.contains("private detail"));
+    }
+
     fn user() -> AdminUser {
         AdminUser {
             id: Uuid::new_v4(),
