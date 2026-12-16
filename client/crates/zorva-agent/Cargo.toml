@@ -20,6 +20,7 @@ workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
+opentelemetry-proto.workspace = true
 zorva-protect.workspace = true
 zorva-core.workspace = true
 zorva-ipc.workspace = true
@@ -40,5 +41,10 @@ tracing-subscriber.workspace = true
 windows-dpapi.workspace = true
 windows-service.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["fs"] }
+sysinfo.workspace = true
+
 [dev-dependencies]
+prost.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

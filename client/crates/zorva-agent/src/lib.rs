@@ -45,6 +45,7 @@ pub mod ssh_provider;
 pub mod storage;
 pub mod storage_provider;
 pub mod surface_provider;
+pub mod telemetry;
 pub mod updates_auto_provider;
 pub mod usb_provider;
 mod usbguard_verify;
