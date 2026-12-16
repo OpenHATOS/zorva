@@ -393,9 +393,9 @@ fn refuse(
 }
 
 fn audit_failure(detail: &str) -> FirewallResponse {
-    tracing::warn!(%detail, "firewall audit record could not be written");
+    tracing::warn!(%detail, "firewall audit record could not be confirmed");
     FirewallResponse::Failed {
-        detail: "The audit record could not be written. Nothing was approved.".to_owned(),
+        detail: "Audit result uncertain. Check the firewall audit log before you start a new review. No change will proceed.".to_owned(),
     }
 }
 

@@ -111,8 +111,10 @@ shown:
 
 Each line is one record. It holds a time, the device, the profile, the outcome, a code for the
 reason, the review digest and the kind of approval used. It never holds the typed review code.
-Only SYSTEM, Administrators and the `LocalService` account can use this folder. If Zorva cannot write
-the record, the confirmation is refused. Nothing is approved without a record.
+Only SYSTEM, Administrators and the `LocalService` account can use this folder. If the service cannot
+confirm the audit write, it stops the request. The log can contain an approval if Windows completed
+the write before a timeout. Check the log before you start a new review. An audit entry alone
+cannot start a change.
 
 ## Remove the review
 
