@@ -107,7 +107,7 @@ pub(crate) async fn ingest_reports(
         .validate()
         .map_err(|error| ApiError::Unprocessable(error.to_owned()))?;
     let received_at = Utc::now();
-    let mut acks = Vec::with_capacity(batch.reports.len());
+    let mut acks = Vec::with_capacity(zorva_core::device_report::MAX_REPORT_BATCH);
     for report in &batch.reports {
         let outcome = ingest_one(&state, batch.device_id, report, received_at).await?;
         acks.push(ReportAck {
