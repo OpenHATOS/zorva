@@ -50,12 +50,13 @@ const filteredDevices = computed(() =>
 
 const rows = computed(() =>
   filteredDevices.value.map(device => {
+    const isChecksOnly = checksOnly(device, groupsError.value ? null : groups.value)
     const host = { edition: device.status.agent?.edition, build: device.status.agent?.build }
     return {
       device,
       support: windowsSupportWarning(host, now.value),
-      checksOnly: checksOnly(device.status, device.spec),
-      health: classifyDeviceHealth(device.status, now.value, device.spec),
+      checksOnly: isChecksOnly,
+      health: classifyDeviceHealth(device.status, now.value, isChecksOnly),
       freshness: deviceFreshness(device.status, now.value),
     }
   }),

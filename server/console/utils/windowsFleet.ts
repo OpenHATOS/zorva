@@ -1,4 +1,4 @@
-import type { DeviceSpec } from '../types/mdm'
+import type { DeviceGroup, DeviceSpec } from '../types/mdm'
 
 /**
  * Windows fleet helpers for the console (#62).
@@ -237,7 +237,7 @@ function hasFutureTimestamp(status: DeviceStatusLike, now: number): boolean {
  * 6. Missing completeness, empty results, all results not applicable or unknown is incomplete.
  * 7. Only confirmed compliance with at least one passing check is healthy.
  */
-export function classifyDeviceHealth(status: DeviceStatusLike, now: number, spec?: DeviceSpec): DeviceHealth {
+export function classifyDeviceHealth(status: DeviceStatusLike, now: number, isChecksOnly = false): DeviceHealth {
   const checks = status.check_results ?? []
   const failed = checks.filter(check => check.status === 'fail' || check.status === 'error')
   if (failed.length > 0) {
@@ -278,7 +278,7 @@ export function classifyDeviceHealth(status: DeviceStatusLike, now: number, spec
   }
   const timeUnknown =
     freshness.lastFullSync.state !== 'current' ||
-    (freshness.policyCheck.state !== 'current' && !checksOnly(status, spec)) ||
+    (freshness.policyCheck.state !== 'current' && !isChecksOnly) ||
     freshness.evidence.state !== 'current'
   if (timeUnknown) {
     return {
@@ -338,13 +338,24 @@ export function previewErrorMessage(status: number): string {
   return 'Could not load the preview. Try again. If the problem continues, check the server log.'
 }
 
-export function checksOnly(status: DeviceStatusLike, spec?: DeviceSpec): boolean {
+function noSettings(spec: Partial<DeviceSpec> | undefined): boolean {
   return !!spec && spec.target_os_version === null && spec.packages?.length === 0 &&
     !!spec.policies && Object.keys(spec.policies).length === 0 &&
     Object.entries(spec).every(([key, value]) =>
       key === 'checks' || key === 'policies' || value == null || value === false ||
       (Array.isArray(value) && value.length === 0)
-    ) &&
+    )
+}
+
+/** Require a known empty configuration on the device and every group it belongs to. */
+export function checksOnly(
+  device: { id: string, spec: DeviceSpec, status: DeviceStatusLike },
+  groups?: DeviceGroup[] | null,
+): boolean {
+  const { status } = device
+  return !!groups && noSettings(device.spec) &&
+    groups.every(group => Array.isArray(group.device_ids) &&
+      (!group.device_ids.includes(device.id) || noSettings(group.spec))) &&
     status.policy_statuses?.length === 0 && status.check_results_complete === true &&
     !!status.check_results?.length
 }

@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   EXCLUSION_REASON_TEXT,
+  checksOnly,
   classifyDeviceHealth,
   deviceFreshness,
   filterWindowsDevices,
@@ -268,12 +269,19 @@ test('preview errors explain missing permission and a lost session', () => {
   assert.match(previewErrorMessage(500), /could not/i)
 })
 
-test('only a known empty spec with complete checks needs no policy timestamp', () => {
+test('checks only requires no device or inherited settings and complete results', () => {
   const status = { ...healthyStatus(), policy_statuses: [] }
   const spec = { target_os_version: null, policies: {}, packages: [] }
-  assert.equal(classifyDeviceHealth(status, NOW, spec).kind, 'healthy')
-  assert.equal(classifyDeviceHealth(status, NOW).kind, 'incomplete')
-  assert.equal(classifyDeviceHealth(status, NOW, { ...spec, policies: { firewall: 'on' } }).kind, 'incomplete')
-  assert.equal(classifyDeviceHealth(status, NOW, { ...spec, protection: { report_events: true } }).kind, 'incomplete')
-  assert.equal(classifyDeviceHealth({ ...status, check_results_complete: false }, NOW, spec).kind, 'incomplete')
+  const device = { id: 'pc', status, spec }
+  const group = { device_ids: ['pc'], spec: { ...spec, policies: { firewall: 'on' } } }
+  const health = groups => classifyDeviceHealth(status, NOW, checksOnly(device, groups)).kind
+  assert.equal(health([]), 'healthy')
+  assert.equal(health([{ ...group, spec }]), 'healthy')
+  assert.equal(health([{ ...group, device_ids: ['other'] }]), 'healthy')
+  assert.equal(health([group]), 'incomplete')
+  assert.equal(health(null), 'incomplete')
+  assert.equal(health([{}]), 'incomplete')
+  assert.equal(checksOnly({ ...device, spec: group.spec }, []), false)
+  assert.equal(checksOnly({ ...device, spec: { ...spec, protection: { report_events: true } } }, []), false)
+  assert.equal(checksOnly({ ...device, status: { ...status, check_results_complete: false } }, []), false)
 })

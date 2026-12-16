@@ -55,7 +55,7 @@ The computer table shows three times. Each one is shown on its own line. Do not 
 | Column | What it means | Source |
 |---|---|---|
 | Last full sync | The last full sync that the server measured. Queued offline reports do not change this time. | The server's last contact time for the computer |
-| Policy check | The newest policy evaluation that the computer reported. **Checks only** means the computer reported complete checks and has no separate settings to evaluate. | Policy status evaluation times |
+| Policy check | The newest policy evaluation that the computer reported. **Checks only** means the computer reported complete checks and has no separate device or group settings to evaluate. | Policy status evaluation times |
 | Evidence age | The age of the oldest check result. If there are no check results, the age of the agent's observation. | Check evaluation times, or the agent observation time |
 
 A time is **Current** when it is less than 24 hours old. It is **Stale** when it is older.
