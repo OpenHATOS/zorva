@@ -904,6 +904,9 @@ for structured output. The standalone `eep-cli usb` command also accepts
 `--preview`. In the Zorva desktop or `eep-gui`, enter the proposed mode and
 allowlist and select **Preview USB reporting policy**. The preview reflects a
 point-in-time device scan and does not save the form.
+If a detected USB device has an unreadable or invalid vendor or product ID,
+the preview returns an error. Retry after the device has settled.
+The monitor retains its previous device snapshot and retries a failed scan.
 
 To change the local reporting policy without restarting, run as root:
 
