@@ -3044,10 +3044,12 @@ async fn record_failed_unenroll_pg(
     post, path = "/api/v1/enroll/csr",
     params(
         ("x-enrollment-token" = Option<String>, Header, description = "Bootstrap token when configured, or enrollment-code token when a CA pin is supplied; required on the public listener"),
+        ("x-enrollment-policy" = Option<String>, Header, description = "Confirmed settings fingerprint or none, required for Windows codes"),
         ("x-enrollment-ca-pin" = Option<String>, Header, description = "CA SHA-256 fingerprint for enrollment-code redemption; required on the public listener")
     ),
     request_body = api_schema::CsrEnrollRequestSchema,
     responses(
+        (status = 200, description = "Existing Windows identity recovered", body = api_schema::CsrEnrollResponseSchema),
         (status = 201, description = "Device enrolled and client certificate issued", body = api_schema::CsrEnrollResponseSchema),
         (status = 400, description = "Invalid request, CSR or CA pin"),
         (status = 401, description = "Missing or invalid enrollment token"),
@@ -3069,7 +3071,15 @@ async fn enroll_csr(
             .map_err(|_| ApiError::BadRequest("invalid CA fingerprint".to_owned()))?;
         let token = provided
             .ok_or_else(|| ApiError::Unauthorized("enrollment code is required".to_owned()))?;
-        return enrollment::enroll_code_csr(&state, token, pin, req).await;
+        let reviewed = headers
+            .get("x-enrollment-policy")
+            .and_then(|v| v.to_str().ok());
+        if req.platform == Platform::Windows && reviewed.is_none() {
+            return Err(ApiError::BadRequest(
+                "Windows requires a confirmed enrollment policy.".into(),
+            ));
+        }
+        return enrollment::enroll_reviewed(&state, token, pin, req, reviewed).await;
     }
     if let Some(expected) = &state.enrollment_token
         && provided != Some(expected.as_str())
@@ -7560,6 +7570,7 @@ mod tests {
             .header("content-type", "application/json")
             .header("x-enrollment-token", &code.token)
             .header("x-enrollment-ca-pin", &code.pin)
+            .header("x-enrollment-policy", "none")
             .body(Body::from(
                 serde_json::to_vec(&CsrEnrollRequest {
                     hostname: "win11-pro-01".to_owned(),
@@ -7988,13 +7999,17 @@ mod tests {
         assert_eq!(again.status(), StatusCode::OK);
         let device = DeviceId::new();
         let identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
-        enrolled_body(
-            app.clone()
-                .oneshot(code_enroll_request(device, &identity, &code))
-                .await
-                .expect("enroll after preview"),
-        )
-        .await;
+        let unconfirmed = app
+            .clone()
+            .oneshot(code_enroll_request(device, &identity, &code))
+            .await
+            .unwrap();
+        assert_eq!(unconfirmed.status(), StatusCode::FORBIDDEN);
+        let mut reviewed = code_enroll_request(device, &identity, &code);
+        reviewed
+            .headers_mut()
+            .insert("x-enrollment-policy", pack.fingerprint.parse().unwrap());
+        enrolled_body(app.clone().oneshot(reviewed).await.unwrap()).await;
 
         // Once the code is used up, the preview refuses it.
         let exhausted = app

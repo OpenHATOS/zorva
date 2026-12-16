@@ -210,6 +210,10 @@ pub const ENROLLMENT_PREVIEW_MAX_CHECKS: usize = 64;
 /// One check that the default pack assigns to a newly enrolled device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentPreviewCheck {
+    /// Effective check mode.
+    pub mode: crate::CheckMode,
+    /// Effective check parameters.
+    pub params: std::collections::BTreeMap<String, crate::ParamValue>,
     /// Stable check identifier, for example `windows.firewall.enabled`.
     pub check_id: String,
     /// Short title shown to the administrator who reviews the policy.
@@ -219,6 +223,8 @@ pub struct EnrollmentPreviewCheck {
 /// Check pack that a code assigns to newly enrolled devices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentPreviewPack {
+    /// Fingerprint of every resolved check, including settings beyond the display limit.
+    pub fingerprint: String,
     /// Pack identifier.
     pub pack_id: String,
     /// Pack version.
@@ -283,10 +289,13 @@ mod tests {
             ca_fingerprint_sha256: "ab".repeat(32),
             policy_key_ids: vec!["policy-1".to_owned()],
             default_pack: Some(EnrollmentPreviewPack {
+                fingerprint: "aa".repeat(32),
                 pack_id: "home-baseline".to_owned(),
                 pack_version: "1.0.0".to_owned(),
                 check_count: 1,
                 checks: vec![EnrollmentPreviewCheck {
+                    mode: crate::CheckMode::Report,
+                    params: std::collections::BTreeMap::new(),
                     check_id: "windows.firewall.enabled".to_owned(),
                     title: "Firewall is on".to_owned(),
                 }],
@@ -310,6 +319,15 @@ mod tests {
     fn preview_digest_changes_when_the_manager_or_policy_changes() {
         let base = sample_preview().digest_sha256();
 
+        let mut changed = sample_preview();
+        let check = &mut changed.default_pack.as_mut().unwrap().checks[0];
+        check.mode = crate::CheckMode::Enforce;
+        assert_ne!(changed.digest_sha256(), base);
+        let mut changed = sample_preview();
+        changed.default_pack.as_mut().unwrap().checks[0]
+            .params
+            .insert("days".into(), crate::ParamValue::Int(7));
+        assert_ne!(changed.digest_sha256(), base);
         let mut other_manager = sample_preview();
         other_manager.manager_origin = "https://mdm.attacker.example".to_owned();
         assert_ne!(other_manager.digest_sha256(), base);

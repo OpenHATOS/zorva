@@ -49,7 +49,7 @@ The review shows what the device will do before you confirm.
 - **Manager:** the server address of the manager and its host name. Type the host name to confirm it.
 - **CA fingerprint:** the fingerprint of the certificate authority that the manager uses. Compare it with the value in the admin console.
 - **Policy keys:** the identifiers of the keys that sign the policy. The device accepts only policy that these keys sign.
-- **Default pack:** the checks that the policy names, with the number of checks. A code can have no default pack.
+- **Default pack:** each check, its mode and its parameters. The server compares the confirmed settings with the assignment when it uses the code. A change requires a new review. A code can have no default pack.
 - **Code expiry:** the time when the code expires, and the number of uses left.
 - **Policy code:** an 8-character code made from the review. Type it to confirm the policy. It changes when the policy changes.
 
@@ -62,7 +62,7 @@ After enrolment, the computer does these tasks.
 ## Offline and network problems
 
 - Enrolment needs the manager. If the manager cannot be reached, the command reports that
-  the device is not enrolled. Nothing changes on the device.
+  the device could not confirm enrolment. Check the manager for a device record before you retry.
 - After enrolment, the device works without the manager. It keeps the last policy and runs its local checks.
   Check the last sync time before you rely on a result from the server.
 - `zorva-cli status` still shows the device status when the manager is unreachable.
@@ -100,7 +100,7 @@ Do this only when you accept that the device gets a new record.
 | `The Zorva service did not answer` | Check `sc.exe query ZorvaAgent`. Nothing changed. |
 | `The review expired`, `The review does not match`, or `changed after review` | The manager or policy changed. Run the command again to see the new review. |
 | `The enrollment CA fingerprint does not match` | The code does not match the manager. Stop and check the code in the admin console. |
-| `Could not contact the enrollment server` | Check the network and the manager address. Nothing changed. |
+| `Could not contact the enrollment server` | Check the network and the manager address. A lost response can leave a registered device on the server. Check the console before you try again. |
 | `The server did not accept the enrollment code` | The code was used, has expired or was revoked. Get a new code. |
 | `This device is enrolled with another management server` | Switching managers is not available. See [Move a device to another manager](#move-a-device-to-another-manager). |
 | `The service did not report the result in time` | Run `zorva-cli status`. The enrolment may have completed. Do not enrol again until you know the state. |

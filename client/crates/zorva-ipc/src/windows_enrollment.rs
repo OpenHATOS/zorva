@@ -57,7 +57,7 @@ pub enum EnrollmentResponse {
         /// Session identifier for the accept request.
         session: String,
         /// What the code will do.
-        preview: EnrollmentPreview,
+        preview: Box<EnrollmentPreview>,
         /// Digest of `preview`, which `accept` must echo.
         digest: String,
     },
@@ -145,7 +145,13 @@ pub fn read_request(path: &Path) -> Result<EnrollmentRequest, String> {
 ///
 /// Returns an error if the response cannot be written.
 pub fn write_response(dir: &Path, id: &str, response: &EnrollmentResponse) -> io::Result<()> {
-    let json = serde_json::to_vec(response).map_err(io::Error::other)?;
+    let mut json = serde_json::to_vec(response).map_err(io::Error::other)?;
+    if json.len() as u64 > MAX_MAILBOX_MESSAGE_BYTES {
+        json = serde_json::to_vec(&EnrollmentResponse::Failed {
+            detail: "The review is too large. Ask the administrator for a smaller pack.".into(),
+        })
+        .map_err(io::Error::other)?;
+    }
     write_atomically(&response_path(dir, id), &json)
 }
 
@@ -159,10 +165,11 @@ pub fn take_response(dir: &Path, id: &str) -> io::Result<Option<EnrollmentRespon
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = read_bounded(&path).map_err(io::Error::other)?;
-    let response = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let bytes = read_bounded(&path);
     std::fs::remove_file(&path)?;
-    Ok(Some(response))
+    serde_json::from_slice(&bytes.map_err(io::Error::other)?)
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 /// Path of the request file for an identifier.
@@ -196,6 +203,12 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() as u64 > MAX_MAILBOX_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "enrollment message too large",
+        ));
+    }
     let temp = path.with_extension("json.tmp");
     let mut file = std::fs::File::create_new(&temp)?;
     let result = file.write_all(bytes).and_then(|()| file.sync_all());
@@ -218,10 +231,13 @@ mod tests {
             ca_fingerprint_sha256: "ab".repeat(32),
             policy_key_ids: vec!["policy-1".to_owned()],
             default_pack: Some(EnrollmentPreviewPack {
+                fingerprint: "aa".repeat(32),
                 pack_id: "essentials".to_owned(),
                 pack_version: "1".to_owned(),
                 check_count: 1,
                 checks: vec![EnrollmentPreviewCheck {
+                    mode: zorva_core::CheckMode::Report,
+                    params: std::collections::BTreeMap::new(),
                     check_id: "windows.firewall.enabled".to_owned(),
                     title: "Firewall is on".to_owned(),
                 }],
@@ -278,6 +294,28 @@ mod tests {
         std::fs::write(&path, br#"{"op":"preview","code":"c","extra":true}"#).expect("write");
         assert!(read_request(&path).is_err());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn oversized_review_is_a_readable_failure_and_leaves_no_response() {
+        let dir = scratch_dir("large");
+        let mut view = preview("https://example.org");
+        view.default_pack.as_mut().unwrap().pack_version = "a".repeat(17_000);
+        write_response(
+            &dir,
+            "test",
+            &EnrollmentResponse::Preview {
+                session: "test".into(),
+                preview: Box::new(view),
+                digest: "test".into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            take_response(&dir, "test").unwrap(),
+            Some(EnrollmentResponse::Failed { .. })
+        ));
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

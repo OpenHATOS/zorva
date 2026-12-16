@@ -169,6 +169,8 @@ pub(crate) struct EnrollmentPreviewRequestSchema {
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "used to describe the enrollment preview API")]
 pub(crate) struct EnrollmentPreviewCheckSchema {
+    mode: CheckModeSchema,
+    params: std::collections::BTreeMap<String, ParamValueSchema>,
     check_id: String,
     title: String,
 }
@@ -176,6 +178,7 @@ pub(crate) struct EnrollmentPreviewCheckSchema {
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "used to describe the enrollment preview API")]
 pub(crate) struct EnrollmentPreviewPackSchema {
+    fingerprint: String,
     pack_id: String,
     pack_version: String,
     check_count: u32,

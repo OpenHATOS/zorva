@@ -143,7 +143,7 @@ async fn start_preview(
             );
             EnrollmentResponse::Preview {
                 session,
-                preview,
+                preview: Box::new(preview),
                 digest,
             }
         }
@@ -190,8 +190,17 @@ async fn finish(
     {
         return EnrollmentResponse::Failed { detail: reason };
     }
-    let response =
-        enrollment_code::enroll_bundle(state, pending.bundle, ManagerRule::SameManagerOnly).await;
+    let reviewed = fresh
+        .default_pack
+        .as_ref()
+        .map_or("none", |pack| pack.fingerprint.as_str());
+    let response = enrollment_code::enroll_bundle(
+        state,
+        pending.bundle,
+        ManagerRule::SameManagerOnly,
+        Some(reviewed),
+    )
+    .await;
     if response.status().is_success() {
         let host = manager_host(&fresh.manager_origin).unwrap_or_default();
         tracing::info!(manager = %host, "device enrolled through the enrollment mailbox");
@@ -259,10 +268,13 @@ mod tests {
             ca_fingerprint_sha256: "00".repeat(32),
             policy_key_ids: vec!["k1".to_owned()],
             default_pack: with_pack.then(|| EnrollmentPreviewPack {
+                fingerprint: "aa".repeat(32),
                 pack_id: "essentials".to_owned(),
                 pack_version: revision.to_string(),
                 check_count: 1,
                 checks: vec![EnrollmentPreviewCheck {
+                    mode: zorva_core::CheckMode::Report,
+                    params: std::collections::BTreeMap::new(),
                     check_id: "windows.firewall.enabled".to_owned(),
                     title: "Firewall is on".to_owned(),
                 }],
@@ -368,7 +380,7 @@ mod tests {
                 session,
                 preview,
                 digest,
-            } => (session, preview, digest),
+            } => (session, *preview, digest),
             other => panic!("expected a preview, got {other:?}"),
         }
     }

@@ -7,7 +7,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{Duration as ChronoDuration, Utc};
 use sqlx::Row;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 use zorva_core::{
     AdminSessionInfo, CodeEnrollRequest, CreateEnrollmentCodeRequest, DeviceAssignment,
@@ -313,6 +313,16 @@ pub(crate) async fn enroll_code_csr(
     pin: &str,
     req: zorva_core::CsrEnrollRequest,
 ) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
+    enroll_reviewed(state, token, pin, req, None).await
+}
+
+pub(crate) async fn enroll_reviewed(
+    state: &AppState,
+    token: &str,
+    pin: &str,
+    req: zorva_core::CsrEnrollRequest,
+    reviewed: Option<&str>,
+) -> Result<(StatusCode, Json<zorva_core::CsrEnrollResponse>), ApiError> {
     verify_ca_pin_sha256(state.device_ca.ca_cert_der(), pin).map_err(ApiError::Forbidden)?;
     let (record, cert) = prepare_csr_enrollment(state, &req)?;
     let identity = csr_identity_sha256(&req.csr)?;
@@ -320,6 +330,7 @@ pub(crate) async fn enroll_code_csr(
         cert: &cert,
         tpm_backed: req.csr.tpm_backed,
         identity_sha256: &identity,
+        reviewed,
     };
     if req.platform == Platform::Windows
         && req.wireguard_pubkey_b64.is_none()
@@ -613,6 +624,7 @@ async fn recover_windows_identity(
             if code.view.default_pack_id.is_some() {
                 return Err(pack_conflict());
             }
+            verify_review(Some(*issued), None)?;
             code.view.used_count += 1;
             for cert in guard
                 .certificates
@@ -652,6 +664,7 @@ async fn recover_windows_identity(
             if claim_postgres_code(&mut tx, &hash, now).await?.is_some() {
                 return Err(pack_conflict());
             }
+            verify_review(Some(*issued), None)?;
             sqlx::query("UPDATE device_certificates SET revoked_at = $2 WHERE device_id = $1 AND revoked_at IS NULL")
                 .bind(device_id.as_uuid()).bind(now).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
             crate::store_postgres_device_cert(
@@ -746,24 +759,32 @@ async fn preview_pack(
         .values()
         .map(|definition| (definition.id.to_string(), definition.title.clone()))
         .collect();
-    let check_ids: BTreeSet<String> = pack
-        .entries
-        .iter()
-        .map(|entry| entry.check_id.to_string())
-        .collect();
-    let check_count = u32::try_from(check_ids.len()).map_err(|_| ApiError::Internal)?;
-    let checks = check_ids
+    let resolved = crate::packs::resolve_checks(&pack, &[], &BTreeMap::new())?;
+    let fingerprint =
+        zorva_core::check_policy_fingerprint(&resolved).map_err(|_| ApiError::Internal)?;
+    let check_count = u32::try_from(resolved.len()).map_err(|_| ApiError::Internal)?;
+    if resolved.len() > zorva_core::ENROLLMENT_PREVIEW_MAX_CHECKS {
+        return Err(ApiError::Unprocessable(
+            "The pack is too large to review.".into(),
+        ));
+    }
+    let checks = resolved
         .into_iter()
-        .take(zorva_core::ENROLLMENT_PREVIEW_MAX_CHECKS)
-        .map(|check_id| zorva_core::EnrollmentPreviewCheck {
-            title: titles
-                .get(&check_id)
-                .cloned()
-                .unwrap_or_else(|| check_id.clone()),
-            check_id,
+        .map(|check| {
+            let check_id = check.check_id.to_string();
+            zorva_core::EnrollmentPreviewCheck {
+                title: titles
+                    .get(&check_id)
+                    .cloned()
+                    .unwrap_or_else(|| check_id.clone()),
+                check_id,
+                mode: check.mode,
+                params: check.params,
+            }
         })
         .collect();
     Ok(zorva_core::EnrollmentPreviewPack {
+        fingerprint,
         pack_id: pack.id,
         pack_version: pack.version,
         check_count,
@@ -780,6 +801,7 @@ async fn preview_pack(
         (status = 401, description = "Invalid enrollment code"),
         (status = 403, description = "CA pin mismatch, or the code is revoked, expired or used up"),
         (status = 404, description = "The code's check pack no longer exists"),
+        (status = 422, description = "Pack exceeds the preview limit"),
         (status = 500, description = "Store failure")
     )
 )]
@@ -950,6 +972,25 @@ struct IssuedCert<'a> {
     cert: &'a zorva_core::ClientCertBundle,
     tpm_backed: bool,
     identity_sha256: &'a str,
+    reviewed: Option<&'a str>,
+}
+
+fn verify_review(
+    issued: Option<IssuedCert<'_>>,
+    checks: Option<&[zorva_core::ResolvedCheck]>,
+) -> Result<(), ApiError> {
+    if let Some(expected) = issued.and_then(|cert| cert.reviewed) {
+        let actual = checks
+            .map(zorva_core::check_policy_fingerprint)
+            .transpose()
+            .map_err(|_| ApiError::Internal)?;
+        if expected != actual.as_deref().unwrap_or("none") {
+            return Err(ApiError::Forbidden(
+                "The policy changed after review. Review it again.".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn redeem_code(
@@ -982,6 +1023,9 @@ async fn redeem_code(
                     "device ID already registered".to_owned(),
                 ));
             }
+            if code.view.default_pack_id.is_none() {
+                verify_review(cert, None)?;
+            }
             if let Some(pack_id) = &code.view.default_pack_id {
                 let pack = &guard
                     .packs
@@ -990,6 +1034,7 @@ async fn redeem_code(
                     .ok_or_else(|| ApiError::NotFound(format!("check pack '{pack_id}' not found")))?
                     .pack;
                 let resolved_checks = crate::packs::resolve_checks(pack, &[], &BTreeMap::new())?;
+                verify_review(cert, Some(&resolved_checks))?;
                 record.spec.checks.clone_from(&resolved_checks);
                 let assignment = DeviceAssignment {
                     device_id: record.id,
@@ -1056,7 +1101,10 @@ async fn redeem_postgres_code(
             now,
         )
         .await?;
+        verify_review(cert, Some(&assignment.resolved_checks))?;
         record.spec.checks = assignment.resolved_checks;
+    } else {
+        verify_review(cert, None)?;
     }
     if let Some(issued) = cert {
         crate::store_postgres_device_cert(
@@ -1314,6 +1362,10 @@ mod tests {
             wireguard_key_signature_b64: None,
         };
 
+        assert!(matches!(
+            enroll_reviewed(&state, &token, &pin, request(&identity), Some("changed")).await,
+            Err(ApiError::Forbidden(_))
+        ));
         let (first, _) = enroll_code_csr(&state, &token, &pin, request(&identity))
             .await
             .expect("first enrollment");
@@ -1374,6 +1426,14 @@ mod tests {
             .await,
             Err(ApiError::Forbidden(_))
         ));
+        revoke_fixture_device(pool, device).await;
+        assert!(matches!(
+            enroll_code_csr(&state, &token, &pin, request(&identity)).await,
+            Err(ApiError::Forbidden(_))
+        ));
+    }
+
+    async fn revoke_fixture_device(pool: &sqlx::PgPool, device: DeviceId) {
         // Revocation updates the device and its certificates, as the revoke handler does.
         sqlx::query("UPDATE devices SET enrollment = $1 WHERE id = $2")
             .bind(crate::serialize_enum(&EnrollmentState::Revoked).expect("revoked state"))
@@ -1388,10 +1448,6 @@ mod tests {
         .execute(pool)
         .await
         .expect("revoke certificates");
-        assert!(matches!(
-            enroll_code_csr(&state, &token, &pin, request(&identity)).await,
-            Err(ApiError::Forbidden(_))
-        ));
     }
 
     fn public_enroll_state() -> AppState {

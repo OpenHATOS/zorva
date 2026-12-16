@@ -48,8 +48,16 @@ pub(crate) fn render_preview(preview: &EnrollmentPreview, digest: &str) -> Strin
                 "Default pack:   {} {} ({} checks)",
                 pack.pack_id, pack.pack_version, pack.check_count
             );
+            let _ = writeln!(text, "Settings fingerprint: {}", pack.fingerprint);
             for check in &pack.checks {
-                let _ = writeln!(text, "  - {}: {}", check.check_id, check.title);
+                let _ = writeln!(
+                    text,
+                    "  - {}: {} ({:?})",
+                    check.check_id, check.title, check.mode
+                );
+                for (name, value) in &check.params {
+                    let _ = writeln!(text, "    {name:?} = {value:?}");
+                }
             }
         }
         None => text.push_str("Default pack:   (none)\n"),
@@ -243,9 +251,9 @@ mod tests {
         if with_pack {
             value["default_pack"] = serde_json::json!({
                 "pack_id": "essentials",
-                "pack_version": "3",
+                "pack_version": "3", "fingerprint": "test",
                 "check_count": 1,
-                "checks": [{"check_id": "firewall.enabled", "title": "Firewall is on"}],
+                "checks": [{"mode": "report", "params": {}, "check_id": "firewall.enabled", "title": "Firewall is on"}],
             });
         }
         serde_json::from_value(value).expect("preview fixture")

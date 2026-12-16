@@ -21,7 +21,7 @@ pub(crate) async fn enroll(
     if let Err(response) = authorize_mutation(&state, peer, PolkitAction::Enroll).await {
         return response.into_response();
     }
-    enroll_bundle(&state, bundle, ManagerRule::RequireUnenrolled).await
+    enroll_bundle(&state, bundle, ManagerRule::RequireUnenrolled, None).await
 }
 
 /// Which manager a code may enrol the device with.
@@ -156,6 +156,7 @@ pub(crate) async fn enroll_bundle(
     state: &ServiceState,
     bundle: EnrollmentCodeBundle,
     rule: ManagerRule,
+    reviewed: Option<&str>,
 ) -> Response {
     let api_url = match validated_enrollment_origin(&bundle.api_url) {
         Ok(url) => url,
@@ -219,7 +220,7 @@ pub(crate) async fn enroll_bundle(
             "The device identity is not safely stored; enrollment was not attempted.",
         );
     }
-    let enrolled = match request_certificate(state, &api_url, &bundle, &csr).await {
+    let enrolled = match request_certificate(state, &api_url, &bundle, &csr, reviewed).await {
         Ok(enrolled) => enrolled,
         Err((status, detail)) => return error(status, detail),
     };
@@ -675,6 +676,7 @@ async fn request_certificate(
     api_url: &str,
     bundle: &EnrollmentCodeBundle,
     csr: &CsrEnrollRequest,
+    reviewed: Option<&str>,
 ) -> Result<CsrEnrollResponse, (StatusCode, &'static str)> {
     let unavailable = (
         StatusCode::BAD_GATEWAY,
@@ -695,9 +697,11 @@ async fn request_certificate(
     if !matches_pin(&ca, &bundle.ca_fingerprint_sha256) {
         return Err(mismatch);
     }
-    let response = state
-        .http
-        .post(format!("{api_url}/api/v1/enroll/csr"))
+    let mut request = state.http.post(format!("{api_url}/api/v1/enroll/csr"));
+    if let Some(fingerprint) = reviewed {
+        request = request.header("x-enrollment-policy", fingerprint);
+    }
+    let response = request
         .header("x-enrollment-ca-pin", &bundle.ca_fingerprint_sha256)
         .header("x-enrollment-token", &bundle.token)
         .json(csr)
