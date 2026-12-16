@@ -195,4 +195,8 @@ A device that is not qualified gets no baseline check. The preview gives the rea
 Run `.\zorva-cli.exe status` from `%ProgramFiles%\Zorva` to see the management status and policy source.
 The list of settings can be incomplete. The view shows values only for recognized Boolean values of
 `patches.auto_apply` and `patches.offline_update`. It hides other values.
+The status view also shows `Reports waiting for the manager` and `lost`. A nonzero loss count means
+that some device reports were too old, did not fit the queue limit, or were rejected by the manager.
+The manager keeps the reports that arrived, so an administrator can compare its device history with the
+device status.
 Run `sc.exe query ZorvaAgent` to see the service state.

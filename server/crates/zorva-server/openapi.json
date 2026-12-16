@@ -1297,6 +1297,133 @@
         ],
         "type": "object"
       },
+      "DeviceReportAckSchema": {
+        "properties": {
+          "acks": {
+            "items": {
+              "$ref": "#/components/schemas/ReportAckSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "acks"
+        ],
+        "type": "object"
+      },
+      "DeviceReportBatchSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reports": {
+            "description": "Oldest report first. At most 32 reports.",
+            "items": {
+              "$ref": "#/components/schemas/DeviceReportSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "device_id",
+          "reports"
+        ],
+        "type": "object"
+      },
+      "DeviceReportHistorySchema": {
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "received_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "report": {
+            "$ref": "#/components/schemas/DeviceReportSchema"
+          },
+          "report_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "report_id",
+          "observed_at",
+          "received_at",
+          "applied",
+          "report"
+        ],
+        "type": "object"
+      },
+      "DeviceReportSchema": {
+        "properties": {
+          "applied_policy_sequence": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "check_policy_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "check_results": {
+            "description": "Check results without diagnostic details. At most 512 results.",
+            "items": {
+              "$ref": "#/components/schemas/CheckResultSchema"
+            },
+            "type": "array"
+          },
+          "check_results_complete": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "compliant": {
+            "type": "boolean"
+          },
+          "dropped_before": {
+            "description": "Reports the device dropped from its queue before this one was queued.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observed_at": {
+            "description": "Device clock time of the observation.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "report_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeviceStateSchema"
+          }
+        },
+        "required": [
+          "report_id",
+          "observed_at",
+          "state",
+          "compliant",
+          "check_results"
+        ],
+        "type": "object"
+      },
       "DeviceStateSchema": {
         "enum": [
           "compliant",
@@ -2788,6 +2915,23 @@
           "manual"
         ],
         "type": "string"
+      },
+      "ReportAckSchema": {
+        "properties": {
+          "outcome": {
+            "description": "`applied` changed the current state. `recorded` was kept in history only. `duplicate` was already stored.",
+            "type": "string"
+          },
+          "report_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "report_id",
+          "outcome"
+        ],
+        "type": "object"
       },
       "ReportedFirmwareInventorySchema": {
         "allOf": [
@@ -7234,6 +7378,59 @@
         "tags": []
       }
     },
+    "/api/v1/devices/{id}/reports": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] for an invalid identifier, an unknown device or a storage failure.",
+        "operationId": "list_history",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeviceReportHistorySchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Recent device reports, newest observation first"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists the newest reports of a device, by observation time.",
+        "tags": [
+          "device_reports"
+        ]
+      }
+    },
     "/api/v1/devices/{id}/revoke": {
       "post": {
         "operationId": "revoke_device",
@@ -9420,6 +9617,52 @@
         "summary": "Requeues a dead delivery for a fresh set of attempts.",
         "tags": [
           "webhook_outbox"
+        ]
+      }
+    },
+    "/api/v1/reports": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the device identity is not accepted, the batch is too large,\nor storage fails. A failed batch can be sent again, because reports are idempotent.",
+        "operationId": "ingest_reports",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceReportBatchSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceReportAckSchema"
+                }
+              }
+            },
+            "description": "Acknowledgement for each report"
+          },
+          "401": {
+            "description": "Device identity not accepted"
+          },
+          "422": {
+            "description": "Batch or report exceeds the size limits"
+          },
+          "500": {
+            "description": "Storage failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Accepts a batch of queued reports from an enrolled device.",
+        "tags": [
+          "device_reports"
         ]
       }
     },

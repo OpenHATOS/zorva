@@ -65,7 +65,34 @@ After enrolment, the computer does these tasks.
   the device could not confirm enrolment. Check the manager for a device record before you retry.
 - After enrolment, the device works without the manager. It keeps the last policy and runs its local checks.
   Check the last sync time before you rely on a result from the server.
+- The service saves each verified policy and its revision together before it applies the policy.
+  After a restart it checks the signature, device ID, revision and expiry again.
+  If a save fails, the previous policy stays active. Check free disk space and the permissions
+  on the service data folder. Retry the sync. Do not delete the data folder.
 - `zorva-cli status` still shows the device status when the manager is unreachable.
+- When a sync cannot reach the manager, the service keeps a compact copy of the device status
+  for later delivery. The queue is kept beside the service state file, in `report-queue.json`.
+  It holds the device state, the policy fingerprint, the check results without their diagnostic
+  details, and the time each was observed. It holds no inventories, files or raw logs. The queue belongs to one device and one
+  manager. Reports for another manager are never sent. A device that changes its manager drops the
+  older reports and counts them as lost.
+- The queue keeps at most 96 reports and 512 KiB. It drops reports older than 7 days. Each delivery
+  attempt drops old reports before it sends anything. Retries wait 1 minute, then double up to 1 hour.
+  A manager that rejects a batch as invalid causes those reports to be dropped and counted. A
+  manager that answers with 401, 403, 404 or a server error keeps the reports for the next attempt.
+  An older manager without the report endpoint returns 404, and the reports stay queued until the
+  manager is upgraded or the reports expire.
+- `zorva-cli status` shows how many reports wait for the manager and how many were lost. A loss
+  means that the manager does not have that report. Check the device status on the manager after
+  it reconnects.
+
+## Review reports after a connection failure
+
+Use an administrator session to read `GET /api/v1/devices/{id}/reports`.
+The response lists up to 100 reports, newest observation first. Compare the time of observation
+with the time of receipt. A late report can appear in history without replacing a newer result.
+The server records each report ID only once per device. The `applied` field shows whether
+a report changed the device status when it arrived.
 
 ## Codes, recovery and re-enrolment
 

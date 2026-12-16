@@ -1951,6 +1951,7 @@ const ROUTES: &[(&str, RouteZone)] = &[
         RouteZone::Device,
     ),
     ("/api/v1/sync", RouteZone::Device),
+    ("/api/v1/reports", RouteZone::Device),
     ("/api/v1/auth/bootstrap", RouteZone::Auth),
     ("/api/v1/auth/passkey/login/start", RouteZone::Auth),
     ("/api/v1/auth/passkey/login/finish", RouteZone::Auth),
@@ -1996,6 +1997,7 @@ const ROUTES: &[(&str, RouteZone)] = &[
     ("/api/v1/devices/{id}/unenroll-token", RouteZone::Admin),
     ("/api/v1/devices/{id}/revoke", RouteZone::Admin),
     ("/api/v1/devices/{id}/tamper-events", RouteZone::Admin),
+    ("/api/v1/devices/{id}/reports", RouteZone::Admin),
     ("/api/v1/devices/{id}/recovery-keys", RouteZone::Admin),
     (
         "/api/v1/devices/{id}/recovery-keys/{escrow_id}/reveal",
