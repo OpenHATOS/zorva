@@ -1190,7 +1190,7 @@ If the readiness check fails after the configuration succeeds, the interface
 remains for the retry. The agent records
 the outcome in the `wireguard_bootstrap` fact.
 
-If the bootstrap fails, the agent keeps the device certificate and the signed
+If the bootstrap fails, the enrolment command reports the failure. The agent keeps the device certificate and the signed
 payload, does not set a sync origin, and reports `failed: <reason>`. It saves
 the pending handoff before it applies WireGuard and checks readiness. If the
 agent restarts after that save, the handoff remains available for retry. Run the

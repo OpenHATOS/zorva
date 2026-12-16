@@ -157,6 +157,12 @@ pub(super) async fn finish_enrollment(
     };
     drop(guard);
     state.persist_current().await;
+    if let Err(detail) = bootstrap {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            format!("The WireGuard bootstrap failed; retry enrollment: {detail}"),
+        );
+    }
     (StatusCode::OK, Json(snapshot)).into_response()
 }
 
