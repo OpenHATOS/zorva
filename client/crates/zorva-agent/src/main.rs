@@ -405,6 +405,7 @@ fn windows_service_command() -> Option<Result<(), Box<dyn std::error::Error>>> {
     match std::env::args().nth(1)?.as_str() {
         zorva_agent::windows_host::SERVICE_ARGUMENT => Some(run_windows_service()),
         "--install-service" => Some(install_windows_service()),
+        "--prepare-data-folder" => Some(prepare_data_folder()),
         "--uninstall-service" => Some(uninstall_windows_service()),
         "--sign-in" => Some(show_sign_in()),
         _ => None,
@@ -452,6 +453,17 @@ fn run_windows_service() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     })?;
+    Ok(())
+}
+
+/// Creates or verifies the protected data folder. The MSI runs this before it installs the service.
+///
+/// A new folder gets a private DACL. An existing folder is checked, and the install fails
+/// if the check fails, so a service never starts on an unprotected folder.
+#[cfg(windows)]
+fn prepare_data_folder() -> Result<(), Box<dyn std::error::Error>> {
+    let folder = zorva_agent::windows_host::program_data_dir();
+    zorva_agent::windows_acl::prepare_directory(&folder)?;
     Ok(())
 }
 

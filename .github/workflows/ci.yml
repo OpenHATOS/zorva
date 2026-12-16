@@ -243,6 +243,61 @@ jobs:
           ZORVA_WINDOWS_SERVICE_TEST: dedicated-elevated-runner
         run: cargo test --locked -p zorva-agent --test windows_service -- --ignored --test-threads=1
 
+  windows-installer:
+    name: Windows MSI lifecycle
+    permissions:
+      contents: read
+    # Builds the MSI from debug executables and runs the install, repair, upgrade,
+    # failed-upgrade and removal test on this elevated runner. The tag workflow
+    # windows-release.yml runs the same steps for release builds.
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the executables
+        run: cargo build --locked --target x86_64-pc-windows-msvc -p zorva-agent -p zorva-cli
+
+      - name: Install the pinned WiX Toolset
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+
+      - name: Build the test installers
+        shell: pwsh
+        run: |
+          $bin = Join-Path $PWD 'target\x86_64-pc-windows-msvc\debug'
+          $tests = Join-Path $env:RUNNER_TEMP 'installers'
+          ./deploy/windows/build-msi.ps1 -SemVer 0.0.1 -BinDir $bin -OutDir $tests
+          ./deploy/windows/build-msi.ps1 -SemVer 0.0.2 -BinDir $bin -OutDir $tests
+          ./deploy/windows/build-msi.ps1 -SemVer 0.0.3 -BinDir $bin -OutDir $tests -TestFailure
+
+      - name: Run the MSI lifecycle test
+        env:
+          ZORVA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: pwsh
+        run: |
+          $tests = Join-Path $env:RUNNER_TEMP 'installers'
+          ./deploy/windows/tests/Test-ZorvaMsi.ps1 `
+            -V1Msi (Join-Path $tests 'zorva-device-agent-0.0.1-x64.msi') -V1Version '0.0.1' `
+            -V2Msi (Join-Path $tests 'zorva-device-agent-0.0.2-x64.msi') -V2Version '0.0.2' `
+            -FailingMsi (Join-Path $tests 'zorva-device-agent-0.0.3-x64-test-failing.msi') `
+            -LogDir (Join-Path $env:RUNNER_TEMP 'logs')
+
+      - name: Keep the installer logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-installer-logs
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: warn
+
   workflow-security:
     name: Workflow syntax and security
     runs-on: ubuntu-latest

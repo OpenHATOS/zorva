@@ -25,8 +25,23 @@ release.
 - Windows device status: a read-only snapshot on the local named pipe
   `\\.\pipe\ZorvaAgentStatus`, shown by `zorva-cli status` and in a sign-in
   message box registered at install time.
+- Windows MSI source in `client/deploy/windows/zorva.wxs`, built with a pinned
+  WiX Toolset. It installs the agent service with the native `ServiceInstall`
+  element, starts it with `ServiceControl`, and writes the sign-in entry with
+  `RegistryValue`. It supports interactive and unattended install, repair,
+  upgrade and removal. The agent creates the protected data folder before the
+  service starts.
+- Tag workflow `.github/workflows/windows-release.yml` for `windows-v*.*.*`
+  tags. It tests the MSI lifecycle on Windows, attests the MSI and both
+  executables, and verifies the attestations before it publishes.
+- Installer guide for administrators, with verification, repair, upgrade and
+  removal. The removal steps explain that the data folder is kept.
 
 ### Changed
+
+- Removing the Windows agent keeps `C:\ProgramData\Zorva`, which holds the
+  device identity, the last policy and unsent reports. The installer never
+  removes that folder, and a downgrade is refused.
 
 - The server license is AGPL-3.0-only.
 - On Windows, the agent service no longer serves the loopback HTTP API. Its

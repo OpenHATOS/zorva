@@ -16,6 +16,14 @@ Run `zorva-cli status` to see this information again.
 If the service is unavailable, ask your administrator to check `ZorvaAgent`.
 An empty list of checks does not mean that your computer complies with policy.
 
+## Remove Zorva from a Windows computer
+
+Removing the agent does not delete its data. The device identity, the last policy
+and any reports that have not been sent stay in `C:\ProgramData\Zorva`. An
+administrator decides when to delete that folder. Ask your administrator before you
+remove the agent. The administrator guide explains the steps:
+[Install, repair and remove the Windows agent](/zorva/admin/windows-installer/).
+
 ## Check your Fedora device
 
 Run `zorva-cli status` to see enrolment, policy check count, and protection
