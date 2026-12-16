@@ -144,7 +144,7 @@ jobs:
         workspace: [client, server]
     services:
       postgres:
-        image: ${{ matrix.workspace == 'server' && 'postgres:18-alpine@sha256:63bdc97d67b5133bf0e5ebd500bec6d046fa851dc81340d838f0347e616107e8' || '' }}
+        image: ${{ matrix.workspace == 'server' && 'mirror.gcr.io/library/postgres:18-alpine@sha256:63bdc97d67b5133bf0e5ebd500bec6d046fa851dc81340d838f0347e616107e8' || '' }}
         env:
           POSTGRES_USER: zorva_test
           POSTGRES_DB: zorva_test
