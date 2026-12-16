@@ -74,6 +74,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check the selected commit is still main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo 'The selected commit is no longer main; skip release.' >&2
+            exit 1
+          fi
+
       - name: Check unified crate dependency versions
         run: python3 scripts/check-release-dependencies.py
 
@@ -85,6 +96,12 @@ jobs:
               --manifest-path "$workspace/Cargo.toml" | jq 'any(.packages[]; .publish != [])')"
             echo "$workspace=$publishable" >> "$GITHUB_OUTPUT"
           done
+
+      # Check the OIDC exchange without exposing or using the returned token.
+      # The action revokes the temporary token in its post step.
+      - name: Verify trusted-publishing token exchange
+        if: github.event_name == 'workflow_dispatch' && (steps.packages.outputs.client == 'true' || steps.packages.outputs.server == 'true')
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Install Linux build dependencies
         if: steps.packages.outputs.client == 'true' || steps.packages.outputs.server == 'true'

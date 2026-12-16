@@ -247,8 +247,11 @@ concurrent publication attempts.
 
 Use **Run workflow** on `main` in the [Release-plz workflow](https://github.com/OpenHATOS/zorva/actions/workflows/release-plz.yml)
 for a dry run. This checks eligible packages without creating a PR, tag, or
-release. A workspace with no publishable packages is skipped. Review the log
-for skipped workspaces or packages.
+release. The dry run also requests a temporary trusted-publishing token, then
+the authentication action revokes it. A successful token exchange does not
+prove that every crate has the correct publisher settings. A workspace with no
+publishable packages is skipped. Review the log for skipped workspaces or
+packages.
 
 ## Keep the documentation current
 
