@@ -304,7 +304,41 @@ pub(crate) async fn retain_snapshot(
     Ok(())
 }
 
-type StatusTimes = HashMap<(DeviceId, CheckId), (CheckStatus, CheckMode, DateTime<Utc>)>;
+pub(crate) type StatusTimes = HashMap<(DeviceId, CheckId), (CheckStatus, CheckMode, DateTime<Utc>)>;
+
+fn parse_status_times(rows: Vec<sqlx::postgres::PgRow>) -> Result<StatusTimes, ApiError> {
+    let mut times = HashMap::new();
+    for row in rows {
+        let id = DeviceId::from_uuid(row.try_get("device_id").map_err(|_| ApiError::Internal)?);
+        let check: String = row.try_get("check_id").map_err(|_| ApiError::Internal)?;
+        let status: String = row.try_get("status").map_err(|_| ApiError::Internal)?;
+        let mode: String = row.try_get("mode").map_err(|_| ApiError::Internal)?;
+        let mode = serde_json::from_value(serde_json::Value::String(mode))
+            .map_err(|_| ApiError::Internal)?;
+        let check = CheckId::parse(&check).map_err(|_| ApiError::Internal)?;
+        let status = serde_json::from_value(serde_json::Value::String(status))
+            .map_err(|_| ApiError::Internal)?;
+        times.insert(
+            (id, check),
+            (
+                status,
+                mode,
+                row.try_get("status_since")
+                    .map_err(|_| ApiError::Internal)?,
+            ),
+        );
+    }
+    Ok(times)
+}
+
+pub(crate) async fn postgres_status_times_for_devices(
+    pool: &sqlx::PgPool,
+    devices: &[Uuid],
+) -> Result<StatusTimes, ApiError> {
+    let rows = sqlx::query("SELECT device_id, check_id, status, mode, status_since FROM check_results WHERE device_id = ANY($1)")
+        .bind(devices).fetch_all(pool).await.map_err(|_| ApiError::Internal)?;
+    parse_status_times(rows)
+}
 
 /// Loads the start of each persisted check status for scoring.
 pub(crate) async fn status_times(
@@ -325,29 +359,7 @@ pub(crate) async fn status_times(
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query("SELECT device_id, check_id, status, mode, status_since FROM check_results WHERE ($1::uuid IS NULL OR device_id = $1)")
                 .bind(device.map(DeviceId::as_uuid)).fetch_all(pool).await.map_err(|_| ApiError::Internal)?;
-            let mut times = HashMap::new();
-            for row in rows {
-                let id =
-                    DeviceId::from_uuid(row.try_get("device_id").map_err(|_| ApiError::Internal)?);
-                let check: String = row.try_get("check_id").map_err(|_| ApiError::Internal)?;
-                let status: String = row.try_get("status").map_err(|_| ApiError::Internal)?;
-                let mode: String = row.try_get("mode").map_err(|_| ApiError::Internal)?;
-                let mode = serde_json::from_value(serde_json::Value::String(mode))
-                    .map_err(|_| ApiError::Internal)?;
-                let check = CheckId::parse(&check).map_err(|_| ApiError::Internal)?;
-                let status = serde_json::from_value(serde_json::Value::String(status))
-                    .map_err(|_| ApiError::Internal)?;
-                times.insert(
-                    (id, check),
-                    (
-                        status,
-                        mode,
-                        row.try_get("status_since")
-                            .map_err(|_| ApiError::Internal)?,
-                    ),
-                );
-            }
-            Ok(times)
+            parse_status_times(rows)
         }
     }
 }
@@ -697,12 +709,21 @@ pub(crate) async fn get_fleet_compliance(
     }))
 }
 
+pub(crate) async fn build_compliance_report_input(
+    state: &AppState,
+) -> Result<(ComplianceReportInput, BTreeMap<CheckId, CheckDefinition>), ApiError> {
+    let mut records = crate::raw_devices(&state.store).await?;
+    crate::project_check_freshness_for_many(&state.store, &mut records).await?;
+    build_compliance_report_input_for_records(state, records).await
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "combines per-device results and catalogs for both storage backends"
 )]
-pub(crate) async fn build_compliance_report_input(
+pub(crate) async fn build_compliance_report_input_for_records(
     state: &AppState,
+    records: Vec<zorva_core::DeviceRecord>,
 ) -> Result<(ComplianceReportInput, BTreeMap<CheckId, CheckDefinition>), ApiError> {
     let now = Utc::now();
     let Json(definitions) = list_check_catalog(State(state.clone())).await?;
@@ -712,8 +733,6 @@ pub(crate) async fn build_compliance_report_input(
         .collect();
     let exceptions = crate::exceptions::load_all_exceptions(&state.store).await?;
     let status_times = status_times(&state.store, None).await?;
-    let mut records = crate::raw_devices(&state.store).await?;
-    crate::project_check_freshness_for_many(&state.store, &mut records).await?;
     let current_policies: HashMap<_, _> = records
         .into_iter()
         .map(|device| {

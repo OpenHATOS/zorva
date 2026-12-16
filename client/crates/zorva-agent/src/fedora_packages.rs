@@ -5,11 +5,95 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 use zorva_core::{
     AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageDataStatus, PackageInventory,
     SecurityAdvisory,
 };
+
+const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_QUERY_STDOUT: u64 = 64 * 1024 * 1024;
+const MAX_QUERY_STDERR: u64 = 1024 * 1024;
+
+async fn read_query_output(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).await?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(std::io::Error::other(
+            "package query output exceeds its size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn bounded_query(
+    mut command: Command,
+    timeout: Duration,
+    stdout_limit: u64,
+    stderr_limit: u64,
+) -> std::io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async move {
+                    let mut command = tokio::process::Command::from(command);
+                    command.kill_on_drop(true);
+                    let mut child = command.spawn()?;
+                    let stdout = child
+                        .stdout
+                        .take()
+                        .ok_or_else(|| std::io::Error::other("package query stdout unavailable"))?;
+                    let stderr = child
+                        .stderr
+                        .take()
+                        .ok_or_else(|| std::io::Error::other("package query stderr unavailable"))?;
+                    let result = tokio::time::timeout(timeout, async {
+                        let (status, stdout, stderr) = tokio::try_join!(
+                            child.wait(),
+                            read_query_output(stdout, stdout_limit),
+                            read_query_output(stderr, stderr_limit)
+                        )?;
+                        Ok(Output {
+                            status,
+                            stdout,
+                            stderr,
+                        })
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(output)) => Ok(output),
+                        other => {
+                            let _ = child.start_kill();
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                            match other {
+                                Ok(Err(error)) => Err(error),
+                                Err(_) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "package query timed out",
+                                )),
+                                Ok(Ok(_)) => unreachable!(),
+                            }
+                        }
+                    }
+                })
+            })
+            .join()
+            .map_err(|_| std::io::Error::other("package query worker panicked"))?
+    })
+}
 
 /// Errors that can occur while collecting Fedora package inventory.
 #[derive(Debug, thiserror::Error)]
@@ -118,13 +202,13 @@ fn inventory_from_queries(
 }
 
 fn query_installed_rpms() -> Result<Vec<InstalledPackage>, CollectorError> {
-    let output = Command::new("rpm")
-        .args([
-            "-qa",
-            "--qf",
-            "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n",
-        ])
-        .output()
+    let mut command = Command::new("rpm");
+    command.args([
+        "-qa",
+        "--qf",
+        "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n",
+    ]);
+    let output = bounded_query(command, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
         .map_err(|source| CollectorError::Spawn {
             program: "rpm",
             source,
@@ -167,9 +251,9 @@ fn dnf5_query_command() -> Result<Command, CollectorError> {
 fn query_dnf5_check_upgrade(
     installed_map: &HashMap<(&str, &str), String>,
 ) -> Result<Vec<AvailableUpdate>, CollectorError> {
-    let output = dnf5_query_command()?
-        .args(["check-upgrade", "-q", "--json"])
-        .output()
+    let mut command = dnf5_query_command()?;
+    command.args(["check-upgrade", "-q", "--json"]);
+    let output = bounded_query(command, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
         .map_err(|source| CollectorError::Spawn {
             program: "dnf5",
             source,
@@ -190,9 +274,9 @@ fn query_dnf5_check_upgrade(
 }
 
 fn query_dnf5_security_advisories() -> Result<Vec<SecurityAdvisory>, CollectorError> {
-    let output = dnf5_query_command()?
-        .args(["advisory", "info", "--security", "--available", "--json"])
-        .output()
+    let mut command = dnf5_query_command()?;
+    command.args(["advisory", "info", "--security", "--available", "--json"]);
+    let output = bounded_query(command, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
         .map_err(|source| CollectorError::Spawn {
             program: "dnf5",
             source,
@@ -604,6 +688,31 @@ pub fn parse_os_release_pretty_name(contents: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn package_query_bounds_runtime_and_output() {
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let error = bounded_query(slow, Duration::from_millis(100), 64, 64).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+        let mut noisy = Command::new("sh");
+        noisy.args(["-c", "printf 123456789"]);
+        let error = bounded_query(noisy, Duration::from_secs(2), 8, 64).unwrap_err();
+        assert!(error.to_string().contains("size limit"));
+
+        let mut noisy_stderr = Command::new("sh");
+        noisy_stderr.args(["-c", "printf 123456789 >&2"]);
+        let error = bounded_query(noisy_stderr, Duration::from_secs(2), 64, 8).unwrap_err();
+        assert!(error.to_string().contains("size limit"));
+
+        let mut normal = Command::new("sh");
+        normal.args(["-c", "printf ok"]);
+        let output = bounded_query(normal, Duration::from_secs(2), 64, 64).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+    }
+
     #[test]
     fn structured_upgrades_validate_all_sections_and_preserve_replacements() {
         let installed = HashMap::from([(("pkg", "x86_64"), "1-1".to_owned())]);
@@ -857,17 +966,44 @@ mod tests {
     #[test]
     #[ignore = "requires Fedora with cached DNF5 security advisory metadata"]
     fn cached_fedora_advisories_parse_without_losing_references_or_packages() {
-        let output = std::process::Command::new("dnf5")
-            .args([
-                "--cacheonly",
-                "--setopt=logdir=/tmp",
-                "advisory",
-                "info",
-                "--security",
-                "--available",
-                "--json",
-            ])
-            .output()
+        let installed = query_installed_rpms().expect("query installed RPM inventory");
+        assert!(!installed.is_empty(), "no installed RPM data to validate");
+        let installed_map: HashMap<(&str, &str), String> = installed
+            .iter()
+            .map(|package| {
+                (
+                    (package.name.as_str(), package.arch.as_str()),
+                    package.evr(),
+                )
+            })
+            .collect();
+        let mut updates = Command::new("dnf5");
+        updates.args([
+            "--cacheonly",
+            "--setopt=logdir=/tmp",
+            "check-upgrade",
+            "-q",
+            "--json",
+        ]);
+        let output = bounded_query(updates, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
+            .expect("run cached DNF5 update query");
+        assert!(
+            matches!(output.status.code(), Some(0 | 100)),
+            "cached DNF5 update query failed"
+        );
+        let update_json: Value = serde_json::from_slice(&output.stdout).expect("DNF5 update JSON");
+        parse_dnf5_upgrades_json(&update_json, &installed_map).expect("parse cached DNF5 updates");
+        let mut command = Command::new("dnf5");
+        command.args([
+            "--cacheonly",
+            "--setopt=logdir=/tmp",
+            "advisory",
+            "info",
+            "--security",
+            "--available",
+            "--json",
+        ]);
+        let output = bounded_query(command, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
             .expect("run cached DNF5 query");
         assert!(output.status.success(), "cached DNF5 query failed");
         let raw: serde_json::Value = serde_json::from_slice(&output.stdout).expect("DNF5 JSON");

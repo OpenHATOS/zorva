@@ -904,6 +904,9 @@ for structured output. The standalone `eep-cli usb` command also accepts
 `--preview`. In the Zorva desktop or `eep-gui`, enter the proposed mode and
 allowlist and select **Preview USB reporting policy**. The preview reflects a
 point-in-time device scan and does not save the form.
+If a detected USB device has an unreadable or invalid vendor or product ID,
+the preview returns an error. Retry after the device has settled.
+The monitor retains its previous device snapshot and retries a failed scan.
 
 To change the local reporting policy without restarting, run as root:
 
@@ -1337,7 +1340,10 @@ catalog. If the RPM inventory query fails or returns a malformed row, the agent
 retains its previous RPM inventory and marks package update and advisory queries
 unavailable. If the DNF update query fails or returns malformed data, the agent
 marks package updates unavailable. This includes DNF versions that do not support
-structured `check-upgrade --json` output. Security advisories are collected
+structured `check-upgrade --json` output. The agent uses a 60-second limit
+per RPM or DNF query, a 64 MiB standard output limit,
+and a 1 MiB standard error limit. Exceeding a limit reports the query unavailable.
+Security advisories are collected
 separately; a missing or invalid advisory response, including malformed CVE references or
 package lists, is reported as unavailable. Flatpak and firmware inventory still refresh independently. Firmware device enumeration,
 update lookup, and HSI lookup report their collection status. An unavailable
@@ -1438,7 +1444,8 @@ warning records become eligible for removal 30 days after the exception expires.
 For an enrolled device that has not checked in for more than seven days, the
 server marks the device stale in device list and detail responses and schedules
 one stale-device warning. A complete last-reported check snapshot remains
-available for inspection. The server does not repeat the warning while
+available for inspection. Device views recalculate compliance using current
+exceptions and the time that checks have been unavailable. The server does not repeat the warning while
 the same check-in remains the latest. A later check-in cancels queued warnings
 for the old stale period; a delivery already in flight may still arrive. A later
 period of inactivity can generate a new warning. Completed stale-warning records for recovered or removed devices

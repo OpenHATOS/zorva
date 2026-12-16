@@ -1426,6 +1426,25 @@ async fn list_devices(
         devices.retain(|d| d.status.package_summary.security_updates_count > 0);
     }
     project_check_freshness_for_many(&state.store, &mut devices).await?;
+    let (report, _) =
+        checks_store::build_compliance_report_input_for_records(&state, devices.clone()).await?;
+    let scores: std::collections::HashMap<_, _> = report
+        .devices
+        .into_iter()
+        .map(|row| (row.device_id, row))
+        .collect();
+    for device in &mut devices {
+        if let Some(row) = scores.get(&device.id)
+            && device.status.check_results_complete == Some(true)
+            && device.status.check_results == row.check_results
+        {
+            device.status.state = row.state;
+            device.status.compliant = row.state == zorva_core::DeviceState::Compliant;
+        } else {
+            device.status.state = zorva_core::DeviceState::Stale;
+            device.status.compliant = false;
+        }
+    }
 
     // Surface devices with unapplied security patches at the top, ordered by severity & count.
     devices.sort_by(|a, b| {
@@ -1489,6 +1508,16 @@ async fn get_device(
     let device_id = parse_device_id(&id)?;
     let mut record = raw_device(&state.store, device_id).await?;
     project_check_freshness(&state.store, &mut record).await?;
+    let Json(checks) = checks_store::get_device_checks(State(state), Path(id)).await?;
+    if record.status.check_results_complete == Some(true)
+        && record.status.check_results == checks.results
+    {
+        record.status.state = checks.state;
+        record.status.compliant = checks.state == zorva_core::DeviceState::Compliant;
+    } else {
+        record.status.state = zorva_core::DeviceState::Stale;
+        record.status.compliant = false;
+    }
     Ok(Json(record))
 }
 
@@ -3345,6 +3374,215 @@ mod tests {
     use zorva_core::{
         AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
     };
+
+    #[tokio::test]
+    async fn device_views_recalculate_aging_check_state() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let id = DeviceId::new();
+        register_test_device(&app, id, "aging-check").await;
+        let DeviceStore::Memory(memory) = &state.store else {
+            panic!("memory store required")
+        };
+        let now = Utc::now();
+        let check_id = zorva_core::CheckId::parse("fixture.aging").unwrap();
+        {
+            let mut guard = memory.write().await;
+            let record = &mut guard.devices.get_mut(&id).unwrap().record;
+            record.spec.checks = vec![zorva_core::ResolvedCheck {
+                check_id: check_id.clone(),
+                mode: zorva_core::CheckMode::Report,
+                params: Default::default(),
+                auto_confirm: false,
+                confirmed: false,
+                opt_in_fix: false,
+                settings_key: None,
+                excepted_until: None,
+            }];
+            record.status.check_policy_fingerprint =
+                Some(zorva_core::check_policy_fingerprint(&record.spec.checks).unwrap());
+            record.status.check_results_complete = Some(true);
+            record.status.state = zorva_core::DeviceState::Compliant;
+            record.status.compliant = true;
+            record.status.last_seen = now;
+            record.status.check_results = vec![zorva_core::CheckResult {
+                check_id: check_id.clone(),
+                status: zorva_core::CheckStatus::Unknown,
+                mode: zorva_core::CheckMode::Report,
+                enforcement: zorva_core::EnforcementOutcome::NotAttempted,
+                summary: "unavailable".to_owned(),
+                details: None,
+                remediation_hint: None,
+                evaluated_at: now,
+                duration_ms: 0,
+            }];
+            guard.checks.status_since.insert(
+                (id, check_id.clone()),
+                (
+                    zorva_core::CheckStatus::Unknown,
+                    zorva_core::CheckMode::Report,
+                    now - chrono::Duration::hours(25),
+                ),
+            );
+        }
+        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        let Json(list) = list_devices(
+            State(state.clone()),
+            Query(DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
+        for status in [&detail.status, &listed.status] {
+            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
+            assert!(!status.compliant);
+            assert_eq!(status.check_results_complete, Some(true));
+        }
+        {
+            let mut guard = memory.write().await;
+            guard
+                .devices
+                .get_mut(&id)
+                .unwrap()
+                .record
+                .status
+                .check_results[0]
+                .status = zorva_core::CheckStatus::Fail;
+            guard.exceptions.exceptions.insert(
+                "temporary".to_owned(),
+                zorva_core::CheckException {
+                    exception_id: "temporary".to_owned(),
+                    check_id,
+                    scope_kind: zorva_core::ExceptionScope::Fleet,
+                    scope_target_id: None,
+                    reason: "temporary".to_owned(),
+                    created_by: "test".to_owned(),
+                    created_at: now - chrono::Duration::minutes(1),
+                    expires_at: now + chrono::Duration::minutes(1),
+                },
+            );
+        }
+        let Json(active) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(active.status.state, zorva_core::DeviceState::Compliant);
+        memory
+            .write()
+            .await
+            .exceptions
+            .exceptions
+            .get_mut("temporary")
+            .unwrap()
+            .expires_at = now - chrono::Duration::seconds(1);
+        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        let Json(list) = list_devices(
+            State(state),
+            Query(DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
+        for status in [&detail.status, &listed.status] {
+            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
+            assert!(!status.compliant);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_device_views_recalculate_aging_check_state() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let app = build_router(state.clone(), &[]);
+        let id = DeviceId::new();
+        let peer = register_test_device(&app, id, "aging-postgres").await;
+        let now = Utc::now();
+        let mut sync = build_test_sync_req(id, "aging-postgres");
+        sync.status.check_results = vec![zorva_core::CheckResult {
+            check_id: zorva_core::CheckId::parse("fixture.aging").unwrap(),
+            status: zorva_core::CheckStatus::Unknown,
+            mode: zorva_core::CheckMode::Report,
+            enforcement: zorva_core::EnforcementOutcome::NotAttempted,
+            summary: "unavailable".to_owned(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: now,
+            duration_ms: 0,
+        }];
+        assign_test_result_policy(&state, &mut sync).await;
+        assert_eq!(
+            test_sync(&app, peer.clone(), &sync).await.status(),
+            StatusCode::OK
+        );
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL required")
+        };
+        sqlx::query("UPDATE check_results SET status_since = $2 WHERE device_id = $1")
+            .bind(id.as_uuid())
+            .bind(now - chrono::Duration::hours(25))
+            .execute(pool)
+            .await
+            .unwrap();
+        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        let Json(list) = list_devices(
+            State(state.clone()),
+            Query(DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
+        for status in [&detail.status, &listed.status] {
+            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
+            assert!(!status.compliant);
+            assert_eq!(status.check_results_complete, Some(true));
+        }
+        sync.status.check_results[0].status = zorva_core::CheckStatus::Fail;
+        assert_eq!(test_sync(&app, peer, &sync).await.status(), StatusCode::OK);
+        sqlx::query("INSERT INTO check_exceptions (exception_id, check_id, scope_kind, reason, created_by, created_at, expires_at) VALUES ('fixture-exception', 'fixture.aging', 'fleet', 'temporary', 'test', $1, $2)")
+            .bind(now - chrono::Duration::minutes(1)).bind(now + chrono::Duration::minutes(1))
+            .execute(pool).await.unwrap();
+        let Json(active) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(active.status.state, zorva_core::DeviceState::Compliant);
+        sqlx::query(
+            "UPDATE check_exceptions SET expires_at = $1 WHERE exception_id = 'fixture-exception'",
+        )
+        .bind(now - chrono::Duration::seconds(1))
+        .execute(pool)
+        .await
+        .unwrap();
+        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        let Json(list) = list_devices(
+            State(state.clone()),
+            Query(DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
+        for status in [&detail.status, &listed.status] {
+            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
+            assert!(!status.compliant);
+        }
+    }
 
     #[tokio::test]
     async fn device_projections_mark_old_complete_snapshots_stale() {

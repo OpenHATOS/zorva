@@ -260,6 +260,19 @@ fn read_attr(dir: &Path, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn is_usb_device_location(name: &str) -> bool {
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    if let Some(bus) = name.strip_prefix("usb") {
+        return digits(bus);
+    }
+    name.split_once('-')
+        .is_some_and(|(bus, ports)| digits(bus) && ports.split('.').all(digits))
+}
+
+fn valid_usb_id(value: &str) -> bool {
+    value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Scans a sysfs USB device tree.
 ///
 /// # Errors
@@ -269,12 +282,24 @@ pub fn scan_sysfs(root: &Path) -> io::Result<Vec<UsbDevice>> {
     let mut devices = Vec::new();
     let entries = std::fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
     for entry in &entries {
+        let location = entry.file_name().to_string_lossy().into_owned();
+        if !is_usb_device_location(&location) {
+            continue;
+        }
         let dir = entry.path();
         let (Some(vid), Some(pid)) = (read_attr(&dir, "idVendor"), read_attr(&dir, "idProduct"))
         else {
-            continue;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "USB device identity is unavailable",
+            ));
         };
-        let location = entry.file_name().to_string_lossy().into_owned();
+        if !valid_usb_id(&vid) || !valid_usb_id(&pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "USB device identity is invalid",
+            ));
+        }
         let prefix = format!("{location}:");
         let interfaces: Vec<_> = entries
             .iter()
@@ -467,6 +492,45 @@ mod tests {
         assert_eq!(UsbMode::parse("allowlist"), Some(UsbMode::Allowlist));
         assert_eq!(UsbMode::parse("read-only"), Some(UsbMode::ReadOnly));
         assert_eq!(UsbMode::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn incomplete_device_identity_fails_the_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let device = root.path().join("1-2.3");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("idVendor"), "1234").unwrap();
+        assert_eq!(
+            scan_sysfs(root.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        fs::write(device.join("idProduct"), "zzzz").unwrap();
+        assert_eq!(
+            scan_sysfs(root.path()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        fs::write(device.join("idProduct"), "5678").unwrap();
+        fs::create_dir(root.path().join("1-2.3:1.0")).unwrap();
+        let devices = scan_sysfs(root.path()).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].identity(), "1234:5678");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a readable Linux USB sysfs tree"]
+    fn scans_live_usb_sysfs_without_exposing_device_identifiers() {
+        let devices =
+            scan_sysfs(std::path::Path::new("/sys/bus/usb/devices")).expect("scan live USB sysfs");
+        assert!(
+            !devices.is_empty(),
+            "no USB devices available for validation"
+        );
+        assert!(
+            devices
+                .iter()
+                .all(|device| super::valid_usb_id(&device.vid) && super::valid_usb_id(&device.pid))
+        );
     }
 
     #[test]
