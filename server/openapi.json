@@ -5272,7 +5272,10 @@
             "description": "Missing administrator session"
           },
           "403": {
-            "description": "Insufficient role or invalid CSRF token"
+            "description": "Invalid CSRF token"
+          },
+          "500": {
+            "description": "Session storage failure"
           }
         },
         "security": [
@@ -5490,6 +5493,9 @@
         "responses": {
           "201": {
             "description": "Sign-in key registered"
+          },
+          "400": {
+            "description": "Sign-in key could not be registered"
           },
           "401": {
             "description": "Missing session, invalid challenge or signature"
