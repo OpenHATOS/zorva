@@ -1210,9 +1210,13 @@ pub(crate) async fn list_admin_users(
     responses((status = 200, description = "Updated administrator", body = AdminUserSchema),
               (status = 400, description = "Invalid administrator UUID"),
               (status = 401, description = "Missing administrator session"),
-              (status = 403, description = "Owner role required or invalid CSRF token"),
+              (status = 403, description = "Owner role required, last Owner protected, or invalid CSRF token"),
               (status = 404, description = "Administrator not found"),
               (status = 500, description = "Store failure")))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "enforces the same atomic owner checks for both stores"
+)]
 pub(crate) async fn update_admin_role(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -1229,6 +1233,35 @@ pub(crate) async fn update_admin_role(
     let updated = match &state.store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            if !guard
+                .admin_auth
+                .users
+                .get(&session.user.id)
+                .is_some_and(|user| user.role == AdminRole::Owner)
+            {
+                return Err(ApiError::Forbidden(
+                    "only a current Owner may modify administrator roles".to_owned(),
+                ));
+            }
+            let current = guard
+                .admin_auth
+                .users
+                .get(&target_id)
+                .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
+            if current.role == AdminRole::Owner
+                && req.role != AdminRole::Owner
+                && guard
+                    .admin_auth
+                    .users
+                    .values()
+                    .filter(|user| user.role == AdminRole::Owner)
+                    .count()
+                    <= 1
+            {
+                return Err(ApiError::Forbidden(
+                    "the last Owner cannot be demoted".to_owned(),
+                ));
+            }
             let user = guard
                 .admin_auth
                 .users
@@ -1238,15 +1271,50 @@ pub(crate) async fn update_admin_role(
             user.clone()
         }
         DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            sqlx::query("LOCK TABLE admin_users IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            let actor_role: Option<String> =
+                sqlx::query_scalar("SELECT role FROM admin_users WHERE id = $1")
+                    .bind(session.user.id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
+            if actor_role.as_deref() != Some("owner") {
+                return Err(ApiError::Forbidden(
+                    "only a current Owner may modify administrator roles".to_owned(),
+                ));
+            }
+            let current: String = sqlx::query_scalar("SELECT role FROM admin_users WHERE id = $1")
+                .bind(target_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| ApiError::Internal)?
+                .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
+            if current == "owner" && req.role != AdminRole::Owner {
+                let owners: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM admin_users WHERE role = 'owner'")
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|_| ApiError::Internal)?;
+                if owners <= 1 {
+                    return Err(ApiError::Forbidden(
+                        "the last Owner cannot be demoted".to_owned(),
+                    ));
+                }
+            }
             let row = sqlx::query(
                 "UPDATE admin_users SET role = $2 WHERE id = $1 RETURNING id, email, display_name, role, created_at",
             )
             .bind(target_id)
             .bind(req.role.as_str())
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?
             .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
             AdminUser {
                 id: row.try_get("id").map_err(|_| ApiError::Internal)?,
                 email: row.try_get("email").map_err(|_| ApiError::Internal)?,

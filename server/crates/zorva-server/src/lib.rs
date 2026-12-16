@@ -7805,6 +7805,99 @@ mod tests {
         assert_eq!(post_forbidden.status(), StatusCode::FORBIDDEN);
     }
 
+    async fn check_last_owner_guards(state: &AppState) {
+        async fn owner_id(app: &Router, cookie: &str) -> uuid::Uuid {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/me")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let session: zorva_core::AdminSessionInfo = serde_json::from_slice(&body).unwrap();
+            session.user.id
+        }
+        fn demote(cookie: &str, csrf: &str, target: uuid::Uuid) -> Request<Body> {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/users/{target}/role"))
+                .header(header::COOKIE, cookie)
+                .header("x-csrf-token", csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"role":"viewer"}"#))
+                .unwrap()
+        }
+        let (first_cookie, first_csrf) =
+            create_test_admin_session(state, zorva_core::AdminRole::Owner).await;
+        let app = build_router(state.clone(), &[]);
+        let first = owner_id(&app, &first_cookie).await;
+        let denied = app
+            .clone()
+            .oneshot(demote(&first_cookie, &first_csrf, first))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            denied.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let (second_cookie, second_csrf) =
+            create_test_admin_session(state, zorva_core::AdminRole::Owner).await;
+        let second = owner_id(&app, &second_cookie).await;
+        let (a, b) = tokio::join!(
+            app.clone()
+                .oneshot(demote(&first_cookie, &first_csrf, second)),
+            app.clone()
+                .oneshot(demote(&second_cookie, &second_csrf, first)),
+        );
+        let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 403]);
+        match &state.store {
+            DeviceStore::Memory(mem) => assert_eq!(
+                mem.read()
+                    .await
+                    .admin_auth
+                    .users
+                    .values()
+                    .filter(|user| user.role == zorva_core::AdminRole::Owner)
+                    .count(),
+                1
+            ),
+            DeviceStore::Postgres(pool) => {
+                let owners: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM admin_users WHERE role = 'owner'")
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                assert_eq!(owners, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn role_changes_keep_a_current_owner_in_memory() {
+        check_last_owner_guards(&AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_role_changes_keep_a_current_owner() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        check_last_owner_guards(&state).await;
+    }
+
     #[tokio::test]
     async fn first_admin_bootstrap_is_single_use_and_creates_owner() {
         let state = AppState::default();

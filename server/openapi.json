@@ -4797,7 +4797,7 @@
             "description": "Missing administrator session"
           },
           "403": {
-            "description": "Owner role required or invalid CSRF token"
+            "description": "Owner role required, last Owner protected, or invalid CSRF token"
           },
           "404": {
             "description": "Administrator not found"
