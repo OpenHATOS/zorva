@@ -96,6 +96,9 @@ fn build_config() -> Result<ServiceConfig, Box<dyn std::error::Error>> {
     if let Ok(secs) = std::env::var("MDM_SYNC_INTERVAL_SECS") {
         config.sync_interval_secs = secs.parse::<u64>()?;
     }
+    if let Ok(limit) = std::env::var("ZORVA_TELEMETRY_SPOOL_MAX_BYTES") {
+        config.telemetry_spool_max_bytes = parse_telemetry_spool_limit(&limit)?;
+    }
     if let Ok(secs) = std::env::var("MDM_RECONCILE_INTERVAL_SECS") {
         config.reconcile_interval_secs = secs.parse::<u64>()?;
     }
@@ -132,6 +135,12 @@ fn build_config() -> Result<ServiceConfig, Box<dyn std::error::Error>> {
         .state_path
         .get_or_insert_with(|| zorva_agent::windows_host::program_data_dir().join("state.json"));
     Ok(config)
+}
+
+fn parse_telemetry_spool_limit(value: &str) -> Result<std::num::NonZeroU64, &'static str> {
+    value
+        .parse()
+        .map_err(|_| "ZORVA_TELEMETRY_SPOOL_MAX_BYTES must be a positive integer number of bytes")
 }
 
 fn load_local_policy(policy_override: Option<&Path>) -> std::io::Result<Option<DeviceSpec>> {
@@ -373,10 +382,18 @@ mod non_unix_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::parse_fim_paths;
+    use super::{parse_fim_paths, parse_telemetry_spool_limit};
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStringExt as _;
     use std::path::PathBuf;
+
+    #[test]
+    fn telemetry_spool_limit_requires_positive_integer_bytes() {
+        assert_eq!(parse_telemetry_spool_limit("1024").unwrap().get(), 1024);
+        for invalid in ["0", "-1", "1MiB", "", "18446744073709551616"] {
+            assert!(parse_telemetry_spool_limit(invalid).is_err());
+        }
+    }
 
     #[test]
     fn fim_paths_accept_comma_and_legacy_colon_separators() {

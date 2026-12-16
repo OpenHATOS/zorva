@@ -9,6 +9,17 @@ sidebar:
 These commands apply to development builds that include the local protection engine.
 :::
 
+## Check telemetry on a Linux device
+
+Run `zorva-cli status` to see whether the applied policy enables metrics or
+logs, whether collection is running, and whether data is waiting to send.
+Metrics can include CPU, memory, swap, disk space, load, network byte counts,
+and uptime. A managed device can send these metrics to its administrator when
+signed policy enables them. Telemetry is off by default. Log collection is not
+yet implemented. The complete telemetry service is still under development.
+After a new enrolment, metrics collection waits for a successful verified sync.
+For local metrics and more detail, see [What Zorva sends to your organization](/zorva/user/telemetry/).
+
 ## Check your Windows computer
 
 When you sign in, Zorva shows the manager, policy source, check results and data that the agent shares.

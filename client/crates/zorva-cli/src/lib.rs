@@ -45,6 +45,12 @@ pub enum Command {
     /// Display local device, enrollment, and security patch status.
     /// On Windows, shows the read-only status published by the agent service.
     Status,
+    /// Show telemetry policy or sample local host metrics.
+    Telemetry {
+        /// Show a local metrics sample instead of the applied policy.
+        #[command(subcommand)]
+        action: Option<TelemetryAction>,
+    },
     /// Collect a local incident triage archive.
     #[cfg(target_os = "linux")]
     Triage {
@@ -126,6 +132,13 @@ pub enum Command {
         #[command(subcommand)]
         action: CertAction,
     },
+}
+
+/// Telemetry actions.
+#[derive(Debug, Subcommand)]
+pub enum TelemetryAction {
+    /// Sample local metrics without requiring enrollment.
+    Metrics,
 }
 
 /// Subcommands under `zorva-cli inventory`.
@@ -468,6 +481,12 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
         Command::Status => run_windows_status(cli.json).await,
         #[cfg(not(windows))]
         Command::Status => run_status(&client, cli.json).await,
+        #[cfg(not(windows))]
+        Command::Telemetry { action } => run_telemetry(&client, action, cli.json).await,
+        #[cfg(windows)]
+        Command::Telemetry { .. } => Err(CliError::InvalidArgs(
+            "Telemetry is not available on Windows.".to_owned(),
+        )),
         #[cfg(target_os = "linux")]
         Command::Triage { output } => triage::collect(&client, output, cli.json).await,
         action @ (Command::Isolate | Command::Unisolate) => {
@@ -1414,6 +1433,103 @@ async fn run_windows_status(json: bool) -> Result<String, CliError> {
 }
 
 #[cfg(not(windows))]
+async fn run_telemetry(
+    client: &LocalServiceClient,
+    action: Option<TelemetryAction>,
+    json: bool,
+) -> Result<String, CliError> {
+    if matches!(action, Some(TelemetryAction::Metrics)) {
+        let metrics = client.telemetry_metrics().await?;
+        return if json {
+            Ok(serde_json::to_string_pretty(&metrics)?)
+        } else {
+            Ok(format_local_metrics(&metrics))
+        };
+    }
+    let status = client.status().await?;
+    let policy = status.device.spec.telemetry.as_ref();
+    let runtime = status.device.status.telemetry.as_ref();
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "enrollment": status.device.enrollment,
+            "policy": policy,
+            "runtime": runtime,
+        }))?);
+    }
+    Ok(format_telemetry_detail(policy, runtime))
+}
+
+#[cfg(not(windows))]
+fn format_telemetry_detail(
+    policy: Option<&zorva_core::TelemetryPolicy>,
+    runtime: Option<&zorva_core::TelemetryStatus>,
+) -> String {
+    let configured = policy.is_some_and(|value| value.metrics.is_some() || value.logs.is_some());
+    if !configured {
+        return "Telemetry: off\n  User session logs: not sent".to_owned();
+    }
+    let mut output = "Telemetry: configured\n".to_owned();
+    output.push_str(format_telemetry_status(policy, runtime).trim_start());
+    if policy.and_then(|value| value.metrics.as_ref()).is_some() {
+        output.push_str("\n  CPU, memory, swap, disk use, load, network bytes, uptime");
+    }
+    if let Some(logs) = policy.and_then(|value| value.logs.as_ref()) {
+        let priority = format!("{:?}", logs.min_priority).to_ascii_lowercase();
+        let _ = write!(output, "\n  Configured log priority: {priority} and higher");
+        if !logs.exclude_units.is_empty() {
+            let _ = write!(
+                output,
+                "\n  Excluded units: {}",
+                logs.exclude_units.join(", ")
+            );
+        }
+        let privacy = if logs.include_user_sessions {
+            "configured to include user sessions"
+        } else {
+            "not sent"
+        };
+        let _ = write!(output, "\n  User session logs: {privacy}");
+    } else {
+        output.push_str("\n  User session logs: not sent");
+    }
+    output
+}
+
+#[cfg(not(windows))]
+fn format_local_metrics(metrics: &zorva_ipc::LocalTelemetryMetrics) -> String {
+    fn percent(used: u64, total: u64) -> String {
+        if total == 0 {
+            "unknown".to_owned()
+        } else {
+            format!("{} %", u128::from(used) * 100 / u128::from(total))
+        }
+    }
+    let cpu = metrics.cpu_utilization.map_or_else(
+        || "unknown".to_owned(),
+        |value| format!("{:.0} %", value * 100.0),
+    );
+    let disk = metrics
+        .filesystems
+        .iter()
+        .find(|fs| fs.mount == "/")
+        .map_or_else(
+            || "unknown".to_owned(),
+            |fs| percent(fs.total.saturating_sub(fs.free), fs.total),
+        );
+    format!(
+        "CPU        {cpu}\nMemory     {} ({} of {} bytes)\nSwap       {}\nDisk /     {disk}\nLoad       {:.2} {:.2} {:.2}\nUptime     {} s",
+        percent(metrics.memory_used, metrics.memory_total),
+        metrics.memory_used,
+        metrics.memory_total,
+        percent(metrics.swap_used, metrics.swap_total),
+        metrics.load[0],
+        metrics.load[1],
+        metrics.load[2],
+        metrics.uptime_secs
+    )
+}
+
+#[cfg(not(windows))]
 async fn run_status(client: &LocalServiceClient, json: bool) -> Result<String, CliError> {
     let (status, protection) = tokio::join!(client.status(), client.protection_status());
     let status = status?;
@@ -1879,6 +1995,10 @@ fn format_status_output(status: &zorva_ipc::LocalServiceStatus) -> String {
         package_data_count(pkg.security_advisories_status, pkg.security_updates_count),
     );
     let facts = &status.device.status.facts;
+    out.push_str(&format_telemetry_status(
+        status.device.spec.telemetry.as_ref(),
+        status.device.status.telemetry.as_ref(),
+    ));
     if let Some(model) = facts.get("hardware.model") {
         use std::fmt::Write as _;
         let vendor = facts.get("hardware.vendor").map_or("", String::as_str);
@@ -1887,6 +2007,53 @@ fn format_status_output(status: &zorva_ipc::LocalServiceStatus) -> String {
     if let Some(failed) = facts.get("systemd.failed_units") {
         use std::fmt::Write as _;
         let _ = write!(out, "\nFailed Units:     {failed}");
+    }
+    out
+}
+
+fn format_telemetry_status(
+    policy: Option<&zorva_core::TelemetryPolicy>,
+    active: Option<&zorva_core::TelemetryStatus>,
+) -> String {
+    let mut out = String::new();
+    match policy {
+        Some(policy) => {
+            let metrics = policy.metrics.as_ref().map_or_else(
+                || "off".to_owned(),
+                |metrics| format!("configured every {} s", metrics.interval_secs),
+            );
+            let running = active.map_or(
+                "unknown",
+                |value| if value.metrics_on { "yes" } else { "no" },
+            );
+            let logs = if policy.logs.is_some() {
+                "configured"
+            } else {
+                "off"
+            };
+            let log_running =
+                active.map_or("unknown", |value| if value.logs_on { "yes" } else { "no" });
+            let _ = write!(
+                out,
+                "\nTelemetry:        metrics {metrics}; running {running}; logs {logs} (running {log_running})"
+            );
+            if let Some(value) = active {
+                let _ = write!(
+                    out,
+                    "\nTelemetry queue:  {} bytes; {} dropped records",
+                    value.spool_bytes, value.dropped_records
+                );
+                if let Some(time) = value.last_upload_at {
+                    let _ = write!(out, "\nTelemetry upload: {time}");
+                }
+                if let Some(error) = &value.last_error {
+                    let _ = write!(out, "\nTelemetry error:  {error}");
+                }
+            } else {
+                out.push_str("\nTelemetry state:  unavailable or not enrolled");
+            }
+        }
+        None => out.push_str("\nTelemetry:        off"),
     }
     out
 }
@@ -1990,6 +2157,88 @@ fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn telemetry_metrics_command_uses_local_ipc_without_enrollment() {
+        use axum::{Json, Router, routing::get};
+        let sample = serde_json::json!({
+            "cpu_utilization":0.25,"memory_total":100,"memory_used":30,
+            "swap_total":0,"swap_used":0,"filesystems":[],"load":[0.1,0.2,0.3],
+            "network":[],"uptime_secs":100,"sampled_at":"2026-01-01T00:00:00Z"
+        });
+        let app = Router::new().route(
+            "/v1/telemetry/metrics",
+            get(move || {
+                let sample = sample.clone();
+                async move { Json(sample) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let target = format!("http://{address}");
+        let cli = Cli::try_parse_from([
+            "zorva-cli",
+            "--service-url",
+            &target,
+            "telemetry",
+            "metrics",
+            "--json",
+        ])
+        .unwrap();
+        let output = run(cli).await.unwrap();
+        let sample: zorva_ipc::LocalTelemetryMetrics = serde_json::from_str(&output).unwrap();
+        assert_eq!(sample.memory_used, 30);
+        assert!(format_local_metrics(&sample).contains("Memory     30 %"));
+        server.abort();
+    }
+
+    #[test]
+    fn telemetry_status_distinguishes_disabled_unknown_and_active() {
+        assert!(format_telemetry_status(None, None).contains("Telemetry:        off"));
+        let policy = zorva_core::TelemetryPolicy {
+            metrics: Some(zorva_core::MetricsPolicy { interval_secs: 30 }),
+            logs: None,
+        };
+        let unknown = format_telemetry_status(Some(&policy), None);
+        assert!(unknown.contains("configured every 30 s; running unknown"));
+        let status = zorva_core::TelemetryStatus {
+            metrics_on: true,
+            logs_on: false,
+            last_upload_at: None,
+            spool_bytes: 17,
+            dropped_records: 2,
+            last_error: Some("retrying".into()),
+        };
+        let active = format_telemetry_status(Some(&policy), Some(&status));
+        assert!(active.contains("running yes"));
+        assert!(active.contains("17 bytes; 2 dropped records"));
+        assert!(active.contains("retrying"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn telemetry_details_explain_collection_and_user_logs() {
+        assert!(format_telemetry_detail(None, None).contains("Telemetry: off"));
+        let policy = zorva_core::TelemetryPolicy {
+            metrics: Some(zorva_core::MetricsPolicy::default()),
+            logs: Some(zorva_core::LogsPolicy::default()),
+        };
+        let text = format_telemetry_detail(Some(&policy), None);
+        assert!(text.contains("CPU, memory, swap, disk use, load, network bytes, uptime"));
+        assert!(text.contains("Configured log priority: info and higher"));
+        assert!(text.contains("User session logs: not sent"));
+        let mut inclusive = policy;
+        let logs = inclusive.logs.as_mut().unwrap();
+        logs.include_user_sessions = true;
+        logs.exclude_units.push("private.service".to_owned());
+        let text = format_telemetry_detail(Some(&inclusive), None);
+        assert!(text.contains("Excluded units: private.service"));
+        assert!(text.contains("User session logs: configured to include user sessions"));
+    }
 
     #[test]
     fn flatpak_counts_distinguish_unknown_from_empty() {

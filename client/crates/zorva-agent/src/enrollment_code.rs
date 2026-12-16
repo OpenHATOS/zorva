@@ -254,6 +254,8 @@ pub(super) async fn finish_enrollment(
     }
     let (url, fact) = bootstrap_state(&bootstrap, api_url);
     guard.api_url = url;
+    // A new certificate and policy-key set must be followed by a verified sync.
+    guard.last_sync = None;
     guard.management_bootstrap = if matches!(&bootstrap, Ok(Some(_))) {
         enrolled.wireguard_bootstrap.clone()
     } else {
@@ -282,6 +284,12 @@ pub(super) async fn finish_enrollment(
         last_sync: guard.last_sync,
     };
     drop(guard);
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = &state.telemetry_runtime
+        && let Err(error) = runtime.refresh(state, false).await
+    {
+        tracing::warn!(%error, "could not stop telemetry during code enrollment");
+    }
     if let Some(signed) = &completed_bootstrap {
         if let Err(detail) = persist_completed_handoff(state, signed).await {
             return error(StatusCode::INTERNAL_SERVER_ERROR, detail);
@@ -355,6 +363,7 @@ pub(super) async fn stage_pending_bootstrap(
     {
         let mut guard = state.inner.write().await;
         guard.api_url = None;
+        guard.last_sync = None;
         guard
             .pending_bootstrap
             .clone_from(&enrolled.wireguard_bootstrap);
@@ -373,6 +382,12 @@ pub(super) async fn stage_pending_bootstrap(
             enrolled.certificate.serial_hex.clone(),
         );
         guard.client_cert = Some(enrolled.certificate.clone());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = &state.telemetry_runtime
+        && let Err(error) = runtime.refresh(state, false).await
+    {
+        tracing::warn!(%error, "could not stop telemetry during enrollment handoff");
     }
     state.persist_state_checked(true).await.map_err(|error| {
         tracing::warn!(%error, "could not save pending enrollment bootstrap");

@@ -64,7 +64,7 @@ clap = { version = "4", features = ["derive", "env"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "wayland", "x11"] }
 
 # Observability
-opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics", "logs"] }
 prost = "0.14.6"
 sysinfo = { version = "0.38.4", default-features = false, features = ["system", "disk", "network"] }
 tracing = "0.1"
