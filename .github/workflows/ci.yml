@@ -78,6 +78,14 @@ jobs:
         working-directory: web
         run: npm run build
 
+      - name: Test the Windows documentation and source links
+        working-directory: web
+        run: npm test
+
+      - name: Check the links in the built site
+        working-directory: web
+        run: npm run check:links
+
   console:
     name: Administrator console
     runs-on: ubuntu-latest

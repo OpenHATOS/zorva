@@ -11,11 +11,16 @@ the server to enrol devices and view their status in the administrator console.
 :::note[Windows builds]
 The agent reads the Windows computer name from `COMPUTERNAME`.
 It uses `zorva-device` if the name is absent or invalid.
-Windows builds have no Windows protection checks or USB policy preview yet.
+Without a local policy or manager, the Windows agent runs four report-only checks.
+Windows builds do not scan files or detect malware,
+and they have no USB policy preview. See [Windows support status and limits](/zorva/reference/windows-support-matrix/).
 An empty list of checks gives no evidence that the computer complies with policy.
 :::
 
 ## Run the Windows development build as a service
+
+This section describes a development build. For a pilot, install the MSI described in
+[Install, repair and remove the Windows agent](/zorva/admin/windows-installer/).
 
 1. Put `zorvad.exe` in an administrator-controlled folder such as `C:\Program Files\Zorva`.
 2. Open Command Prompt as an administrator.

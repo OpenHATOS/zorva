@@ -273,9 +273,10 @@ async function onRevokeEnrollmentCode(id: string) {
     <div class="card" style="margin-bottom: 1.5rem;">
       <h2>Guided Device Enrollment Codes</h2>
       <form class="inline-form" @submit.prevent="onCreateEnrollmentCode">
-        <input v-model.number="enrollMaxUses" type="number" min="1" max="100" title="Max uses">
+        <input v-model.number="enrollMaxUses" aria-label="Max uses" type="number" min="1" max="100" title="Max uses">
         <input v-model.number="enrollHours" type="number" min="1" max="720" title="Expires (hours)">
-        <select v-model="enrollPack">
+        <select v-model="enrollPack" aria-label="Default check pack">
+          <option value="">No default pack</option>
           <option v-for="p in packs || []" :key="p.id" :value="p.id">
             Default: {{ p.name }}
           </option>
@@ -284,6 +285,11 @@ async function onRevokeEnrollmentCode(id: string) {
       </form>
       <div v-if="latestCompactCode">
         <p>Share the code with the intended device user. They can paste it into the Zorva desktop app.</p>
+        <p>
+          On Windows, open Command Prompt as administrator. Run
+          <code>"%ProgramFiles%\Zorva\zorva-cli.exe" enroll -</code>.
+          Paste the code on the blank line and press Enter. Review the manager and policy before you confirm.
+        </p>
         <input :value="latestCompactCode" aria-label="Enrollment code" readonly @focus="selectEnrollmentCode">
       </div>
       <ul v-if="enrollmentCodes?.length">

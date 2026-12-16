@@ -14,12 +14,12 @@ Enrolment runs through the service's enrolment folder. Only SYSTEM, Administrato
 
 ## Before you start
 
-- Get an enrolment code from the admin console. Ask for a single-use code.
+- Get an enrolment code from the admin console. Ask for a single-use code. For certificate recovery, select **No default pack** in **Fleet Operations**.
 - Open Command Prompt or PowerShell **as administrator** on the computer, in its own console window.
   The command asks you to type the manager host and the policy code, so it needs that console.
   It does not work from a script, a remote session without a console, or a standard user account.
 - Check that the service runs. `sc.exe query ZorvaAgent` shows `RUNNING`.
-- The computer must reach the manager over HTTPS to enrol.
+- The computer must reach the manager over HTTPS to enrol. For a private HTTPS certificate, see [Trust a private HTTPS certificate for a pilot](/zorva/admin/windows-pilot-ca/).
 
 ## Enrol the computer
 

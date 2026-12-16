@@ -16,3 +16,4 @@ Zorva is a set of open-source tools that keep your devices secure and compliant 
 
 - If you use a device that Zorva manages, read the [User guide](/zorva/user/overview/).
 - If you manage devices, read the [Administrator guide](/zorva/admin/overview/).
+- If you use Windows, read [Windows support status and limits](/zorva/reference/windows-support-matrix/) before you install the agent.

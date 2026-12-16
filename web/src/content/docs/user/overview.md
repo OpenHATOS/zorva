@@ -23,6 +23,7 @@ For local metrics and more detail, see [What Zorva sends to your organization](/
 ## Check your Windows computer
 
 When you sign in, Zorva shows the manager, policy source, check results and data that the agent shares.
+For a step-by-step guide, read [Windows quick start for device users](/zorva/user/windows-quick-start/).
 To see the latest results, open PowerShell and run this command.
 
 ```powershell
