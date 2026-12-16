@@ -16,6 +16,8 @@ try {
     }
     $credential = [PSCredential]::new("$env:COMPUTERNAME\$name", $password)
     $process = Start-Process -FilePath $Cli -ArgumentList 'status','--json' -Credential $credential -WorkingDirectory $env:SystemRoot -PassThru
+    # Windows PowerShell needs the process handle open to retain the exit code.
+    $null = $process.Handle
     if (-not $process.WaitForExit(30000)) {
         $process.Kill()
         throw 'Standard user status request timed out'
