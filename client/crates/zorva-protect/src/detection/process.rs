@@ -110,6 +110,7 @@ pub struct ProcessLineageCache {
     active_order: VecDeque<u32>,
     exited: HashMap<u32, ProcessNode>,
     exited_order: VecDeque<u32>,
+    invalid_parent_links: HashSet<u32>,
     hash_cache: HashMap<HashCacheKey, String>,
     hash_order: VecDeque<HashCacheKey>,
 }
@@ -121,6 +122,16 @@ impl Default for ProcessLineageCache {
 }
 
 impl ProcessLineageCache {
+    fn invalidate_children(&mut self, pid: u32) {
+        self.invalid_parent_links.extend(
+            self.active
+                .values()
+                .chain(self.exited.values())
+                .filter(|child| child.ppid == pid)
+                .map(|child| child.pid),
+        );
+    }
+
     /// Creates an empty [`ProcessLineageCache`].
     #[must_use]
     pub fn new() -> Self {
@@ -129,6 +140,7 @@ impl ProcessLineageCache {
             active_order: VecDeque::new(),
             exited: HashMap::new(),
             exited_order: VecDeque::new(),
+            invalid_parent_links: HashSet::new(),
             hash_cache: HashMap::new(),
             hash_order: VecDeque::new(),
         }
@@ -139,14 +151,24 @@ impl ProcessLineageCache {
         let pid = node.pid;
         if self.exited.remove(&pid).is_some() {
             self.exited_order.retain(|old| *old != pid);
+            self.invalidate_children(pid);
         }
         if !self.active.contains_key(&pid) {
+            self.invalid_parent_links.remove(&pid);
             if self.active_order.len() >= MAX_ACTIVE_PROCESSES
                 && let Some(evicted) = self.active_order.pop_front()
             {
                 let _ = self.active.remove(&evicted);
+                self.invalid_parent_links.remove(&evicted);
+                self.invalidate_children(evicted);
             }
             self.active_order.push_back(pid);
+        } else if self
+            .active
+            .get(&pid)
+            .is_some_and(|old| old.ppid != node.ppid)
+        {
+            self.invalid_parent_links.remove(&pid);
         }
         self.active.insert(pid, node);
     }
@@ -277,6 +299,8 @@ impl ProcessLineageCache {
                     && let Some(evicted) = self.exited_order.pop_front()
                 {
                     let _ = self.exited.remove(&evicted);
+                    self.invalid_parent_links.remove(&evicted);
+                    self.invalidate_children(evicted);
                 }
                 self.exited_order.push_back(pid);
             }
@@ -293,7 +317,13 @@ impl ProcessLineageCache {
         visited.insert(leaf.pid);
 
         let mut cursor = leaf.ppid;
+        let mut child_pid = leaf.pid;
+        let mut invalid_parent = false;
         for _ in 0..MAX_LINEAGE_DEPTH {
+            if self.invalid_parent_links.contains(&child_pid) {
+                invalid_parent = true;
+                break;
+            }
             if cursor == 0 || !visited.insert(cursor) {
                 break;
             }
@@ -301,6 +331,7 @@ impl ProcessLineageCache {
                 break;
             };
             ancestors_rev.push(parent.clone());
+            child_pid = parent.pid;
             cursor = parent.ppid;
         }
 
@@ -316,7 +347,7 @@ impl ProcessLineageCache {
             process: leaf,
             ancestors: ancestors_rev,
             lineage,
-            lineage_complete: None,
+            lineage_complete: invalid_parent.then_some(false),
         })
     }
 
@@ -1002,6 +1033,42 @@ mod tests {
             cache.exited_order.iter().filter(|pid| **pid == 123).count(),
             1
         );
+    }
+
+    #[test]
+    fn reused_parent_pid_does_not_attribute_existing_child_to_new_process() {
+        let mut cache = ProcessLineageCache::new();
+        cache.upsert(node(10, 1, "old-parent", None, None));
+        cache.upsert(node(20, 10, "child", None, None));
+        cache.upsert(node(30, 20, "grandchild", None, None));
+        cache.on_exit(10);
+        cache.on_fork(1, 10, "unrelated".to_owned());
+
+        let context = cache.build_context(30).unwrap();
+        assert_eq!(context.lineage_complete, Some(false));
+        assert_eq!(context.ancestors.len(), 1);
+        assert_eq!(context.ancestors[0].comm, "child");
+
+        cache.on_fork(10, 40, "new-child".to_owned());
+        let new_context = cache.build_context(40).unwrap();
+        assert_eq!(new_context.ancestors[0].comm, "unrelated");
+        assert_eq!(new_context.lineage_complete, None);
+    }
+
+    #[test]
+    fn evicting_a_parent_marks_its_child_lineage_incomplete() {
+        let mut cache = ProcessLineageCache::new();
+        cache.upsert(node(10, 1, "parent", None, None));
+        cache.upsert(node(20, 10, "child", None, None));
+        cache.on_exit(10);
+        for pid in 1000..1000 + u32::try_from(MAX_EXITED_PROCESSES).unwrap() {
+            cache.upsert(node(pid, 0, "other", None, None));
+            cache.on_exit(pid);
+        }
+        cache.upsert(node(10, 1, "replacement", None, None));
+        let context = cache.build_context(20).unwrap();
+        assert!(context.ancestors.is_empty());
+        assert_eq!(context.lineage_complete, Some(false));
     }
 
     #[test]
