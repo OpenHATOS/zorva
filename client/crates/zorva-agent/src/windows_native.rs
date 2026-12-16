@@ -155,7 +155,7 @@ $update = Get-Section {
 /// slow firewall query never delays or fails the baseline snapshot. It prints only the section
 /// object. It changes no firewall setting, rule or policy.
 #[cfg(any(windows, test))]
-const FIREWALL_CONTROL_SCRIPT: &str = r"
+const FIREWALL_CONTROL_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 function Get-Section([scriptblock]$read) {
     try {
@@ -178,13 +178,17 @@ $firewallControl = Get-Section {
     $activeRows = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
     $persistentRows = @(Get-NetFirewallProfile -PolicyStore PersistentStore)
     $inboundRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
-    $mdmEnrolled = $false
-    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Enrollments') {
-        foreach ($enrollment in @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Enrollments' -ErrorAction Stop)) {
-            $provider = (Get-ItemProperty -LiteralPath $enrollment.PSPath -ErrorAction Stop).ProviderID
-            if ($provider) { $mdmEnrolled = $true }
-        }
-    }
+    # Windows creates enrollment registry entries even on unmanaged Home computers.
+    # Ask only for registration state. Do not request a user principal name.
+    Add-Type -Namespace Zorva -Name Management -MemberDefinition @'
+[System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+[System.Runtime.InteropServices.DllImport("MDMRegistration.dll", ExactSpelling=true)]
+public static extern int IsDeviceRegisteredWithManagement(out int registered, uint length, System.IntPtr upn);
+'@
+    $registered = 0
+    $result = [Zorva.Management]::IsDeviceRegisteredWithManagement([ref]$registered, 0, [IntPtr]::Zero)
+    if ($result -ne 0) { throw 'Unknown management state' }
+    $mdmEnrolled = ($registered -ne 0)
     $computer = Get-CimInstance -ClassName Win32_ComputerSystem -Property PartOfDomain -ErrorAction Stop
     if ($null -eq $computer.PartOfDomain -or $null -eq $policy.CurrentProfileTypes -or $null -eq $policy.LocalPolicyModifyState) { throw 'Incomplete policy' }
     $gpoNames = @{ Domain = 'DomainProfile'; Private = 'StandardProfile'; Public = 'PublicProfile' }
@@ -219,7 +223,7 @@ $firewallControl = Get-Section {
     }
 }
 $firewallControl | ConvertTo-Json -Compress -Depth 5
-";
+"#;
 
 /// Typed result of one reader run. Each probe has its own observation or gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1756,6 +1760,11 @@ mod firewall_control_tests {
         }
         assert!(FIREWALL_CONTROL_SCRIPT.contains("-PolicyStore ActiveStore"));
         assert!(FIREWALL_CONTROL_SCRIPT.contains("-PolicyStore PersistentStore"));
+        assert!(
+            FIREWALL_CONTROL_SCRIPT
+                .contains("IsDeviceRegisteredWithManagement([ref]$registered, 0, [IntPtr]::Zero)")
+        );
+        assert!(!FIREWALL_CONTROL_SCRIPT.contains("ProviderID"));
         assert!(!SCRIPT.contains("firewall_control"));
         assert!(SCRIPT.ends_with(
             "@{ host = $hostInfo; firewall = $firewall; defender = $defender; disk = $disk; update = $update } | ConvertTo-Json -Compress -Depth 4\n"
