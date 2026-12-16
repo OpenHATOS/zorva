@@ -1,6 +1,7 @@
 //! Private `OpenObserve` integration for telemetry storage.
 
 pub(crate) mod ingest;
+pub(crate) mod query;
 
 #[expect(
     dead_code,

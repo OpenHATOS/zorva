@@ -92,6 +92,8 @@ pub(crate) enum O2Error {
     Request,
     #[error("telemetry store returned an error")]
     Upstream,
+    #[error("telemetry stream does not exist")]
+    StreamNotFound,
     #[error("telemetry store response is invalid or too large")]
     InvalidResponse,
 }
@@ -108,6 +110,8 @@ pub(crate) struct SearchRequest {
 pub(crate) struct SearchResponse {
     pub(crate) hits: Vec<serde_json::Map<String, serde_json::Value>>,
     pub(crate) total: u64,
+    #[serde(default)]
+    pub(crate) is_partial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,10 +138,7 @@ impl O2Client {
             .extend(parts.iter().copied());
         Ok(url)
     }
-    async fn response(&self, mut response: reqwest::Response) -> Result<Vec<u8>, O2Error> {
-        if !response.status().is_success() {
-            return Err(O2Error::Upstream);
-        }
+    async fn response_body(&self, mut response: reqwest::Response) -> Result<Vec<u8>, O2Error> {
         if response
             .content_length()
             .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
@@ -152,6 +153,12 @@ impl O2Client {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
+    }
+    async fn response(&self, response: reqwest::Response) -> Result<Vec<u8>, O2Error> {
+        if !response.status().is_success() {
+            return Err(O2Error::Upstream);
+        }
+        self.response_body(response).await
     }
     pub(crate) async fn healthy(&self) -> bool {
         let Ok(url) = self.url(&["healthz"]) else {
@@ -201,6 +208,18 @@ impl O2Client {
             .send()
             .await
             .map_err(|_| O2Error::Request)?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST {
+            let body = self.response_body(response).await?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|_| O2Error::Upstream)?;
+            return Err(
+                if value.get("code").and_then(serde_json::Value::as_u64) == Some(20002) {
+                    O2Error::StreamNotFound
+                } else {
+                    O2Error::Upstream
+                },
+            );
+        }
         serde_json::from_slice(&self.response(response).await?)
             .map_err(|_| O2Error::InvalidResponse)
     }

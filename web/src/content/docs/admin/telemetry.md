@@ -1,6 +1,8 @@
 ---
 title: Telemetry store
 description: Configure the private OpenObserve store for device telemetry.
+sidebar:
+  order: 2
 ---
 
 ## Set up the telemetry store
@@ -12,8 +14,9 @@ the store is unavailable. An authenticated administrator can check
 period and the result of the store's HTTP health check.
 
 The server accepts device metrics and logs over the management connection.
-Agent collection and the telemetry views are still under development. Leave
-device telemetry policy off until those components are complete.
+Linux agents can collect metrics. Log collection and telemetry views are not
+complete. Keep device telemetry policy off until those components are
+complete.
 
 The ingest endpoints require a current device certificate and an effective
 policy that enables the signal. The server replaces device identity fields
@@ -22,6 +25,22 @@ Each device can send at most 120 requests in a rolling minute. A batch can
 contain at most 4 MiB compressed and 16 MiB after decompression. If the store
 is unavailable, the server returns HTTP 503 for telemetry requests; other
 server functions remain available.
+
+### Read device metrics
+
+An Owner, Admin or Viewer can use the authenticated device metrics API.
+`GET /api/v1/devices/{id}/telemetry/summary` returns the latest values and
+the server's last receipt time. The summary uses the used memory and swap
+values and the root filesystem. The response does not include metrics with no
+data.
+
+Use `GET /api/v1/devices/{id}/telemetry/metrics` for a time series. Set
+`metric` to a supported name, such as `system.cpu.utilization`, and set `range`
+to `1h`, `24h` or `7d`. The result groups points by their labels. Each point
+has a Unix timestamp in milliseconds and a value. The steps are 60 seconds,
+5 minutes and 1 hour. An unknown metric or range returns 400.
+If the store is unavailable, the API returns 503. It also returns 503 when a
+result has more than 10,000 rows. Select a shorter range if this occurs.
 
 ### Compose
 

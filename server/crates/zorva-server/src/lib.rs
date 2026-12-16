@@ -679,6 +679,9 @@ pub enum ApiError {
     /// Internal database or serialization error (never leaked verbatim to clients).
     #[error("internal server error")]
     Internal,
+    /// The telemetry store is unavailable.
+    #[error("telemetry store unavailable")]
+    TelemetryUnavailable,
 }
 
 impl IntoResponse for ApiError {
@@ -719,6 +722,12 @@ impl IntoResponse for ApiError {
                 "https://openhatos.org/problems/internal",
                 "Internal Server Error",
                 "An unexpected internal error occurred.".to_owned(),
+            ),
+            Self::TelemetryUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "https://openhatos.org/problems/telemetry-unavailable",
+                "Service Unavailable",
+                "Telemetry store is unavailable.".to_owned(),
             ),
         };
 
@@ -848,6 +857,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         )
         .route("/api/v1/devices", get(list_devices))
         .route("/api/v1/devices/{id}", get(get_device))
+        .route(
+            "/api/v1/devices/{id}/telemetry/summary",
+            get(telemetry::query::metric_summary),
+        )
+        .route(
+            "/api/v1/devices/{id}/telemetry/metrics",
+            get(telemetry::query::metric_series),
+        )
         .route(
             "/api/v1/devices/{id}/protection/events",
             get(protection_events::list_recent),
@@ -1349,6 +1366,8 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     telemetry_status,
     telemetry::ingest::ingest_metrics,
     telemetry::ingest::ingest_logs,
+    telemetry::query::metric_summary,
+    telemetry::query::metric_series,
     admin_auth::logout,
     admin_auth::list_admin_users,
     admin_auth::update_admin_role,

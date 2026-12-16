@@ -2384,6 +2384,65 @@
         ],
         "type": "object"
       },
+      "MetricSeries": {
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "points": {
+            "items": {
+              "items": false,
+              "prefixItems": [
+                {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                {
+                  "format": "double",
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "labels",
+          "points"
+        ],
+        "type": "object"
+      },
+      "MetricSummary": {
+        "properties": {
+          "last_data_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SummaryValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      },
       "NetworkMapPayloadSchema": {
         "properties": {
           "compiled_at": {
@@ -3239,6 +3298,34 @@
         ],
         "type": "string"
       },
+      "SeriesResponse": {
+        "properties": {
+          "metric": {
+            "type": "string"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/MetricSeries"
+            },
+            "type": "array"
+          },
+          "step_secs": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "metric",
+          "unit",
+          "step_secs",
+          "series"
+        ],
+        "type": "object"
+      },
       "SignedNetworkMapSchema": {
         "properties": {
           "key_id": {
@@ -3329,6 +3416,28 @@
           "version",
           "entries",
           "builtin"
+        ],
+        "type": "object"
+      },
+      "SummaryValue": {
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "value": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "value",
+          "labels"
         ],
         "type": "object"
       },
@@ -7851,6 +7960,126 @@
           }
         ],
         "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/telemetry/metrics": {
+      "get": {
+        "operationId": "metric_series",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Recognized metric name",
+            "in": "query",
+            "name": "metric",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "1h, 24h, or 7d",
+            "in": "query",
+            "name": "range",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeriesResponse"
+                }
+              }
+            },
+            "description": "Device metric series"
+          },
+          "400": {
+            "description": "Invalid device, metric, or range"
+          },
+          "401": {
+            "description": "Administrator session required"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          },
+          "503": {
+            "description": "Telemetry store unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "telemetry::query"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}/telemetry/summary": {
+      "get": {
+        "operationId": "metric_summary",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetricSummary"
+                }
+              }
+            },
+            "description": "Latest device metrics"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Administrator session required"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Device store failure"
+          },
+          "503": {
+            "description": "Telemetry store unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "telemetry::query"
+        ]
       }
     },
     "/api/v1/devices/{id}/unenroll": {
