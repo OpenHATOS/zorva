@@ -23,6 +23,7 @@ use crate::store::Store;
 /// Path of the `systemd-resolved` drop-in managed by `eep-service` on Fedora Workstation.
 pub const RESOLVED_DROPIN_PATH: &str = "/etc/systemd/resolved.conf.d/99-eep.conf";
 const ZORVA_RESOLVED_RUNTIME: &str = "/run/systemd/resolved.conf.d/80-zorva.conf";
+const ZORVA_RESOLVED_CLEANUP: &str = "/run/zorva/resolved-cleanup-pending";
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_HEADER_LEN: usize = 12;
@@ -217,14 +218,43 @@ pub(crate) async fn configure_zorva_resolved() -> std::io::Result<()> {
 }
 
 pub(crate) async fn teardown_zorva_resolved() {
-    match tokio::fs::remove_file(ZORVA_RESOLVED_RUNTIME).await {
-        Ok(()) => {
-            if let Err(error) = update_resolved("try-restart").await {
-                warn!(%error, "failed to restart systemd-resolved after removing the Zorva drop-in");
-            }
-        }
+    teardown_managed_resolver(
+        Path::new(ZORVA_RESOLVED_RUNTIME),
+        Path::new(ZORVA_RESOLVED_CLEANUP),
+        || update_resolved("try-restart"),
+    )
+    .await;
+}
+
+async fn teardown_managed_resolver<F, Fut>(dropin: &Path, marker: &Path, restart: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    if !dropin.exists() && !marker.exists() {
+        return;
+    }
+    // The packaged service's post-stop hook retries if this process is
+    // interrupted or the restart fails after the drop-in is removed.
+    if let Err(error) = tokio::fs::write(marker, b"pending\n").await {
+        warn!(%error, "could not record pending resolver cleanup");
+    }
+    match tokio::fs::remove_file(dropin).await {
+        Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => warn!(%error, "failed to remove the Zorva resolver drop-in"),
+        Err(error) => {
+            warn!(%error, "failed to remove the Zorva resolver drop-in");
+            return;
+        }
+    }
+    if let Err(error) = restart().await {
+        warn!(%error, "failed to restart systemd-resolved after removing the Zorva drop-in");
+        return;
+    }
+    if let Err(error) = tokio::fs::remove_file(marker).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(%error, "could not clear pending resolver cleanup");
     }
 }
 
@@ -412,6 +442,29 @@ async fn handle_dns_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_resolver_restart_leaves_retry_marker_until_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let dropin = directory.path().join("zorva.conf");
+        let marker = directory.path().join("pending");
+        let unrelated = directory.path().join("unrelated.conf");
+        std::fs::write(&dropin, "managed").unwrap();
+        std::fs::write(&unrelated, "preserve").unwrap();
+        teardown_managed_resolver(&dropin, &marker, || async {
+            Err(std::io::Error::other("injected failure"))
+        })
+        .await;
+        assert!(!dropin.exists());
+        assert!(marker.exists());
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "preserve");
+        teardown_managed_resolver(&dropin, &marker, || async { Ok(()) }).await;
+        assert!(!marker.exists());
+        teardown_managed_resolver(&dropin, &marker, || async {
+            panic!("no resolver restart is needed without a drop-in or marker")
+        })
+        .await;
+    }
 
     fn encode_test_query(id: u16, domain: &str) -> Vec<u8> {
         let mut pkt = Vec::new();

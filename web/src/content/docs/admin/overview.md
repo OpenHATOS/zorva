@@ -678,7 +678,9 @@ Configure applications to send their DNS queries to `127.0.0.55`, or set
 `ZORVA_PROTECTION_MANAGE_RESOLVED=true` on a packaged Fedora agent. This
 option routes default systemd-resolved queries through the filter. The
 agent reloads systemd-resolved when it starts and removes its runtime
-settings when it stops. Existing link-specific routing domains still
+settings when it stops. If the first resolver restart fails during shutdown,
+the packaged service queues another restart after the agent stops. Check the
+system journal and resolver status if DNS does not recover. Existing link-specific routing domains still
 apply. Use an upstream resolver that sends neither direct nor indirect
 queries back to the Zorva filter.
 

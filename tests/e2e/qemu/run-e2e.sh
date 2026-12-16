@@ -2109,7 +2109,17 @@ if sudo nft list table inet zorva >/dev/null 2>&1; then
     exit 1
 fi
 sudo nft list table inet vm_unrelated >/dev/null
-if sudo test -e /run/systemd/resolved.conf.d/80-zorva.conf || resolvectl dns | grep -F '127.0.0.55' >/dev/null; then
+resolver_restored=0
+for _ in $(seq 1 30); do
+    if ! sudo test -e /run/systemd/resolved.conf.d/80-zorva.conf &&
+       resolver_dns="$(resolvectl dns 2>/dev/null)" &&
+       ! grep -F '127.0.0.55' <<<"$resolver_dns" >/dev/null; then
+        resolver_restored=1
+        break
+    fi
+    sleep 1
+done
+if [[ "$resolver_restored" != 1 ]]; then
     echo "error: unified resolver setting remains after agent removal" >&2
     sudo ls -l /run/systemd/resolved.conf.d
     resolvectl dns
