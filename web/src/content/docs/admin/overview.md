@@ -313,6 +313,8 @@ URL. An invalid authorization endpoint produces a configuration error.
 Complete the initial Owner setup before using OIDC. A new OIDC account starts
 with the Viewer role; an Owner can change its role.
 The server rejects a role change that would demote the last Owner.
+With PostgreSQL, a role change and its success audit record commit together;
+if the audit record cannot be stored, the role change fails.
 OIDC sign-in requires HTTPS and a browser that accepts the short-lived secure
 state cookie. The callback must return to the same browser that started sign-in.
 Starting another OIDC sign-in in that browser replaces the pending state cookie.

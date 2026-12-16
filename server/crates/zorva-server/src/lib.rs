@@ -7881,6 +7881,12 @@ mod tests {
                 assert_eq!(owners, 1);
             }
         }
+        let audit_count = match &state.store {
+            DeviceStore::Memory(mem) => mem.read().await.admin_auth.audit_events.iter().filter(|event| event.action == "role_change" && event.outcome == "success").count(),
+            DeviceStore::Postgres(pool) => usize::try_from(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_audit_events WHERE action = 'role_change' AND outcome = 'success'")
+                .fetch_one(pool).await.unwrap()).unwrap(),
+        };
+        assert_eq!(audit_count, 1);
     }
 
     #[tokio::test]
@@ -7896,6 +7902,64 @@ mod tests {
             .await
             .unwrap();
         check_last_owner_guards(&state).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_role_change_rolls_back_when_audit_fails() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let _ = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("expected PostgreSQL")
+        };
+        let target: uuid::Uuid =
+            sqlx::query_scalar("SELECT id FROM admin_users WHERE role = 'viewer' LIMIT 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        sqlx::query("CREATE FUNCTION test_reject_role_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action = 'role_change' THEN RAISE EXCEPTION 'fixture'; END IF; RETURN NEW; END $$")
+            .execute(pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER test_reject_role_audit BEFORE INSERT ON admin_audit_events FOR EACH ROW EXECUTE FUNCTION test_reject_role_audit()")
+            .execute(pool).await.unwrap();
+        let response = build_router(state.clone(), &[])
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/admin/users/{target}/role"))
+                    .header(header::COOKIE, cookie)
+                    .header("x-csrf-token", csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"role":"admin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let role: String = sqlx::query_scalar("SELECT role FROM admin_users WHERE id = $1")
+            .bind(target)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(role, "viewer");
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM admin_audit_events WHERE action = 'role_change'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 0);
+        sqlx::query("DROP TRIGGER test_reject_role_audit ON admin_audit_events")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION test_reject_role_audit()")
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

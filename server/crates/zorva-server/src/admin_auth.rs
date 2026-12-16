@@ -1268,7 +1268,12 @@ pub(crate) async fn update_admin_role(
                 .get_mut(&target_id)
                 .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
             user.role = req.role;
-            user.clone()
+            let updated = user.clone();
+            guard
+                .admin_auth
+                .audit_events
+                .push(role_change_audit(&session.user.email, &updated));
+            updated
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
@@ -1314,8 +1319,7 @@ pub(crate) async fn update_admin_role(
             .await
             .map_err(|_| ApiError::Internal)?
             .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
-            tx.commit().await.map_err(|_| ApiError::Internal)?;
-            AdminUser {
+            let updated = AdminUser {
                 id: row.try_get("id").map_err(|_| ApiError::Internal)?,
                 email: row.try_get("email").map_err(|_| ApiError::Internal)?,
                 display_name: row
@@ -1323,18 +1327,27 @@ pub(crate) async fn update_admin_role(
                     .map_err(|_| ApiError::Internal)?,
                 role: req.role,
                 created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
-            }
+            };
+            let event = role_change_audit(&session.user.email, &updated);
+            sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
+                .bind(&event.event_id).bind(&event.actor).bind(&event.action).bind(&event.outcome)
+                .bind(&event.detail).bind(event.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
+            updated
         }
     };
-    record_admin_audit(
-        &state.store,
-        Some(&session.user.email),
-        "role_change",
-        "success",
-        &format!("set {} role to {}", updated.email, updated.role.as_str()),
-    )
-    .await;
     Ok(Json(updated))
+}
+
+fn role_change_audit(actor: &str, updated: &AdminUser) -> AdminAuditEvent {
+    AdminAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        actor: Some(actor.to_owned()),
+        action: "role_change".to_owned(),
+        outcome: "success".to_owned(),
+        detail: format!("set {} role to {}", updated.email, updated.role.as_str()),
+        occurred_at: Utc::now(),
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/audit", security(("admin_session" = [])),
