@@ -15,13 +15,12 @@ permissions: {}
 
 jobs:
   release:
-    name: Publish ${{ matrix.workspace }} release
+    name: Publish client and server releases
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        workspace: [client, server]
+    concurrency:
+      group: release-plz-main
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: read
@@ -34,42 +33,41 @@ jobs:
 
       - name: Check for publishable crates
         id: packages
-        env:
-          WORKSPACE: ${{ matrix.workspace }}
         run: |
-          if [[ ! -f "$WORKSPACE/Cargo.toml" ]]; then
-            echo "publishable=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          publishable="$(cargo metadata --locked --no-deps --format-version 1 \
-            --manifest-path "$WORKSPACE/Cargo.toml" | jq 'any(.packages[]; .publish != [])')"
-          echo "publishable=$publishable" >> "$GITHUB_OUTPUT"
+          for workspace in client server; do
+            publishable="$(cargo metadata --locked --no-deps --format-version 1 \
+              --manifest-path "$workspace/Cargo.toml" | jq 'any(.packages[]; .publish != [])')"
+            echo "$workspace=$publishable" >> "$GITHUB_OUTPUT"
+          done
 
       - name: Install Linux build dependencies
-        if: steps.packages.outputs.publishable == 'true'
+        if: steps.packages.outputs.client == 'true' || steps.packages.outputs.server == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
 
       - name: Install release-plz
-        if: steps.packages.outputs.publishable == 'true'
+        if: steps.packages.outputs.client == 'true' || steps.packages.outputs.server == 'true'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: release-plz@0.5.0
 
       - name: Publish or dry-run a release
-        if: steps.packages.outputs.publishable == 'true'
+        if: steps.packages.outputs.client == 'true' || steps.packages.outputs.server == 'true'
         env:
           GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          WORKSPACE: ${{ matrix.workspace }}
+          CLIENT_PUBLISHABLE: ${{ steps.packages.outputs.client }}
+          SERVER_PUBLISHABLE: ${{ steps.packages.outputs.server }}
         run: |
-          config=".github/release-plz-$WORKSPACE.toml"
           args=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            dry_run_config="$RUNNER_TEMP/release-plz-$WORKSPACE.toml"
-            sed 's/^release_always = false$/release_always = true/' "$config" > "$dry_run_config"
-            config="$dry_run_config"
             args+=(--dry-run)
           fi
-          release-plz release --forge github --config "$config" \
-            --manifest-path "$WORKSPACE/Cargo.toml" "${args[@]}"
+          # The server can depend on a newly published client crate.
+          for workspace in client server; do
+            variable="${workspace^^}_PUBLISHABLE"
+            if [[ "${!variable}" == true ]]; then
+              release-plz release --forge github --config ".github/release-plz-$workspace.toml" \
+                --manifest-path "$workspace/Cargo.toml" "${args[@]}"
+            fi
+          done

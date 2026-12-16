@@ -222,7 +222,9 @@ unified crates individually after the first release and trusted publisher
 setup. The workspace defaults keep the compatibility crates private.
 Publication remains disabled on `main`. If it is enabled, a push to `main`
 can publish eligible packages and create releases; a manual workflow run is
-still a dry run.
+still a dry run. The workflow processes the client workspace before the server
+workspace so that shared client crates can be published first. Release runs
+are serialized to avoid concurrent publication attempts.
 
 Use **Run workflow** on `main` in the [Release-plz workflow](https://github.com/OpenHATOS/zorva/actions/workflows/release-plz.yml)
 for a dry run. This checks eligible packages without creating a PR, tag, or
