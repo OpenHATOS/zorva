@@ -4285,6 +4285,10 @@ mod tests {
         let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
         assert!(report.kev_updated_at.is_some());
         assert!(report.findings[0].advisory.known_exploited);
+        assert_eq!(
+            report.findings[0].advisory.known_exploited_cves,
+            ["CVE-2026-12345"]
+        );
         assert!(
             report
                 .findings
