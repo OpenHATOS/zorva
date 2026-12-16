@@ -2889,7 +2889,14 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
         && resp.status().is_success()
         && let Ok(enrolled) = resp.json::<CsrEnrollResponse>().await
     {
-        save_client_cert_state(state, enrolled.certificate, enrolled.enrollment).await;
+        save_client_cert_state(
+            state,
+            api_url,
+            None,
+            enrolled.certificate,
+            enrolled.enrollment,
+        )
+        .await;
     }
 }
 
@@ -2914,21 +2921,42 @@ async fn renew_client_cert(state: &ServiceState, api_url: &str, cert: &ClientCer
         && resp.status().is_success()
         && let Ok(renewed) = resp.json::<CertRenewResponse>().await
     {
-        save_client_cert_state(state, renewed.certificate, renewed.enrollment).await;
+        save_client_cert_state(
+            state,
+            api_url,
+            Some(&cert.fingerprint_sha256),
+            renewed.certificate,
+            renewed.enrollment,
+        )
+        .await;
     }
 }
 
 async fn save_client_cert_state(
     state: &ServiceState,
+    api_url: &str,
+    expected_fingerprint: Option<&str>,
     cert: ClientCertBundle,
     enrollment: EnrollmentState,
 ) {
+    // A recovery can replace the identity certificate while the HTTP request is in flight.
+    // Compare under the recovery lock before touching either the identity store or memory.
+    let _enrollment = state.enrollment_lock.lock().await;
+    let mut guard = state.inner.write().await;
+    if guard.api_url.as_deref() != Some(api_url)
+        || guard
+            .client_cert
+            .as_ref()
+            .map(|c| c.fingerprint_sha256.as_str())
+            != expected_fingerprint
+    {
+        return;
+    }
     if let Some(ref id_store) = state.identity_store
         && let Err(err) = id_store.store_cert(Some(&cert))
     {
         tracing::warn!(%err, "failed to persist client certificate bundle");
     }
-    let mut guard = state.inner.write().await;
     guard.device.enrollment = enrollment;
     guard
         .device
@@ -5166,6 +5194,49 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delayed_renewal_cannot_replace_a_recovered_certificate() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://manager.example";
+        let state = ServiceState::new(&ServiceConfig {
+            api_url: Some(url.into()),
+            state_path: Some(dir.path().join("state.json")),
+            ..ServiceConfig::default()
+        });
+        let device = state.inner.read().await.device.id;
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let public = STANDARD
+            .decode(state.identity_key.public_key_b64())
+            .unwrap();
+        let recovered = ca.issue_client_cert(device, &public, 3600).unwrap();
+        let late = ca.issue_client_cert(device, &public, 3600).unwrap();
+        save_client_cert_state(
+            &state,
+            url,
+            None,
+            recovered.clone(),
+            EnrollmentState::Enrolled,
+        )
+        .await;
+        save_client_cert_state(
+            &state,
+            url,
+            Some("previous"),
+            late,
+            EnrollmentState::Enrolled,
+        )
+        .await;
+        assert_eq!(
+            state.inner.read().await.client_cert.as_ref(),
+            Some(&recovered)
+        );
+        assert_eq!(
+            state.identity_store.as_ref().unwrap().load_cert(),
+            Some(recovered)
+        );
     }
 
     #[test]
