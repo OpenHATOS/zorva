@@ -85,7 +85,12 @@ An expired certificate and a revoked device can both cause this message.
 3. If the device is not revoked, ask the same manager for a fresh single-use code **without a default pack**.
 4. Open Command Prompt as administrator in its own console window.
 5. Run `"%ProgramFiles%\Zorva\zorva-cli.exe" enroll -` and follow the [review](/zorva/admin/windows-enrolment/).
-6. Check that the last sync time changes and the revision returns.
+6. Run `"%ProgramFiles%\Zorva\zorva-cli.exe" status`.
+7. Check for a successful sync time after re-enrolment.
+8. Check the device record and its assigned policy on the manager.
+
+A previous policy sequence can remain on the computer. If the last sync shows **never**, wait for a successful sync.
+If the time does not update, check the connection and the service.
 
 The recorded test used a certificate record that had expired in an isolated database. It did not wait for the X.509 lifetime to end.
 A fresh code without a default pack restored sync, and the device kept its original record and assigned group.
@@ -101,9 +106,9 @@ Run this command in an elevated console to revert an unconfirmed trial now.
 ```
 
 If the console stops, scheduled tasks attempt recovery at the deadline or at the next boot.
-Check the profile with `Get-NetFirewallProfile`. Compare the active and persistent stores with the values in the review.
-
-If recovery fails, read [Review a Windows Firewall change](/zorva/admin/windows-firewall/#recovery-by-hand). Keep local access while you check the profile.
+Keep local access. Follow [Recovery by hand](/zorva/admin/windows-firewall/#recovery-by-hand) to read the journal.
+Compare the saved values with both `ActiveStore` and `PersistentStore`.
+Preserve changes that another administrator made.
 
 Two trials that end in recovery suspend new trials. Clear the suspension only after you check the computer.
 

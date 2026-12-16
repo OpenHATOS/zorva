@@ -284,7 +284,12 @@ async function onRevokeEnrollmentCode(id: string) {
         <button type="submit">Generate Enrollment Code</button>
       </form>
       <div v-if="latestCompactCode">
-        <p>Share the code with the intended device user. They can paste it into the Zorva desktop app. On Windows, use an administrator Command Prompt and <code>"%ProgramFiles%\Zorva\zorva-cli.exe" enroll -</code>.</p>
+        <p>Share the code with the intended device user. They can paste it into the Zorva desktop app.</p>
+        <p>
+          On Windows, open Command Prompt as administrator. Run
+          <code>"%ProgramFiles%\Zorva\zorva-cli.exe" enroll -</code>.
+          Paste the code on the blank line and press Enter. Review the manager and policy before you confirm.
+        </p>
         <input :value="latestCompactCode" aria-label="Enrollment code" readonly @focus="selectEnrollmentCode">
       </div>
       <ul v-if="enrollmentCodes?.length">

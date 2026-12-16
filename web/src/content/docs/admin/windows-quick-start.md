@@ -80,7 +80,9 @@ The command stops with no change if a value does not match. Run it again to get 
 ## 5. Assign the Windows baseline
 
 Wait for the first successful sync. Check the last sync time with `"%ProgramFiles%\Zorva\zorva-cli.exe" status`.
-The console needs the reported edition and build before you filter the list.
+Check the unfiltered Windows Fleet table for the edition and build.
+If either value is missing, clear the filters and check the device status locally.
+Wait for another sync. If the values are still missing, check the Windows service and the local checks before assignment.
 
 1. In the console, open **Windows Fleet**.
 2. Set the **Edition** and **Build** filters to show the test computer.
