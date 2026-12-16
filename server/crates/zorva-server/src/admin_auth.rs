@@ -434,7 +434,7 @@ pub(crate) async fn complete_bootstrap(
         }
     }
 
-    issue_session_response(&state.store, user, StatusCode::CREATED).await
+    issue_session_response(&state.store, user, StatusCode::CREATED, None).await
 }
 
 #[utoipa::path(post, path = "/api/v1/auth/passkey/login/start",
@@ -720,15 +720,13 @@ pub(crate) async fn passkey_login_finish(
         }
     };
 
-    record_admin_audit(
+    issue_session_response(
         &state.store,
-        Some(&user.email),
-        "passkey_login",
-        "success",
-        "passkey sign-in",
+        user,
+        StatusCode::OK,
+        Some(("passkey_login", "passkey sign-in")),
     )
-    .await;
-    issue_session_response(&state.store, user, StatusCode::OK).await
+    .await
 }
 
 #[derive(Debug, Serialize)]
@@ -983,15 +981,13 @@ pub(crate) async fn oidc_callback(
     }
     let display_name = info.name.unwrap_or_else(|| email.clone());
     let user = upsert_oidc_admin(&state.store, &email, &display_name).await?;
-    record_admin_audit(
+    let response = issue_session_response(
         &state.store,
-        Some(&user.email),
-        "oidc_login",
-        "success",
-        "OIDC sign-in",
+        user,
+        StatusCode::OK,
+        Some(("oidc_login", "OIDC sign-in")),
     )
-    .await;
-    let response = issue_session_response(&state.store, user, StatusCode::OK).await?;
+    .await?;
     Ok(oidc_browser_response(&headers, response))
 }
 
@@ -1593,15 +1589,25 @@ async fn issue_session_response(
     store: &DeviceStore,
     user: AdminUser,
     status: StatusCode,
+    login_audit: Option<(&str, &str)>,
 ) -> Result<Response, ApiError> {
     let raw_token = generate_random_token().map_err(|_| ApiError::Internal)?;
     let token_hash = hash_token_hex(&raw_token);
     let csrf_token = generate_random_token().map_err(|_| ApiError::Internal)?;
     let expires_at = Utc::now() + ChronoDuration::minutes(SESSION_IDLE_MINUTES);
+    let audit = login_audit.map(|(action, detail)| AdminAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        actor: Some(user.email.clone()),
+        action: action.to_owned(),
+        outcome: "success".to_owned(),
+        detail: detail.to_owned(),
+        occurred_at: Utc::now(),
+    });
 
     match store {
         DeviceStore::Memory(mem) => {
-            mem.write().await.admin_auth.sessions.insert(
+            let mut guard = mem.write().await;
+            guard.admin_auth.sessions.insert(
                 token_hash,
                 StoredSession {
                     user_id: user.id,
@@ -1609,8 +1615,12 @@ async fn issue_session_response(
                     expires_at,
                 },
             );
+            if let Some(event) = audit {
+                guard.admin_auth.audit_events.push(event);
+            }
         }
         DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
             sqlx::query(
                 "INSERT INTO admin_sessions (session_token_hash, user_id, csrf_token, expires_at, created_at) VALUES ($1, $2, $3, $4, $5)",
             )
@@ -1619,9 +1629,15 @@ async fn issue_session_response(
             .bind(&csrf_token)
             .bind(expires_at)
             .bind(Utc::now())
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
+            if let Some(event) = audit {
+                sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
+                    .bind(&event.event_id).bind(&event.actor).bind(&event.action).bind(&event.outcome)
+                    .bind(&event.detail).bind(event.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
+            }
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
 
@@ -1639,6 +1655,120 @@ async fn issue_session_response(
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod login_audit_tests {
+    use super::*;
+
+    fn user() -> AdminUser {
+        AdminUser {
+            id: Uuid::new_v4(),
+            email: "login@example.test".to_owned(),
+            display_name: "Fixture".to_owned(),
+            role: AdminRole::Viewer,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_sessions_record_their_success_audit() {
+        let state = AppState::default();
+        let account = user();
+        for action in ["passkey_login", "oidc_login"] {
+            let response = issue_session_response(
+                &state.store,
+                account.clone(),
+                StatusCode::OK,
+                Some((action, "fixture")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("expected memory store")
+        };
+        let guard = mem.read().await;
+        assert_eq!(guard.admin_auth.sessions.len(), 2);
+        assert_eq!(
+            guard
+                .admin_auth
+                .audit_events
+                .iter()
+                .filter(|event| event.outcome == "success"
+                    && (event.action == "passkey_login" || event.action == "oidc_login"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_login_audit_failure_rolls_back_sessions() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("expected PostgreSQL")
+        };
+        let account = user();
+        sqlx::query("INSERT INTO admin_users (id, email, display_name, role, created_at) VALUES ($1, $2, $3, 'viewer', $4)")
+            .bind(account.id).bind(&account.email).bind(&account.display_name).bind(account.created_at).execute(pool).await.unwrap();
+        sqlx::query("CREATE FUNCTION test_reject_login_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action IN ('passkey_login', 'oidc_login') THEN RAISE EXCEPTION 'fixture'; END IF; RETURN NEW; END $$").execute(pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER test_reject_login_audit BEFORE INSERT ON admin_audit_events FOR EACH ROW EXECUTE FUNCTION test_reject_login_audit()")
+            .execute(pool).await.unwrap();
+        for action in ["passkey_login", "oidc_login"] {
+            assert!(matches!(
+                issue_session_response(
+                    &state.store,
+                    account.clone(),
+                    StatusCode::OK,
+                    Some((action, "fixture"))
+                )
+                .await,
+                Err(ApiError::Internal)
+            ));
+        }
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM admin_sessions WHERE user_id = $1")
+                .bind(account.id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(sessions, 0);
+        sqlx::query("DROP TRIGGER test_reject_login_audit ON admin_audit_events")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION test_reject_login_audit()")
+            .execute(pool)
+            .await
+            .unwrap();
+        for action in ["passkey_login", "oidc_login"] {
+            assert_eq!(
+                issue_session_response(
+                    &state.store,
+                    account.clone(),
+                    StatusCode::OK,
+                    Some((action, "fixture"))
+                )
+                .await
+                .unwrap()
+                .status(),
+                StatusCode::OK
+            );
+        }
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM admin_sessions WHERE user_id = $1")
+                .bind(account.id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_audit_events WHERE action IN ('passkey_login', 'oidc_login') AND outcome = 'success'").fetch_one(pool).await.unwrap();
+        assert_eq!((sessions, audits), (2, 2));
+    }
 }
 
 async fn load_and_extend_session(

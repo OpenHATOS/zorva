@@ -297,6 +297,9 @@ extended session. Check the database connection and retry the request.
 The server rejects a sign-in key registration if its credential ID is already registered.
 On PostgreSQL, a failed account or sign-in key write leaves the setup code
 available for retry until it expires.
+For passkey and OIDC sign-ins, PostgreSQL stores the session and success audit
+record together. If the audit write fails, sign-in fails and requires a new
+challenge or OIDC sign-in attempt.
 The Owner account, sign-in key, setup-code use, and success audit record commit
 together. If the audit record cannot be stored, setup can be retried.
 
