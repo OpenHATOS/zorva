@@ -1197,6 +1197,23 @@ the host network. With the default unit, automatic peer provisioning is not
 available; leaving `ZORVA_WIREGUARD_INTERFACE` unset requires a separate method
 to add peers.
 
+On a self-hosted RPM installation, an administrator can opt in to that privilege
+with the packaged example. Install `wireguard-tools`, configure the existing
+server interface and `ZORVA_WIREGUARD_INTERFACE`, and then run:
+
+```sh
+sudo install -d -m 0755 /etc/systemd/system/mdm-api.service.d
+sudo install -m 0644 /usr/share/doc/zorva-server/examples/mdm-api-wireguard.conf /etc/systemd/system/mdm-api.service.d/wireguard.conf
+sudo systemctl daemon-reload
+sudo systemctl restart mdm-api.service
+```
+
+The example grants `CAP_NET_ADMIN` to the entire server process and its child
+commands, not just to one WireGuard interface. Use it only when that broad host
+network control is acceptable. To remove it, delete the drop-in, reload systemd,
+and restart the service. This opt-in does not resolve the address-allocation and
+recovery limitations described above.
+
 The server requests termination of a peer command
 that runs longer than ten seconds. A timeout can leave the peer changed even though enrollment
 failed. Check the server interface and resolve any conflict before a retry.
