@@ -1221,6 +1221,10 @@ recovery limitations described above.
 The server requests termination of a peer command
 that runs longer than ten seconds. A timeout can leave the peer changed even though enrollment
 failed. Check the server interface and resolve any conflict before a retry.
+The legacy shared-token CSR enrollment path can also leave a provisioned peer
+if the later device or certificate storage step fails. Before a retry, inspect
+the interface and verify peer ownership; do not remove an unfamiliar peer based
+on its address alone.
 Without the setting, add the returned public key and address to the server
 WireGuard configuration by hand.
 
