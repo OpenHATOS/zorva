@@ -4821,7 +4821,7 @@ mod tests {
                 enrollment: EnrollmentState::Enrolled,
                 spec: valid_spec.clone(),
                 synced_at: Utc::now(),
-                signed_bundle: Some(valid_bundle),
+                signed_bundle: Some(valid_bundle.clone()),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
             },
@@ -4881,10 +4881,16 @@ mod tests {
             assert_eq!(err_resp.status(), StatusCode::BAD_GATEWAY);
         }
 
-        // Active spec must still be the valid bundle's spec, and reloadable after restart.
+        // The signed bundle is unchanged. The empty assignment retains local Windows checks.
+        let mut effective = valid_spec;
+        let platform = state.inner.read().await.device.platform;
+        if platform == Platform::Windows {
+            effective.checks = windows_baseline::standalone_spec(None, platform).checks;
+        }
         {
             let guard = state.inner.read().await;
-            assert_eq!(guard.device.spec, valid_spec);
+            assert_eq!(guard.active_bundle.as_ref(), Some(&valid_bundle));
+            assert_eq!(guard.device.spec, effective);
             assert_eq!(guard.last_policy_sequence, 2);
         }
 
@@ -4893,7 +4899,9 @@ mod tests {
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
         });
-        assert_eq!(reloaded.inner.read().await.device.spec, valid_spec);
+        let restored = reloaded.inner.read().await;
+        assert_eq!(restored.active_bundle.as_ref(), Some(&valid_bundle));
+        assert_eq!(restored.device.spec, effective);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
