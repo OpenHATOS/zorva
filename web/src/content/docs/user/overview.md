@@ -26,7 +26,7 @@ When you sign in, Zorva shows the manager, policy source, check results and data
 To see the latest results, open PowerShell and run this command.
 
 ```powershell
-& "$env:ProgramFiles\Zorva\zorva-cli.exe" status
+& "$env:ProgramW6432\Zorva\zorva-cli.exe" status
 ```
 
 This command reads the last results. By default, the service checks the policy every minute.
