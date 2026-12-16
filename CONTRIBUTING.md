@@ -228,17 +228,17 @@ replacing `publish.workspace = true`. Publish in dependency order.
 4. Publish `zorva-mesh`.
 5. Publish `zorva-agent`.
 
-The EEP compatibility crates stay private. Enable publication for the
-unified crates individually after the first release and trusted publisher
-setup. The workspace defaults keep the compatibility crates private.
+The EEP compatibility crates stay private. Publication is enabled for the
+nine unified crates individually. The workspace defaults keep the
+compatibility crates private.
 When changing a unified crate's version, update the minimum version of every
 local unified-crate dependency on it. Run
 `python3 scripts/check-release-dependencies.py` to check both workspaces.
 The check prevents a package from allowing an older published dependency when
 the source may use APIs added in the new version. It does not replace package
 verification or a trusted-publishing test.
-Publication remains disabled on `main`. If it is enabled, a push to `main`
-can publish eligible packages and create releases after CI passes for that
+Publication is enabled on `main`. A push to `main` can publish eligible
+packages and create releases after CI passes for that
 commit. The workflow stops if `main` moves, CI fails, or CI has not passed
 within 30 minutes. A manual workflow run is still a dry run. The workflow
 processes the client workspace before the server workspace so that shared
