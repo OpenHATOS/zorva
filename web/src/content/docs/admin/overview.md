@@ -310,6 +310,8 @@ nonzero value. Database migration 29 adds the temporary authentication tables.
 The OIDC authorization endpoint can include its own query parameters. The
 server encodes the client ID and callback URL when it constructs the sign-in
 URL. An invalid authorization endpoint produces a configuration error.
+Complete the initial Owner setup before using OIDC. A new OIDC account starts
+with the Viewer role; an Owner can change its role.
 OIDC sign-in requires HTTPS and a browser that accepts the short-lived secure
 state cookie. The callback must return to the same browser that started sign-in.
 Starting another OIDC sign-in in that browser replaces the pending state cookie.

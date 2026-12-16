@@ -8012,6 +8012,7 @@ mod tests {
             redirect_uri: "https://mdm.example.com/api/v1/auth/oidc/callback?foo=1&bar=2"
                 .to_owned(),
         });
+        let _ = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let app = build_router(state, &[]);
 
         let start = app
@@ -8379,6 +8380,7 @@ mod tests {
         let mut state = AppState::connect_postgres(&url, None, None, None)
             .await
             .unwrap();
+        let _ = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         state.oidc = Some(OidcConfig {
             client_id: "test".into(),
             client_secret: "test".into(),

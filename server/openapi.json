@@ -5376,6 +5376,9 @@
           "401": {
             "description": "Invalid state, token exchange or user information"
           },
+          "403": {
+            "description": "Initial Owner setup is not complete"
+          },
           "500": {
             "description": "Store or session failure"
           }

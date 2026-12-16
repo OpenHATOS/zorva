@@ -882,6 +882,7 @@ fn oidc_browser_response(headers: &HeaderMap, mut response: Response) -> Respons
               (status = 303, description = "Browser sign-in completed; redirect to console"),
               (status = 400, description = "OIDC provider not configured"),
               (status = 401, description = "Invalid state, token exchange or user information"),
+              (status = 403, description = "Initial Owner setup is not complete"),
               (status = 500, description = "Store or session failure")))]
 pub(crate) async fn oidc_callback(
     State(state): State<AppState>,
@@ -975,6 +976,51 @@ pub(crate) async fn oidc_callback(
     Ok(oidc_browser_response(&headers, response))
 }
 
+#[cfg(test)]
+mod oidc_bootstrap_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oidc_cannot_claim_first_owner_or_close_bootstrap() {
+        let state = AppState::default();
+        assert!(matches!(
+            upsert_oidc_admin(&state.store, "first@example.test", "First").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("expected memory store")
+        };
+        assert!(mem.read().await.admin_auth.users.is_empty());
+        assert!(ensure_bootstrap_token(&state).await.unwrap().is_some());
+        let owner = AdminUser {
+            id: Uuid::new_v4(),
+            email: "owner@example.test".to_owned(),
+            display_name: "Owner".to_owned(),
+            role: AdminRole::Owner,
+            created_at: Utc::now(),
+        };
+        mem.write().await.admin_auth.users.insert(owner.id, owner);
+        let user = upsert_oidc_admin(&state.store, "new@example.test", "New")
+            .await
+            .unwrap();
+        assert_eq!(user.role, AdminRole::Viewer);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_oidc_cannot_close_owner_bootstrap() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            upsert_oidc_admin(&state.store, "first@example.test", "First").await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(ensure_bootstrap_token(&state).await.unwrap().is_some());
+    }
+}
+
 async fn upsert_oidc_admin(
     store: &DeviceStore,
     email: &str,
@@ -984,21 +1030,26 @@ async fn upsert_oidc_admin(
     match store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            if !guard
+                .admin_auth
+                .users
+                .values()
+                .any(|user| user.role == AdminRole::Owner)
+            {
+                return Err(ApiError::Forbidden(
+                    "complete Owner setup before OIDC sign-in".to_owned(),
+                ));
+            }
             if let Some(uid) = guard.admin_auth.users_by_email.get(email).copied()
                 && let Some(user) = guard.admin_auth.users.get(&uid)
             {
                 return Ok(user.clone());
             }
-            let role = if guard.admin_auth.users.is_empty() {
-                AdminRole::Owner
-            } else {
-                AdminRole::Viewer
-            };
             let user = AdminUser {
                 id: Uuid::new_v4(),
                 email: email.to_owned(),
                 display_name: display_name.to_owned(),
-                role,
+                role: AdminRole::Viewer,
                 created_at: now,
             };
             guard.admin_auth.users.insert(user.id, user.clone());
@@ -1009,6 +1060,17 @@ async fn upsert_oidc_admin(
             Ok(user)
         }
         DeviceStore::Postgres(pool) => {
+            let owner_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM admin_users WHERE role = 'owner')",
+            )
+            .fetch_one(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            if !owner_exists {
+                return Err(ApiError::Forbidden(
+                    "complete Owner setup before OIDC sign-in".to_owned(),
+                ));
+            }
             if let Some(row) = sqlx::query(
                 "SELECT id, email, display_name, role, created_at FROM admin_users WHERE email = $1",
             )
