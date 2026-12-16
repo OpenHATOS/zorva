@@ -460,8 +460,7 @@ async fn issue_bootstrap(
         ));
     }
     let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device_id));
-    if crate::mesh::literal_management_address(&config.private_management_url) == Some(ipv4.into())
-    {
+    if crate::mesh::management_reservations(Some(config)).contains(&ipv4.into()) {
         return Err(ApiError::BadRequest(
             "bootstrap address conflicts with the private management address".to_owned(),
         ));
@@ -998,6 +997,7 @@ mod tests {
             server_public_key_b64: "c2VydmVy".to_owned(),
             endpoint: "203.0.113.5:51820".to_owned(),
             private_management_url: "https://zorva.internal".to_owned(),
+            private_management_ips: Vec::new(),
             wireguard_interface: None,
             tls_files: None,
         }));
@@ -1053,6 +1053,20 @@ mod tests {
         let (address, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
         let mut config = state.public_enroll().unwrap().clone();
         config.private_management_url = format!("https://{address}:8443");
+        state.set_public_enroll(std::sync::Arc::new(config));
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("management address")
+        ));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_an_explicit_management_address_for_a_dns_origin() {
+        let mut state = public_enroll_state();
+        let device = DeviceId::new();
+        let (address, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let mut config = state.public_enroll().unwrap().clone();
+        config.private_management_ips = vec![address.into()];
         state.set_public_enroll(std::sync::Arc::new(config));
         assert!(matches!(
             issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
@@ -1145,6 +1159,7 @@ mod tests {
             server_public_key_b64: "c2VydmVy".to_owned(),
             endpoint: "203.0.113.5:51820".to_owned(),
             private_management_url: "https://zorva.internal".to_owned(),
+            private_management_ips: Vec::new(),
             wireguard_interface: Some("zorva-test-missing0".to_owned()),
             tls_files: None,
         }));
@@ -1330,6 +1345,7 @@ mod tests {
             server_public_key_b64: "c2VydmVy".to_owned(),
             endpoint: "203.0.113.5:51820".to_owned(),
             private_management_url: "https://zorva.internal".to_owned(),
+            private_management_ips: Vec::new(),
             wireguard_interface: None,
             tls_files: None,
         };

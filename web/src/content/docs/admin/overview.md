@@ -1171,6 +1171,7 @@ Tunnel. Set these values in `/etc/zorva/server.env`, then restart `zorva-server`
 | `ZORVA_WIREGUARD_PUBLIC_KEY` | Server WireGuard public key in Base64 |
 | `ZORVA_WIREGUARD_ENDPOINT` | Server WireGuard UDP endpoint, for example `203.0.113.5:51820` |
 | `ZORVA_PRIVATE_MANAGEMENT_URL` | Private HTTPS origin that the device uses after the tunnel is up |
+| `ZORVA_PRIVATE_MANAGEMENT_IPS` | Optional comma-separated management IP addresses to reserve from overlay allocation |
 | `ZORVA_WIREGUARD_INTERFACE` | Optional server interface, for example `wg-srv`. Set it to add each enrollment peer with `wg set`. |
 | `ZORVA_PUBLIC_ENROLL_TLS_CERT_PATH` | Optional certificate chain for the public listener, for example a Let's Encrypt certificate for the public name |
 | `ZORVA_PUBLIC_ENROLL_TLS_KEY_PATH` | Private key for that certificate; set both or neither |
@@ -1196,7 +1197,13 @@ The server checks these settings at startup. Both origins must use HTTPS. A
 private management IP must be inside `100.64.0.0/10` or `fd7a::/32`, which are
 the routes installed by the bootstrap client. If the private origin uses a DNS
 name, make its address reachable through those routes; startup cannot verify
-the DNS result on each device. The WireGuard key and endpoint must also be valid.
+the DNS result on each device. For a DNS name, list every management IP in
+`ZORVA_PRIVATE_MANAGEMENT_IPS`, for example `100.64.0.1,fd7a::1`, and update
+the setting when DNS changes. The server reserves the listed addresses and any
+literal IP in the management URL for bootstrap and mesh allocation. It does
+not resolve the name or discover other host peers. Missing addresses and
+concurrent bootstrap allocations can still conflict. The WireGuard key and
+endpoint must also be valid.
 
 When the public listener is configured, codes created in the console contain
 its public origin. Otherwise they use the console's management origin. API
@@ -1217,12 +1224,13 @@ Verify it with the keys in the enrollment code.
 
 The current public bootstrap derives a tunnel address from the device identifier.
 Different devices can receive the same address, and mesh registration can select
-a different address. When the configured private management origin has a literal
-IP address, mesh registration reserves that address. An existing conflicting node
-is reported and keeps its address. DNS names and bootstrap assignments do not use
-that reservation. Bootstrap enrollment rejects an address that equals the literal
-private management IP or an already registered mesh address, but does not select
-a replacement. It also rejects a public key already used by a registered mesh node.
+a different address. Mesh registration reserves the management URL's literal IP
+and the addresses listed in `ZORVA_PRIVATE_MANAGEMENT_IPS`. An existing
+conflicting node is reported and keeps its address. Bootstrap enrollment rejects
+an address that equals a reserved management IP or an already registered mesh
+address, but does not select a replacement. It also rejects a public key already
+used by a registered mesh node. The server does not resolve DNS names for this
+check.
 These checks do not cover unmanaged peers and are not atomic with peer setup, so
 concurrent changes can still conflict. Do not rely
 on public bootstrap for multiple devices until
@@ -1240,9 +1248,10 @@ When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the
 code stays usable for a retry. The packaged `mdm-api` systemd unit runs as a
 dynamic user without `CAP_NET_ADMIN`, so it cannot modify a host WireGuard
-interface with its default settings. A container also needs access to the host
-network namespace and the necessary network administration privilege to modify
-a host interface. Granting that privilege gives the server broad control over
+interface with its default settings. The server container image includes `wg`.
+A container also needs access to the host network namespace and the necessary
+network administration privilege to modify a host interface. Granting that
+privilege gives the server broad control over
 the host network. With the default unit, automatic peer provisioning is not
 available; leaving `ZORVA_WIREGUARD_INTERFACE` unset requires a separate method
 to add peers.

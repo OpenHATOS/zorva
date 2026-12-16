@@ -211,6 +211,8 @@ pub struct PublicEnrollConfig {
     pub endpoint: String,
     /// Private HTTPS origin used after the tunnel is up.
     pub private_management_url: String,
+    /// Additional management IP addresses that overlay allocation must reserve.
+    pub private_management_ips: Vec<std::net::IpAddr>,
     /// Optional server `WireGuard` interface that receives enrollment peers.
     pub wireguard_interface: Option<String>,
     /// Optional certificate and key for the enrollment-only listener.
@@ -227,6 +229,26 @@ pub struct TlsFilePaths {
     pub certificate: std::path::PathBuf,
     /// PEM private key.
     pub private_key: std::path::PathBuf,
+}
+
+fn parse_private_management_ips(value: Option<&str>) -> Result<Vec<std::net::IpAddr>, String> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    value
+        .split(',')
+        .map(|part| {
+            let address = part.trim().parse::<std::net::IpAddr>().map_err(|_| {
+                "ZORVA_PRIVATE_MANAGEMENT_IPS must contain comma-separated IP addresses".to_owned()
+            })?;
+            if address.is_unspecified() || address.is_multicast() {
+                return Err(
+                    "ZORVA_PRIVATE_MANAGEMENT_IPS must contain unicast addresses".to_owned(),
+                );
+            }
+            Ok(crate::mesh::normalize_management_address(address))
+        })
+        .collect()
 }
 
 impl PublicEnrollConfig {
@@ -248,12 +270,20 @@ impl PublicEnrollConfig {
         let bind_addr = bind
             .parse::<SocketAddr>()
             .map_err(|err| format!("ZORVA_PUBLIC_ENROLL_BIND: {err}"))?;
+        let private_management_ips = match std::env::var("ZORVA_PRIVATE_MANAGEMENT_IPS") {
+            Ok(value) => parse_private_management_ips(Some(&value))?,
+            Err(std::env::VarError::NotPresent) => Vec::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("ZORVA_PRIVATE_MANAGEMENT_IPS must be valid UTF-8".to_owned());
+            }
+        };
         let config = Self {
             bind_addr,
             origin: value("ZORVA_PUBLIC_ENROLL_ORIGIN")?,
             server_public_key_b64: value("ZORVA_WIREGUARD_PUBLIC_KEY")?,
             endpoint: value("ZORVA_WIREGUARD_ENDPOINT")?,
             private_management_url: value("ZORVA_PRIVATE_MANAGEMENT_URL")?,
+            private_management_ips,
             wireguard_interface: std::env::var("ZORVA_WIREGUARD_INTERFACE")
                 .ok()
                 .filter(|name| !name.trim().is_empty()),
@@ -290,6 +320,14 @@ impl PublicEnrollConfig {
             &self.private_management_url,
             true,
         )?;
+        if self.private_management_ips.iter().any(|address| {
+            !management_ip_in_overlay(crate::mesh::normalize_management_address(*address))
+        }) {
+            return Err(
+                "ZORVA_PRIVATE_MANAGEMENT_IPS must be inside the bootstrap overlay routes"
+                    .to_owned(),
+            );
+        }
         if !STANDARD
             .decode(&self.server_public_key_b64)
             .is_ok_and(|key| key.len() == 32 && key.iter().any(|byte| *byte != 0))
@@ -320,6 +358,19 @@ impl PublicEnrollConfig {
     }
 }
 
+fn management_ip_in_overlay(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            octets[0] == 100 && (64..=127).contains(&octets[1])
+        }
+        std::net::IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            segments[0] == 0xfd7a && segments[1] == 0
+        }
+    }
+}
+
 fn validate_enrollment_origin(name: &str, value: &str, private: bool) -> Result<(), String> {
     let invalid =
         || format!("{name} must be an HTTPS origin without credentials, path, query, or fragment");
@@ -347,22 +398,12 @@ fn validate_enrollment_origin(name: &str, value: &str, private: bool) -> Result<
             .unwrap_or_default()
             .trim_start_matches('[')
             .trim_end_matches(']');
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            let in_overlay = match ip {
-                std::net::IpAddr::V4(ip) => {
-                    let octets = ip.octets();
-                    octets[0] == 100 && (64..=127).contains(&octets[1])
-                }
-                std::net::IpAddr::V6(ip) => {
-                    let segments = ip.segments();
-                    segments[0] == 0xfd7a && segments[1] == 0
-                }
-            };
-            if !in_overlay {
-                return Err(format!(
-                    "{name} IP must be inside the bootstrap overlay routes"
-                ));
-            }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>()
+            && !management_ip_in_overlay(ip)
+        {
+            return Err(format!(
+                "{name} IP must be inside the bootstrap overlay routes"
+            ));
         }
     }
     Ok(())
@@ -3677,6 +3718,7 @@ mod tests {
             server_public_key_b64: String::new(),
             endpoint: "127.0.0.1:51820".to_owned(),
             private_management_url: "https://100.64.0.1".to_owned(),
+            private_management_ips: Vec::new(),
             wireguard_interface: Some("zv-wg-srv".to_owned()),
             tls_files: None,
         };
@@ -3698,6 +3740,30 @@ mod tests {
     }
 
     #[test]
+    fn parses_private_management_ip_reservations() {
+        assert_eq!(
+            parse_private_management_ips(None).unwrap(),
+            Vec::<std::net::IpAddr>::new()
+        );
+        let addresses =
+            parse_private_management_ips(Some("100.64.0.1, fd7a::2, ::ffff:100.64.0.3")).unwrap();
+        assert_eq!(
+            addresses,
+            vec![
+                "100.64.0.1".parse::<std::net::IpAddr>().unwrap(),
+                "fd7a::2".parse::<std::net::IpAddr>().unwrap(),
+                "100.64.0.3".parse::<std::net::IpAddr>().unwrap(),
+            ]
+        );
+        for value in ["100.64.0.1,", "host.example", "0.0.0.0", "ff02::1"] {
+            assert!(
+                parse_private_management_ips(Some(value)).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn public_enrollment_config_rejects_invalid_bootstrap_settings() {
         let valid = PublicEnrollConfig {
             bind_addr: "127.0.0.1:8443".parse().unwrap(),
@@ -3705,10 +3771,22 @@ mod tests {
             server_public_key_b64: STANDARD.encode([1_u8; 32]),
             endpoint: "vpn.example:51820".to_owned(),
             private_management_url: "https://100.64.0.1".to_owned(),
+            private_management_ips: Vec::new(),
             wireguard_interface: Some("wg-srv".to_owned()),
             tls_files: None,
         };
         assert!(valid.validate().is_ok());
+        let mut reserved = valid.clone();
+        reserved.private_management_ips =
+            vec!["100.64.0.2".parse().unwrap(), "fd7a::2".parse().unwrap()];
+        assert!(reserved.validate().is_ok());
+        reserved.private_management_ips = vec!["10.0.0.1".parse().unwrap()];
+        assert!(
+            reserved
+                .validate()
+                .unwrap_err()
+                .contains("ZORVA_PRIVATE_MANAGEMENT_IPS")
+        );
         for origin in ["https://[fd7a::1]", "https://private.example"] {
             let mut config = valid.clone();
             config.private_management_url = origin.to_owned();
@@ -3777,6 +3855,7 @@ mod tests {
             server_public_key_b64: "invalid".to_owned(),
             endpoint: "vpn.example:51820".to_owned(),
             private_management_url: "https://100.64.0.1".to_owned(),
+            private_management_ips: Vec::new(),
             wireguard_interface: None,
             tls_files: None,
         };

@@ -230,9 +230,7 @@ pub(crate) async fn register_mesh_node(
     Json(req): Json<MeshRegisterRequest>,
 ) -> Result<Json<MeshNodeConfig>, ApiError> {
     require_device_tls_identity(&state.store, req.device_id, peer).await?;
-    let reserved = state
-        .public_enroll()
-        .and_then(|config| literal_management_address(&config.private_management_url));
+    let reserved = management_reservations(state.public_enroll());
     match &state.store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
@@ -241,11 +239,13 @@ pub(crate) async fn register_mesh_node(
                 .get(&req.device_id)
                 .map(|d| d.record.hostname.clone())
                 .ok_or_else(|| ApiError::NotFound(format!("device {} not found", req.device_id)))?;
-            let node = build_mesh_node(req, &hostname, guard.mesh.nodes.values(), reserved)?;
+            let node = build_mesh_node(req, &hostname, guard.mesh.nodes.values(), &reserved)?;
             guard.mesh.nodes.insert(node.device_id, node.clone());
             Ok(Json(node))
         }
-        DeviceStore::Postgres(pool) => Ok(Json(register_postgres_node(pool, req, reserved).await?)),
+        DeviceStore::Postgres(pool) => {
+            Ok(Json(register_postgres_node(pool, req, &reserved).await?))
+        }
     }
 }
 
@@ -259,11 +259,33 @@ pub(crate) fn literal_management_address(origin: &str) -> Option<std::net::IpAdd
     })
 }
 
+pub(crate) fn normalize_management_address(address: std::net::IpAddr) -> std::net::IpAddr {
+    match address {
+        std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(address, std::net::IpAddr::V4),
+        std::net::IpAddr::V4(_) => address,
+    }
+}
+
+pub(crate) fn management_reservations(
+    config: Option<&crate::PublicEnrollConfig>,
+) -> HashSet<std::net::IpAddr> {
+    let Some(config) = config else {
+        return HashSet::new();
+    };
+    config
+        .private_management_ips
+        .iter()
+        .copied()
+        .chain(literal_management_address(&config.private_management_url))
+        .map(normalize_management_address)
+        .collect()
+}
+
 fn build_mesh_node<'a>(
     req: MeshRegisterRequest,
     hostname: &str,
     existing: impl Iterator<Item = &'a MeshNodeConfig>,
-    reserved: Option<std::net::IpAddr>,
+    reserved: &HashSet<std::net::IpAddr>,
 ) -> Result<MeshNodeConfig, ApiError> {
     let mut used_v4 = HashSet::new();
     let mut used_v6 = HashSet::new();
@@ -290,10 +312,10 @@ fn build_mesh_node<'a>(
         used_v6.extend(node.ipv6_ula);
     }
     let (ipv4_cgnat, ipv6_ula) = if let Some(node) = previous {
-        if reserved == Some(node.ipv4_cgnat.into())
+        if reserved.contains(&node.ipv4_cgnat.into())
             || node
                 .ipv6_ula
-                .is_some_and(|address| reserved == Some(address.into()))
+                .is_some_and(|address| reserved.contains(&address.into()))
         {
             return Err(ApiError::BadRequest(
                 "existing mesh address conflicts with the private management address".to_owned(),
@@ -306,8 +328,8 @@ fn build_mesh_node<'a>(
             .find(|(v4, v6)| {
                 !used_v4.contains(v4)
                     && !used_v6.contains(v6)
-                    && reserved != Some((*v4).into())
-                    && reserved != Some((*v6).into())
+                    && !reserved.contains(&(*v4).into())
+                    && !reserved.contains(&(*v6).into())
             })
             .ok_or_else(|| ApiError::BadRequest("mesh address pool is full".to_owned()))?;
         (v4, Some(v6))
@@ -329,7 +351,7 @@ fn build_mesh_node<'a>(
 async fn register_postgres_node(
     pool: &sqlx::PgPool,
     req: MeshRegisterRequest,
-    reserved: Option<std::net::IpAddr>,
+    reserved: &HashSet<std::net::IpAddr>,
 ) -> Result<MeshNodeConfig, ApiError> {
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
     // Keep address selection and registration exclusive across server processes.
@@ -1461,14 +1483,19 @@ mod tests {
             literal_management_address("https://management.example"),
             None
         );
-        let original =
-            build_mesh_node(request.clone(), "device", std::iter::empty(), None).unwrap();
+        let original = build_mesh_node(
+            request.clone(),
+            "device",
+            std::iter::empty(),
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(original.ipv4_cgnat, first_v4);
         let by_v4 = build_mesh_node(
             request.clone(),
             "device",
             std::iter::empty(),
-            Some(first_v4.into()),
+            &HashSet::from([first_v4.into()]),
         )
         .unwrap();
         assert_ne!(by_v4.ipv4_cgnat, first_v4);
@@ -1476,20 +1503,34 @@ mod tests {
             request.clone(),
             "device",
             std::iter::empty(),
-            Some(first_v6.into()),
+            &HashSet::from([first_v6.into()]),
         )
         .unwrap();
         assert_ne!(by_v6.ipv6_ula, Some(first_v6));
+        let (second_v4, _) = allocate_overlay_ips(1);
+        let by_multiple = build_mesh_node(
+            request.clone(),
+            "device",
+            std::iter::empty(),
+            &HashSet::from([first_v6.into(), second_v4.into()]),
+        )
+        .unwrap();
+        assert_eq!(by_multiple.ipv4_cgnat, allocate_overlay_ips(2).0);
         let error = build_mesh_node(
             request.clone(),
             "device",
             std::iter::once(&original),
-            Some(first_v4.into()),
+            &HashSet::from([first_v4.into()]),
         )
         .unwrap_err();
         assert!(matches!(error, ApiError::BadRequest(detail) if detail.contains("conflicts")));
-        let unchanged =
-            build_mesh_node(request, "device", std::iter::once(&original), None).unwrap();
+        let unchanged = build_mesh_node(
+            request,
+            "device",
+            std::iter::once(&original),
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(unchanged.ipv4_cgnat, original.ipv4_cgnat);
         assert_eq!(unchanged.ipv6_ula, original.ipv6_ula);
     }
@@ -1513,7 +1554,8 @@ mod tests {
             advertised_subnets: Vec::new(),
             magic_dns_label: Some("device".to_owned()),
         };
-        let updated = build_mesh_node(request, "device", std::iter::once(&old), None).unwrap();
+        let updated =
+            build_mesh_node(request, "device", std::iter::once(&old), &HashSet::new()).unwrap();
         assert_eq!(updated.ipv4_cgnat, old.ipv4_cgnat);
         assert_eq!(updated.ipv6_ula, old.ipv6_ula);
     }
@@ -1539,6 +1581,7 @@ mod tests {
             server_public_key_b64: fixture_mesh_key(true),
             endpoint: "127.0.0.1:51820".to_owned(),
             private_management_url: "https://100.64.0.1".to_owned(),
+            private_management_ips: Vec::new(),
             wireguard_interface: None,
             tls_files: None,
         };
@@ -1551,7 +1594,8 @@ mod tests {
         .await
         .unwrap();
         assert_ne!(original.ipv4_cgnat, allocate_overlay_ips(0).0);
-        config.private_management_url = format!("https://{}", original.ipv4_cgnat);
+        config.private_management_url = "https://management.example".to_owned();
+        config.private_management_ips = vec![original.ipv4_cgnat.into()];
         state.set_public_enroll(std::sync::Arc::new(config));
         let error = register_mesh_node(
             State(state.clone()),
@@ -1629,6 +1673,7 @@ mod tests {
         let DeviceStore::Postgres(pool) = &state.store else {
             panic!("PostgreSQL store required");
         };
+        let reserved = HashSet::new();
         let register = |device_id, label: String| {
             register_postgres_node(
                 pool,
@@ -1639,7 +1684,7 @@ mod tests {
                     advertised_subnets: Vec::new(),
                     magic_dns_label: Some(label),
                 },
-                None,
+                &reserved,
             )
         };
         let (first_node, second_node) = tokio::try_join!(
