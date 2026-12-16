@@ -448,9 +448,16 @@ fn commit_event(dir: &Path, event: &EnableAuditEvent) -> std::io::Result<()> {
     }
     serde_json::to_writer(&mut temp, event)?;
     temp.write_all(b"\n")?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        crate::windows_native::replace_durable(temp, &path)
+    }
+    #[cfg(not(windows))]
+    {
+        temp.as_file().sync_all()?;
+        temp.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
 }
 
 /// Evidence on Windows. It runs the firewall probe for every request, so an approval never

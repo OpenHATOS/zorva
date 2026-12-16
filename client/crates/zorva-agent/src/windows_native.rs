@@ -825,6 +825,47 @@ pub fn agent_details(
 /// a size limit. The console window is hidden.
 #[cfg(windows)]
 fn run_script(script: &str) -> Result<String, ()> {
+    run_with_paths(script, &[])
+}
+
+/// Flush the directory operation as well as the contents of a prepared file.
+/// Pass paths as data, never as part of the PowerShell source.
+#[cfg(windows)]
+pub(crate) fn replace_durable(
+    temp: tempfile::NamedTempFile,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    const REPLACE: &str = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -Namespace Zorva -Name FileCommit -MemberDefinition @'
+[System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+[System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling=true, CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern bool MoveFileExW(string source, string destination, uint flags);
+'@
+# MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+if (-not [Zorva.FileCommit]::MoveFileExW($env:ZORVA_TEMP_PATH, $env:ZORVA_FINAL_PATH, 9)) { exit 1 }
+'committed'
+"#;
+    temp.as_file().sync_all()?;
+    let source = temp.into_temp_path();
+    let output = run_with_paths(
+        REPLACE,
+        &[
+            ("ZORVA_TEMP_PATH", source.as_ref()),
+            ("ZORVA_FINAL_PATH", path),
+        ],
+    );
+    if output.as_ref().is_ok_and(|s| s.trim() == "committed") {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "Windows did not confirm the write-through replacement",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn run_with_paths(script: &str, paths: &[(&str, &std::path::Path)]) -> Result<String, ()> {
     use std::os::windows::process::CommandExt as _;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
@@ -838,7 +879,11 @@ fn run_script(script: &str) -> Result<String, ()> {
         .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let executable = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let encoded = encode_command(script);
-    let mut child = Command::new(executable)
+    let mut command = Command::new(executable);
+    for &(name, path) in paths {
+        command.env(name, path);
+    }
+    let mut child = command
         .args([
             "-NoProfile",
             "-NonInteractive",
