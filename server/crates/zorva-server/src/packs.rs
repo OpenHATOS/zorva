@@ -1875,6 +1875,107 @@ mod windows_assignment_tests {
     }
 
     #[tokio::test]
+    async fn managed_firewall_approval_requires_current_review_and_admin() {
+        use zorva_core::{windows_baseline::FirewallProfile, windows_firewall_change as fw};
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        register_windows(&app, device, "Professional", 22631).await;
+        let facts = fw::ProfileFacts {
+            profile: FirewallProfile::Public,
+            active_enabled: Some(false),
+            persistent_enabled: Some(false),
+            group_policy_controlled: Some(false),
+            other_management: Some(false),
+            is_current_profile: Some(true),
+            local_policy_modify: Some(fw::LocalPolicyModify::Allowed),
+            inbound_allow_rules: Some(3),
+        };
+        let review = fw::review(device, true, CheckMode::Enforce, facts, Utc::now());
+        let code = format!("Public {}", fw::confirmation_code(&review.digest));
+        let (cookie, csrf) =
+            crate::tests::create_test_admin_session(&state, zorva_core::AdminRole::Admin).await;
+        let (viewer, token) =
+            crate::tests::create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let send = |cookie: &str, csrf: &str, review: &fw::EnableReview, confirmation: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device}/firewall/authorize"))
+                    .header(header::COOKIE, cookie)
+                    .header("x-csrf-token", csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"review":review,"confirmation":confirmation})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            send(&viewer, &token, &review, &code)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&cookie, "invalid", &review, &code)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&cookie, &csrf, &review, "Private")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let mut invalid_review = review.clone();
+        invalid_review.expires_at = Utc::now() - chrono::Duration::seconds(2);
+        assert_eq!(
+            send(&cookie, &csrf, &invalid_review, &code)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        invalid_review = review.clone();
+        invalid_review.facts.other_management = Some(true);
+        assert_eq!(
+            send(&cookie, &csrf, &invalid_review, &code)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let response = send(&cookie, &csrf, &review, &code).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        let signed: fw::SignedManagedAuthorization = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(signed.payload.review_digest, review.digest);
+        assert_eq!(signed.payload.expires_at, review.expires_at);
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!()
+        };
+        let guard = mem.read().await;
+        for outcome in ["approved", "rejected"] {
+            assert!(
+                guard
+                    .admin_auth
+                    .audit_events
+                    .iter()
+                    .any(|event| event.action == "windows_firewall_authorization"
+                        && event.outcome == outcome)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn preview_route_requires_an_admin_session() {
         let state = AppState::default();
         let app = crate::build_router(state.clone(), &[]);

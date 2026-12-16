@@ -305,6 +305,8 @@ async function onRefresh() {
       </template>
     </div>
 
+    <FirewallApproval v-if="canPreview && !pending && !error" :devices="windowsDevices" :now="now" />
+
     <div class="card table-card">
       <h2>Computer status</h2>
       <p class="muted">

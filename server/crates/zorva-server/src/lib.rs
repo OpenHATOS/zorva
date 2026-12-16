@@ -17,6 +17,7 @@ mod commands;
 mod device_reports;
 mod enrollment;
 mod exceptions;
+mod firewall_approval;
 mod fleet;
 mod isolation;
 pub mod mesh;
@@ -844,6 +845,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             get(packs::get_device_assignment).put(packs::assign_device_pack),
         )
         .route(
+            "/api/v1/devices/{id}/firewall/authorize",
+            post(firewall_approval::authorize),
+        )
+        .route(
             "/api/v1/devices/{id}/assignment/preview",
             post(packs::preview_device_assignment),
         )
@@ -1371,6 +1376,7 @@ async fn healthz() -> &'static str {
     packs::get_device_assignment,
     packs::assign_device_pack,
     packs::preview_device_assignment,
+    firewall_approval::authorize,
     packs::update_device_spec,
     packs::confirm_enforcement,
     alerts::list_deliveries,

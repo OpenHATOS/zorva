@@ -8,6 +8,8 @@ mod proc_snapshot;
 pub mod triage;
 #[cfg(any(windows, test))]
 mod windows_enroll;
+#[cfg(any(windows, test))]
+mod windows_firewall;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fmt::Write as _;
@@ -87,6 +89,16 @@ pub enum Command {
         /// Base URL of the remote `mdm-api` server.
         #[arg(long)]
         api_url: Option<String>,
+    },
+    /// Review, then give local consent to turn on one Windows Firewall profile. Windows only.
+    /// This release records the consent and changes nothing on the computer.
+    EnableFirewall {
+        /// Ask for approval of one change. Omit for a read-only preview.
+        #[arg(long)]
+        request_approval: bool,
+        /// Profile to review: `domain`, `private` or `public`.
+        #[arg(value_name = "PROFILE")]
+        profile: String,
     },
     /// Trigger an immediate sync with the configured remote `mdm-api` server.
     Sync,
@@ -416,6 +428,10 @@ pub enum CliError {
     /// Enrolment through the Windows service did not complete.
     #[error("{0}")]
     Enrollment(String),
+
+    /// A Windows Firewall review or approval did not complete. Nothing was changed.
+    #[error("{0}")]
+    Firewall(String),
 
     /// Failed to serialize JSON output.
     #[error("failed to format JSON output: {0}")]
@@ -970,6 +986,15 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
         }
         #[cfg(windows)]
         Command::Enroll { code, api_url } => run_windows_enroll(code, api_url, cli.json).await,
+        #[cfg(windows)]
+        Command::EnableFirewall {
+            profile,
+            request_approval,
+        } => run_windows_enable_firewall(&profile, request_approval, cli.json).await,
+        #[cfg(not(windows))]
+        Command::EnableFirewall { .. } => Err(CliError::InvalidArgs(
+            "Windows Firewall changes run only on Windows. Nothing was changed.".to_owned(),
+        )),
         #[cfg(not(windows))]
         Command::Enroll { code, api_url } => {
             let status = if let Some(mut raw_code) = code {
@@ -1331,6 +1356,47 @@ async fn run_windows_enroll(
         }))?);
     }
     Ok(message)
+}
+
+/// Reviews one Windows Firewall profile through the service and records local consent.
+///
+/// The profile name and the review code are typed on the console. Neither is read from the
+/// process arguments. The service checks the review again before it records the approval.
+#[cfg(windows)]
+async fn run_windows_enable_firewall(
+    profile: &str,
+    request_approval: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let profile = windows_firewall::parse_profile(profile)?;
+    // Open the console first, so a run without one never sends a request to the service.
+    let console = std::fs::File::open("CONIN$").map_err(|_| {
+        CliError::Firewall(
+            "The firewall review must be confirmed in an administrator console. Run it from an \
+             elevated Command Prompt or PowerShell window."
+                .to_owned(),
+        )
+    })?;
+    let mut console = std::io::BufReader::new(console);
+    let program_data = std::env::var_os("ProgramData")
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+    let dir = zorva_ipc::windows_firewall::mailbox_dir_in(&program_data);
+    if !dir.is_dir() {
+        return Err(CliError::Firewall(
+            "The Zorva service has no firewall folder. Start the ZorvaAgent service and try again."
+                .to_owned(),
+        ));
+    }
+    let outcome =
+        windows_firewall::enable_through_mailbox(&dir, profile, request_approval, &mut console)
+            .await?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "status": outcome.status,
+            "message": outcome.message,
+        }))?);
+    }
+    Ok(outcome.message)
 }
 
 /// Shows the sanitized snapshot that the agent publishes on its local status pipe.

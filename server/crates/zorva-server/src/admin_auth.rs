@@ -1895,6 +1895,21 @@ pub(crate) async fn record_admin_audit(
     outcome: &str,
     detail: &str,
 ) {
+    if require_admin_audit(store, actor, action, outcome, detail)
+        .await
+        .is_err()
+    {
+        tracing::error!(%action, "failed to record administrator audit event");
+    }
+}
+
+pub(crate) async fn require_admin_audit(
+    store: &DeviceStore,
+    actor: Option<&str>,
+    action: &str,
+    outcome: &str,
+    detail: &str,
+) -> Result<(), ApiError> {
     let event = AdminAuditEvent {
         event_id: Uuid::new_v4().to_string(),
         actor: actor.map(ToOwned::to_owned),
@@ -1919,10 +1934,11 @@ pub(crate) async fn record_admin_audit(
             .await
             .is_err()
             {
-                tracing::error!(action = %event.action, "failed to record administrator audit event");
+                return Err(ApiError::Internal);
             }
         }
     }
+    Ok(())
 }
 
 /// Returns the explicit route classification table for every HTTP route in `zorva-server`.
@@ -1980,6 +1996,7 @@ const ROUTES: &[(&str, RouteZone)] = &[
     ("/api/v1/devices/{id}/packages", RouteZone::Admin),
     ("/api/v1/devices/{id}/assignment", RouteZone::Admin),
     ("/api/v1/devices/{id}/assignment/preview", RouteZone::Admin),
+    ("/api/v1/devices/{id}/firewall/authorize", RouteZone::Admin),
     ("/api/v1/devices/{id}/spec", RouteZone::Admin),
     ("/api/v1/devices/{id}/checks", RouteZone::Admin),
     (

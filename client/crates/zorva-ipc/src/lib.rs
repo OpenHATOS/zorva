@@ -4,6 +4,7 @@
 pub mod legacy_protection;
 pub mod secrets;
 pub mod windows_enrollment;
+pub mod windows_firewall;
 pub mod windows_status;
 
 pub use secrets::*;

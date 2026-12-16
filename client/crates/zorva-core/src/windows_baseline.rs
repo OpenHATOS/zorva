@@ -4,6 +4,7 @@ use crate::{
     CheckDefinition, CheckId, CheckMode, CheckPack, CheckResult, CheckStatus, DeviceState,
     PackEntry, RemediationKind, ResolvedCheck, Severity,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Built-in pack identifier shown by the status view.
@@ -21,6 +22,49 @@ pub const UPDATE_RESTART: &str = "windows.update.restart";
 
 /// Largest signature age, in days, that still counts as current.
 pub const MAX_SIGNATURE_AGE_DAYS: u32 = 7;
+
+/// Firewall profile that Windows Firewall keeps separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallProfile {
+    /// Domain network profile.
+    Domain,
+    /// Private network profile.
+    Private,
+    /// Public network profile.
+    Public,
+}
+
+impl FirewallProfile {
+    /// Fixed English name used in summaries.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Domain => "Domain",
+            Self::Private => "Private",
+            Self::Public => "Public",
+        }
+    }
+
+    /// Bit of the `CurrentProfileTypes` mask that names this profile.
+    #[must_use]
+    pub const fn profile_bit(self) -> u32 {
+        match self {
+            Self::Domain => 0x1,
+            Self::Private => 0x2,
+            Self::Public => 0x4,
+        }
+    }
+}
+
+/// Enabled state of one firewall profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallProfileState {
+    /// Profile described by this record.
+    pub profile: FirewallProfile,
+    /// Whether the profile filters traffic.
+    pub enabled: bool,
+}
 
 /// Windows editions. Only client editions can be assessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

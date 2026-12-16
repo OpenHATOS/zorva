@@ -54,37 +54,6 @@ pub enum Probe<T> {
     Gap(EvidenceGap),
 }
 
-/// Firewall profile that Windows Firewall keeps separately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum FirewallProfile {
-    /// Domain network profile.
-    Domain,
-    /// Private network profile.
-    Private,
-    /// Public network profile.
-    Public,
-}
-
-impl FirewallProfile {
-    /// Fixed English name used in summaries.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Domain => "Domain",
-            Self::Private => "Private",
-            Self::Public => "Public",
-        }
-    }
-}
-
-/// Enabled state of one firewall profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FirewallProfileState {
-    /// Profile described by this record.
-    pub profile: FirewallProfile,
-    /// Whether the profile filters traffic.
-    pub enabled: bool,
-}
-
 /// Antivirus mode reported by Defender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefenderMode {
