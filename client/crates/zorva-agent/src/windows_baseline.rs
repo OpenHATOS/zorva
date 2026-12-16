@@ -402,12 +402,23 @@ fn update_verdict(probe: Probe<UpdateState>) -> Verdict {
         Probe::Gap(gap) => return gap_verdict(gap, "the restart state"),
         Probe::Observed(state) => state,
     };
-    let checked = assessment_note(state.assessed_at);
+    // An assessment time after this read is not a finished assessment, for example after a
+    // clock change. It never counts as a pass, and it is not shown as a check time.
+    let now = Utc::now();
+    let in_future = state.assessed_at.is_some_and(|time| time > now);
+    let checked = assessment_note(state.assessed_at.filter(|time| *time <= now));
     if state.restart_required {
         return Verdict::new(
             CheckStatus::Fail,
             format!("A restart is pending to finish installed updates.{checked}"),
             "Restart this computer to finish installing updates.",
+        );
+    }
+    if in_future {
+        return Verdict::new(
+            CheckStatus::Unknown,
+            "The restart state has an assessment time in the future.",
+            "Check the date and time of this computer, then run the check again.",
         );
     }
     if state.assessed_at.is_none() {
@@ -972,6 +983,60 @@ mod tests {
             clear.summary.contains("does not prove"),
             "{}",
             clear.summary
+        );
+    }
+
+    #[test]
+    fn a_clear_restart_with_an_assessment_time_in_the_future_does_not_pass() {
+        // A time after the read is not a finished assessment, for example after a clock change.
+        let mut evidence = healthy();
+        evidence.update = Probe::Observed(UpdateState {
+            restart_required: false,
+            assessed_at: Some(Utc::now() + chrono::TimeDelta::hours(1)),
+        });
+        let result = verdict(UPDATE_RESTART, &evidence);
+        assert_eq!(result.status, CheckStatus::Unknown, "{}", result.summary);
+        assert!(!result.summary.contains("UTC"), "{}", result.summary);
+        assert!(
+            result.next_step.contains("date and time"),
+            "{}",
+            result.next_step
+        );
+    }
+
+    #[test]
+    fn a_pending_restart_with_an_assessment_time_in_the_future_still_fails() {
+        let mut evidence = healthy();
+        evidence.update = Probe::Observed(UpdateState {
+            restart_required: true,
+            assessed_at: Some(Utc::now() + chrono::TimeDelta::hours(1)),
+        });
+        let result = verdict(UPDATE_RESTART, &evidence);
+        assert_eq!(result.status, CheckStatus::Fail, "{}", result.summary);
+        assert_eq!(
+            result.next_step,
+            "Restart this computer to finish installing updates."
+        );
+        assert!(!result.summary.contains("UTC"), "{}", result.summary);
+    }
+
+    #[test]
+    fn a_clear_restart_shows_the_utc_time_that_windows_reported() {
+        // Issue #65: the UTC clock read 02:25 and the search time was 02:19:19 UTC. The
+        // summary must show that UTC time and must not show a converted time.
+        let mut evidence = healthy();
+        evidence.update = Probe::Observed(UpdateState {
+            restart_required: false,
+            assessed_at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 2, 19, 19).unwrap()),
+        });
+        let result = verdict(UPDATE_RESTART, &evidence);
+        assert_eq!(result.status, CheckStatus::Pass, "{}", result.summary);
+        assert!(
+            result
+                .summary
+                .contains("Windows Update last checked for updates at 2026-12-10 02:19 UTC."),
+            "{}",
+            result.summary
         );
     }
 

@@ -353,6 +353,20 @@ jobs:
             -FailingMsi (Join-Path $tests 'zorva-device-agent-0.0.3-x64-test-failing.msi') `
             -LogDir (Join-Path $env:RUNNER_TEMP 'logs')
 
+      - name: Upload the tested MSIs
+        # Only after the lifecycle test passes, and only for pull requests from this repository
+        # on windows-* branches. Forks and other branches never publish these MSIs.
+        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'windows-')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-qualification-msis
+          path: |
+            ${{ runner.temp }}/installers/zorva-device-agent-0.0.1-x64.msi
+            ${{ runner.temp }}/installers/zorva-device-agent-0.0.2-x64.msi
+            ${{ runner.temp }}/installers/zorva-device-agent-0.0.3-x64-test-failing.msi
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Keep the installer logs on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

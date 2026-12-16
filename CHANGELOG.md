@@ -138,4 +138,11 @@ release.
 - On Windows, the agent service no longer serves the loopback HTTP API. Its
   clients use the read-only status pipe instead.
 
+### Fixed
+
+- Windows Update restart check shows the last update check in the right UTC time (issue #65).
+  Windows already reports that time in UTC, but the agent converted it again with the local
+  offset. A clear restart state now passes only when the check time is not in the future. A
+  check time in the future gives Unknown. A pending restart still fails.
+
 [Unreleased]: https://github.com/OpenHATOS/zorva/commits/main
