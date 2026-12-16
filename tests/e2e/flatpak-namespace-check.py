@@ -117,6 +117,13 @@ try:
         raise RuntimeError("socket not ready")
     for uid in (1001, 1002):
         run(uid, agent, "--report-user-flatpaks")
+    admin_inventory = request(0, "/v1/flatpaks")
+    admin_vulns = request(0, "/v1/vulnerabilities")
+    assert sorted(u["uid"] for u in admin_inventory["user_inventories"]) == [1001, 1002]
+    assert sorted(f["package"] for f in admin_vulns["findings"]) == [
+        "org.example.User1001",
+        "org.example.User1002",
+    ]
     for uid in (1001, 1002):
         inventory = request(uid, "/v1/flatpaks")
         vulns = request(uid, "/v1/vulnerabilities")
@@ -130,6 +137,8 @@ try:
         ]
         assert [f["package"] for f in vulns["findings"]] == [f"org.example.User{uid}"]
         assert [u["uid"] for u in vulns["user_flatpak_coverage"]] == [uid]
+        assert vulns["user_flatpak_coverage"][0]["apps_unversioned"] == 0
+        assert vulns["user_flatpak_coverage"][0]["runtimes_unversioned"] == 1
         print(f"PASS uid {uid}: isolated app, runtime, vulnerability and coverage")
 finally:
     service.terminate()
