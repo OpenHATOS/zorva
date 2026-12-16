@@ -1184,6 +1184,101 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a disposable user and network namespace with ip, wg, and WireGuard"]
+    async fn invalid_codes_do_not_change_real_wireguard_peers() {
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        assert!(
+            std::process::Command::new("ip")
+                .args(["link", "add", "zv-enroll", "type", "wireguard"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let peers = || {
+            let output = std::process::Command::new("wg")
+                .args(["show", "zv-enroll", "peers"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let mut state = public_enroll_state();
+        let mut config = state.public_enroll().unwrap().clone();
+        config.wireguard_interface = Some("zv-enroll".to_owned());
+        state.set_public_enroll(std::sync::Arc::new(config));
+        let pin = sha256_fingerprint_hex(state.device_ca.ca_cert_der());
+        let make_request = |key_byte| {
+            let id = DeviceId::new();
+            let identity = zorva_core::DeviceIdentityKey::generate(false).unwrap();
+            let key = STANDARD.encode([key_byte; 32]);
+            zorva_core::CsrEnrollRequest {
+                hostname: "namespace-test".to_owned(),
+                platform: Platform::Fedora,
+                form_factor: FormFactor::Desktop,
+                csr: identity.sign_csr(id),
+                wireguard_key_signature_b64: Some(
+                    identity.sign_wireguard_binding(id, &key).unwrap(),
+                ),
+                wireguard_pubkey_b64: Some(key),
+            }
+        };
+        let DeviceStore::Memory(memory) = &state.store else {
+            panic!("memory store required")
+        };
+        for (token, used, expires) in [
+            ("expired-token", 0, Utc::now() - ChronoDuration::minutes(1)),
+            ("used-token", 1, Utc::now() + ChronoDuration::minutes(5)),
+            ("valid-token", 0, Utc::now() + ChronoDuration::minutes(5)),
+        ] {
+            memory.write().await.enrollment.codes.insert(
+                token.to_owned(),
+                StoredEnrollmentCode {
+                    code_hash: hash_token_hex(token),
+                    view: EnrollmentCodeView {
+                        code_id: token.to_owned(),
+                        max_uses: 1,
+                        used_count: used,
+                        default_pack_id: None,
+                        created_by: "test".to_owned(),
+                        created_at: Utc::now() - ChronoDuration::hours(1),
+                        expires_at: expires,
+                        revoked_at: None,
+                        compact_code: None,
+                    },
+                },
+            );
+        }
+        assert!(matches!(
+            enroll_code_csr(&state, "unknown-token", &pin, make_request(1)).await,
+            Err(ApiError::Unauthorized(_))
+        ));
+        for token in ["expired-token", "used-token"] {
+            assert!(matches!(
+                enroll_code_csr(&state, token, &pin, make_request(1)).await,
+                Err(ApiError::Forbidden(_))
+            ));
+        }
+        assert_eq!(peers(), Vec::<u8>::new());
+        assert!(
+            enroll_code_csr(&state, "valid-token", &pin, make_request(1))
+                .await
+                .is_ok()
+        );
+        let expected = peers();
+        assert_ne!(expected, Vec::<u8>::new());
+        assert!(matches!(
+            enroll_code_csr(&state, "valid-token", &pin, make_request(2)).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert_eq!(peers(), expected);
+    }
+
+    #[tokio::test]
     async fn provision_skips_without_an_interface_and_builds_wg_arguments() {
         let without = crate::PublicEnrollConfig {
             bind_addr: "127.0.0.1:8443".parse().expect("addr"),

@@ -1342,7 +1342,7 @@ mod catalog_tests {
 
     #[tokio::test]
     async fn memory_policy_fingerprint_detects_stale_snapshots() {
-        exercise_policy_fingerprint(&AppState::default()).await;
+        Box::pin(exercise_policy_fingerprint(&AppState::default())).await;
     }
 
     #[tokio::test]
@@ -1352,7 +1352,7 @@ mod catalog_tests {
         let state = AppState::connect_postgres(&url, None, None, None)
             .await
             .unwrap();
-        exercise_policy_fingerprint(&state).await;
+        Box::pin(exercise_policy_fingerprint(&state)).await;
     }
 
     async fn exercise_check_snapshots(state: &AppState) {

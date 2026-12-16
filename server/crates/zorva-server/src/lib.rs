@@ -3376,6 +3376,10 @@ mod tests {
     };
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers aging checks and exception expiry in both device views"
+    )]
     async fn device_views_recalculate_aging_check_state() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
@@ -3392,7 +3396,7 @@ mod tests {
             record.spec.checks = vec![zorva_core::ResolvedCheck {
                 check_id: check_id.clone(),
                 mode: zorva_core::CheckMode::Report,
-                params: Default::default(),
+                params: BTreeMap::new(),
                 auto_confirm: false,
                 confirmed: false,
                 opt_in_fix: false,
