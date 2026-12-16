@@ -158,6 +158,48 @@ pub(crate) struct CsrEnrollRequestSchema {
 }
 
 #[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the enrollment preview API")]
+pub(crate) struct EnrollmentPreviewRequestSchema {
+    /// Enrollment token from the code bundle. The request does not use the code.
+    token: String,
+    /// Pinned CA SHA-256 fingerprint, lowercase hex.
+    ca_fingerprint_sha256: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the enrollment preview API")]
+pub(crate) struct EnrollmentPreviewCheckSchema {
+    mode: CheckModeSchema,
+    params: std::collections::BTreeMap<String, ParamValueSchema>,
+    check_id: String,
+    title: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the enrollment preview API")]
+pub(crate) struct EnrollmentPreviewPackSchema {
+    fingerprint: String,
+    pack_id: String,
+    pack_version: String,
+    check_count: u32,
+    /// First checks of the pack, at most 64.
+    checks: Vec<EnrollmentPreviewCheckSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "used to describe the enrollment preview API")]
+pub(crate) struct EnrollmentPreviewSchema {
+    /// Set by the device from the code it was given; empty when the server does not know its origin.
+    manager_origin: String,
+    ca_fingerprint_sha256: String,
+    policy_key_ids: Vec<String>,
+    default_pack: Option<EnrollmentPreviewPackSchema>,
+    #[schema(format = DateTime)]
+    expires_at: String,
+    uses_remaining: u32,
+}
+
+#[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "used to describe the device enrollment API")]
 pub(crate) struct ClientCertBundleSchema {
     serial_hex: String,

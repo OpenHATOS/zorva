@@ -886,6 +886,7 @@ mod tests {
                     fingerprint_sha256: second.clone(),
                     not_after: now + Duration::minutes(40),
                     revoked_at: None,
+                    identity_sha256: None,
                 },
             );
         }

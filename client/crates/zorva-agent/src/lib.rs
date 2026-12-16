@@ -14,6 +14,9 @@ pub mod crypto_provider;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
 mod enrollment_code;
+// The mailbox runs only in the Windows service. Its tests still run on every platform.
+#[cfg(any(windows, test))]
+mod enrollment_mailbox;
 pub mod facts;
 pub mod fedora_packages;
 pub mod firewall_provider;
@@ -174,6 +177,10 @@ pub struct ServiceConfig {
     /// the loopback HTTP API, so local users get read-only status and no change endpoints.
     #[cfg(windows)]
     pub status_pipe: Option<String>,
+    /// Windows service mode: folder that receives enrollment requests from an elevated
+    /// administrator. The protected data folder grants access only to administrators and the
+    /// service account. `None` disables the mailbox.
+    pub enrollment_mailbox: Option<PathBuf>,
 }
 
 impl Default for ServiceConfig {
@@ -219,6 +226,7 @@ impl Default for ServiceConfig {
             mesh_relay_url: None,
             #[cfg(windows)]
             status_pipe: None,
+            enrollment_mailbox: None,
         }
     }
 }
@@ -1627,7 +1635,20 @@ where
 {
     #[cfg(windows)]
     if let Some(pipe) = config.status_pipe {
-        return windows_status::serve_status_pipe(&pipe, _state.clone(), shutdown).await;
+        let mailbox = config.enrollment_mailbox.clone().map(|dir| {
+            std::fs::create_dir_all(&dir)
+                .map(|()| tokio::spawn(enrollment_mailbox::run(_state.clone(), dir)))
+        });
+        let mailbox = match mailbox {
+            Some(Err(error)) => return Err(error),
+            Some(Ok(task)) => Some(task),
+            None => None,
+        };
+        let result = windows_status::serve_status_pipe(&pipe, _state.clone(), shutdown).await;
+        if let Some(task) = mailbox {
+            task.abort();
+        }
+        return result;
     }
     let bind_addr = config.bind_addr;
     #[cfg(unix)]
@@ -2868,7 +2889,14 @@ async fn ensure_csr_enrolled(state: &ServiceState, api_url: &str, token: Option<
         && resp.status().is_success()
         && let Ok(enrolled) = resp.json::<CsrEnrollResponse>().await
     {
-        save_client_cert_state(state, enrolled.certificate, enrolled.enrollment).await;
+        save_client_cert_state(
+            state,
+            api_url,
+            None,
+            enrolled.certificate,
+            enrolled.enrollment,
+        )
+        .await;
     }
 }
 
@@ -2893,21 +2921,42 @@ async fn renew_client_cert(state: &ServiceState, api_url: &str, cert: &ClientCer
         && resp.status().is_success()
         && let Ok(renewed) = resp.json::<CertRenewResponse>().await
     {
-        save_client_cert_state(state, renewed.certificate, renewed.enrollment).await;
+        save_client_cert_state(
+            state,
+            api_url,
+            Some(&cert.fingerprint_sha256),
+            renewed.certificate,
+            renewed.enrollment,
+        )
+        .await;
     }
 }
 
 async fn save_client_cert_state(
     state: &ServiceState,
+    api_url: &str,
+    expected_fingerprint: Option<&str>,
     cert: ClientCertBundle,
     enrollment: EnrollmentState,
 ) {
+    // A recovery can replace the identity certificate while the HTTP request is in flight.
+    // Compare under the recovery lock before touching either the identity store or memory.
+    let _enrollment = state.enrollment_lock.lock().await;
+    let mut guard = state.inner.write().await;
+    if guard.api_url.as_deref() != Some(api_url)
+        || guard
+            .client_cert
+            .as_ref()
+            .map(|c| c.fingerprint_sha256.as_str())
+            != expected_fingerprint
+    {
+        return;
+    }
     if let Some(ref id_store) = state.identity_store
         && let Err(err) = id_store.store_cert(Some(&cert))
     {
         tracing::warn!(%err, "failed to persist client certificate bundle");
     }
-    let mut guard = state.inner.write().await;
     guard.device.enrollment = enrollment;
     guard
         .device
@@ -4410,7 +4459,7 @@ mod tests {
         }
     }
 
-    async fn spawn_https_mock(
+    pub(crate) async fn spawn_https_mock(
         app: Router,
         ca: &zorva_core::DeviceCa,
     ) -> (String, Certificate, tokio::task::JoinHandle<()>) {
@@ -4507,7 +4556,7 @@ mod tests {
         server.abort();
     }
 
-    fn mock_csr_route(ca: Arc<zorva_core::DeviceCa>) -> axum::routing::MethodRouter {
+    pub(crate) fn mock_csr_route(ca: Arc<zorva_core::DeviceCa>) -> axum::routing::MethodRouter {
         post(move |Json(req): Json<CsrEnrollRequest>| {
             let ca = Arc::clone(&ca);
             async move {
@@ -5145,6 +5194,49 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delayed_renewal_cannot_replace_a_recovered_certificate() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://manager.example";
+        let state = ServiceState::new(&ServiceConfig {
+            api_url: Some(url.into()),
+            state_path: Some(dir.path().join("state.json")),
+            ..ServiceConfig::default()
+        });
+        let device = state.inner.read().await.device.id;
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let public = STANDARD
+            .decode(state.identity_key.public_key_b64())
+            .unwrap();
+        let recovered = ca.issue_client_cert(device, &public, 3600).unwrap();
+        let late = ca.issue_client_cert(device, &public, 3600).unwrap();
+        save_client_cert_state(
+            &state,
+            url,
+            None,
+            recovered.clone(),
+            EnrollmentState::Enrolled,
+        )
+        .await;
+        save_client_cert_state(
+            &state,
+            url,
+            Some("previous"),
+            late,
+            EnrollmentState::Enrolled,
+        )
+        .await;
+        assert_eq!(
+            state.inner.read().await.client_cert.as_ref(),
+            Some(&recovered)
+        );
+        assert_eq!(
+            state.identity_store.as_ref().unwrap().load_cert(),
+            Some(recovered)
+        );
     }
 
     #[test]

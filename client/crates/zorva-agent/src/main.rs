@@ -433,6 +433,9 @@ fn run_windows_service() -> Result<(), Box<dyn std::error::Error>> {
             // Service mode publishes read-only status on the named pipe and no HTTP API.
             config.status_pipe =
                 Some(zorva_ipc::windows_status::WINDOWS_STATUS_PIPE_NAME.to_owned());
+            // Enrollment requests come only from the protected folder. The status pipe stays read-only.
+            config.enrollment_mailbox =
+                Some(folder.join(zorva_ipc::windows_enrollment::ENROLLMENT_MAILBOX_DIR));
             if config.state_path.as_deref().and_then(Path::parent) != Some(folder.as_path()) {
                 return Err("Service state must stay in the protected Zorva directory".to_owned());
             }

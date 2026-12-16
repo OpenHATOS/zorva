@@ -60,7 +60,7 @@ pub(crate) async fn seed_postgres_packs(pool: &sqlx::PgPool) -> Result<(), sqlx:
     tx.commit().await
 }
 
-async fn load_postgres_pack(
+pub(crate) async fn load_postgres_pack(
     connection: &mut sqlx::PgConnection,
     pack_id: &str,
 ) -> Result<StoredCheckPack, ApiError> {

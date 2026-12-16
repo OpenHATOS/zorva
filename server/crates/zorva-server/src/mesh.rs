@@ -1927,7 +1927,7 @@ mod tests {
                 3600,
             )
             .expect("client certificate");
-        crate::store_device_cert(&state.store, id, &client_cert, false)
+        crate::store_device_cert(&state.store, id, &client_cert, false, None)
             .await
             .expect("store client certificate");
         let peer = Some(Extension(ConnectInfo(TlsPeer {
@@ -2035,6 +2035,7 @@ mod tests {
                     fingerprint_sha256: fingerprint,
                     not_after: Utc::now() + chrono::Duration::hours(1),
                     revoked_at: None,
+                    identity_sha256: None,
                 },
             );
         }

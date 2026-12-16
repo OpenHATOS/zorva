@@ -1421,6 +1421,129 @@
         ],
         "type": "object"
       },
+      "EnrollmentPreviewCheckSchema": {
+        "properties": {
+          "check_id": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/CheckModeSchema"
+          },
+          "params": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ParamValueSchema"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "params",
+          "check_id",
+          "title"
+        ],
+        "type": "object"
+      },
+      "EnrollmentPreviewPackSchema": {
+        "properties": {
+          "check_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "checks": {
+            "description": "First checks of the pack, at most 64.",
+            "items": {
+              "$ref": "#/components/schemas/EnrollmentPreviewCheckSchema"
+            },
+            "type": "array"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "pack_id": {
+            "type": "string"
+          },
+          "pack_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprint",
+          "pack_id",
+          "pack_version",
+          "check_count",
+          "checks"
+        ],
+        "type": "object"
+      },
+      "EnrollmentPreviewRequestSchema": {
+        "properties": {
+          "ca_fingerprint_sha256": {
+            "description": "Pinned CA SHA-256 fingerprint, lowercase hex.",
+            "type": "string"
+          },
+          "token": {
+            "description": "Enrollment token from the code bundle. The request does not use the code.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "ca_fingerprint_sha256"
+        ],
+        "type": "object"
+      },
+      "EnrollmentPreviewSchema": {
+        "properties": {
+          "ca_fingerprint_sha256": {
+            "type": "string"
+          },
+          "default_pack": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EnrollmentPreviewPackSchema"
+              }
+            ]
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "manager_origin": {
+            "description": "Set by the device from the code it was given; empty when the server does not know its origin.",
+            "type": "string"
+          },
+          "policy_key_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "uses_remaining": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "manager_origin",
+          "ca_fingerprint_sha256",
+          "policy_key_ids",
+          "expires_at",
+          "uses_remaining"
+        ],
+        "type": "object"
+      },
       "EscrowRecoveryKeyRequestSchema": {
         "properties": {
           "backend": {
@@ -7268,6 +7391,18 @@
             }
           },
           {
+            "description": "Confirmed settings fingerprint or none, required for Windows codes",
+            "in": "header",
+            "name": "x-enrollment-policy",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "description": "CA SHA-256 fingerprint for enrollment-code redemption; required on the public listener",
             "in": "header",
             "name": "x-enrollment-ca-pin",
@@ -7291,6 +7426,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CsrEnrollResponseSchema"
+                }
+              }
+            },
+            "description": "Existing Windows identity recovered"
+          },
           "201": {
             "content": {
               "application/json": {
@@ -7316,6 +7461,52 @@
         },
         "summary": "Enrolls a device using a signed proof-of-possession request.",
         "tags": []
+      }
+    },
+    "/api/v1/enroll/preview": {
+      "post": {
+        "operationId": "enroll_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollmentPreviewRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentPreviewSchema"
+                }
+              }
+            },
+            "description": "What the enrollment code will do. The code is not used."
+          },
+          "401": {
+            "description": "Invalid enrollment code"
+          },
+          "403": {
+            "description": "CA pin mismatch, or the code is revoked, expired or used up"
+          },
+          "404": {
+            "description": "The code's check pack no longer exists"
+          },
+          "422": {
+            "description": "Pack exceeds the preview limit"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "summary": "Describes an enrollment code without redeeming it, so the device can show it first.",
+        "tags": [
+          "enrollment"
+        ]
       }
     },
     "/api/v1/enroll/renew": {
