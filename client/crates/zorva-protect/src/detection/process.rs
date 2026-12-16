@@ -699,6 +699,7 @@ pub fn detect_suspicious_chain(
 /// Handle controlling the background kernel tracepoint monitor.
 pub struct ProcessMonitorHandle {
     stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     instance_dir: std::path::PathBuf,
 }
@@ -707,6 +708,7 @@ impl ProcessMonitorHandle {
     /// Signals the background process monitor to stop and disables its `tracefs` instance.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.active.store(false, Ordering::Relaxed);
         #[cfg(target_os = "linux")]
         disable_trace_instance(&self.instance_dir);
     }
@@ -733,9 +735,17 @@ pub async fn spawn_process_monitor(
     store: Store,
     cache: Arc<RwLock<ProcessLineageCache>>,
 ) -> Result<ProcessMonitorHandle, String> {
+    spawn_process_monitor_with_activity(store, cache, Arc::new(AtomicBool::new(false))).await
+}
+
+pub(crate) async fn spawn_process_monitor_with_activity(
+    store: Store,
+    cache: Arc<RwLock<ProcessLineageCache>>,
+    active: Arc<AtomicBool>,
+) -> Result<ProcessMonitorHandle, String> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (store, cache);
+        let _ = (store, cache, active);
         Err("kernel process tracepoints are only supported on Linux".to_owned())
     }
 
@@ -781,14 +791,37 @@ pub async fn spawn_process_monitor(
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let rt_handle = tokio::runtime::Handle::current();
+        let active_bg = Arc::clone(&active);
+        active.store(true, Ordering::Relaxed);
 
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("eep-proc-monitor".to_owned())
-            .spawn(move || run_trace_loop(pipe_file, &store, &cache, &stop_bg, &rt_handle))
-            .map_err(|e| format!("failed to spawn process monitor thread: {e}"))?;
+            .spawn(move || {
+                let _activity = MonitorActivity(active_bg);
+                run_trace_loop(pipe_file, &store, &cache, &stop_bg, &rt_handle);
+            })
+        {
+            active.store(false, Ordering::Relaxed);
+            disable_trace_instance(&instance_dir);
+            return Err(format!("failed to spawn process monitor thread: {error}"));
+        }
 
         info!(instance = %instance_dir.display(), "process execution & lineage monitor active");
-        Ok(ProcessMonitorHandle { stop, instance_dir })
+        Ok(ProcessMonitorHandle {
+            stop,
+            active,
+            instance_dir,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct MonitorActivity(Arc<AtomicBool>);
+
+#[cfg(target_os = "linux")]
+impl Drop for MonitorActivity {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -878,6 +911,25 @@ fn run_trace_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn trace_reader_exit_clears_active_status() {
+        let file = tempfile::tempfile().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let cache = Arc::new(RwLock::new(ProcessLineageCache::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let active_bg = Arc::clone(&active);
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _activity = MonitorActivity(active_bg);
+            run_trace_loop(file, &store, &cache, &stop, &runtime);
+        })
+        .await
+        .unwrap();
+        assert!(!active.load(Ordering::Relaxed));
+    }
 
     fn node(
         pid: u32,

@@ -599,6 +599,7 @@ environment. Mount Linux tracefs at `/sys/kernel/tracing`, and add
 The monitor uses kernel execution events to identify suspicious process
 chains. Root can read recent events and tracked processes through
 `/v1/protect/events` and `/v1/protect/processes` on the agent’s Unix socket.
+The engine health status marks the process monitor inactive if its trace reader stops.
 When protection event sync is enabled, the management server receives the
 suspicious process alert. Process arguments and lineage stay local.
 Executable digests are collected from the running process when available. If

@@ -316,6 +316,7 @@ pub struct ServiceState {
     yara_rules: Arc<YaraRuleSet>,
     policy_generation: Arc<AtomicU64>,
     fanotify_active: Arc<AtomicBool>,
+    process_monitor_active: Arc<AtomicBool>,
     fanotify_coverage_degraded: Arc<AtomicBool>,
     nftables_sync_lock: Arc<tokio::sync::Mutex<()>>,
     auth: AuthPolicy,
@@ -516,6 +517,7 @@ impl ServiceState {
             yara_rules,
             policy_generation: Arc::new(AtomicU64::new(1)),
             fanotify_active: Arc::new(AtomicBool::new(false)),
+            process_monitor_active: Arc::new(AtomicBool::new(false)),
             fanotify_coverage_degraded: Arc::new(AtomicBool::new(false)),
             nftables_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             auth,
@@ -556,6 +558,7 @@ impl ServiceState {
 
         let mut engine_health = guard.engine_health.clone();
         engine_health.fanotify_active = self.fanotify_active.load(Ordering::Relaxed);
+        engine_health.process_monitor_active = self.process_monitor_active.load(Ordering::Relaxed);
         engine_health.fanotify_coverage_degraded = engine_health
             .fanotify_active
             .then(|| self.fanotify_coverage_degraded.load(Ordering::Relaxed));
@@ -1790,17 +1793,14 @@ async fn start_process_monitor(
     if !config.enable_process_monitor {
         return None;
     }
-    match detection::process::spawn_process_monitor(
+    match detection::process::spawn_process_monitor_with_activity(
         state.store.clone(),
         Arc::clone(&state.process_cache),
+        Arc::clone(&state.process_monitor_active),
     )
     .await
     {
-        Ok(handle) => {
-            let mut guard = state.inner.write().await;
-            guard.engine_health.process_monitor_active = true;
-            Some(handle)
-        }
+        Ok(handle) => Some(handle),
         Err(err) => {
             warn!(error = %err, "failed to start process lineage monitor");
             None
@@ -2002,6 +2002,18 @@ mod tests {
 
     use super::*;
     use crate::scanner::engine::EICAR_SIGNATURE;
+
+    #[tokio::test]
+    async fn status_reports_current_process_monitor_activity() {
+        let dir = tempdir().unwrap();
+        let config = test_config(dir.path().to_path_buf());
+        let state = ServiceState::with_store(&config, Store::open_in_memory().unwrap()).unwrap();
+        assert!(!state.status().await.engine_health.process_monitor_active);
+        state.process_monitor_active.store(true, Ordering::Relaxed);
+        assert!(state.status().await.engine_health.process_monitor_active);
+        state.process_monitor_active.store(false, Ordering::Relaxed);
+        assert!(!state.status().await.engine_health.process_monitor_active);
+    }
 
     #[tokio::test]
     async fn status_reports_fanotify_coverage_only_when_active() {
