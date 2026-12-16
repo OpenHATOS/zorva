@@ -589,6 +589,101 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_worker_dead_letters_bad_event_and_delivers_next() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("expected PostgreSQL")
+        };
+        let device = DeviceId::new();
+        sqlx::query("INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status) VALUES ($1, 'webhook-test', 'linux', 'desktop', 'enrolled', '{}'::jsonb, '{}'::jsonb)")
+            .bind(device.as_uuid()).execute(pool).await.unwrap();
+        let malformed_event = Uuid::new_v4();
+        let malformed_delivery = Uuid::new_v4();
+        sqlx::query("INSERT INTO protection_events (device_id, event_id, event) VALUES ($1, $2, '{}'::jsonb)")
+            .bind(device.as_uuid()).bind(malformed_event).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO webhook_outbox (id, device_id, event_id, next_attempt_at) VALUES ($1, $2, $3, now() - interval '1 second')")
+            .bind(malformed_delivery).bind(device.as_uuid()).bind(malformed_event).execute(pool).await.unwrap();
+        let page = zorva_core::ProtectionEventPage {
+            events: vec![event()],
+            next_cursor: 1,
+        };
+        crate::protection_events::record_page(&state.store, device, Some(&page), true)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]);
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= end + 4 + length {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&bytes[end + 4..end + 4 + length]).unwrap();
+                        assert_eq!(body["event"]["id"], "6c1e5b1a-0000-4000-8000-0000000000aa");
+                        break;
+                    }
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        start(
+            state.store.clone(),
+            webhooks::WebhookConfig::new(format!("http://{address}/hook"), "secret".to_owned(), 2),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let state: Option<String> =
+                    sqlx::query_scalar("SELECT state FROM webhook_outbox WHERE id = $1")
+                        .bind(malformed_delivery)
+                        .fetch_optional(pool)
+                        .await
+                        .unwrap();
+                let count: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM webhook_outbox WHERE device_id = $1")
+                        .bind(device.as_uuid())
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                if state.as_deref() == Some("dead") && count == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("worker must deliver the valid event and retain the invalid one");
+        sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(device.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
     #[expect(
         clippy::too_many_lines,
         reason = "covers queue recovery and dead letters together"
