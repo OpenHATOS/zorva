@@ -46,8 +46,11 @@ release.
 - Read-only Windows native reader for the baseline. It reads the Windows Firewall
   state of each profile (Domain, Private and Public) and the Defender antivirus mode,
   real-time protection, antivirus state and signature age. Defender in passive mode
-  gives Unknown. Windows Server is not applicable. Disk protection and the restart
-  state still report Unknown until a later release reads them.
+  gives Unknown. Windows Server is not applicable. It also reads the protection and
+  encryption progress of the operating system volume, without recovery keys, and the
+  Windows Update restart state with the time of the last update check. Protection that
+  is off on an encrypted volume is reported as suspended. A computer without device
+  encryption support gives Unknown, separate from a failed read.
 
 ### Changed
 

@@ -113,18 +113,17 @@ replaces the default path. The baseline runs in report mode. It reads settings o
 | --- | --- | --- |
 | `windows.firewall.enabled` | Each firewall profile: Domain, Private and Public | Pass or Fail, read for each profile |
 | `windows.defender.realtime` | Defender antivirus, real-time protection and signature age | Pass, Fail or Unknown |
-| `windows.disk.protected` | Protection and encryption progress of the system volume | Unknown |
-| `windows.update.restart` | A restart that is pending for installed updates | Unknown |
+| `windows.disk.protected` | Protection and encryption progress of the system volume | Pass, Fail or Unknown |
+| `windows.update.restart` | A restart that is pending for installed updates, and the time of the last Windows Update check | Pass, Fail or Unknown |
 
-This release reads the firewall profiles and the Defender status. It does not read the system volume
-or the restart state yet. Those two checks report Unknown until a later release reads them, so no
-computer passes them yet. The status view shows a next step for each check.
+This release reads the firewall profiles, the Defender status, the protection of the system volume and
+the restart state. The status view shows a next step for each check.
 
 - **Firewall:** Zorva reads each profile through the Windows Firewall interface. Each profile that is off is named in the result.
 - **Defender:** Zorva reads the antivirus mode, real-time protection, the antivirus state and the signature age. Signatures older than 7 days fail.
 - **Defender in passive mode:** another antivirus product may be the main protection. Zorva does not check that product, so the result is Unknown. Check that product in its own console. Unknown is not a pass, and it does not show that the computer is unprotected.
-- **Device encryption:** open Settings, then find Device encryption, and check that the system volume is protected.
-- **Restart under Windows Update:** open Settings, then Windows Update, and restart the computer when Windows Update asks for it.
+- **Device encryption:** Zorva reads the protection and the encryption progress of the operating system volume only. It never reads recovery keys or other key material, and it never changes this setting. Windows does not report a suspended state, so Zorva reports protection that is off on a fully encrypted volume as suspended. Suspended and unprotected volumes fail. Active or paused encryption gives Unknown until it finishes. Decryption fails the check. A computer that does not provide device encryption is Unknown. If Windows denies the service access, check Device encryption in Settings. Keep the service on its standard account.
+- **Restart under Windows Update:** Zorva reads whether a restart is pending for installed updates, and the time of the last Windows Update check. A pending restart fails even if the check time is missing. A clear restart state passes only if Windows reports a check time. Otherwise the result is Unknown. A pass does not show that every update is installed.
 
 - **Pass:** the setting meets the baseline.
 - **Fail:** the setting does not meet the baseline. The next step says what to change.
