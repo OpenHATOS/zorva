@@ -921,6 +921,15 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 sources.push(PackageSource::Flatpak);
             }
             let mut coverage = ecosystem_coverage(&feed, &sources);
+            let missing_scopes =
+                zorva_core::protection::advisories::sources_without_scoped_advisories(
+                    &feed, &sources,
+                );
+            if !missing_scopes.is_empty() {
+                eprintln!(
+                    "Warning: The feed has no scoped advisory records for {missing_scopes:?}; coverage is unknown."
+                );
+            }
             zorva_core::protection::advisories::include_uncheckable_versions(
                 &mut coverage,
                 &installed,

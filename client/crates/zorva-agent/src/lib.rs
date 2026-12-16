@@ -1878,6 +1878,7 @@ fn local_vulnerabilities(
     use zorva_core::protection::advisories::{
         advisories_from_osv_json, annotate_known_exploited, ecosystem_coverage,
         include_uncheckable_versions, known_exploited_from_json, match_scoped_advisories,
+        sources_without_scoped_advisories,
     };
     let (text, updated) = read_advisory_cache(path)?;
     let mut advisories = advisories_from_osv_json(&text)?;
@@ -1910,6 +1911,10 @@ fn local_vulnerabilities(
         unscoped_advisories: coverage.unscoped_advisories,
         unsupported_range_advisories: coverage.unsupported_range_advisories,
         ignored_ecosystems: coverage.ignored_ecosystems,
+        sources_without_scoped_advisories: Some(sources_without_scoped_advisories(
+            &advisories,
+            sources,
+        )),
         findings: match_scoped_advisories(installed, &advisories),
     })
 }
@@ -4296,8 +4301,19 @@ mod tests {
         assert!(report.flatpak_runtimes_included);
         assert_eq!(report.flatpak_runtimes_unversioned, 1);
         assert_eq!(report.ignored_ecosystems, ["Debian:12"]);
+        assert_eq!(report.sources_without_scoped_advisories, Some(vec![]));
         assert_eq!(report.unscoped_advisories, 0);
         assert_eq!(report.findings.len(), 2);
+        std::fs::write(&path, r#"{"id":"CVE-2026-12345","affected":[{"package":{"name":"example","ecosystem":"Fedora"},"versions":["1.0"]}]}"#).unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: zorva_ipc::LocalVulnerabilities = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            report.sources_without_scoped_advisories,
+            Some(vec!["Flatpak".into()])
+        );
         state
             .inner
             .write()

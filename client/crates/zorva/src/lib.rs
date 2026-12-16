@@ -566,6 +566,13 @@ impl App {
                         report.unscoped_advisories
                     )));
                 }
+                match &report.sources_without_scoped_advisories {
+                    Some(sources) if !sources.is_empty() => items = items.push(text(format!(
+                        "The feed has no scoped advisory records for {sources:?}; coverage is unknown."
+                    ))),
+                    None => items = items.push(text("The agent did not report whether the feed covers available sources.")),
+                    _ => {}
+                }
                 if !report.ignored_ecosystems.is_empty() {
                     let names: Vec<String> = report
                         .ignored_ecosystems

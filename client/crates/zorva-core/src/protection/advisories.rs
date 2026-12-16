@@ -423,6 +423,36 @@ fn ecosystem_matches(ecosystem: &str, source: &PackageSource) -> bool {
     }
 }
 
+/// Names available inventory sources for which the feed has no scoped records.
+///
+/// A matching record does not prove that a feed is complete for that source.
+#[must_use]
+pub fn sources_without_scoped_advisories(
+    advisories: &[VulnAdvisory],
+    sources: &[PackageSource],
+) -> Vec<String> {
+    let mut missing = std::collections::BTreeSet::new();
+    for source in sources {
+        if advisories.iter().any(|advisory| {
+            advisory
+                .ecosystem
+                .as_deref()
+                .is_some_and(|scope| ecosystem_matches(scope, source))
+        }) {
+            continue;
+        }
+        missing.insert(match source {
+            PackageSource::Fedora {
+                release: Some(release),
+            } => format!("Fedora {release}"),
+            PackageSource::Fedora { release: None } => "Fedora (release unknown)".to_owned(),
+            PackageSource::Flatpak => "Flatpak".to_owned(),
+            PackageSource::OtherRpm => "Other RPM".to_owned(),
+        });
+    }
+    missing.into_iter().collect()
+}
+
 /// Summarizes advisory ecosystem data the matcher cannot verify or use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EcosystemCoverage {
@@ -1093,6 +1123,34 @@ mod tests {
             known_exploited: false,
             remediation: None,
         }
+    }
+
+    #[test]
+    fn identifies_sources_without_scoped_feed_records() {
+        let mut fedora = advisory("pkg", "2.0-1");
+        fedora.ecosystem = Some("Fedora:44".into());
+        let mut flatpak = advisory("app", "2.0.0");
+        flatpak.ecosystem = Some("Flatpak".into());
+        let sources = [
+            PackageSource::Fedora {
+                release: Some("45".into()),
+            },
+            PackageSource::Flatpak,
+            PackageSource::OtherRpm,
+        ];
+        assert_eq!(
+            super::sources_without_scoped_advisories(&[fedora.clone(), flatpak.clone()], &sources),
+            ["Fedora 45", "Other RPM"]
+        );
+        fedora.ecosystem = Some("Fedora".into());
+        assert_eq!(
+            super::sources_without_scoped_advisories(&[fedora, flatpak], &sources),
+            ["Other RPM"]
+        );
+        assert_eq!(
+            super::sources_without_scoped_advisories(&[advisory("pkg", "2.0")], &sources).len(),
+            3
+        );
     }
 
     #[test]

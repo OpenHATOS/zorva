@@ -179,6 +179,9 @@ pub struct LocalVulnerabilities {
     /// Feed ecosystems excluded because they do not match the available sources.
     #[serde(default)]
     pub ignored_ecosystems: Vec<String>,
+    /// Available sources with no explicitly scoped feed records; absent on older agents.
+    #[serde(default)]
+    pub sources_without_scoped_advisories: Option<Vec<String>>,
     /// Packages matched against the cached advisories.
     pub findings: Vec<zorva_core::protection::advisories::VulnerablePackage>,
 }
