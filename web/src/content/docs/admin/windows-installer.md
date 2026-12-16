@@ -49,7 +49,8 @@ Interactive install: double-click the MSI, then follow the steps.
 Unattended install, with no windows:
 
 ```
-msiexec /i zorva-device-agent-<version>-x64.msi /qn /norestart /l*v "%TEMP%\zorva-install.log"
+start "" /wait msiexec /i zorva-device-agent-<version>-x64.msi /qn /norestart /l*v "%TEMP%\zorva-install.log"
+echo %ERRORLEVEL%
 ```
 
 The installer returns `0` on success. It returns `3010` if Windows asks for a restart.
@@ -61,7 +62,8 @@ Repair replaces missing or changed program files and restores the service and si
 It keeps the identity, policy and queued reports.
 
 ```
-msiexec /famus zorva-device-agent-<version>-x64.msi /qn /norestart
+start "" /wait msiexec /famus zorva-device-agent-<version>-x64.msi /qn /norestart
+echo %ERRORLEVEL%
 ```
 
 ## Upgrade
@@ -79,7 +81,8 @@ if you need an older one.
 Remove the program with **Settings > Apps > Installed apps**, or run:
 
 ```
-msiexec /x zorva-device-agent-<version>-x64.msi /qn /norestart
+start "" /wait msiexec /x zorva-device-agent-<version>-x64.msi /qn /norestart
+echo %ERRORLEVEL%
 ```
 
 Removal does the following:
