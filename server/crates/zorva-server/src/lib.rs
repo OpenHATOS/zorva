@@ -6523,7 +6523,7 @@ mod tests {
     fn openapi_document_matches_committed_snapshot() {
         let actual = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let expected: serde_json::Value =
-            serde_json::from_str(include_str!("../../../openapi.json"))
+            serde_json::from_str(include_str!("../openapi.json"))
                 .expect("committed OpenAPI snapshot must be valid JSON");
         assert_eq!(actual, expected, "OpenAPI snapshot is out of date");
     }
@@ -6536,7 +6536,7 @@ mod tests {
         let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let json = serde_json::to_string_pretty(&document).unwrap() + "\n";
         std::fs::write(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../openapi.json"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json"),
             json,
         )
         .unwrap();

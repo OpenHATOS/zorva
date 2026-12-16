@@ -37,7 +37,7 @@ jobs:
           "$RUNNER_TEMP/openapi-venv/bin/pip" install --require-hashes --only-binary=:all: -r scripts/openapi-requirements.txt
 
       - name: Validate OpenAPI 3.1 specification
-        run: '"$RUNNER_TEMP/openapi-venv/bin/openapi-spec-validator" --schema 3.1 server/openapi.json'
+        run: '"$RUNNER_TEMP/openapi-venv/bin/openapi-spec-validator" --schema 3.1 server/crates/zorva-server/openapi.json'
 
   web:
     name: Documentation website
