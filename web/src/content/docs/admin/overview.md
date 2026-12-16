@@ -743,6 +743,11 @@ watch the system `/tmp`, add a unit drop-in with `PrivateTmp=no`. Confirm the
 agent can see each selected directory after a restart. The standalone protection service uses
 `EEP_FANOTIFY_ALLOWLIST_REQUIRED` and `EEP_WATCH_DIRS` instead.
 
+The standalone service can set `EEP_FANOTIFY_FAIL_CLOSED=true` to deny an
+execution request when it cannot inspect the file or a scan fails or times
+out. If the guard cannot resolve the event path, it records `<unresolved>` as
+the target. Audit mode still permits the request and records the verdict.
+
 An active fanotify status means the guard started; it does not prove that
 every configured directory and subdirectory is covered. The guard skips
 inaccessible paths and paths that traverse symbolic links. Check the agent

@@ -609,9 +609,33 @@ mod linux_impl {
         }
     }
 
+    fn respond_to_inspection_error(
+        fanotify: &Fanotify,
+        event: &FanotifyEvent,
+        path: &Path,
+        error: &std::io::Error,
+        policy: FanotifyPolicy,
+        audit_tx: &std::sync::mpsc::SyncSender<SecurityEvent>,
+    ) {
+        warn!(%error, path = %path.display(), "could not inspect execution event");
+        let (decision, _) = evaluate_timed_scan(None, &policy, &|_| false);
+        respond_and_record(
+            fanotify,
+            event,
+            path,
+            &decision,
+            policy.audit_only,
+            audit_tx,
+        );
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "handles exemptions and cache hits inline while offloading cache misses"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps permission-event failures and dispatch in one control flow"
     )]
     fn dispatch_event(
         fanotify: &Arc<Fanotify>,
@@ -639,28 +663,53 @@ mod linux_impl {
 
         // 2. Scope blocking to watched directories immediately without blocking intake.
         let proc_link = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
-        let Ok(resolved_path) = std::fs::read_link(&proc_link) else {
-            let _ = fanotify.write_response(FanotifyResponse::new(fd, Response::FAN_ALLOW));
-            return;
+        let resolved_path = match std::fs::read_link(&proc_link) {
+            Ok(path) => path,
+            Err(error) => {
+                respond_to_inspection_error(
+                    fanotify,
+                    &event,
+                    Path::new("<unresolved>"),
+                    &error,
+                    policy,
+                    audit_tx,
+                );
+                return;
+            }
         };
         if !is_within_watched_dirs(&resolved_path, watch_dirs) {
             let _ = fanotify.write_response(FanotifyResponse::new(fd, Response::FAN_ALLOW));
             return;
         }
 
-        let Ok(owned_fd) = fd.try_clone_to_owned() else {
-            let resp = if policy.fail_closed {
-                Response::FAN_DENY
-            } else {
-                Response::FAN_ALLOW
-            };
-            let _ = fanotify.write_response(FanotifyResponse::new(fd, resp));
-            return;
+        let owned_fd = match fd.try_clone_to_owned() {
+            Ok(fd) => fd,
+            Err(error) => {
+                respond_to_inspection_error(
+                    fanotify,
+                    &event,
+                    &resolved_path,
+                    &error,
+                    policy,
+                    audit_tx,
+                );
+                return;
+            }
         };
         let file = File::from(owned_fd);
-        let Ok(meta) = file.metadata() else {
-            let _ = fanotify.write_response(FanotifyResponse::new(fd, Response::FAN_ALLOW));
-            return;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                respond_to_inspection_error(
+                    fanotify,
+                    &event,
+                    &resolved_path,
+                    &error,
+                    policy,
+                    audit_tx,
+                );
+                return;
+            }
         };
 
         let cache_key = CacheKey {
