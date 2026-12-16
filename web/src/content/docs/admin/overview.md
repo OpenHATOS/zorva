@@ -1248,9 +1248,10 @@ When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the
 code stays usable for a retry. The packaged `mdm-api` systemd unit runs as a
 dynamic user without `CAP_NET_ADMIN`, so it cannot modify a host WireGuard
-interface with its default settings. A container also needs access to the host
-network namespace and the necessary network administration privilege to modify
-a host interface. Granting that privilege gives the server broad control over
+interface with its default settings. The server container image includes `wg`.
+A container also needs access to the host network namespace and the necessary
+network administration privilege to modify a host interface. Granting that
+privilege gives the server broad control over
 the host network. With the default unit, automatic peer provisioning is not
 available; leaving `ZORVA_WIREGUARD_INTERFACE` unset requires a separate method
 to add peers.
