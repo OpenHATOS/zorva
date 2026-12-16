@@ -34,7 +34,7 @@ impl WebhookFormat {
 }
 
 /// Webhook endpoint and signing secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct WebhookConfig {
     /// Destination URL.
     pub url: String,

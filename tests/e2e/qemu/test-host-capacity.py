@@ -32,6 +32,13 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(capacity.check_capacity(*args), [])
         self.assertTrue(capacity.check_capacity(*args, min_memory=8 * capacity.GIB))
 
+    def test_high_or_invalid_io_pressure_is_rejected(self):
+        base = (100 * capacity.GIB, 20 * capacity.GIB, 8 * capacity.GIB, 0, 0)
+        self.assertTrue(capacity.check_capacity(*base, io_some=20.1))
+        self.assertTrue(capacity.check_capacity(*base, io_full=15.1))
+        self.assertTrue(capacity.check_capacity(*base, io_full=float("nan")))
+        self.assertEqual(capacity.check_capacity(*base, io_some=1, io_full=1), [])
+
 
 if __name__ == "__main__":
     unittest.main()

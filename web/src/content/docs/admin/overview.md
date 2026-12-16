@@ -599,10 +599,16 @@ environment. Mount Linux tracefs at `/sys/kernel/tracing`, and add
 The monitor uses kernel execution events to identify suspicious process
 chains. Root can read recent events and tracked processes through
 `/v1/protect/events` and `/v1/protect/processes` on the agent’s Unix socket.
+The engine health status marks the process monitor inactive if its trace reader stops.
+The monitor attempts to disable its tracepoints when setup fails or the reader stops.
+During shutdown, the service waits up to two seconds for the reader and logs a
+warning if it has not stopped.
 When protection event sync is enabled, the management server receives the
 suspicious process alert. Process arguments and lineage stay local.
 Executable digests are collected from the running process when available. If
 the process cannot be inspected, the digest is left unknown.
+If a tracked parent exits and its process ID is reused or evicted from the
+cache, the monitor stops the lineage at that point and marks it incomplete.
 
 When the monitor inspects an execution, it reports an executable with no
 remaining filesystem links as a high-severity observation. This depends on
@@ -610,6 +616,9 @@ access to `/proc/<pid>/exe` while the process is present. The monitor does not
 periodically recheck running executables, so deleting a file after its execution
 event can go undetected. An unlinked executable is not proof of malicious
 activity. The process record includes `executable_unlinked` when known.
+The monitor also reports executions with a `memfd:` or `/memfd:` executable
+path as critical unless it can confirm the executable still has filesystem links.
+This path-based signal is not proof that an execution is malicious.
 
 ### Enable Btrfs rollback
 
@@ -678,7 +687,9 @@ Configure applications to send their DNS queries to `127.0.0.55`, or set
 `ZORVA_PROTECTION_MANAGE_RESOLVED=true` on a packaged Fedora agent. This
 option routes default systemd-resolved queries through the filter. The
 agent reloads systemd-resolved when it starts and removes its runtime
-settings when it stops. Existing link-specific routing domains still
+settings when it stops. If the first resolver restart fails during shutdown,
+the packaged service queues another restart after the agent stops. Check the
+system journal and resolver status if DNS does not recover. Existing link-specific routing domains still
 apply. Use an upstream resolver that sends neither direct nor indirect
 queries back to the Zorva filter.
 

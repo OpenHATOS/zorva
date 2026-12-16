@@ -18,8 +18,8 @@ Environment=RUST_LOG=info
 EnvironmentFile=-/etc/zorva/agent.env
 RuntimeDirectory=zorva mdm-serviced
 RuntimeDirectoryMode=0755
-# Clean up an active resolver drop-in if the agent exits without graceful shutdown.
-ExecStopPost=-/bin/sh -c 'if test -f /run/systemd/resolved.conf.d/80-zorva.conf; then unlink /run/systemd/resolved.conf.d/80-zorva.conf && systemctl --no-block try-restart systemd-resolved.service; fi'
+# Retry resolver cleanup if the agent exits before its restart completes.
+ExecStopPost=-/bin/sh -c 'if test -f /run/systemd/resolved.conf.d/80-zorva.conf || test -f /run/zorva/resolved-cleanup-pending; then if test -f /run/systemd/resolved.conf.d/80-zorva.conf; then unlink /run/systemd/resolved.conf.d/80-zorva.conf || exit 1; fi; systemctl --no-block try-restart systemd-resolved.service; fi'
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

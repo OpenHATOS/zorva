@@ -110,6 +110,7 @@ pub struct ProcessLineageCache {
     active_order: VecDeque<u32>,
     exited: HashMap<u32, ProcessNode>,
     exited_order: VecDeque<u32>,
+    invalid_parent_links: HashSet<u32>,
     hash_cache: HashMap<HashCacheKey, String>,
     hash_order: VecDeque<HashCacheKey>,
 }
@@ -121,6 +122,16 @@ impl Default for ProcessLineageCache {
 }
 
 impl ProcessLineageCache {
+    fn invalidate_children(&mut self, pid: u32) {
+        self.invalid_parent_links.extend(
+            self.active
+                .values()
+                .chain(self.exited.values())
+                .filter(|child| child.ppid == pid)
+                .map(|child| child.pid),
+        );
+    }
+
     /// Creates an empty [`ProcessLineageCache`].
     #[must_use]
     pub fn new() -> Self {
@@ -129,6 +140,7 @@ impl ProcessLineageCache {
             active_order: VecDeque::new(),
             exited: HashMap::new(),
             exited_order: VecDeque::new(),
+            invalid_parent_links: HashSet::new(),
             hash_cache: HashMap::new(),
             hash_order: VecDeque::new(),
         }
@@ -137,13 +149,26 @@ impl ProcessLineageCache {
     /// Inserts or updates a [`ProcessNode`] in the active map.
     pub fn upsert(&mut self, node: ProcessNode) {
         let pid = node.pid;
+        if self.exited.remove(&pid).is_some() {
+            self.exited_order.retain(|old| *old != pid);
+            self.invalidate_children(pid);
+        }
         if !self.active.contains_key(&pid) {
+            self.invalid_parent_links.remove(&pid);
             if self.active_order.len() >= MAX_ACTIVE_PROCESSES
                 && let Some(evicted) = self.active_order.pop_front()
             {
                 let _ = self.active.remove(&evicted);
+                self.invalid_parent_links.remove(&evicted);
+                self.invalidate_children(evicted);
             }
             self.active_order.push_back(pid);
+        } else if self
+            .active
+            .get(&pid)
+            .is_some_and(|old| old.ppid != node.ppid)
+        {
+            self.invalid_parent_links.remove(&pid);
         }
         self.active.insert(pid, node);
     }
@@ -195,7 +220,7 @@ impl ProcessLineageCache {
         filename: Option<&str>,
         comm: Option<&str>,
     ) -> ProcessContext {
-        let existing = self.lookup_any(pid).cloned();
+        let existing = self.active.get(&pid).cloned();
         let fallback_comm = comm
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -268,11 +293,14 @@ impl ProcessLineageCache {
     /// queries still resolve.
     pub fn on_exit(&mut self, pid: u32) {
         if let Some(node) = self.active.remove(&pid) {
+            self.active_order.retain(|active_pid| *active_pid != pid);
             if !self.exited.contains_key(&pid) {
                 if self.exited_order.len() >= MAX_EXITED_PROCESSES
                     && let Some(evicted) = self.exited_order.pop_front()
                 {
                     let _ = self.exited.remove(&evicted);
+                    self.invalid_parent_links.remove(&evicted);
+                    self.invalidate_children(evicted);
                 }
                 self.exited_order.push_back(pid);
             }
@@ -289,7 +317,13 @@ impl ProcessLineageCache {
         visited.insert(leaf.pid);
 
         let mut cursor = leaf.ppid;
+        let mut child_pid = leaf.pid;
+        let mut invalid_parent = false;
         for _ in 0..MAX_LINEAGE_DEPTH {
+            if self.invalid_parent_links.contains(&child_pid) {
+                invalid_parent = true;
+                break;
+            }
             if cursor == 0 || !visited.insert(cursor) {
                 break;
             }
@@ -297,6 +331,7 @@ impl ProcessLineageCache {
                 break;
             };
             ancestors_rev.push(parent.clone());
+            child_pid = parent.pid;
             cursor = parent.ppid;
         }
 
@@ -312,7 +347,7 @@ impl ProcessLineageCache {
             process: leaf,
             ancestors: ancestors_rev,
             lineage,
-            lineage_complete: None,
+            lineage_complete: invalid_parent.then_some(false),
         })
     }
 
@@ -333,7 +368,7 @@ impl ProcessLineageCache {
     }
 
     fn hash_executable(&mut self, path: &str) -> Option<String> {
-        if path.starts_with("memfd:") || path.contains("/memfd:") {
+        if is_memfd_path(path) {
             return None;
         }
         let meta = std::fs::metadata(path).ok()?;
@@ -564,6 +599,10 @@ fn normalized_name(node: &ProcessNode) -> String {
     base.to_ascii_lowercase()
 }
 
+fn is_memfd_path(path: &str) -> bool {
+    path.starts_with("memfd:") || path.starts_with("/memfd:")
+}
+
 fn is_shell_or_net_tool(node: &ProcessNode) -> bool {
     let name = normalized_name(node);
     let comm_lower = node.comm.to_ascii_lowercase();
@@ -590,7 +629,7 @@ pub fn detect_suspicious_chain(
     let child = &ctx.process;
     let exe = child.exe.as_deref().unwrap_or("");
 
-    if exe.starts_with("memfd:") || exe.contains("/memfd:") {
+    if is_memfd_path(exe) && child.executable_unlinked != Some(false) {
         return Some((
             "memfd_execution",
             AlertSeverity::Critical,
@@ -664,16 +703,39 @@ pub fn detect_suspicious_chain(
 /// Handle controlling the background kernel tracepoint monitor.
 pub struct ProcessMonitorHandle {
     stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     instance_dir: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl ProcessMonitorHandle {
     /// Signals the background process monitor to stop and disables its `tracefs` instance.
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            self.active.store(false, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            disable_trace_instance(&self.instance_dir);
+        }
+    }
+
+    pub(crate) async fn shutdown_and_wait(self) {
+        self.shutdown();
         #[cfg(target_os = "linux")]
-        disable_trace_instance(&self.instance_dir);
+        {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !self.thread.is_finished() {
+                if tokio::time::Instant::now() >= deadline {
+                    warn!("process monitor did not stop within two seconds");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if self.thread.join().is_err() {
+                warn!("process monitor reader thread panicked");
+            }
+        }
     }
 }
 
@@ -689,6 +751,41 @@ fn disable_trace_instance(instance_dir: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn initialize_trace_instance(instance_dir: &Path) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut setup = TraceSetup(Some(instance_dir));
+    for tp in [
+        "events/sched/sched_process_exec/enable",
+        "events/sched/sched_process_fork/enable",
+        "events/sched/sched_process_exit/enable",
+    ] {
+        std::fs::write(instance_dir.join(tp), "1")
+            .map_err(|error| format!("failed to enable tracepoint {tp}: {error}"))?;
+    }
+    std::fs::write(instance_dir.join("tracing_on"), "1")
+        .map_err(|error| format!("failed to enable tracing_on: {error}"))?;
+    let pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(instance_dir.join("trace_pipe"))
+        .map_err(|error| format!("failed to open trace_pipe: {error}"))?;
+    setup.0 = None;
+    Ok(pipe)
+}
+
+#[cfg(target_os = "linux")]
+struct TraceSetup<'a>(Option<&'a Path>);
+
+#[cfg(target_os = "linux")]
+impl Drop for TraceSetup<'_> {
+    fn drop(&mut self) {
+        if let Some(instance_dir) = self.0 {
+            disable_trace_instance(instance_dir);
+        }
+    }
+}
+
 /// Starts the kernel `sched_process_*` tracepoint monitor on Linux.
 ///
 /// # Errors
@@ -698,9 +795,17 @@ pub async fn spawn_process_monitor(
     store: Store,
     cache: Arc<RwLock<ProcessLineageCache>>,
 ) -> Result<ProcessMonitorHandle, String> {
+    spawn_process_monitor_with_activity(store, cache, Arc::new(AtomicBool::new(false))).await
+}
+
+pub(crate) async fn spawn_process_monitor_with_activity(
+    store: Store,
+    cache: Arc<RwLock<ProcessLineageCache>>,
+    active: Arc<AtomicBool>,
+) -> Result<ProcessMonitorHandle, String> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (store, cache);
+        let _ = (store, cache, active);
         Err("kernel process tracepoints are only supported on Linux".to_owned())
     }
 
@@ -724,19 +829,8 @@ pub async fn spawn_process_monitor(
             )
         })?;
 
-        for tp in [
-            "events/sched/sched_process_exec/enable",
-            "events/sched/sched_process_fork/enable",
-            "events/sched/sched_process_exit/enable",
-        ] {
-            std::fs::write(instance_dir.join(tp), "1")
-                .map_err(|e| format!("failed to enable tracepoint {tp}: {e}"))?;
-        }
-        std::fs::write(instance_dir.join("tracing_on"), "1")
-            .map_err(|e| format!("failed to enable tracing_on: {e}"))?;
-
-        let pipe_file = File::open(instance_dir.join("trace_pipe"))
-            .map_err(|e| format!("failed to open trace_pipe: {e}"))?;
+        let pipe_file = initialize_trace_instance(&instance_dir)?;
+        let mut setup = TraceSetup(Some(&instance_dir));
 
         {
             let mut guard = cache.write().await;
@@ -746,14 +840,47 @@ pub async fn spawn_process_monitor(
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let rt_handle = tokio::runtime::Handle::current();
+        let active_bg = Arc::clone(&active);
+        let instance_bg = instance_dir.clone();
+        let activity_stop = Arc::clone(&stop);
+        active.store(true, Ordering::Relaxed);
 
-        std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("eep-proc-monitor".to_owned())
-            .spawn(move || run_trace_loop(pipe_file, &store, &cache, &stop_bg, &rt_handle))
-            .map_err(|e| format!("failed to spawn process monitor thread: {e}"))?;
+            .spawn(move || {
+                let _activity = MonitorActivity(active_bg, instance_bg, activity_stop);
+                run_trace_loop(pipe_file, &store, &cache, &stop_bg, &rt_handle);
+            }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                active.store(false, Ordering::Relaxed);
+                disable_trace_instance(&instance_dir);
+                return Err(format!("failed to spawn process monitor thread: {error}"));
+            }
+        };
+        setup.0 = None;
+        drop(setup);
 
         info!(instance = %instance_dir.display(), "process execution & lineage monitor active");
-        Ok(ProcessMonitorHandle { stop, instance_dir })
+        Ok(ProcessMonitorHandle {
+            stop,
+            active,
+            instance_dir,
+            thread,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct MonitorActivity(Arc<AtomicBool>, std::path::PathBuf, Arc<AtomicBool>);
+
+#[cfg(target_os = "linux")]
+impl Drop for MonitorActivity {
+    fn drop(&mut self) {
+        if !self.2.swap(true, Ordering::AcqRel) {
+            self.0.store(false, Ordering::Relaxed);
+            disable_trace_instance(&self.1);
+        }
     }
 }
 
@@ -770,11 +897,11 @@ fn run_trace_loop(
     let mut reader = BufReader::new(pipe_file);
     let mut raw_line = Vec::new();
     while !stop_bg.load(Ordering::Relaxed) {
-        raw_line.clear();
         match reader.read_until(b'\n', &mut raw_line) {
             Ok(0) => break,
             Ok(_) => {
-                let line = String::from_utf8_lossy(&raw_line);
+                let complete_line = std::mem::take(&mut raw_line);
+                let line = String::from_utf8_lossy(&complete_line);
                 let Some(ev) = parse_trace_line(&line) else {
                     continue;
                 };
@@ -830,6 +957,13 @@ fn run_trace_loop(
                     }
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if raw_line.len() > 1024 * 1024 {
+                    warn!("discarding oversized process trace record");
+                    raw_line.clear();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             Err(err) => {
                 if !stop_bg.load(Ordering::Relaxed) {
                     warn!(error = %err, "trace_pipe read error; stopping process monitor");
@@ -843,6 +977,169 @@ fn run_trace_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn trace_reader_exit_clears_active_status() {
+        let file = tempfile::tempfile().unwrap();
+        let instance = tempfile::tempdir().unwrap();
+        let instance_path = instance.path().to_owned();
+        let store = Store::open_in_memory().unwrap();
+        let cache = Arc::new(RwLock::new(ProcessLineageCache::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let active_bg = Arc::clone(&active);
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _activity = MonitorActivity(active_bg, instance_path, Arc::clone(&stop));
+            run_trace_loop(file, &store, &cache, &stop, &runtime);
+        })
+        .await
+        .unwrap();
+        assert!(!active.load(Ordering::Relaxed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nonblocking_trace_reader_handles_partial_records_and_idle_shutdown() {
+        use std::io::Write as _;
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(reader));
+        let store = Store::open_in_memory().unwrap();
+        let cache = Arc::new(RwLock::new(ProcessLineageCache::new()));
+        let cache_bg = Arc::clone(&cache);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let runtime = tokio::runtime::Handle::current();
+        let reader_task = tokio::task::spawn_blocking(move || {
+            run_trace_loop(file, &store, &cache_bg, &stop_bg, &runtime);
+        });
+
+        writer.write_all(b"parent-1 [000] d..1. 1.0: sched_process_fork: comm=parent pid=1 child_comm=child ").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(cache.read().await.snapshot(10).is_empty());
+        writer.write_all(b"child_pid=12345\n").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while cache.read().await.snapshot(10).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cache.read().await.snapshot(10)[0].pid, 12345);
+
+        stop.store(true, Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_secs(2), reader_task)
+            .await
+            .expect("idle trace reader did not stop")
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn monitor_shutdown_waits_for_reader_cleanup() {
+        let instance = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            finished_bg.store(true, Ordering::Relaxed);
+        });
+        let handle = ProcessMonitorHandle {
+            stop,
+            active: Arc::new(AtomicBool::new(true)),
+            instance_dir: instance.path().to_owned(),
+            thread,
+        };
+        handle.shutdown_and_wait().await;
+        assert!(finished.load(Ordering::Relaxed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopped_reader_does_not_clean_up_a_restarted_monitor() {
+        let instance = tempfile::tempdir().unwrap();
+        let tracing = instance.path().join("tracing_on");
+        std::fs::write(&tracing, "1").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let activity = MonitorActivity(
+            Arc::clone(&active),
+            instance.path().to_owned(),
+            Arc::clone(&stop),
+        );
+        let handle = ProcessMonitorHandle {
+            stop,
+            active: Arc::clone(&active),
+            instance_dir: instance.path().to_owned(),
+            thread: std::thread::spawn(|| {}),
+        };
+        handle.shutdown();
+        std::fs::write(&tracing, "1").unwrap();
+        active.store(true, Ordering::Relaxed);
+        drop(activity);
+        assert_eq!(std::fs::read_to_string(tracing).unwrap(), "1");
+        assert!(active.load(Ordering::Relaxed));
+        handle.thread.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn monitor_shutdown_does_not_wait_forever_for_stalled_reader() {
+        let instance = tempfile::tempdir().unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        let handle = ProcessMonitorHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            active: Arc::new(AtomicBool::new(true)),
+            instance_dir: instance.path().to_owned(),
+            thread,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            handle.shutdown_and_wait(),
+        )
+        .await
+        .expect("monitor shutdown exceeded its deadline");
+        release.send(()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_trace_setup_disables_previously_enabled_events() {
+        let instance = tempfile::tempdir().unwrap();
+        for name in ["sched_process_exec", "sched_process_fork"] {
+            let directory = instance.path().join("events/sched").join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("enable"), "0").unwrap();
+        }
+        std::fs::write(instance.path().join("tracing_on"), "0").unwrap();
+        assert!(initialize_trace_instance(instance.path()).is_err());
+        for name in ["sched_process_exec", "sched_process_fork"] {
+            assert_eq!(
+                std::fs::read_to_string(
+                    instance
+                        .path()
+                        .join("events/sched")
+                        .join(name)
+                        .join("enable")
+                )
+                .unwrap(),
+                "0"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(instance.path().join("tracing_on")).unwrap(),
+            "0"
+        );
+    }
 
     fn node(
         pid: u32,
@@ -980,6 +1277,63 @@ mod tests {
     }
 
     #[test]
+    fn reused_pid_does_not_leave_stale_cache_entries() {
+        let mut cache = ProcessLineageCache::new();
+        cache.upsert(node(123, 1, "old", None, None));
+        cache.on_exit(123);
+        cache.on_fork(1, 123, "new".to_owned());
+
+        assert_eq!(cache.snapshot(10).len(), 1);
+        assert_eq!(cache.snapshot(10)[0].comm, "new");
+        assert!(!cache.exited.contains_key(&123));
+        assert!(!cache.exited_order.contains(&123));
+
+        cache.on_exit(123);
+        assert!(cache.snapshot(10).is_empty());
+        assert_eq!(cache.lookup_any(123).unwrap().comm, "new");
+        assert_eq!(
+            cache.exited_order.iter().filter(|pid| **pid == 123).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn reused_parent_pid_does_not_attribute_existing_child_to_new_process() {
+        let mut cache = ProcessLineageCache::new();
+        cache.upsert(node(10, 1, "old-parent", None, None));
+        cache.upsert(node(20, 10, "child", None, None));
+        cache.upsert(node(30, 20, "grandchild", None, None));
+        cache.on_exit(10);
+        cache.on_fork(1, 10, "unrelated".to_owned());
+
+        let context = cache.build_context(30).unwrap();
+        assert_eq!(context.lineage_complete, Some(false));
+        assert_eq!(context.ancestors.len(), 1);
+        assert_eq!(context.ancestors[0].comm, "child");
+
+        cache.on_fork(10, 40, "new-child".to_owned());
+        let new_context = cache.build_context(40).unwrap();
+        assert_eq!(new_context.ancestors[0].comm, "unrelated");
+        assert_eq!(new_context.lineage_complete, None);
+    }
+
+    #[test]
+    fn evicting_a_parent_marks_its_child_lineage_incomplete() {
+        let mut cache = ProcessLineageCache::new();
+        cache.upsert(node(10, 1, "parent", None, None));
+        cache.upsert(node(20, 10, "child", None, None));
+        cache.on_exit(10);
+        for pid in 1000..1000 + u32::try_from(MAX_EXITED_PROCESSES).unwrap() {
+            cache.upsert(node(pid, 0, "other", None, None));
+            cache.on_exit(pid);
+        }
+        cache.upsert(node(10, 1, "replacement", None, None));
+        let context = cache.build_context(20).unwrap();
+        assert!(context.ancestors.is_empty());
+        assert_eq!(context.lineage_complete, Some(false));
+    }
+
+    #[test]
     fn detects_suspicious_process_chains_and_ignores_benign() {
         let browser_parent = node(1000, 1, "firefox", Some("/usr/lib64/firefox/firefox"), None);
         let shell_child = node(2000, 1000, "bash", Some("/usr/bin/bash"), Some("bash -i"));
@@ -1070,5 +1424,25 @@ mod tests {
             lineage_complete: None,
         };
         assert!(detect_suspicious_chain(&benign_ctx).is_none());
+    }
+
+    #[test]
+    fn memfd_detection_does_not_match_regular_paths() {
+        let context = |path: &str, unlinked| {
+            let mut process = node(123, 1, "test", Some(path), None);
+            process.executable_unlinked = unlinked;
+            ProcessContext {
+                process,
+                ancestors: Vec::new(),
+                lineage: "test (123)".to_owned(),
+                lineage_complete: None,
+            }
+        };
+        assert_eq!(
+            detect_suspicious_chain(&context("/memfd:fixture", Some(true))).map(|rule| rule.0),
+            Some("memfd_execution")
+        );
+        assert!(detect_suspicious_chain(&context("/opt/memfd:fixture", Some(false))).is_none());
+        assert!(detect_suspicious_chain(&context("/memfd:fixture", Some(false))).is_none());
     }
 }
