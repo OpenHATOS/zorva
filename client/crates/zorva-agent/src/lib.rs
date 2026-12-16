@@ -5462,6 +5462,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsaved_successful_handoff_returns_error_and_keeps_retry_state() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("state");
+        std::fs::create_dir(&parent).unwrap();
+        let config = ServiceConfig {
+            state_path: Some(parent.join("state.json")),
+            ..ServiceConfig::default()
+        };
+        let state = ServiceState::new(&config);
+        let device_id = state.inner.read().await.device.id;
+        let key = zorva_core::PolicySigningKey::generate("handoff-save").unwrap();
+        let ca = zorva_core::DeviceCa::generate().unwrap();
+        let public = STANDARD
+            .decode(state.identity_key.public_key_b64())
+            .unwrap();
+        let certificate = ca.issue_client_cert(device_id, &public, 3600).unwrap();
+        let signed = zorva_core::enrollment::sign_wireguard_bootstrap(
+            &key,
+            test_signed_bootstrap(device_id).payload,
+        )
+        .unwrap();
+        let bundle = zorva_core::EnrollmentCodeBundle {
+            api_url: "https://enroll.example".into(),
+            ca_fingerprint_sha256: "unused".into(),
+            trusted_policy_keys: vec![key.public_key()],
+            token: "unused".into(),
+        };
+        let enrolled = CsrEnrollResponse {
+            enrollment: EnrollmentState::Enrolled,
+            certificate,
+            wireguard_bootstrap: Some(signed.clone()),
+        };
+        enrollment_code::stage_pending_bootstrap(&state, &bundle, &enrolled)
+            .await
+            .unwrap();
+        let saved_parent = dir.path().join("saved");
+        std::fs::rename(&parent, &saved_parent).unwrap();
+        std::fs::write(&parent, b"not a directory").unwrap();
+        let response = enrollment_code::finish_enrollment(
+            &state,
+            bundle,
+            enrolled,
+            Ok(Some(signed.payload.private_management_url.clone())),
+            "https://enroll.example",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        {
+            let guard = state.inner.read().await;
+            assert_eq!(guard.pending_bootstrap.as_ref(), Some(&signed));
+            assert!(guard.api_url.is_none());
+        }
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::rename(&saved_parent, &parent).unwrap();
+        drop(state);
+        let reloaded = ServiceState::new(&config);
+        let guard = reloaded.inner.read().await;
+        assert_eq!(guard.pending_bootstrap.as_ref(), Some(&signed));
+        assert!(guard.api_url.is_none());
+    }
+
+    #[tokio::test]
     async fn successful_management_bootstrap_survives_restart_and_rejects_tampering() {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         let dir = std::env::temp_dir().join(format!("zorva-management-{}", uuid::Uuid::new_v4()));

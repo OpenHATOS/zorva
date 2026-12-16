@@ -117,6 +117,11 @@ pub(super) async fn finish_enrollment(
     bootstrap: Result<Option<String>, String>,
     api_url: &str,
 ) -> Response {
+    let completed_bootstrap = if matches!(&bootstrap, Ok(Some(_))) {
+        enrolled.wireguard_bootstrap.clone()
+    } else {
+        None
+    };
     let mut guard = state.inner.write().await;
     if guard.isolation_active {
         return crate::isolation_configuration_conflict();
@@ -156,7 +161,13 @@ pub(super) async fn finish_enrollment(
         last_sync: guard.last_sync,
     };
     drop(guard);
-    state.persist_current().await;
+    if let Some(signed) = &completed_bootstrap {
+        if let Err(detail) = persist_completed_handoff(state, signed).await {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, detail);
+        }
+    } else {
+        state.persist_current().await;
+    }
     if let Err(detail) = bootstrap {
         return error(
             StatusCode::BAD_GATEWAY,
@@ -164,6 +175,27 @@ pub(super) async fn finish_enrollment(
         );
     }
     (StatusCode::OK, Json(snapshot)).into_response()
+}
+
+async fn persist_completed_handoff(
+    state: &ServiceState,
+    signed: &zorva_core::enrollment::SignedWireGuardBootstrap,
+) -> Result<(), &'static str> {
+    if let Err(error) = state.persist_state_checked(true).await {
+        tracing::warn!(%error, "could not save completed management handoff");
+        let mut guard = state.inner.write().await;
+        if guard.management_bootstrap.as_ref() == Some(signed) {
+            guard.api_url = None;
+            guard.pending_bootstrap = Some(signed.clone());
+            guard.management_bootstrap = None;
+            guard.device.status.facts.insert(
+                "wireguard_bootstrap".to_owned(),
+                "failed: could not save completed handoff".to_owned(),
+            );
+        }
+        return Err("Could not save the completed handoff; retry enrollment.");
+    }
+    Ok(())
 }
 
 async fn stage_if_needed(
@@ -312,7 +344,9 @@ async fn retry_pending_bootstrap(
                 last_sync: guard.last_sync,
             };
             drop(guard);
-            state.persist_current().await;
+            if let Err(detail) = persist_completed_handoff(state, pending).await {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, detail);
+            }
             (StatusCode::OK, Json(snapshot)).into_response()
         }
         Err(detail) => {
