@@ -242,6 +242,8 @@ struct PersistedState {
     last_policy_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_sync: Option<DateTime<Utc>>,
+    #[serde(default)]
+    revoked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_management_peer: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -268,6 +270,7 @@ impl PersistedState {
             active_bundle: None,
             last_policy_sequence: 0,
             last_sync: None,
+            revoked: false,
             last_management_peer: None,
             code_policy_keys: Vec::new(),
             pending_bootstrap: None,
@@ -321,6 +324,7 @@ impl InnerState {
             active_bundle: self.active_bundle.clone(),
             last_policy_sequence: self.last_policy_sequence,
             last_sync: self.last_sync,
+            revoked: self.device.enrollment == EnrollmentState::Revoked,
             last_management_peer: self.last_management_peer,
             code_policy_keys: self.code_policy_keys.clone(),
             pending_bootstrap: self.pending_bootstrap.clone(),
@@ -507,7 +511,11 @@ impl ServiceState {
                 api_url.is_some() && saved.api_url == api_url && active_bundle.is_some()
             })
             .and_then(|saved| saved.last_sync);
-        let enrollment = if config.platform == Platform::Windows && last_sync.is_some() {
+        let revoked = persisted
+            .is_some_and(|saved| saved.revoked && api_url.is_some() && saved.api_url == api_url);
+        let enrollment = if revoked {
+            EnrollmentState::Revoked
+        } else if config.platform == Platform::Windows && last_sync.is_some() {
             EnrollmentState::Enrolled
         } else {
             enrollment
@@ -2922,6 +2930,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
             let status = resp.status().as_u16();
             if status == StatusCode::FORBIDDEN.as_u16() {
                 state.inner.write().await.device.enrollment = EnrollmentState::Revoked;
+                state.persist_state(false).await;
                 mesh_runtime::clear(state, false).await;
             }
             if status >= 500 || status == 408 || status == 429 {
@@ -3190,6 +3199,7 @@ fn persist_verified_policy(
         snapshot.active_bundle = Some(bundle.clone());
         snapshot.last_policy_sequence = sequence;
         snapshot.last_sync = Some(synced_at);
+        snapshot.revoked = false;
         snapshot.last_management_peer = verified_peer.or(guard.last_management_peer);
         state.write_snapshot(path, &snapshot).map_err(|error| {
             tracing::warn!(%error, "could not save the verified policy");
@@ -4976,6 +4986,13 @@ mod tests {
             assert_eq!(guard.device.enrollment, EnrollmentState::Enrolled);
             assert_eq!(guard.device.spec.policies["revision"], "3");
         }
+        state.state_path = Some(path);
+        state.inner.write().await.device.enrollment = EnrollmentState::Revoked;
+        state.persist_state_checked(false).await.unwrap();
+        assert_eq!(
+            test_state(&config).inner.read().await.device.enrollment,
+            EnrollmentState::Revoked
+        );
     }
 
     #[tokio::test]

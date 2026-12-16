@@ -703,7 +703,7 @@ pub(crate) fn start(store: DeviceStore, master_key: [u8; 32]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{AppState, alerts::StoredAlertChannel};
     use axum::{Router, http::StatusCode, routing::post};
@@ -727,7 +727,10 @@ mod tests {
         }
     }
 
-    async fn pending_noncompliance_count(store: &DeviceStore, device: zorva_core::DeviceId) -> i64 {
+    pub(crate) async fn pending_noncompliance_count(
+        store: &DeviceStore,
+        device: zorva_core::DeviceId,
+    ) -> i64 {
         let prefix = format!("non_compliant:{device}:");
         match store {
             DeviceStore::Memory(mem) => i64::try_from(mem.read().await.alerts.scheduled.values()

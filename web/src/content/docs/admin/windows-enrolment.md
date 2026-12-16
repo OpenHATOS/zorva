@@ -82,9 +82,11 @@ After enrolment, the computer does these tasks.
   manager that answers with 401, 403, 404 or a server error keeps the reports for the next attempt.
   An older manager without the report endpoint returns 404, and the reports stay queued until the
   manager is upgraded or the reports expire.
-- `zorva-cli status` shows how many reports wait for the manager and how many were lost. A loss
-  means that the manager does not have that report. Check the device status on the manager after
-  it reconnects.
+- `zorva-cli status` shows how many reports wait for the manager and how many were lost. The count includes
+  failed saves and reports discarded without a recorded acknowledgement. If the acknowledgement
+  was lost, the manager can already have the report. Check report history after reconnection.
+  Failed saves count in memory until the next successful queue write. A restart before that
+  write can reset this part of the count.
 
 ## Review reports after a connection failure
 

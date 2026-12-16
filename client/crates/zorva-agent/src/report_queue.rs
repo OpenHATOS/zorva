@@ -43,7 +43,25 @@ const BACKOFF_BASE: Duration = Duration::seconds(60);
 const BACKOFF_CAP: Duration = Duration::seconds(3600);
 
 /// Serializes queue access within this process.
-static QUEUE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static QUEUE_LOCK: tokio::sync::Mutex<PendingLosses> =
+    tokio::sync::Mutex::const_new(PendingLosses(std::collections::BTreeMap::new()));
+
+/// Counts enqueue failures while the data directory is unavailable. Successful writes
+/// fold this count into the durable total without counting the old queue a second time.
+struct PendingLosses(std::collections::BTreeMap<PathBuf, u64>);
+
+impl PendingLosses {
+    fn count(&self, path: &Path) -> u64 {
+        self.0.get(path).copied().unwrap_or_default()
+    }
+
+    fn save(&mut self, path: &Path, queue: &mut ReportQueue) -> Result<(), QueueError> {
+        queue.dropped_total = queue.dropped_total.saturating_add(self.count(path));
+        queue.save(path)?;
+        self.0.remove(path);
+        Ok(())
+    }
+}
 
 /// Errors that stop a queue operation. The file is never overwritten after one of these.
 #[derive(Debug, thiserror::Error)]
@@ -188,7 +206,7 @@ impl ReportQueue {
         {
             return false;
         }
-        report.dropped_before = self.dropped_total;
+        report.dropped_before = report.dropped_before.saturating_add(self.dropped_total);
         let position = self
             .reports
             .partition_point(|queued| queued.observed_at <= report.observed_at);
@@ -356,14 +374,20 @@ pub(crate) async fn enqueue_status(
     status: &DeviceStatus,
     now: DateTime<Utc>,
 ) -> Result<(), QueueError> {
-    let _guard = QUEUE_LOCK.lock().await;
-    let mut queue = ReportQueue::load(path)?;
-    queue.push(
-        scope,
-        DeviceReport::from_status(Uuid::new_v4(), status, 0),
-        now,
-    );
-    queue.save(path)
+    let mut pending = QUEUE_LOCK.lock().await;
+    let outcome = ReportQueue::load(path).and_then(|mut queue| {
+        queue.push(
+            scope,
+            DeviceReport::from_status(Uuid::new_v4(), status, pending.count(path)),
+            now,
+        );
+        pending.save(path, &mut queue)
+    });
+    if outcome.is_err() {
+        let count = pending.0.entry(path.to_owned()).or_default();
+        *count = count.saturating_add(1);
+    }
+    outcome
 }
 
 /// Sends the oldest queued reports once, if the backoff allows it.
@@ -390,14 +414,14 @@ where
     static DELIVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _delivery = DELIVERY.lock().await;
     let reports = {
-        let _guard = QUEUE_LOCK.lock().await;
+        let mut pending = QUEUE_LOCK.lock().await;
         if !path.exists() {
             return Ok(DeliveryReport::default());
         }
         let mut queue = ReportQueue::load(path)?;
         queue.bind(scope);
         queue.prune_expired(now);
-        queue.save(path)?;
+        pending.save(path, &mut queue)?;
         if queue.is_empty() || !queue.is_due(now) {
             return Ok(DeliveryReport::default());
         }
@@ -409,7 +433,7 @@ where
         reports,
     })
     .await;
-    let _guard = QUEUE_LOCK.lock().await;
+    let mut pending = QUEUE_LOCK.lock().await;
     let mut queue = ReportQueue::load(path)?;
     if queue.scope.as_ref() != Some(scope) {
         return Ok(DeliveryReport::default());
@@ -438,7 +462,7 @@ where
         }
     };
 
-    queue.save(path)?;
+    pending.save(path, &mut queue)?;
     Ok(result)
 }
 
@@ -467,14 +491,18 @@ pub(crate) async fn status_for(state_path: Option<&Path>) -> ReportQueueStatus {
     let Some(state_path) = state_path else {
         return ReportQueueStatus::default();
     };
-    let _guard = QUEUE_LOCK.lock().await;
-    match ReportQueue::load(&queue_path(state_path)) {
+    let pending = QUEUE_LOCK.lock().await;
+    let mut status = match ReportQueue::load(&queue_path(state_path)) {
         Ok(queue) => queue.status(),
         Err(error) => {
             tracing::warn!(%error, "could not read the device report queue");
             ReportQueueStatus::default()
         }
-    }
+    };
+    status.dropped_total = status
+        .dropped_total
+        .saturating_add(pending.count(&queue_path(state_path)));
+    status
 }
 
 /// Delivers queued reports for the device and manager, if any are due.
@@ -972,6 +1000,31 @@ mod tests {
         assert!(!queue_path(&state).exists());
     }
 
+    #[tokio::test]
+    async fn failed_enqueue_loss_is_visible_and_saved_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked").join(QUEUE_FILE_NAME);
+        let state = path.with_file_name("state.json");
+        let status: DeviceStatus = serde_json::from_value(serde_json::json!({
+            "os_version": "Windows", "compliant": false, "last_seen": now()
+        }))
+        .unwrap();
+        let parent = path.parent().unwrap();
+        std::fs::write(parent, "occupied").unwrap();
+        assert!(
+            enqueue_status(&path, &scope(), &status, now())
+                .await
+                .is_err()
+        );
+        assert_eq!(status_for(Some(&state)).await.dropped_total, 1);
+        std::fs::remove_file(parent).unwrap();
+        enqueue_status(&path, &scope(), &status, now())
+            .await
+            .unwrap();
+        assert_eq!(ReportQueue::load(&path).unwrap().dropped_total(), 1);
+        assert_eq!(status_for(Some(&state)).await.dropped_total, 1);
+    }
+
     #[test]
     fn a_windows_device_queues_a_compact_report_and_shows_it_in_status() {
         let dir = tempfile::tempdir().unwrap();
@@ -979,7 +1032,7 @@ mod tests {
         let status: DeviceStatus = serde_json::from_value(serde_json::json!({
             "os_version": "Windows 11",
             "compliant": false,
-            "last_seen": "2026-12-16T11:30:00Z",
+            "last_seen": Utc::now(),
             "facts": {"profile_path": "C:/Users/example/Documents"},
             "check_results_complete": true,
             "check_policy_fingerprint": "sha256:queued",

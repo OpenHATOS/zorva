@@ -23,11 +23,11 @@ use zorva_core::device_report::{
 };
 use zorva_core::{CheckId, CheckResult, DeviceId, DeviceState, ResolvedCheck};
 
-use crate::checks_store;
 use crate::{
     ApiError, AppState, DeviceStore, alerts, check_results_match_policy, exceptions, fleet,
     parse_device_id, raw_device, require_device_tls_identity, tls,
 };
+use crate::{alert_schedule, checks_store};
 
 /// Most history entries returned for one device.
 const HISTORY_LIMIT: usize = 100;
@@ -59,6 +59,7 @@ pub(crate) struct DeviceReportHistoryEntry {
 /// The fields of the current device status that a report can change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatusUpdate {
+    applied_policy_sequence: Option<u64>,
     last_seen: DateTime<Utc>,
     state: DeviceState,
     compliant: bool,
@@ -157,6 +158,7 @@ async fn ingest_one(
         DeviceState::Stale
     };
     let update = StatusUpdate {
+        applied_policy_sequence: report.applied_policy_sequence,
         last_seen: report.observed_at,
         state: state_value,
         compliant: state_value == DeviceState::Compliant,
@@ -191,6 +193,7 @@ type Recorded = (ReportOutcome, Vec<checks_store::CheckTransition>);
 
 impl StatusUpdate {
     fn apply(self, status: &mut DeviceStatus) {
+        status.applied_policy_sequence = self.applied_policy_sequence;
         status.last_seen = self.last_seen;
         status.state = self.state;
         status.compliant = self.compliant;
@@ -207,12 +210,8 @@ fn record_memory(
     received_at: DateTime<Utc>,
     update: StatusUpdate,
 ) -> Result<Recorded, ApiError> {
-    let status = &mut guard
-        .devices
-        .get_mut(&id)
-        .ok_or(ApiError::Internal)?
-        .record
-        .status;
+    let device = guard.devices.get_mut(&id).ok_or(ApiError::Internal)?;
+    let status = &mut device.record.status;
     let history = guard.device_reports.entry(id).or_default();
     if history.iter().any(|row| row.report_id == report.report_id) {
         return Ok((ReportOutcome::Duplicate, Vec::new()));
@@ -226,6 +225,25 @@ fn record_memory(
     });
     if !applied {
         return Ok((ReportOutcome::Recorded, Vec::new()));
+    }
+    let previous = device.last_confirmed_check_state.unwrap_or(status.state);
+    let confirmed = if update.check_results_complete {
+        update.state
+    } else {
+        previous
+    };
+    device.last_confirmed_check_state = Some(confirmed);
+    if previous != confirmed {
+        if confirmed == DeviceState::NonCompliant {
+            alert_schedule::enqueue_noncompliant_memory(
+                &mut guard.alerts,
+                id,
+                device.policy_sequence,
+                received_at,
+            );
+        } else if previous == DeviceState::NonCompliant {
+            alert_schedule::cancel_noncompliant_memory(&mut guard.alerts, id, received_at);
+        }
     }
     update.apply(status);
     let results = status.check_results.clone();
@@ -252,8 +270,8 @@ async fn record_postgres(
     update: StatusUpdate,
 ) -> Result<Recorded, ApiError> {
     let mut tx = pool.begin().await.map_err(|e| database_error(&e))?;
-    let SqlJson(mut status) = sqlx::query_scalar::<_, SqlJson<DeviceStatus>>(
-        "SELECT status FROM devices WHERE id = $1 FOR UPDATE",
+    let (SqlJson(mut status), previous, sequence) = sqlx::query_as::<_, (SqlJson<DeviceStatus>, String, i64)>(
+        "SELECT status, COALESCE(status->>'_last_confirmed_check_state', status->>'state'), policy_sequence FROM devices WHERE id = $1 FOR UPDATE",
     )
     .bind(id.as_uuid())
     .fetch_one(&mut *tx)
@@ -290,9 +308,28 @@ async fn record_postgres(
             .await
             .map_err(|e| database_error(&e))?;
         }
-        sqlx::query("UPDATE devices SET status = $2, updated_at = now() WHERE id = $1")
+        let confirmed = if status.check_results_complete == Some(true) {
+            status.state.as_str()
+        } else {
+            &previous
+        };
+        if previous != confirmed {
+            if confirmed == "non_compliant" {
+                alert_schedule::enqueue_noncompliant_postgres(
+                    &mut tx,
+                    id,
+                    u64::try_from(sequence).map_err(|_| ApiError::Internal)?,
+                    received_at,
+                )
+                .await?;
+            } else if previous == "non_compliant" {
+                alert_schedule::cancel_noncompliant_postgres(&mut tx, id, received_at).await?;
+            }
+        }
+        sqlx::query("UPDATE devices SET status = jsonb_set($2::jsonb, '{_last_confirmed_check_state}', to_jsonb($3::text), true), updated_at = now() WHERE id = $1")
             .bind(id.as_uuid())
-            .bind(SqlJson(status))
+            .bind(SqlJson(&status))
+            .bind(confirmed)
             .execute(&mut *tx)
             .await
             .map_err(|e| database_error(&e))?;
@@ -677,11 +714,63 @@ mod tests {
         assert!(matches!(error, ApiError::NotFound(_)));
     }
 
+    async fn alert_lifecycle(state: &AppState) {
+        use crate::alert_schedule::tests::pending_noncompliance_count;
+        let app = build_router(state.clone(), &[]);
+        let (id, _) = synced_device(state, &app).await;
+        let fp = fingerprint(state, id).await;
+        for (minute, verdict, expected) in [
+            (1, DeviceState::NonCompliant, 1),
+            (2, DeviceState::Stale, 1),
+            (3, DeviceState::Compliant, 0),
+        ] {
+            let now = Utc::now();
+            let evidence = report(minute.into(), at(9, minute), &fp, CheckStatus::Pass);
+            let update = StatusUpdate {
+                last_seen: evidence.observed_at,
+                applied_policy_sequence: Some(2),
+                state: verdict,
+                compliant: verdict == DeviceState::Compliant,
+                check_results_complete: verdict != DeviceState::Stale,
+                check_policy_fingerprint: Some(fp.clone()),
+                check_results: Vec::new(),
+            };
+            match &state.store {
+                DeviceStore::Memory(mem) => {
+                    record_memory(&mut *mem.write().await, id, &evidence, now, update)
+                }
+                DeviceStore::Postgres(pool) => {
+                    record_postgres(pool, id, &evidence, now, update).await
+                }
+            }
+            .unwrap();
+            assert_eq!(
+                pending_noncompliance_count(&state.store, id).await,
+                expected
+            );
+            let active = alert_schedule::scheduled_source_current(
+                &state.store,
+                &format!("non_compliant:{id}"),
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            assert_eq!(active, Some(expected == 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_report_preserves_pending_noncompliance_until_recovery() {
+        alert_lifecycle(&AppState::default()).await;
+    }
+
     async fn simultaneous_retries(state: &AppState) {
         let app = build_router(state.clone(), &[]);
         let (device, _) = synced_device(state, &app).await;
         let fp = fingerprint(state, device).await;
-        let latest = report(72, at(9, 0), &fp, CheckStatus::Fail);
+        let mut latest = report(72, at(9, 0), &fp, CheckStatus::Fail);
+        latest.applied_policy_sequence = Some(2);
         let older = report(71, at(8, 55), &fp, CheckStatus::Pass);
         let now = Utc::now();
         let (first, second, delayed) = tokio::join!(
@@ -694,6 +783,8 @@ mod tests {
         assert!(outcomes.contains(&ReportOutcome::Applied));
         assert_ne!(delayed.unwrap(), ReportOutcome::Duplicate);
         assert_eq!(history_ids(state, device).await.len(), 2);
+        let current = raw_device(&state.store, device).await.unwrap();
+        assert_eq!(current.status.applied_policy_sequence, Some(2));
         assert_eq!(
             current_check(state, device).await,
             (at(9, 0), vec![CheckStatus::Fail])
@@ -713,6 +804,7 @@ mod tests {
             .await
             .unwrap();
         simultaneous_retries(&state).await;
+        alert_lifecycle(&state).await;
         let app = build_router(state.clone(), &[]);
         let (device, peer) = synced_device(&state, &app).await;
         let fp = fingerprint(&state, device).await;
