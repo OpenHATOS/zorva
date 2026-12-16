@@ -657,13 +657,29 @@ pub(crate) async fn get_device_assignment(
     Ok(Json(assignment))
 }
 
+// Windows catalogs have no Linux definitions. Keep those entries for exclusion.
+// The server validates Windows parameters against its own baseline.
+fn resolve_for_device(
+    facts: &zorva_core::assignment_compat::DeviceFacts,
+    pack: &CheckPack,
+    overrides: &[CheckOverride],
+    catalog: &BTreeMap<CheckId, CheckDefinition>,
+) -> Result<Vec<ResolvedCheck>, ApiError> {
+    if facts.platform() == zorva_core::Platform::Windows {
+        resolve_checks(pack, overrides, &BTreeMap::new())
+    } else {
+        resolve_checks(pack, overrides, catalog)
+    }
+}
+
 /// `POST /api/v1/devices/{id}/assignment/preview`
 #[utoipa::path(post, path = "/api/v1/devices/{id}/assignment/preview", security(("admin_session" = [])),
-    params(("id" = String, Path, format = "uuid", description = "Device identifier")),
+    params(("id" = String, Path, format = "uuid", description = "Device identifier"), ("x-csrf-token" = String, Header, description = "Session CSRF token")),
     request_body = crate::api_schema::DeviceAssignmentRequestSchema, responses(
         (status = 200, description = "Checks the device would receive and the checks it would not, with reasons. Nothing is saved.", body = crate::api_schema::AssignmentPreviewSchema),
         (status = 400, description = "Invalid device identifier"),
         (status = 401, description = "Missing administrator session"),
+        (status = 403, description = "Missing or invalid CSRF token or insufficient permissions"),
         (status = 404, description = "Device or pack not found"),
         (status = 422, description = "Invalid override or parameters"),
         (status = 500, description = "Database failure")
@@ -678,7 +694,7 @@ pub(crate) async fn preview_device_assignment(
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);
     let facts = agent_details::device_facts(&state.store, device_id).await?;
-    let (pack, resolved) = match &state.store {
+    let (pack, mut resolved) = match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
             if !guard.devices.contains_key(&device_id) {
@@ -696,7 +712,7 @@ pub(crate) async fn preview_device_assignment(
                 .device_catalogs
                 .get(&device_id)
                 .unwrap_or(&guard.checks.catalog);
-            let resolved = resolve_checks(&pack, &req.overrides, catalog)?;
+            let resolved = resolve_for_device(&facts, &pack, &req.overrides, catalog)?;
             (pack, resolved)
         }
         DeviceStore::Postgres(pool) => {
@@ -705,10 +721,12 @@ pub(crate) async fn preview_device_assignment(
                 .await?
                 .pack;
             let catalog = checks_store::postgres_device_catalog(&mut connection, device_id).await?;
-            let resolved = resolve_checks(&pack, &req.overrides, &catalog)?;
+            let resolved = resolve_for_device(&facts, &pack, &req.overrides, &catalog)?;
             (pack, resolved)
         }
     };
+    let current = crate::raw_device(&state.store, device_id).await?;
+    retain_matching_confirmations(&current.spec.checks, &mut resolved);
     let review = review_checks(&facts, &resolved);
     let policy_fingerprint = review.fingerprint().map_err(|_| ApiError::Internal)?;
     Ok(Json(AssignmentPreview {
@@ -768,8 +786,8 @@ pub(crate) async fn assign_device_pack(
                 .device_catalogs
                 .get(&device_id)
                 .unwrap_or(&guard.checks.catalog);
-            let mut resolved = resolve_checks(&pack.pack, &req.overrides, catalog)?;
             let facts = agent_details::device_facts_in(&guard, device_id)?;
+            let mut resolved = resolve_for_device(&facts, &pack.pack, &req.overrides, catalog)?;
             let excluded_checks = review_checks(&facts, &resolved).excluded;
 
             if let Some(stored) = guard.devices.get_mut(&device_id) {
@@ -863,8 +881,8 @@ pub(crate) async fn assign_postgres_pack_on(
     let pack = load_postgres_pack(connection, &request.pack_id).await?.pack;
     let mut spec = lock_device_spec(connection, device_id).await?;
     let catalog = checks_store::postgres_device_catalog(&mut *connection, device_id).await?;
-    let mut resolved = resolve_checks(&pack, &request.overrides, &catalog)?;
     let facts = agent_details::device_facts_pg(&mut *connection, device_id).await?;
+    let mut resolved = resolve_for_device(&facts, &pack, &request.overrides, &catalog)?;
     let excluded_checks = review_checks(&facts, &resolved).excluded;
     retain_matching_confirmations(&spec.checks, &mut resolved);
     spec.checks.clone_from(&resolved);
@@ -1647,6 +1665,7 @@ mod windows_assignment_tests {
         let mut req = build_test_sync_req(device, "windows-fixture");
         req.platform = Platform::Windows;
         req.status.agent = Some(windows_details(edition, build));
+        req.check_catalog = windows_baseline::definitions();
         let response = test_sync(app, peer, &req).await;
         assert_eq!(response.status(), StatusCode::OK);
     }
@@ -1663,6 +1682,33 @@ mod windows_assignment_tests {
             .record
             .spec
             .clone()
+    }
+
+    #[tokio::test]
+    async fn windows_catalog_allows_mixed_assignment_preview_and_save() {
+        let (state, pro, _, _) = mixed_devices().await;
+        let mut request = baseline_request();
+        request.overrides.push(
+            serde_json::from_value(serde_json::json!({"check_id": "firewall.enabled"})).unwrap(),
+        );
+        let Json(preview) = preview_device_assignment(
+            State(state.clone()),
+            Path(pro.to_string()),
+            Json(request.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.compatible_checks.len(), 4);
+        assert_eq!(preview.excluded_checks.len(), 1);
+        let Json(saved) = assign_device_pack(
+            State(state),
+            Extension(owner_session()),
+            Path(pro.to_string()),
+            Json(request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.excluded_checks, preview.excluded_checks);
     }
 
     #[tokio::test]

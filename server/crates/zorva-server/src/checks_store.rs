@@ -670,7 +670,10 @@ pub(crate) async fn get_device_check_history(
 pub(crate) async fn get_fleet_compliance(
     State(state): State<AppState>,
 ) -> Result<Json<FleetComplianceReport>, ApiError> {
-    let (input, catalog) = build_compliance_report_input(&state).await?;
+    let (input, mut catalog) = build_compliance_report_input(&state).await?;
+    for definition in zorva_core::windows_baseline::definitions() {
+        catalog.insert(definition.id.clone(), definition);
+    }
     let mut counts = FleetStateCounts::default();
     let mut failing_counts = BTreeMap::<CheckId, usize>::new();
     for device in &input.devices {

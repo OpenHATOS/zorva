@@ -738,8 +738,44 @@ impl ServiceState {
         }
     }
 
+    /// Retry a transient identity failure without requiring another server connection.
+    async fn retry_windows_identity(&self) {
+        use zorva_core::assignment_compat::ExclusionReason;
+        let retry = self
+            .inner
+            .read()
+            .await
+            .policy_exclusions
+            .iter()
+            .any(|e| e.reason == ExclusionReason::UnknownBuildIdentity);
+        if !retry {
+            return;
+        }
+        if let Ok(Some(details)) = tokio::task::spawn_blocking(local_windows_details).await {
+            self.restore_windows_checks(&details).await;
+        }
+    }
+
+    async fn restore_windows_checks(&self, details: &zorva_core::AgentDetails) {
+        if details.build.is_none() || details.edition.is_none() {
+            return;
+        }
+        let keys = self.effective_policy_keyring().await;
+        let mut guard = self.inner.write().await;
+        // The bundle may have changed while the probe ran. Only use the current one.
+        let Some(bundle) = guard.active_bundle.as_ref() else {
+            return;
+        };
+        if let Ok(payload) = keys.verify(bundle, guard.device.id, 0, Utc::now())
+            && payload.sequence == guard.last_policy_sequence
+        {
+            guard.apply_signed_policy(payload.spec, Some(details));
+        }
+    }
+
     /// Evaluates all registered policy reconcilers against the active verified [`DeviceSpec`].
     pub async fn reconcile_now(&self) -> ReconciliationReport {
+        self.retry_windows_identity().await;
         self.apply_protection_policy().await;
         if self.apply_package_remediation {
             let (spec, packages) = {
@@ -4748,7 +4784,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
 
-    fn sign_test_bundle(
+    pub(super) fn sign_test_bundle(
         signing_key: &zorva_core::PolicySigningKey,
         device_id: DeviceId,
         sequence: u64,
@@ -6287,6 +6323,36 @@ mod windows_policy_split_tests {
     const FIREWALL: &str = "windows.firewall.enabled";
     const DEFENDER: &str = "windows.defender.realtime";
     const DISK: &str = "windows.disk.protected";
+
+    #[tokio::test]
+    async fn windows_identity_recovery_restores_verified_checks_offline() {
+        let key = zorva_core::PolicySigningKey::generate("recovery").unwrap();
+        let state = ServiceState::new(&ServiceConfig {
+            platform: Platform::Windows,
+            trusted_policy_keys: vec![key.public_key()],
+            ..ServiceConfig::default()
+        });
+        let spec = DeviceSpec {
+            checks: vec![check(FIREWALL, CheckMode::Report)],
+            ..DeviceSpec::default()
+        };
+        {
+            let mut guard = state.inner.write().await;
+            guard.last_policy_sequence = 2;
+            guard.active_bundle = Some(super::tests::sign_test_bundle(
+                &key,
+                guard.device.id,
+                2,
+                spec.clone(),
+            ));
+            guard.apply_signed_policy(spec.clone(), None);
+            assert_eq!(guard.managed_checks, []);
+        }
+        state
+            .restore_windows_checks(&details("Professional", 22631))
+            .await;
+        assert_eq!(state.inner.read().await.managed_checks, spec.checks);
+    }
 
     fn ids(checks: &[ResolvedCheck]) -> Vec<&str> {
         checks.iter().map(|c| c.check_id.as_str()).collect()

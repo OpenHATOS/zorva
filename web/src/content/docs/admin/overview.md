@@ -536,8 +536,8 @@ device is isolated or released. Use the signed commands above for remote action.
 
 The agent checks its own capabilities before it acts on a signed host isolation command. A
 Windows agent refuses the command and returns a failed result. A Linux agent keeps the
-enforcement that earlier releases allowed. Refused commands are recorded in the administrator
-audit log with the action `remote_command_denied`.
+enforcement that earlier releases allowed. The server records an enqueue refusal in the administrator
+audit log as `remote_command_denied`. For an agent refusal, see the failed result in the device command list.
 
 ### Register a mesh node
 

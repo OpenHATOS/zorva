@@ -6215,6 +6215,15 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -6243,6 +6252,9 @@
           },
           "401": {
             "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Missing or invalid CSRF token or insufficient permissions"
           },
           "404": {
             "description": "Device or pack not found"

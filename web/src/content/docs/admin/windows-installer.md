@@ -110,7 +110,7 @@ management server returns `422` when you try to queue one for a Windows
 device, even if the device claims the capability. Check re-evaluation remains
 available. See "Agent capabilities and command refusals" in the administrator overview.
 
-The server records each refused command in the administrator audit log with the action
+The server records each command it refuses to queue in the administrator audit log with the action
 `remote_command_denied`. The agent also refuses host isolation for Windows. It returns a failed
 result that starts with "Refused". The device command list shows that result.
 
@@ -160,6 +160,7 @@ Use the pack `windows-baseline` to assign the baseline to one device with `PUT /
 Use the group pack field of `POST /api/v1/groups` to assign it to a group. The pack is report only.
 
 Preview the result before you save an assignment. A preview saves nothing.
+Include the session CSRF token in the `x-csrf-token` header for POST and PUT requests.
 
 - For one device, send the same body to `POST /api/v1/devices/{id}/assignment/preview`.
 - For a group, read `GET /api/v1/groups/{group_id}/assignment-preview`. It lists each member device.
