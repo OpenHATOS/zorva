@@ -222,7 +222,7 @@ impl ProcessLineageCache {
                     exe: filename.map(ToOwned::to_owned),
                     executable_unlinked: None,
                     cmdline: None,
-                    sha256: filename.and_then(|path| self.hash_executable(path)),
+                    sha256: None,
                     started_at: Timestamp::now(),
                 }
             });
@@ -236,7 +236,7 @@ impl ProcessLineageCache {
             exe: filename.map(ToOwned::to_owned),
             executable_unlinked: None,
             cmdline: None,
-            sha256: filename.and_then(|path| self.hash_executable(path)),
+            sha256: None,
             started_at: Timestamp::now(),
         };
 
@@ -251,12 +251,6 @@ impl ProcessLineageCache {
         {
             node.exe = Some(path.to_owned());
         }
-        if node.sha256.is_none()
-            && let Some(ref exe) = node.exe
-        {
-            node.sha256 = self.hash_executable(exe);
-        }
-
         let fallback_node = node.clone();
         self.upsert(node);
         self.build_context(pid).unwrap_or_else(|| {
@@ -458,9 +452,9 @@ fn read_proc_node(
     let executable_unlinked = std::fs::metadata(&proc_exe_path)
         .ok()
         .map(|metadata| metadata.nlink() == 0);
-    let sha256 = cache
-        .hash_executable(&proc_exe_path)
-        .or_else(|| exe.as_deref().and_then(|p| cache.hash_executable(p)));
+    // A pathname may have been replaced after exec. Only hash the executable
+    // referenced by the process, and leave the digest unknown if it is gone.
+    let sha256 = cache.hash_executable(&proc_exe_path);
 
     Some(ProcessNode {
         pid,
@@ -900,6 +894,15 @@ mod tests {
             detect_suspicious_chain(&ctx).map(|rule| rule.0),
             Some("unlinked_executable")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exited_process_does_not_borrow_a_digest_from_its_former_path() {
+        let mut cache = ProcessLineageCache::new();
+        let context = cache.on_exec(u32::MAX, Some("/usr/bin/true"), Some("true"));
+        assert_eq!(context.process.exe.as_deref(), Some("/usr/bin/true"));
+        assert_eq!(context.process.sha256, None);
     }
 
     #[test]

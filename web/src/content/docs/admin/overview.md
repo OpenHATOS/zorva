@@ -601,6 +601,8 @@ chains. Root can read recent events and tracked processes through
 `/v1/protect/events` and `/v1/protect/processes` on the agent’s Unix socket.
 When protection event sync is enabled, the management server receives the
 suspicious process alert. Process arguments and lineage stay local.
+Executable digests are collected from the running process when available. If
+the process cannot be inspected, the digest is left unknown.
 
 When the monitor inspects an execution, it reports an executable with no
 remaining filesystem links as a high-severity observation. This depends on
