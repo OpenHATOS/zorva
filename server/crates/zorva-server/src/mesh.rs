@@ -1758,6 +1758,32 @@ mod tests {
                     .unwrap();
             }
         }
+        let mut sync = crate::tests::build_test_sync_req(first, &first_label);
+        sync.status.check_results = vec![CheckResult {
+            check_id: grant.posture.require_checks[0].clone(),
+            status: CheckStatus::Unknown,
+            mode: CheckMode::Report,
+            enforcement: EnforcementOutcome::NotAttempted,
+            summary: "Unavailable".to_owned(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: now,
+            duration_ms: 0,
+        }];
+        crate::tests::assign_test_result_policy(&state, &mut sync).await;
+        assert_eq!(
+            crate::tests::test_sync(&app, peer, &sync).await.status(),
+            StatusCode::OK
+        );
+        sqlx::query("UPDATE check_results SET status_since = $2 WHERE device_id = $1")
+            .bind(first.as_uuid())
+            .bind(now - chrono::Duration::hours(25))
+            .execute(pool)
+            .await
+            .unwrap();
+        let (posture, _, _) = postgres_posture(&state.store, first, now).await.unwrap();
+        assert_eq!(posture.state, DeviceState::AtRisk);
+        assert!(!posture.compliant);
         delete_grant(
             State(state.clone()),
             Extension(session.clone()),
