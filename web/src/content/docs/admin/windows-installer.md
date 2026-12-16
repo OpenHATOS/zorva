@@ -104,24 +104,33 @@ Deleting it removes the identity. The device then needs enrolment again. Do this
 
 ## Built-in Windows baseline
 
-A standalone agent without a policy file at `%ProgramData%\Zorva\agent-policy.json` uses the built-in
-Windows baseline. The baseline runs in report mode. It reads settings only and never changes them.
+A standalone agent without a local policy file uses the built-in Windows baseline. The agent looks for the
+file at `%ProgramData%\Zorva\agent-policy.json`. To use another file, set the system environment variable
+`ZORVA_LOCAL_POLICY_PATH` to the full path of that file, then restart Windows. Restrict write access to administrators. The variable
+replaces the default path. The baseline runs in report mode. It reads settings only and never changes them.
 
 | Check | Setting | Result in this release |
 | --- | --- | --- |
-| `windows.firewall.enabled` | Each firewall profile: Domain, Private and Public | Unknown |
-| `windows.defender.realtime` | Defender real-time protection and signature age | Unknown |
+| `windows.firewall.enabled` | Each firewall profile: Domain, Private and Public | Pass or Fail, read for each profile |
+| `windows.defender.realtime` | Defender antivirus, real-time protection and signature age | Pass, Fail or Unknown |
 | `windows.disk.protected` | Protection and encryption progress of the system volume | Unknown |
 | `windows.update.restart` | A restart that is pending for installed updates | Unknown |
 
-This release has no reader for these settings. Each check therefore reports Unknown, and no check reports Pass.
-Check the settings in Windows Security. The status view shows a next step for each check.
+This release reads the firewall profiles and the Defender status. It does not read the system volume
+or the restart state yet. Those two checks report Unknown until a later release reads them, so no
+computer passes them yet. The status view shows a next step for each check.
+
+- **Firewall:** Zorva reads each profile through the Windows Firewall interface. Each profile that is off is named in the result.
+- **Defender:** Zorva reads the antivirus mode, real-time protection, the antivirus state and the signature age. Signatures older than 7 days fail.
+- **Defender in passive mode:** another antivirus product may be the main protection. Zorva does not check that product, so the result is Unknown. Check that product in its own console. Unknown is not a pass, and it does not show that the computer is unprotected.
+- **Device encryption:** open Settings, then find Device encryption, and check that the system volume is protected.
+- **Restart under Windows Update:** open Settings, then Windows Update, and restart the computer when Windows Update asks for it.
 
 - **Pass:** the setting meets the baseline.
 - **Fail:** the setting does not meet the baseline. The next step says what to change.
 - **Unknown:** Zorva cannot confirm the setting. Unknown is never counted as a pass.
 - **Error:** Zorva could not read the setting, usually because the agent lacks access rights.
-- **Not applicable:** Windows Server and S mode are outside this baseline.
+- **Not applicable:** Windows Server is outside this baseline. Zorva does not support installation in S mode.
 
 The baseline targets Home, Pro and Enterprise on Windows 10 22H2 (build 19045) and Windows 11
 (build 22000 and later). These rules describe applicability. Client testing is still in progress.

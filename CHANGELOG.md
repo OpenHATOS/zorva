@@ -40,9 +40,14 @@ release.
 - Built-in Windows baseline in report mode with four checks:
   `windows.firewall.enabled`, `windows.defender.realtime`,
   `windows.disk.protected` and `windows.update.restart`. The agent applies it
-  on a standalone Windows computer without a local policy file. Every check reports
-  Unknown in this release because no native reader exists yet. Unknown is never
-  a pass. The status view shows each result with a local next step.
+  on a standalone Windows computer without a local policy file. The file path can be
+  replaced with `ZORVA_LOCAL_POLICY_PATH`. Unknown is never a pass. The status view shows
+  each result with a local next step.
+- Read-only Windows native reader for the baseline. It reads the Windows Firewall
+  state of each profile (Domain, Private and Public) and the Defender antivirus mode,
+  real-time protection, antivirus state and signature age. Defender in passive mode
+  gives Unknown. Windows Server is not applicable. Disk protection and the restart
+  state still report Unknown until a later release reads them.
 
 ### Changed
 

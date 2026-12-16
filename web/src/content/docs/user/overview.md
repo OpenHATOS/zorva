@@ -16,9 +16,11 @@ Run `zorva-cli status` to see this information again.
 If the service is unavailable, ask your administrator to check `ZorvaAgent`.
 An empty list of checks does not mean that your computer complies with policy.
 
-The built-in baseline for standalone Windows computers covers four settings including the firewall, Microsoft Defender real-time protection, encryption of the system
-drive, and a pending restart for updates. In this release Zorva cannot read these settings yet, so each check shows
-Unknown. Unknown is not a pass. Use Windows Security and Windows Update to check these settings. The status view lists the next step for each check.
+On a standalone computer, the built-in baseline checks the firewall and Microsoft Defender.
+It names each firewall profile that is off. If Defender is passive, check your other antivirus app.
+Zorva cannot confirm that app protects the computer. These checks do not change your settings.
+
+The disk and restart checks still show Unknown. Check **Device encryption** and **Windows Update** in Settings.
 
 ## Remove Zorva from a Windows computer
 

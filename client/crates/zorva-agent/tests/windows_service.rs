@@ -111,8 +111,9 @@ fn assert_offline_policy_is_applied(snapshot: &WindowsStatusSnapshot) {
 
 /// Checks the built-in baseline that starts without a policy file.
 ///
-/// This build has no native reader, so every baseline check is `Unknown`. It is
-/// never a pass, and the device is not compliant.
+/// The dedicated CI runner is Windows Server, which the baseline excludes. The native
+/// reader reads the edition, so every baseline check is `NotApplicable`. None of them
+/// is a pass, and the device is not compliant.
 fn assert_builtin_baseline_is_applied(snapshot: &WindowsStatusSnapshot) {
     assert_eq!(snapshot.schema_version, 1, "{snapshot:?}");
     assert_eq!(
@@ -135,7 +136,11 @@ fn assert_builtin_baseline_is_applied(snapshot: &WindowsStatusSnapshot) {
             .iter()
             .find(|line| line.check_id.as_str() == id)
             .unwrap_or_else(|| panic!("missing {id}: {snapshot:?}"));
-        assert_eq!(line.status, CheckStatus::Unknown, "{id}: {snapshot:?}");
+        assert_eq!(
+            line.status,
+            CheckStatus::NotApplicable,
+            "the Server runner must be excluded: {id}: {snapshot:?}"
+        );
         assert!(line.summary.is_some(), "{id}: {snapshot:?}");
         assert!(line.next_step.is_some(), "{id}: {snapshot:?}");
     }

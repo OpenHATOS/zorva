@@ -1,9 +1,9 @@
 //! Built-in Windows baseline in report mode (`windows.*` checks).
 //!
-//! The four checks read Windows state through [`WindowsEvidence`]. This build has
-//! no native reader, so [`NativeEvidence`] reports every probe as a gap and each
-//! check gives `Unknown`. The native readers for the firewall and Defender (#56)
-//! and for disk protection and restart state (#57) replace it. Typed fixtures
+//! The four checks read Windows state through [`WindowsEvidence`]. On Windows,
+//! [`NativeEvidence`] reads the edition, build, firewall profiles and Defender
+//! status through [`windows_native`]. Disk protection and the restart state
+//! have no reader yet (#57), so those checks give `Unknown`. Typed fixtures
 //! drive the same rules in tests on any host.
 //!
 //! Rules for every check:
@@ -26,6 +26,7 @@ use zorva_core::{
 
 use crate::checks::{CheckContext, CheckFuture, CheckProvider};
 use crate::host;
+use crate::windows_native;
 
 pub use zorva_core::windows_baseline::*;
 
@@ -36,6 +37,9 @@ pub enum EvidenceGap {
     NotImplemented,
     /// The reader lacks the access rights that the probe needs.
     AccessDenied,
+    /// The reader ran but could not read a usable value, for example a missing
+    /// service, a timeout or output in an unexpected form.
+    Failed,
 }
 
 /// Result of one probe: either an observation or a stated gap.
@@ -94,6 +98,8 @@ pub struct DefenderState {
     pub mode: DefenderMode,
     /// Whether real-time protection is on.
     pub realtime_on: bool,
+    /// Whether Defender antivirus is turned on.
+    pub antivirus_on: bool,
     /// Age of the signatures in days, when reported.
     pub signature_age_days: Option<u32>,
 }
@@ -156,21 +162,23 @@ pub trait WindowsEvidence: Send + Sync {
     fn update(&self) -> Probe<UpdateState>;
 }
 
-/// Reader used by this build. No native reader exists yet, so every probe is a gap.
+/// Native reader. The host, firewall and Defender probes read the device through
+/// [`windows_native`]. Disk protection and the restart state have no reader yet (#57),
+/// so their probes are gaps.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeEvidence;
 
 impl WindowsEvidence for NativeEvidence {
     fn host(&self) -> Probe<WindowsHost> {
-        Probe::Gap(EvidenceGap::NotImplemented)
+        windows_native::current().host
     }
 
     fn firewall(&self) -> Probe<Vec<FirewallProfileState>> {
-        Probe::Gap(EvidenceGap::NotImplemented)
+        windows_native::current().firewall
     }
 
     fn defender(&self) -> Probe<DefenderState> {
-        Probe::Gap(EvidenceGap::NotImplemented)
+        windows_native::current().defender
     }
 
     fn disk(&self) -> Probe<DiskState> {
@@ -231,6 +239,11 @@ fn gap_verdict(gap: EvidenceGap, what: &str) -> Verdict {
             CheckStatus::Error,
             format!("Zorva lacks access to read {what}."),
             "Run the Zorva service with its installed account, then run the check again.",
+        ),
+        EvidenceGap::Failed => Verdict::new(
+            CheckStatus::Unknown,
+            format!("Zorva could not read {what} on this computer."),
+            "Check this setting in Windows Security on this computer. Run the check again later.",
         ),
     }
 }
@@ -313,6 +326,11 @@ fn defender_verdict(probe: Probe<DefenderState>) -> Verdict {
             CheckStatus::Unknown,
             "Microsoft Defender is in passive mode.",
             "Another antivirus product may protect this computer. Check that product's own console.",
+        ),
+        DefenderMode::Active if !state.antivirus_on => Verdict::new(
+            CheckStatus::Fail,
+            "Microsoft Defender antivirus is turned off.",
+            "Turn on Microsoft Defender antivirus in Windows Security.",
         ),
         DefenderMode::Active if !state.realtime_on => Verdict::new(
             CheckStatus::Fail,
@@ -465,15 +483,26 @@ impl CheckProvider for WindowsBaselineProvider {
     ) -> CheckFuture<'a, Result<CheckResult, String>> {
         Box::pin(async move {
             let now = ctx.now();
+            // The evidence reader runs a bounded child process and blocks, so it runs on
+            // the blocking pool. It never runs on an async worker thread.
+            let evidence = Arc::clone(&self.evidence);
+            let id = check_id.as_str().to_owned();
+            let joined =
+                tokio::task::spawn_blocking(move || evaluate_check(&id, evidence.as_ref())).await;
             // Returns a fixed verdict and never an `Err`, so no raw provider text can reach the status view.
-            let verdict =
-                evaluate_check(check_id.as_str(), self.evidence.as_ref()).unwrap_or_else(|| {
-                    Verdict::new(
-                        CheckStatus::Unknown,
-                        "This provider does not run this check.",
-                        "Remove this check from the policy, or update Zorva.",
-                    )
-                });
+            let verdict = match joined {
+                Ok(Some(verdict)) => verdict,
+                Ok(None) => Verdict::new(
+                    CheckStatus::Unknown,
+                    "This provider does not run this check.",
+                    "Remove this check from the policy, or update Zorva.",
+                ),
+                Err(_) => Verdict::new(
+                    CheckStatus::Unknown,
+                    "Zorva could not evaluate this check.",
+                    "Run the check again. If it repeats, check this setting in Windows Security.",
+                ),
+            };
             Ok(result_from(check_id, verdict, now))
         })
     }
@@ -534,6 +563,7 @@ pub(crate) mod fixtures {
             defender: Probe::Observed(DefenderState {
                 mode: DefenderMode::Active,
                 realtime_on: true,
+                antivirus_on: true,
                 signature_age_days: Some(1),
             }),
             disk: Probe::Observed(DiskState {
@@ -620,6 +650,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn native_reader_on_this_build_gives_unknown_never_pass() {
         let reader = NativeEvidence;
@@ -629,6 +660,37 @@ mod tests {
             assert!(verdict.summary.contains("yet"), "{}", verdict.summary);
             assert_ne!(verdict.next_step, "");
         }
+    }
+
+    #[test]
+    fn a_failed_read_is_unknown_with_a_local_next_step() {
+        let verdict = gap_verdict(EvidenceGap::Failed, "firewall profiles");
+        assert_eq!(verdict.status, CheckStatus::Unknown);
+        assert_eq!(
+            verdict.summary,
+            "Zorva could not read firewall profiles on this computer."
+        );
+        assert_ne!(verdict.next_step, "");
+        assert_eq!(
+            firewall_verdict(Probe::Gap(EvidenceGap::Failed)).status,
+            CheckStatus::Unknown,
+            "a failed firewall read is not a pass"
+        );
+    }
+
+    #[test]
+    fn disk_and_restart_have_no_native_reader_yet() {
+        let reader = NativeEvidence;
+        assert_eq!(
+            reader.disk(),
+            Probe::Gap(EvidenceGap::NotImplemented),
+            "disk protection is read in #57"
+        );
+        assert_eq!(
+            reader.update(),
+            Probe::Gap(EvidenceGap::NotImplemented),
+            "restart state is read in #57"
+        );
     }
 
     #[test]
@@ -693,6 +755,7 @@ mod tests {
         evidence.defender = Probe::Observed(DefenderState {
             mode: DefenderMode::Passive,
             realtime_on: false,
+            antivirus_on: true,
             signature_age_days: Some(0),
         });
         assert_eq!(
@@ -704,6 +767,7 @@ mod tests {
         evidence.defender = Probe::Observed(DefenderState {
             mode: DefenderMode::Active,
             realtime_on: false,
+            antivirus_on: true,
             signature_age_days: Some(0),
         });
         assert_eq!(
@@ -714,6 +778,7 @@ mod tests {
         evidence.defender = Probe::Observed(DefenderState {
             mode: DefenderMode::Active,
             realtime_on: true,
+            antivirus_on: true,
             signature_age_days: Some(MAX_SIGNATURE_AGE_DAYS + 1),
         });
         let stale = verdict(DEFENDER_REALTIME, &evidence);
@@ -723,11 +788,29 @@ mod tests {
         evidence.defender = Probe::Observed(DefenderState {
             mode: DefenderMode::Active,
             realtime_on: true,
+            antivirus_on: true,
             signature_age_days: None,
         });
         assert_eq!(
             verdict(DEFENDER_REALTIME, &evidence).status,
             CheckStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn defender_antivirus_turned_off_fails_even_when_realtime_is_on() {
+        let mut evidence = healthy();
+        evidence.defender = Probe::Observed(DefenderState {
+            mode: DefenderMode::Active,
+            realtime_on: true,
+            antivirus_on: false,
+            signature_age_days: Some(0),
+        });
+        let result = verdict(DEFENDER_REALTIME, &evidence);
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert_eq!(
+            result.summary,
+            "Microsoft Defender antivirus is turned off."
         );
     }
 
@@ -925,6 +1008,73 @@ mod tests {
         assert_eq!(results.len(), 4);
         assert!(results.iter().all(|r| r.mode == CheckMode::Report));
         assert!(results.iter().all(|r| r.status == CheckStatus::Pass));
+    }
+
+    #[tokio::test]
+    async fn server_host_gives_not_applicable_for_every_check_through_the_engine() {
+        let mut engine = crate::checks::CheckEngine::new(StdDuration::from_secs(5));
+        engine.register(Arc::new(WindowsBaselineProvider::new(Arc::new(
+            with_edition(WindowsEdition::Server, 20348),
+        ))));
+        let ctx = CheckContext::system(BTreeMap::new());
+        let results = engine.evaluate_all(&default_checks(), &ctx).await;
+        assert_eq!(results.len(), 4);
+        for result in &results {
+            assert_eq!(
+                result.status,
+                CheckStatus::NotApplicable,
+                "{}",
+                result.check_id
+            );
+        }
+    }
+
+    /// Reader whose host probe blocks its thread, as the PowerShell reader does while it waits.
+    struct BlockingEvidence;
+
+    impl WindowsEvidence for BlockingEvidence {
+        fn host(&self) -> Probe<WindowsHost> {
+            std::thread::sleep(StdDuration::from_millis(200));
+            Probe::Gap(EvidenceGap::Failed)
+        }
+        fn firewall(&self) -> Probe<Vec<FirewallProfileState>> {
+            Probe::Gap(EvidenceGap::Failed)
+        }
+        fn defender(&self) -> Probe<DefenderState> {
+            Probe::Gap(EvidenceGap::Failed)
+        }
+        fn disk(&self) -> Probe<DiskState> {
+            Probe::Gap(EvidenceGap::Failed)
+        }
+        fn update(&self) -> Probe<UpdateState> {
+            Probe::Gap(EvidenceGap::Failed)
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_reader_runs_off_the_async_worker() {
+        let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ticker = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(StdDuration::from_millis(10)).await;
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        let mut engine = crate::checks::CheckEngine::new(StdDuration::from_secs(5));
+        engine.register(Arc::new(WindowsBaselineProvider::new(Arc::new(
+            BlockingEvidence,
+        ))));
+        let ctx = CheckContext::system(BTreeMap::new());
+        let results = engine.evaluate_all(&default_checks(), &ctx).await;
+        ticker.abort();
+        assert!(results.iter().all(|r| r.status == CheckStatus::Unknown));
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+            "the reader blocked the async worker"
+        );
     }
 
     #[tokio::test]
