@@ -206,6 +206,10 @@ jobs:
         if: steps.detect.outputs.present == 'true' && matrix.workspace == 'client'
         run: just license-boundary
 
+      - name: Check unified release dependency versions
+        if: steps.detect.outputs.present == 'true' && matrix.workspace == 'client'
+        run: python3 scripts/check-release-dependencies.py
+
   rust-windows:
     name: Rust client on Windows
     # Builds and tests the client crates that run on Windows. Linux-only

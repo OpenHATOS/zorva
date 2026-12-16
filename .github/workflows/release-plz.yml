@@ -31,6 +31,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check unified crate dependency versions
+        run: python3 scripts/check-release-dependencies.py
+
       - name: Check for publishable crates
         id: packages
         run: |
