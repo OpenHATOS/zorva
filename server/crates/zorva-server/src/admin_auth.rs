@@ -1861,7 +1861,7 @@ pub(crate) async fn record_admin_audit(
     match store {
         DeviceStore::Memory(mem) => mem.write().await.admin_auth.audit_events.push(event),
         DeviceStore::Postgres(pool) => {
-            let _ = sqlx::query(
+            if sqlx::query(
                 "INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(&event.event_id)
@@ -1871,7 +1871,11 @@ pub(crate) async fn record_admin_audit(
             .bind(&event.detail)
             .bind(event.occurred_at)
             .execute(pool)
-            .await;
+            .await
+            .is_err()
+            {
+                tracing::error!(action = %event.action, "failed to record administrator audit event");
+            }
         }
     }
 }

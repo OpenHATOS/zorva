@@ -1703,6 +1703,10 @@ list keeps the device’s existing assigned checks. Policy changes and check
 confirmations take effect when the device next syncs; a successful API response
 does not confirm that the device applied them. The document lists the current
 main-listener routes; use the response and authentication details for each operation.
+Some administrator audit events are recorded on a best-effort basis. If one
+of those writes fails, the server logs an error with the action name; the
+operation may still complete without an audit record. Monitor server logs for
+`failed to record administrator audit event` and investigate database failures.
 Fleet audit webhook and syslog sinks use best-effort delivery. For a syslog
 sink, register a `tls://hostname:6514` target and configure the server with
 `ZORVA_AUDIT_SYSLOG_CA_PATH`, `ZORVA_AUDIT_SYSLOG_CERT_PATH`, and
