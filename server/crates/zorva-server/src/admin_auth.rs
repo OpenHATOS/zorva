@@ -1967,6 +1967,8 @@ const ROUTES: &[(&str, RouteZone)] = &[
         RouteZone::Device,
     ),
     ("/api/v1/sync", RouteZone::Device),
+    ("/api/v1/telemetry/metrics", RouteZone::Device),
+    ("/api/v1/telemetry/logs", RouteZone::Device),
     ("/api/v1/reports", RouteZone::Device),
     ("/api/v1/auth/bootstrap", RouteZone::Auth),
     ("/api/v1/auth/passkey/login/start", RouteZone::Auth),

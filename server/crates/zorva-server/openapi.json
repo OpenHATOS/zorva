@@ -10215,6 +10215,96 @@
         "tags": []
       }
     },
+    "/api/v1/telemetry/logs": {
+      "post": {
+        "operationId": "ingest_logs",
+        "requestBody": {
+          "content": {
+            "application/x-protobuf": {
+              "schema": {
+                "items": {
+                  "format": "int32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Logs accepted"
+          },
+          "403": {
+            "description": "Device or policy denied"
+          },
+          "413": {
+            "description": "Batch too large"
+          },
+          "429": {
+            "description": "Rate limit exceeded"
+          },
+          "503": {
+            "description": "Telemetry store unavailable"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "tags": [
+          "telemetry::ingest"
+        ]
+      }
+    },
+    "/api/v1/telemetry/metrics": {
+      "post": {
+        "operationId": "ingest_metrics",
+        "requestBody": {
+          "content": {
+            "application/x-protobuf": {
+              "schema": {
+                "items": {
+                  "format": "int32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Metrics accepted"
+          },
+          "403": {
+            "description": "Device or policy denied"
+          },
+          "413": {
+            "description": "Batch too large"
+          },
+          "429": {
+            "description": "Rate limit exceeded"
+          },
+          "503": {
+            "description": "Telemetry store unavailable"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "tags": [
+          "telemetry::ingest"
+        ]
+      }
+    },
     "/api/v1/telemetry/status": {
       "get": {
         "operationId": "telemetry_status",

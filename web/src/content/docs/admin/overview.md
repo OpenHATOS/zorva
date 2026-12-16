@@ -1079,7 +1079,9 @@ private. If `ZORVA_O2_URL` is absent, the store is not configured. The
 authenticated `GET /api/v1/telemetry/status` endpoint reports whether the
 store is configured and reachable, and the configured retention period from
 `ZORVA_TELEMETRY_RETENTION_DAYS` (14 days by default). Store availability does
-not affect server readiness. Telemetry ingestion is still under development.
+not affect server readiness. The server accepts telemetry from authenticated
+devices only when the effective policy enables the signal. Agent collection
+and the telemetry views are still under development.
 
 Save the device spec as JSON. Use the default path for your system.
 

@@ -1,5 +1,7 @@
 //! Private `OpenObserve` integration for telemetry storage.
 
+pub(crate) mod ingest;
+
 #[expect(
     dead_code,
     reason = "ingest and search are used by the following telemetry issues"

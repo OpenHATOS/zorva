@@ -204,6 +204,7 @@ pub struct AppState {
     relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
     public_enroll: Option<Arc<PublicEnrollConfig>>,
     telemetry: Option<Arc<telemetry::o2::O2Client>>,
+    telemetry_ingest: Arc<telemetry::ingest::IngestState>,
 }
 
 /// Settings for the enrollment-only public listener and `WireGuard` bootstrap.
@@ -460,6 +461,7 @@ impl AppState {
             relay_signer: None,
             public_enroll: None,
             telemetry: None,
+            telemetry_ingest: Arc::default(),
         }
     }
 
@@ -506,6 +508,7 @@ impl AppState {
             relay_signer: None,
             public_enroll: None,
             telemetry: None,
+            telemetry_ingest: Arc::default(),
         })
     }
 
@@ -762,6 +765,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/enroll/csr", post(enroll_csr))
         .route("/api/v1/enroll/code", post(enrollment::enroll_with_code))
         .route("/api/v1/enroll/preview", post(enrollment::enroll_preview))
+        .route(
+            "/api/v1/telemetry/metrics",
+            post(telemetry::ingest::ingest_metrics),
+        )
+        .route(
+            "/api/v1/telemetry/logs",
+            post(telemetry::ingest::ingest_logs),
+        )
         .route("/api/v1/mesh/register", post(mesh::register_mesh_node))
         .route("/api/v1/mesh/map/{id}", get(mesh::get_network_map))
         .route("/api/v1/mesh/certs", post(mesh::issue_mesh_cert))
@@ -1336,6 +1347,8 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     openapi_document,
     admin_auth::get_me,
     telemetry_status,
+    telemetry::ingest::ingest_metrics,
+    telemetry::ingest::ingest_logs,
     admin_auth::logout,
     admin_auth::list_admin_users,
     admin_auth::update_admin_role,
