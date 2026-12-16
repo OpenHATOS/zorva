@@ -143,10 +143,15 @@ impl VulnerabilityReports {
                         finding.installed,
                         finding.advisory.id,
                         cves,
-                        if finding.advisory.known_exploited {
-                            " [known exploitation]"
+                        if !finding.advisory.known_exploited_cves.is_empty() {
+                            format!(
+                                " [known exploitation: {}]",
+                                finding.advisory.known_exploited_cves.join(", ")
+                            )
+                        } else if finding.advisory.known_exploited {
+                            " [known exploitation]".to_owned()
                         } else {
-                            ""
+                            String::new()
                         },
                         finding.remediation()
                     ));
@@ -222,7 +227,8 @@ mod tests {
             "findings":[{
                 "package":"example", "installed":"1.0", "advisory":{
                     "id":"GHSA-example", "package":"example", "fixed_version":"2.0",
-                    "cves":["CVE-2026-1234", "CVE-2026-5678"], "known_exploited":true
+                    "cves":["CVE-2026-1234", "CVE-2026-5678"], "known_exploited":true,
+                    "known_exploited_cves":["CVE-2026-5678"]
                 }
             }]
         }))
@@ -233,7 +239,7 @@ mod tests {
         }
         .lines();
         assert!(lines.iter().any(|line| {
-            line.contains("GHSA-example (CVEs: CVE-2026-1234, CVE-2026-5678) [known exploitation]")
+            line.contains("GHSA-example (CVEs: CVE-2026-1234, CVE-2026-5678) [known exploitation: CVE-2026-5678]")
         }));
     }
 

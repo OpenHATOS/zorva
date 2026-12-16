@@ -103,7 +103,8 @@ Generated update commands are shown only when the package source is known and
 the package name can be used as a simple command argument. For other packages,
 review the advisory and use the package manager for that device. Custom
 remediation guidance supplied by an advisory feed is shown as provided.
-Both sections flag CVEs in the cached known-exploited catalog.
+Both sections identify CVEs in the cached known-exploited catalog. Older
+agents may only flag the advisory without identifying the matching CVE.
 The app reports when the advisory cache or package inventory
 is unavailable, when Flatpak runtime collection fails, or when a runtime has no
 reported version. Use **Refresh** to

@@ -44,6 +44,9 @@ pub struct VulnAdvisory {
     /// Whether exploitation is known, for example from the KEV catalog.
     #[serde(default)]
     pub known_exploited: bool,
+    /// CVEs matched against the known-exploited catalog, when available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_exploited_cves: Vec<String>,
     /// Remediation command or hint, when the feed provides one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
@@ -919,6 +922,7 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                 severity: severity.clone(),
                 cves: cves.clone(),
                 known_exploited: false,
+                known_exploited_cves: Vec::new(),
                 remediation: None,
             };
         for range in entry
@@ -1091,10 +1095,15 @@ pub fn annotate_known_exploited(
     known_exploited: &std::collections::BTreeSet<String>,
 ) {
     for advisory in advisories {
-        advisory.known_exploited = advisory
+        advisory.known_exploited_cves = advisory
             .cves
             .iter()
-            .any(|cve| normalize_cve_id(cve).is_some_and(|id| known_exploited.contains(&id)));
+            .filter_map(|cve| normalize_cve_id(cve))
+            .filter(|id| known_exploited.contains(id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        advisory.known_exploited = !advisory.known_exploited_cves.is_empty();
     }
 }
 
@@ -1121,8 +1130,23 @@ mod tests {
             severity: Some("important".to_owned()),
             cves: vec!["CVE-2026-00001".to_owned()],
             known_exploited: false,
+            known_exploited_cves: Vec::new(),
             remediation: None,
         }
+    }
+
+    #[test]
+    fn annotation_identifies_only_catalog_cves_and_replaces_old_results() {
+        let mut entry = advisory("example", "2.0");
+        entry.cves = vec!["CVE-2026-1234".into(), "cve-2026-5678".into()];
+        let mut entries = vec![entry];
+        let catalog = ["CVE-2026-5678".to_owned()].into_iter().collect();
+        annotate_known_exploited(&mut entries, &catalog);
+        assert!(entries[0].known_exploited);
+        assert_eq!(entries[0].known_exploited_cves, ["CVE-2026-5678"]);
+        annotate_known_exploited(&mut entries, &Default::default());
+        assert!(!entries[0].known_exploited);
+        assert!(entries[0].known_exploited_cves.is_empty());
     }
 
     #[test]

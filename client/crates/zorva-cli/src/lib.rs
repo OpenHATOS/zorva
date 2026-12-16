@@ -1628,10 +1628,15 @@ fn format_vulns_output(vulns: &[zorva_core::protection::advisories::VulnerablePa
     }
     let mut out = format!("Vulnerable packages: {}\n", vulns.len());
     for item in vulns {
-        let exploited = if item.advisory.known_exploited {
-            " [known exploitation]"
+        let exploited = if !item.advisory.known_exploited_cves.is_empty() {
+            format!(
+                " [known exploitation: {}]",
+                item.advisory.known_exploited_cves.join(", ")
+            )
+        } else if item.advisory.known_exploited {
+            " [known exploitation]".to_owned()
         } else {
-            ""
+            String::new()
         };
         let cves = if item.advisory.cves.is_empty() {
             "-".to_owned()
@@ -2223,6 +2228,7 @@ mod tests {
                 severity: Some("important".to_owned()),
                 cves: vec!["CVE-2026-00001".to_owned()],
                 known_exploited: true,
+                known_exploited_cves: Vec::new(),
                 remediation: None,
             },
         };
@@ -2230,6 +2236,9 @@ mod tests {
         assert!(out.contains("openssl-libs 3.0.8-1.fc45 < 3.0.9-1.fc45"));
         assert!(out.contains("known exploitation"));
         assert!(out.contains("sudo dnf upgrade openssl-libs"));
+        let mut annotated = vuln;
+        annotated.advisory.known_exploited_cves = vec!["CVE-2026-00001".to_owned()];
+        assert!(format_vulns_output(&[annotated]).contains("[known exploitation: CVE-2026-00001]"));
     }
 
     #[test]
@@ -2252,6 +2261,7 @@ mod tests {
                 severity: None,
                 cves: vec![],
                 known_exploited: false,
+                known_exploited_cves: Vec::new(),
                 remediation: None,
             },
         };
