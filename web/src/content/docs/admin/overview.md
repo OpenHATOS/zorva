@@ -503,6 +503,9 @@ Name a private node in `/api/v1/mesh/resources` and grant access to it in
 PostgreSQL. An enrolled device can fetch its signed map from
 `GET /api/v1/mesh/map/{id}`. When a required check fails, the next map
 omits the peer and rules that depended on that check.
+For grants that require a compliance state, the server recalculates that state
+when it builds the map. Expired exceptions and persistent unavailable checks
+can therefore change access without another device sync.
 A mesh node can request a short-lived TLS certificate for its own
 `mesh.internal` hostname. Supply the Base64 encoding of the 32-byte
 Ed25519 service public key. Keep the service private key on the node.

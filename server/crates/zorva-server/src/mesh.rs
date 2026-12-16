@@ -489,6 +489,24 @@ fn memory_posture(
             .into_keys()
             .collect();
 
+    if dev_status.check_results_complete == Some(true) {
+        let mut catalog = guard.checks.catalog.clone();
+        if let Some(device_catalog) = guard.checks.device_catalogs.get(&device_id) {
+            catalog.extend(device_catalog.clone());
+        }
+        let (state, _) = crate::checks_store::score_device_results(
+            device_id,
+            &dev_status.check_results,
+            &guard.checks.status_since,
+            &catalog,
+            &excepted_ids,
+            dev_status.last_seen,
+            now,
+        );
+        dev_status.state = state;
+        dev_status.compliant = state == zorva_core::DeviceState::Compliant;
+    }
+
     let source_groups = group_ids.into_iter().chain(group_names).collect();
     Ok((dev_status, source_groups, excepted_ids))
 }
@@ -723,10 +741,26 @@ async fn postgres_posture(
     let mut device = crate::raw_device(store, device_id).await?;
     crate::project_check_freshness(store, &mut device).await?;
     let groups = fleet::list_groups_for_device(store, device_id).await?;
-    let excepted = crate::exceptions::active_excepted_map_for_device(store, device_id, now)
-        .await?
-        .into_keys()
-        .collect();
+    let excepted: BTreeSet<CheckId> =
+        crate::exceptions::active_excepted_map_for_device(store, device_id, now)
+            .await?
+            .into_keys()
+            .collect();
+    if device.status.check_results_complete == Some(true) {
+        let catalog = crate::checks_store::device_catalog(store, device_id).await?;
+        let status_times = crate::checks_store::status_times(store, Some(device_id)).await?;
+        let (state, _) = crate::checks_store::score_device_results(
+            device_id,
+            &device.status.check_results,
+            &status_times,
+            &catalog,
+            &excepted,
+            device.status.last_seen,
+            now,
+        );
+        device.status.state = state;
+        device.status.compliant = state == zorva_core::DeviceState::Compliant;
+    }
     let source_groups = groups
         .into_iter()
         .flat_map(|group| [group.group_id, group.name].into_iter().chain(group.tags))
@@ -1269,6 +1303,89 @@ mod tests {
             "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
         }
         .to_owned()
+    }
+
+    #[tokio::test]
+    async fn mesh_posture_recalculates_aging_checks_and_expired_exceptions() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let id = DeviceId::new();
+        crate::tests::register_test_device(&app, id, "posture-aging").await;
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("memory store required")
+        };
+        let now = Utc::now();
+        let check_id = CheckId::parse("disk.root_encrypted").unwrap();
+        let mut guard = mem.write().await;
+        let device = guard.devices.get_mut(&id).unwrap();
+        device.record.spec.checks = vec![zorva_core::ResolvedCheck {
+            check_id: check_id.clone(),
+            mode: CheckMode::Report,
+            params: Default::default(),
+            auto_confirm: false,
+            confirmed: false,
+            opt_in_fix: false,
+            settings_key: None,
+            excepted_until: None,
+        }];
+        device.record.status.check_policy_fingerprint =
+            Some(zorva_core::check_policy_fingerprint(&device.record.spec.checks).unwrap());
+        device.record.status.check_results_complete = Some(true);
+        device.record.status.state = DeviceState::Compliant;
+        device.record.status.compliant = true;
+        device.record.status.last_seen = now;
+        device.record.status.check_results = vec![CheckResult {
+            check_id: check_id.clone(),
+            status: CheckStatus::Unknown,
+            mode: CheckMode::Report,
+            enforcement: EnforcementOutcome::NotAttempted,
+            summary: "unavailable".to_owned(),
+            details: None,
+            remediation_hint: None,
+            evaluated_at: now,
+            duration_ms: 0,
+        }];
+        guard.checks.status_since.insert(
+            (id, check_id.clone()),
+            (
+                CheckStatus::Unknown,
+                CheckMode::Report,
+                now - chrono::Duration::hours(25),
+            ),
+        );
+        let (status, _, _) = memory_posture(&guard, id, now).unwrap();
+        assert_eq!(status.state, DeviceState::AtRisk);
+        assert!(!status.compliant);
+        guard
+            .devices
+            .get_mut(&id)
+            .unwrap()
+            .record
+            .status
+            .check_results[0]
+            .status = CheckStatus::Fail;
+        guard.exceptions.exceptions.insert(
+            "temporary".to_owned(),
+            zorva_core::CheckException {
+                exception_id: "temporary".to_owned(),
+                check_id,
+                scope_kind: zorva_core::ExceptionScope::Fleet,
+                scope_target_id: None,
+                reason: "temporary".to_owned(),
+                created_by: "test".to_owned(),
+                created_at: now - chrono::Duration::hours(1),
+                expires_at: now + chrono::Duration::minutes(1),
+            },
+        );
+        assert_eq!(
+            memory_posture(&guard, id, now).unwrap().0.state,
+            DeviceState::Compliant
+        );
+        let expired = memory_posture(&guard, id, now + chrono::Duration::minutes(2))
+            .unwrap()
+            .0;
+        assert_ne!(expired.state, DeviceState::Compliant);
+        assert!(!expired.compliant);
     }
 
     #[test]
