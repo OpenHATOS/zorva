@@ -6,6 +6,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -20,6 +21,9 @@ use zorva_core::{
 
 /// Cookie name holding the opaque admin session token.
 pub const SESSION_COOKIE_NAME: &str = "mdm_session";
+const OIDC_STATE_COOKIE_NAME: &str = "__Host-zorva_oidc_state";
+const OIDC_RESPONSE_LIMIT: usize = 1024 * 1024;
+const OIDC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Idle timeout for admin sessions (30 minutes).
 const SESSION_IDLE_MINUTES: i64 = 30;
 /// Bootstrap setup token lifetime (1 hour).
@@ -156,6 +160,34 @@ impl OidcConfig {
             redirect_uri: std::env::var("MDM_OIDC_REDIRECT_URI").ok()?,
         })
     }
+
+    fn validate_endpoints(&self) -> Result<(), ApiError> {
+        for endpoint in [
+            &self.auth_url,
+            &self.token_url,
+            &self.userinfo_url,
+            &self.redirect_uri,
+        ] {
+            let url = reqwest::Url::parse(endpoint)
+                .map_err(|_| ApiError::BadRequest("invalid OIDC endpoint URL".to_owned()))?;
+            let loopback = url.host_str().is_some_and(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            });
+            if url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+                || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            {
+                return Err(ApiError::BadRequest(
+                    "OIDC endpoints require HTTPS except on loopback".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -192,7 +224,7 @@ pub(crate) struct AdminAuthMemory {
     pub sessions: HashMap<String, StoredSession>,
     pub bootstrap_tokens: HashMap<String, StoredBootstrapToken>,
     pub challenges: HashMap<String, StoredChallenge>,
-    pub oidc_states: HashMap<String, DateTime<Utc>>,
+    pub oidc_states: HashMap<String, (DateTime<Utc>, String)>,
     pub audit_events: Vec<AdminAuditEvent>,
 }
 
@@ -687,17 +719,17 @@ pub(crate) struct OidcLoginStartResponse {
 }
 
 #[utoipa::path(get, path = "/api/v1/auth/oidc/login",
-    responses((status = 200, description = "Authorization URL and single-use state", body = OidcLoginStartSchema),
+    responses((status = 200, description = "Authorization URL and single-use state", body = OidcLoginStartSchema,
+               headers(("Set-Cookie" = String, description = "Short-lived browser-bound login state"))),
               (status = 400, description = "OIDC provider not configured or authorization URL invalid"),
               (status = 500, description = "State or random generation failure")))]
-pub(crate) async fn oidc_login_start(
-    State(state): State<AppState>,
-) -> Result<Json<OidcLoginStartResponse>, ApiError> {
+pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Response, ApiError> {
     let Some(ref oidc) = state.oidc else {
         return Err(ApiError::BadRequest(
             "OIDC provider not configured".to_owned(),
         ));
     };
+    oidc.validate_endpoints()?;
     let mut url = reqwest::Url::parse(&oidc.auth_url)
         .map_err(|_| ApiError::BadRequest("invalid OIDC authorization URL".to_owned()))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
@@ -706,6 +738,9 @@ pub(crate) async fn oidc_login_start(
         ));
     }
     let nonce = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let verifier = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
     let expires_at = Utc::now() + ChronoDuration::minutes(10);
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -713,20 +748,21 @@ pub(crate) async fn oidc_login_start(
             guard
                 .admin_auth
                 .oidc_states
-                .retain(|_, expiry| *expiry > Utc::now());
+                .retain(|_, (expiry, _)| *expiry > Utc::now());
             guard
                 .admin_auth
                 .oidc_states
-                .insert(nonce.clone(), expires_at);
+                .insert(nonce.clone(), (expires_at, verifier.clone()));
         }
         DeviceStore::Postgres(pool) => {
             sqlx::query("DELETE FROM admin_oidc_states WHERE expires_at <= now()")
                 .execute(pool)
                 .await
                 .map_err(|_| ApiError::Internal)?;
-            sqlx::query("INSERT INTO admin_oidc_states (state_hash, expires_at) VALUES ($1, $2)")
+            sqlx::query("INSERT INTO admin_oidc_states (state_hash, expires_at, code_verifier) VALUES ($1, $2, $3)")
                 .bind(hash_token_hex(&nonce))
                 .bind(expires_at)
+                .bind(&verifier)
                 .execute(pool)
                 .await
                 .map_err(|_| ApiError::Internal)?;
@@ -737,11 +773,23 @@ pub(crate) async fn oidc_login_start(
         .append_pair("client_id", &oidc.client_id)
         .append_pair("redirect_uri", &oidc.redirect_uri)
         .append_pair("scope", "openid email profile")
-        .append_pair("state", &nonce);
-    Ok(Json(OidcLoginStartResponse {
+        .append_pair("state", &nonce)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+    let cookie = HeaderValue::from_str(&format!(
+        "{OIDC_STATE_COOKIE_NAME}={nonce}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"
+    ))
+    .map_err(|_| ApiError::Internal)?;
+    let mut response = Json(OidcLoginStartResponse {
         authorize_url: url.into(),
         state: nonce,
-    }))
+    })
+    .into_response();
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -753,19 +801,91 @@ struct OidcTokenResponse {
 struct OidcUserInfoResponse {
     email: String,
     #[serde(default)]
+    email_verified: bool,
+    #[serde(default)]
     name: Option<String>,
+}
+
+async fn oidc_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Result<T, ApiError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > OIDC_RESPONSE_LIMIT as u64)
+    {
+        return Err(ApiError::Unauthorized(
+            "OIDC response is too large".to_owned(),
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ApiError::Unauthorized("OIDC response failed".to_owned()))?
+    {
+        if chunk.len() > OIDC_RESPONSE_LIMIT.saturating_sub(body.len()) {
+            return Err(ApiError::Unauthorized(
+                "OIDC response is too large".to_owned(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| ApiError::Unauthorized("invalid OIDC response".to_owned()))
+}
+
+fn oidc_state_matches_browser(headers: &HeaderMap, state: &str) -> bool {
+    let mut cookies = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .filter(|(name, _)| name.trim() == OIDC_STATE_COOKIE_NAME)
+        .map(|(_, value)| value.trim());
+    cookies.next() == Some(state) && cookies.next().is_none()
+}
+
+fn oidc_browser_response(headers: &HeaderMap, mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "__Host-zorva_oidc_state=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+        ),
+    );
+    if headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|item| item.trim().split(';').next() == Some("text/html"))
+        })
+    {
+        *response.status_mut() = StatusCode::SEE_OTHER;
+        response
+            .headers_mut()
+            .insert(header::LOCATION, HeaderValue::from_static("/"));
+    }
+    response
 }
 
 #[utoipa::path(get, path = "/api/v1/auth/oidc/callback",
     params(("code" = String, Query, description = "Provider authorization code"),
-           ("state" = String, Query, description = "Single-use login state")),
+           ("state" = String, Query, description = "Single-use login state"),
+           ("__Host-zorva_oidc_state" = String, Cookie, description = "Browser-bound OIDC state cookie")),
     responses((status = 200, description = "Administrator session issued", body = AdminSessionSchema,
                headers(("Set-Cookie" = String, description = "Secure administrator session cookie"))),
+              (status = 303, description = "Browser sign-in completed; redirect to console"),
               (status = 400, description = "OIDC provider not configured"),
               (status = 401, description = "Invalid state, token exchange or user information"),
               (status = 500, description = "Store or session failure")))]
 pub(crate) async fn oidc_callback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
 ) -> Result<Response, ApiError> {
     let Some(ref oidc) = state.oidc else {
@@ -773,28 +893,39 @@ pub(crate) async fn oidc_callback(
             "OIDC provider not configured".to_owned(),
         ));
     };
-    let expiry = match &state.store {
+    oidc.validate_endpoints()?;
+    if !oidc_state_matches_browser(&headers, &query.state) {
+        return Err(ApiError::Unauthorized(
+            "OIDC state does not match browser".to_owned(),
+        ));
+    }
+    let login_state = match &state.store {
         DeviceStore::Memory(mem) => mem
             .write()
             .await
             .admin_auth
             .oidc_states
             .remove(&query.state),
-        DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, DateTime<Utc>>(
-            "DELETE FROM admin_oidc_states WHERE state_hash = $1 RETURNING expires_at",
+        DeviceStore::Postgres(pool) => sqlx::query_as::<_, (DateTime<Utc>, Option<String>)>(
+            "DELETE FROM admin_oidc_states WHERE state_hash = $1 RETURNING expires_at, code_verifier",
         )
         .bind(hash_token_hex(&query.state))
         .fetch_optional(pool)
         .await
-        .map_err(|_| ApiError::Internal)?,
+        .map_err(|_| ApiError::Internal)?
+        .and_then(|(expires, verifier)| verifier.map(|verifier| (expires, verifier))),
     };
-    if expiry.is_none_or(|expires| expires <= Utc::now()) {
+    let Some((_, verifier)) = login_state.filter(|(expires, _)| *expires > Utc::now()) else {
         return Err(ApiError::Unauthorized(
             "invalid or expired OIDC state".to_owned(),
         ));
-    }
+    };
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(OIDC_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|_| ApiError::Internal)?;
     let token_res = client
         .post(&oidc.token_url)
         .form(&[
@@ -803,6 +934,7 @@ pub(crate) async fn oidc_callback(
             ("redirect_uri", oidc.redirect_uri.as_str()),
             ("client_id", oidc.client_id.as_str()),
             ("client_secret", oidc.client_secret.as_str()),
+            ("code_verifier", verifier.as_str()),
         ])
         .send()
         .await
@@ -810,10 +942,7 @@ pub(crate) async fn oidc_callback(
     if !token_res.status().is_success() {
         return Err(ApiError::Unauthorized("OIDC token rejected".to_owned()));
     }
-    let token_body: OidcTokenResponse = token_res
-        .json()
-        .await
-        .map_err(|_| ApiError::Unauthorized("invalid OIDC token payload".to_owned()))?;
+    let token_body: OidcTokenResponse = oidc_json(token_res).await?;
 
     let info_res = client
         .get(&oidc.userinfo_url)
@@ -821,12 +950,17 @@ pub(crate) async fn oidc_callback(
         .send()
         .await
         .map_err(|_| ApiError::Unauthorized("OIDC userinfo request failed".to_owned()))?;
-    let info: OidcUserInfoResponse = info_res
-        .json()
-        .await
-        .map_err(|_| ApiError::Unauthorized("invalid OIDC userinfo payload".to_owned()))?;
+    if !info_res.status().is_success() {
+        return Err(ApiError::Unauthorized("OIDC userinfo rejected".to_owned()));
+    }
+    let info: OidcUserInfoResponse = oidc_json(info_res).await?;
 
     let email = info.email.trim().to_ascii_lowercase();
+    if !info.email_verified || email.is_empty() {
+        return Err(ApiError::Unauthorized(
+            "OIDC provider must verify the email address".to_owned(),
+        ));
+    }
     let display_name = info.name.unwrap_or_else(|| email.clone());
     let user = upsert_oidc_admin(&state.store, &email, &display_name).await?;
     record_admin_audit(
@@ -837,7 +971,8 @@ pub(crate) async fn oidc_callback(
         "OIDC sign-in",
     )
     .await;
-    issue_session_response(&state.store, user, StatusCode::OK).await
+    let response = issue_session_response(&state.store, user, StatusCode::OK).await?;
+    Ok(oidc_browser_response(&headers, response))
 }
 
 async fn upsert_oidc_admin(

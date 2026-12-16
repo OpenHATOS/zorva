@@ -644,12 +644,31 @@ pub fn correlate_updates_with_advisories(
     advisories: &[SecurityAdvisory],
 ) {
     for update in updates {
-        let prefix = format!("{}-", update.name);
         for adv in advisories {
-            let matches_pkg = adv
-                .packages
-                .iter()
-                .any(|p| p == &update.name || p.starts_with(&prefix));
+            let matches_pkg = adv.packages.iter().any(|package| {
+                if package == &update.name {
+                    return true;
+                }
+                let Some(nev) = package.strip_suffix(&format!(".{}", update.arch)) else {
+                    return false;
+                };
+                let Some((name_version, release)) = nev.rsplit_once('-') else {
+                    return false;
+                };
+                let Some((name, version)) = name_version.rsplit_once('-') else {
+                    return false;
+                };
+                if name != update.name || version.is_empty() || release.is_empty() {
+                    return false;
+                }
+                let fixed = format!("{version}-{release}");
+                let compare = zorva_core::protection::advisories::evr_cmp;
+                compare(&update.available_version, &fixed) != std::cmp::Ordering::Less
+                    && update
+                        .current_version
+                        .as_ref()
+                        .is_none_or(|current| compare(current, &fixed) == std::cmp::Ordering::Less)
+            });
             if matches_pkg {
                 let replace = update.severity.is_none_or(|cur| adv.severity > cur);
                 if replace {
@@ -788,6 +807,67 @@ mod tests {
         assert_eq!(pkgs[0].evr(), "1.0.0-1.fc45");
         assert_eq!(pkgs[1].name, "openssl-libs");
         assert_eq!(pkgs[1].evr(), "1:3.2.4-1.fc45");
+    }
+
+    #[test]
+    fn advisory_correlation_requires_exact_package_and_architecture() {
+        let advisory = |package: &str| SecurityAdvisory {
+            id: "FEDORA-TEST".to_owned(),
+            title: "fixture".to_owned(),
+            severity: AdvisorySeverity::Important,
+            cves: Vec::new(),
+            packages: vec![package.to_owned()],
+            issued_at: None,
+        };
+        let update = || AvailableUpdate {
+            name: "example".to_owned(),
+            current_version: None,
+            available_version: "2-1.fc45".to_owned(),
+            arch: "x86_64".to_owned(),
+            repository: "updates".to_owned(),
+            advisory_id: None,
+            severity: None,
+        };
+        for package in [
+            "example-extra",
+            "example-extra-2-1.fc45.x86_64",
+            "example-2-1.fc45.aarch64",
+        ] {
+            let mut updates = [update()];
+            correlate_updates_with_advisories(&mut updates, &[advisory(package)]);
+            assert_eq!(updates[0].advisory_id, None, "{package}");
+        }
+        for package in ["example", "example-2-1.fc45.x86_64"] {
+            let mut updates = [update()];
+            correlate_updates_with_advisories(&mut updates, &[advisory(package)]);
+            assert_eq!(
+                updates[0].advisory_id.as_deref(),
+                Some("FEDORA-TEST"),
+                "{package}"
+            );
+        }
+        for (available, package, expected) in [
+            ("1-9.fc45", "example-2-1.fc45.x86_64", false),
+            ("2-1.fc45", "example-2-1.fc45.x86_64", true),
+            ("2-2.fc45", "example-2-1.fc45.x86_64", true),
+            ("1:1-1.fc45", "example-2-1.fc45.x86_64", true),
+            ("2-1.fc45", "example-1:1-1.fc45.x86_64", false),
+        ] {
+            let mut updates = [update()];
+            updates[0].available_version = available.to_owned();
+            correlate_updates_with_advisories(&mut updates, &[advisory(package)]);
+            assert_eq!(
+                updates[0].advisory_id.is_some(),
+                expected,
+                "{available} / {package}"
+            );
+        }
+        for (current, expected) in [("1-1.fc45", true), ("2-1.fc45", false), ("3-1.fc45", false)] {
+            let mut updates = [update()];
+            updates[0].current_version = Some(current.to_owned());
+            correlate_updates_with_advisories(&mut updates, &[advisory("example-2-1.fc45.x86_64")]);
+            assert_eq!(updates[0].advisory_id.is_some(), expected, "{current}");
+        }
     }
 
     #[test]
@@ -1065,6 +1145,66 @@ mod tests {
             }
         }
         println!("Validated {} cached Fedora advisories", parsed.len());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires Fedora with cached DNF5 security advisory metadata"]
+    fn cached_security_updates_correlate_with_fedora_advisories() {
+        let installed = query_installed_rpms().expect("query installed RPM inventory");
+        let installed_map: HashMap<(&str, &str), String> = installed
+            .iter()
+            .map(|package| {
+                (
+                    (package.name.as_str(), package.arch.as_str()),
+                    package.evr(),
+                )
+            })
+            .collect();
+        let mut security = Command::new("dnf5");
+        security.args([
+            "--cacheonly",
+            "--setopt=logdir=/tmp",
+            "check-upgrade",
+            "-q",
+            "--json",
+            "--security",
+        ]);
+        let output = bounded_query(security, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
+            .expect("run cached DNF5 security update query");
+        assert!(matches!(output.status.code(), Some(0 | 100)));
+        let json: Value = serde_json::from_slice(&output.stdout).expect("security update JSON");
+        let mut updates =
+            parse_dnf5_upgrades_json(&json, &installed_map).expect("parse security updates");
+        assert!(
+            !updates.is_empty(),
+            "no cached security updates to validate"
+        );
+        let mut advisories = Command::new("dnf5");
+        advisories.args([
+            "--cacheonly",
+            "--setopt=logdir=/tmp",
+            "advisory",
+            "info",
+            "--security",
+            "--available",
+            "--json",
+        ]);
+        let output = bounded_query(
+            advisories,
+            QUERY_TIMEOUT,
+            MAX_QUERY_STDOUT,
+            MAX_QUERY_STDERR,
+        )
+        .expect("run cached DNF5 advisory query");
+        assert!(output.status.success());
+        let advisories = parse_dnf5_advisories_bytes(&output.stdout).expect("parse advisories");
+        correlate_updates_with_advisories(&mut updates, &advisories);
+        let missing = updates
+            .iter()
+            .filter(|update| update.advisory_id.is_none())
+            .count();
+        assert_eq!(missing, 0, "security updates without a matched advisory");
     }
 
     #[test]

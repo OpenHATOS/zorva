@@ -47,7 +47,7 @@ struct Claim {
     id: Uuid,
     lease_id: Uuid,
     device_id: Uuid,
-    event: ProtectionEvent,
+    event: Option<ProtectionEvent>,
     attempts: i32,
 }
 
@@ -106,7 +106,7 @@ async fn claim(store: &DeviceStore) -> Result<Option<Claim>, ApiError> {
                 id: delivery.id,
                 lease_id,
                 device_id: delivery.device_id.as_uuid(),
-                event: delivery.event.clone(),
+                event: Some(delivery.event.clone()),
                 attempts: delivery.attempts,
             }))
         }
@@ -120,10 +120,12 @@ async fn claim(store: &DeviceStore) -> Result<Option<Claim>, ApiError> {
                     device_id: row
                         .try_get("device_id")
                         .map_err(|error| database_error(&error))?,
-                    event: row
-                        .try_get::<sqlx::types::Json<ProtectionEvent>, _>("event")
-                        .map_err(|error| database_error(&error))?
-                        .0,
+                    event: serde_json::from_value(
+                        row.try_get::<sqlx::types::Json<serde_json::Value>, _>("event")
+                            .map_err(|error| database_error(&error))?
+                            .0,
+                    )
+                    .ok(),
                     attempts: row
                         .try_get("attempts")
                         .map_err(|error| database_error(&error))?,
@@ -180,9 +182,14 @@ pub(crate) fn start(store: DeviceStore, config: webhooks::WebhookConfig) {
         loop {
             match claim(&store).await {
                 Ok(Some(item)) => {
-                    let success = match webhooks::payload(&config, item.device_id, &item.event) {
-                        Ok(body) => webhooks::post_once(&config, &body).await.is_ok(),
-                        Err(_) => false,
+                    let success = if let Some(event) = &item.event {
+                        match webhooks::payload(&config, item.device_id, event) {
+                            Ok(body) => webhooks::post_once(&config, &body).await.is_ok(),
+                            Err(_) => false,
+                        }
+                    } else {
+                        tracing::error!(delivery_id = %item.id, "stored webhook event cannot be decoded");
+                        false
                     };
                     if !success {
                         tracing::warn!(delivery_id = %item.id, attempt = item.attempts, "webhook delivery failed");
@@ -582,6 +589,105 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_worker_dead_letters_bad_event_and_delivers_next() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("expected PostgreSQL")
+        };
+        let device = DeviceId::new();
+        sqlx::query("INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status) VALUES ($1, 'webhook-test', 'linux', 'desktop', 'enrolled', '{}'::jsonb, '{}'::jsonb)")
+            .bind(device.as_uuid()).execute(pool).await.unwrap();
+        let malformed_event = Uuid::new_v4();
+        let malformed_delivery = Uuid::new_v4();
+        sqlx::query("INSERT INTO protection_events (device_id, event_id, event) VALUES ($1, $2, '{}'::jsonb)")
+            .bind(device.as_uuid()).bind(malformed_event).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO webhook_outbox (id, device_id, event_id, next_attempt_at) VALUES ($1, $2, $3, now() - interval '1 second')")
+            .bind(malformed_delivery).bind(device.as_uuid()).bind(malformed_event).execute(pool).await.unwrap();
+        let page = zorva_core::ProtectionEventPage {
+            events: vec![event()],
+            next_cursor: 1,
+        };
+        crate::protection_events::record_page(&state.store, device, Some(&page), true)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]);
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= end + 4 + length {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&bytes[end + 4..end + 4 + length]).unwrap();
+                        assert_eq!(body["event"]["id"], "6c1e5b1a-0000-4000-8000-0000000000aa");
+                        break;
+                    }
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        start(
+            state.store.clone(),
+            webhooks::WebhookConfig::new(format!("http://{address}/hook"), "secret".to_owned(), 2),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiver)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let state: Option<String> =
+                    sqlx::query_scalar("SELECT state FROM webhook_outbox WHERE id = $1")
+                        .bind(malformed_delivery)
+                        .fetch_optional(pool)
+                        .await
+                        .unwrap();
+                let count: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM webhook_outbox WHERE device_id = $1")
+                        .bind(device.as_uuid())
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                if state.as_deref() == Some("dead") && count == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("worker must deliver the valid event and retain the invalid one");
+        sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(device.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers queue recovery and dead letters together"
+    )]
     async fn postgres_webhook_queue_survives_reconnect_and_redrives() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
         let state = AppState::connect_postgres(&url, None, None, None)
@@ -639,6 +745,43 @@ mod tests {
         assert_eq!(item.attempts, 1);
         finish(&reconnected.store, &item, true).await.unwrap();
         assert!(claim(&state.store).await.unwrap().is_none());
+        let malformed_event = Uuid::new_v4();
+        let malformed_delivery = Uuid::new_v4();
+        sqlx::query("INSERT INTO protection_events (device_id, event_id, event) VALUES ($1, $2, '{}'::jsonb)")
+            .bind(device.as_uuid()).bind(malformed_event).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO webhook_outbox (id, device_id, event_id) VALUES ($1, $2, $3)")
+            .bind(malformed_delivery)
+            .bind(device.as_uuid())
+            .bind(malformed_event)
+            .execute(pool)
+            .await
+            .unwrap();
+        for expected in 1..=3 {
+            let item = claim(&state.store).await.unwrap().unwrap();
+            assert_eq!(item.id, malformed_delivery);
+            assert_eq!(item.attempts, expected);
+            assert!(item.event.is_none());
+            finish(&state.store, &item, false).await.unwrap();
+            sqlx::query("UPDATE webhook_outbox SET next_attempt_at = now() WHERE id = $1")
+                .bind(malformed_delivery)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let dead: bool =
+            sqlx::query_scalar("SELECT state = 'dead' FROM webhook_outbox WHERE id = $1")
+                .bind(malformed_delivery)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert!(dead);
+        assert!(claim(&state.store).await.unwrap().is_none());
+        sqlx::query("DELETE FROM protection_events WHERE device_id = $1 AND event_id = $2")
+            .bind(device.as_uuid())
+            .bind(malformed_event)
+            .execute(pool)
+            .await
+            .unwrap();
         sqlx::query("WITH events AS (INSERT INTO protection_events (device_id, event_id, event) SELECT $1, gen_random_uuid(), '{}'::jsonb FROM generate_series(1, 101) RETURNING event_id) INSERT INTO webhook_outbox (id, device_id, event_id, state) SELECT gen_random_uuid(), $1, event_id, 'dead' FROM events")
             .bind(device.as_uuid()).execute(pool).await.unwrap();
         let first = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 0 }))

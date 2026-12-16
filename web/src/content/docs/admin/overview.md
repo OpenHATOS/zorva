@@ -310,6 +310,26 @@ nonzero value. Database migration 29 adds the temporary authentication tables.
 The OIDC authorization endpoint can include its own query parameters. The
 server encodes the client ID and callback URL when it constructs the sign-in
 URL. An invalid authorization endpoint produces a configuration error.
+OIDC sign-in requires HTTPS and a browser that accepts the short-lived secure
+state cookie. The callback must return to the same browser that started sign-in.
+Starting another OIDC sign-in in that browser replaces the pending state cookie.
+After a successful browser callback, the server redirects to the console.
+The provider must support PKCE with the `S256` challenge method. The verifier
+is stored with the single-use login state, which expires after ten minutes.
+Expired records are removed when the next sign-in starts.
+Database migration 32 adds the verifier field; sign-ins started before the
+upgrade must start again.
+The provider's user-info response must succeed and include a non-empty email
+with `email_verified: true`; otherwise sign-in fails. Configure the provider
+to supply that claim before upgrading. Accounts are currently matched by email,
+and the server does not validate an OIDC ID token or bind accounts to an issuer
+and subject. Use a trusted provider and restrict its account provisioning.
+The server does not follow redirects from the token or user-info endpoints.
+Each request has a 10-second timeout, and each response is limited to 1 MiB.
+Configure the final provider endpoint URLs directly.
+Authorization, token, user-info, and callback URLs require HTTPS. HTTP is
+accepted only for a literal loopback IP address in local tests. URLs with
+embedded credentials or fragments are rejected.
 
 For a source deployment, build the console with Node.js 24 and set
 `ZORVA_CONSOLE_DIR` to the absolute path to the generated directory.
@@ -622,6 +642,11 @@ activity. The process record includes `executable_unlinked` when known.
 The monitor also reports executions with a `memfd:` or `/memfd:` executable
 path as critical unless it can confirm the executable still has filesystem links.
 This path-based signal is not proof that an execution is malicious.
+The monitor uses scheduler tracepoints; it does not currently monitor
+`memfd_create`, `execveat`, `ptrace`, or `process_vm_writev` syscalls. An active
+process monitor therefore does not establish coverage for memory injection or
+every fileless execution. Issue [#13](https://github.com/OpenHATOS/zorva/issues/13)
+tracks that work.
 
 ### Enable Btrfs rollback
 
@@ -1346,6 +1371,11 @@ available package source. A scoped record does not prove that the export covers
 all packages or advisories. The [OSV data-source list](https://google.github.io/osv.dev/data/)
 does not list Fedora or Flatpak; use a suitable export and the Fedora package
 manager's own advisory results for those packages.
+The agent associates a Fedora advisory with an update by exact package name
+and, when the advisory includes an architecture, the update's architecture.
+For a versioned advisory, the available update must also reach its listed
+version, and a known installed version must be older. A name-only advisory does
+not provide a version to compare.
 To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The refresh rejects invalid CVE
@@ -1665,6 +1695,9 @@ configure the final receiver URL directly. With PostgreSQL, the server stores ea
 queued delivery in the same transaction as its protection event. Pending and
 dead deliveries survive server restarts. The development-only in-memory store
 loses its queue when the server stops.
+
+If a stored event cannot be decoded, delivery retries and then moves to the
+dead-letter list. The original event remains stored for investigation.
 
 Delivery is at least once: a server restart after the receiver accepts an
 event but before the server records success can cause a duplicate. Receivers

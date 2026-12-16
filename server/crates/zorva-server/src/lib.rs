@@ -4458,7 +4458,7 @@ mod tests {
         let params = spec["paths"]["/api/v1/auth/oidc/callback"]["get"]["parameters"]
             .as_array()
             .unwrap();
-        for name in ["code", "state"] {
+        for name in ["code", "state", "__Host-zorva_oidc_state"] {
             assert!(
                 params
                     .iter()
@@ -7962,17 +7962,35 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests the complete OIDC browser callback flow"
+    )]
     async fn oidc_login_against_mock_provider_creates_session() {
+        use base64::Engine as _;
+        let seen_verifier = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let captured = seen_verifier.clone();
         let mock_app = Router::new()
             .route(
                 "/token",
-                post(|| async { Json(serde_json::json!({ "access_token": "tok-123" })) }),
+                post(
+                    move |axum::extract::Form(form): axum::extract::Form<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let captured = captured.clone();
+                        async move {
+                            *captured.lock().unwrap() = form.get("code_verifier").cloned();
+                            Json(serde_json::json!({ "access_token": "tok-123" }))
+                        }
+                    },
+                ),
             )
             .route(
                 "/userinfo",
                 get(|| async {
                     Json(serde_json::json!({
                         "email": "sso-admin@example.com",
+                        "email_verified": true,
                         "name": "SSO Admin"
                     }))
                 }),
@@ -8007,6 +8025,16 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(start.status(), StatusCode::OK);
+        let set_cookie = start.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.contains("HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"));
+        assert_eq!(start.headers()[header::CACHE_CONTROL], "no-store");
+        let state_cookie = start.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
         let start_val: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(start.into_body(), 16 * 1024)
                 .await
@@ -8027,20 +8055,224 @@ mod tests {
         );
         assert_eq!(params.get("scope").unwrap(), "openid email profile");
         assert_eq!(params.get("state").unwrap(), state_nonce);
+        assert_eq!(params.get("code_challenge_method").unwrap(), "S256");
 
-        let cb = app
+        let missing_cookie = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!(
                         "/api/v1/auth/oidc/callback?code=abc&state={state_nonce}"
                     ))
                     .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_cookie.status(), StatusCode::UNAUTHORIZED);
+        for cookie in [
+            "__Host-zorva_oidc_state=wrong".to_owned(),
+            format!("{state_cookie}; {state_cookie}"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/v1/auth/oidc/callback?code=abc&state={state_nonce}"
+                        ))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let cb = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/auth/oidc/callback?code=abc&state={state_nonce}"
+                    ))
+                    .header(header::COOKIE, state_cookie)
+                    .header(header::ACCEPT, "text/html,application/xhtml+xml")
+                    .body(Body::empty())
                     .expect("req"),
             )
             .await
             .expect("call");
-        assert_eq!(cb.status(), StatusCode::OK);
+        assert_eq!(cb.status(), StatusCode::SEE_OTHER);
+        assert_eq!(cb.headers()[header::LOCATION], "/");
         assert!(cb.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(cb.headers().get_all(header::SET_COOKIE).iter().count(), 2);
+        let verifier = seen_verifier
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("PKCE verifier");
+        assert_ne!(verifier, state_nonce);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
+        assert_eq!(params.get("code_challenge"), Some(&challenge));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises multiple provider responses through the router"
+    )]
+    async fn oidc_rejects_unverified_email_and_userinfo_errors() {
+        let mock = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(serde_json::json!({"access_token":"test"})) }),
+            )
+            .route(
+                "/token-redirect",
+                post(|| async { axum::response::Redirect::temporary("/token") }),
+            )
+            .route(
+                "/redirect",
+                get(|| async { axum::response::Redirect::temporary("/valid") }),
+            )
+            .route(
+                "/valid",
+                get(|| async {
+                    Json(serde_json::json!({"email":"owner@example.test","email_verified":true}))
+                }),
+            )
+            .route("/large", get(|| async { "x".repeat(1024 * 1024 + 1) }))
+            .route(
+                "/false",
+                get(|| async {
+                    Json(serde_json::json!({"email":"owner@example.test","email_verified":false}))
+                }),
+            )
+            .route(
+                "/missing",
+                get(|| async { Json(serde_json::json!({"email":"owner@example.test"})) }),
+            )
+            .route(
+                "/empty",
+                get(|| async { Json(serde_json::json!({"email":"  ","email_verified":true})) }),
+            )
+            .route(
+                "/error",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(
+                            serde_json::json!({"email":"owner@example.test","email_verified":true}),
+                        ),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        for endpoint in [
+            "false",
+            "missing",
+            "empty",
+            "error",
+            "redirect",
+            "large",
+            "token-redirect",
+        ] {
+            let state = AppState::in_memory_with_oidc(OidcConfig {
+                client_id: "client".into(),
+                client_secret: "secret".into(),
+                auth_url: format!("http://{addr}/auth"),
+                token_url: format!(
+                    "http://{addr}/{}",
+                    if endpoint == "token-redirect" {
+                        "token-redirect"
+                    } else {
+                        "token"
+                    }
+                ),
+                userinfo_url: format!(
+                    "http://{addr}/{}",
+                    if endpoint == "token-redirect" {
+                        "valid"
+                    } else {
+                        endpoint
+                    }
+                ),
+                redirect_uri: "https://example.test/callback".into(),
+            });
+            if endpoint == "false" {
+                let DeviceStore::Memory(mem) = &state.store else {
+                    panic!("expected memory store")
+                };
+                let id = uuid::Uuid::new_v4();
+                let mut guard = mem.write().await;
+                guard.admin_auth.users.insert(
+                    id,
+                    zorva_core::AdminUser {
+                        id,
+                        email: "owner@example.test".into(),
+                        display_name: "Owner".into(),
+                        role: zorva_core::AdminRole::Owner,
+                        created_at: Utc::now(),
+                    },
+                );
+                guard
+                    .admin_auth
+                    .users_by_email
+                    .insert("owner@example.test".into(), id);
+            }
+            let app = build_router(state.clone(), &[]);
+            let start = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/oidc/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let state_cookie = start.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let body = axum::body::to_bytes(start.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let nonce = payload["state"].as_str().unwrap();
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/v1/auth/oidc/callback?code=test&state={nonce}"
+                        ))
+                        .header(header::COOKIE, state_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{endpoint}");
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            if let DeviceStore::Memory(mem) = &state.store {
+                let guard = mem.read().await;
+                assert_eq!(
+                    guard.admin_auth.users.len(),
+                    usize::from(endpoint == "false")
+                );
+                assert!(guard.admin_auth.sessions.is_empty());
+            } else {
+                panic!("expected memory store");
+            }
+        }
     }
 
     #[tokio::test]
@@ -8066,7 +8298,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oidc_rejects_insecure_or_ambiguous_endpoint_configuration() {
+        let valid = OidcConfig {
+            client_id: "client".into(),
+            client_secret: "secret".into(),
+            auth_url: "https://identity.example.test/auth".into(),
+            token_url: "https://identity.example.test/token".into(),
+            userinfo_url: "https://identity.example.test/userinfo".into(),
+            redirect_uri: "https://console.example.test/api/v1/auth/oidc/callback".into(),
+        };
+        for index in 0..4 {
+            let mut config = valid.clone();
+            match index {
+                0 => config.auth_url = "http://identity.example.test/auth".into(),
+                1 => config.token_url = "http://identity.example.test/token".into(),
+                2 => config.userinfo_url = "http://identity.example.test/userinfo".into(),
+                _ => config.redirect_uri = "http://console.example.test/callback".into(),
+            }
+            let response = build_router(AppState::in_memory_with_oidc(config), &[])
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/oidc/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "endpoint {index}"
+            );
+        }
+        for url in [
+            "https://user:password@identity.example.test/auth",
+            "https://identity.example.test/auth#fragment",
+            "http://localhost/auth",
+        ] {
+            let mut config = valid.clone();
+            config.auth_url = url.into();
+            let response = build_router(AppState::in_memory_with_oidc(config), &[])
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/oidc/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests OIDC state replay, expiry and migration together"
+    )]
     async fn postgres_oidc_state_is_single_use_and_expires() {
         let email = format!("{}@example.test", Uuid::new_v4());
         let mock_app = Router::new()
@@ -8078,7 +8367,9 @@ mod tests {
                 "/userinfo",
                 get(move || {
                     let email = email.clone();
-                    async move { Json(serde_json::json!({"email":email,"name":"Test"})) }
+                    async move {
+                        Json(serde_json::json!({"email":email,"email_verified":true,"name":"Test"}))
+                    }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8118,6 +8409,7 @@ mod tests {
                 .uri(format!(
                     "/api/v1/auth/oidc/callback?code=test&state={nonce}"
                 ))
+                .header(header::COOKIE, format!("__Host-zorva_oidc_state={nonce}"))
                 .body(Body::empty())
                 .unwrap()
         };
@@ -8157,6 +8449,17 @@ mod tests {
         };
         sqlx::query("UPDATE admin_oidc_states SET expires_at = now() - interval '1 second' WHERE state_hash = $1")
             .bind(hash_token_hex(expired)).execute(pool).await.unwrap();
+        let legacy = "pre-pkce-state";
+        sqlx::query("INSERT INTO admin_oidc_states (state_hash, expires_at) VALUES ($1, now() + interval '5 minutes')")
+            .bind(hash_token_hex(legacy)).execute(pool).await.unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(callback(legacy))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             app.oneshot(callback(expired)).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
