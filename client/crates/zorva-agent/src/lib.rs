@@ -2871,6 +2871,25 @@ async fn parse_sync_response(
     }
 }
 
+async fn revoke_current_connection(state: &ServiceState, manager: &str, serial: Option<&str>) {
+    let _enrollment = state.enrollment_lock.lock().await;
+    {
+        let mut guard = state.inner.write().await;
+        if guard.api_url.as_deref() != Some(manager)
+            || guard
+                .client_cert
+                .as_ref()
+                .map(|cert| cert.serial_hex.as_str())
+                != serial
+        {
+            return;
+        }
+        guard.device.enrollment = EnrollmentState::Revoked;
+    }
+    state.persist_state(false).await;
+    mesh_runtime::clear(state, false).await;
+}
+
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
@@ -2929,9 +2948,7 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
         Ok(resp) => {
             let status = resp.status().as_u16();
             if status == StatusCode::FORBIDDEN.as_u16() {
-                state.inner.write().await.device.enrollment = EnrollmentState::Revoked;
-                state.persist_state(false).await;
-                mesh_runtime::clear(state, false).await;
+                revoke_current_connection(state, &api_url, Some(&cert.serial_hex)).await;
             }
             if status >= 500 || status == 408 || status == 429 {
                 report_queue::record_undelivered(
@@ -4987,8 +5004,13 @@ mod tests {
             assert_eq!(guard.device.spec.policies["revision"], "3");
         }
         state.state_path = Some(path);
-        state.inner.write().await.device.enrollment = EnrollmentState::Revoked;
-        state.persist_state_checked(false).await.unwrap();
+        revoke_current_connection(&state, "https://previous.example", None).await;
+        revoke_current_connection(&state, url, Some("previous-certificate")).await;
+        assert_eq!(
+            state.inner.read().await.device.enrollment,
+            EnrollmentState::Enrolled
+        );
+        revoke_current_connection(&state, url, None).await;
         assert_eq!(
             test_state(&config).inner.read().await.device.enrollment,
             EnrollmentState::Revoked

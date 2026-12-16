@@ -723,6 +723,7 @@ mod tests {
             (1, DeviceState::NonCompliant, 1),
             (2, DeviceState::Stale, 1),
             (3, DeviceState::Compliant, 0),
+            (4, DeviceState::NonCompliant, 1),
         ] {
             let now = Utc::now();
             let evidence = report(minute.into(), at(9, minute), &fp, CheckStatus::Pass);

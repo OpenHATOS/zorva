@@ -67,7 +67,11 @@ pub(crate) async fn enqueue_noncompliant_postgres(
     now: DateTime<Utc>,
 ) -> Result<(), crate::ApiError> {
     let item = noncompliant_alert(device, sequence, now);
-    sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
+    sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (event_key) DO UPDATE SET source_expires_at = EXCLUDED.source_expires_at,
+          payload = EXCLUDED.payload, next_attempt_at = EXCLUDED.next_attempt_at,
+          completed_at = NULL, lease_id = NULL, lease_until = NULL
+        WHERE scheduled_alerts.completed_at IS NOT NULL")
         .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
         .execute(connection).await.map_err(|_| crate::ApiError::Internal)?;
     Ok(())
