@@ -310,6 +310,11 @@ nonzero value. Database migration 29 adds the temporary authentication tables.
 The OIDC authorization endpoint can include its own query parameters. The
 server encodes the client ID and callback URL when it constructs the sign-in
 URL. An invalid authorization endpoint produces a configuration error.
+The provider's user-info response must succeed and include a non-empty email
+with `email_verified: true`; otherwise sign-in fails. Configure the provider
+to supply that claim before upgrading. Accounts are currently matched by email,
+and the server does not validate an OIDC ID token or bind accounts to an issuer
+and subject. Use a trusted provider and restrict its account provisioning.
 
 For a source deployment, build the console with Node.js 24 and set
 `ZORVA_CONSOLE_DIR` to the absolute path to the generated directory.

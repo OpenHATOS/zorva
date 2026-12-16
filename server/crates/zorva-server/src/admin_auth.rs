@@ -753,6 +753,8 @@ struct OidcTokenResponse {
 struct OidcUserInfoResponse {
     email: String,
     #[serde(default)]
+    email_verified: bool,
+    #[serde(default)]
     name: Option<String>,
 }
 
@@ -821,12 +823,20 @@ pub(crate) async fn oidc_callback(
         .send()
         .await
         .map_err(|_| ApiError::Unauthorized("OIDC userinfo request failed".to_owned()))?;
+    if !info_res.status().is_success() {
+        return Err(ApiError::Unauthorized("OIDC userinfo rejected".to_owned()));
+    }
     let info: OidcUserInfoResponse = info_res
         .json()
         .await
         .map_err(|_| ApiError::Unauthorized("invalid OIDC userinfo payload".to_owned()))?;
 
     let email = info.email.trim().to_ascii_lowercase();
+    if !info.email_verified || email.is_empty() {
+        return Err(ApiError::Unauthorized(
+            "OIDC provider must verify the email address".to_owned(),
+        ));
+    }
     let display_name = info.name.unwrap_or_else(|| email.clone());
     let user = upsert_oidc_admin(&state.store, &email, &display_name).await?;
     record_admin_audit(
