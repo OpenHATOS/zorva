@@ -14,6 +14,27 @@ services:
       timeout: 3s
       retries: 12
 
+  openobserve:
+    image: localhost/zorva-openobserve:v1.2.0
+    build:
+      context: ../../..
+      dockerfile: server/deploy/Containerfile.openobserve
+    restart: unless-stopped
+    environment:
+      ZO_ROOT_USER_EMAIL: zorva-server@example.com
+      ZO_ROOT_USER_PASSWORD: ${ZORVA_O2_PASSWORD:?set ZORVA_O2_PASSWORD}
+      ZO_DATA_DIR: /data
+      ZO_COMPACT_DATA_RETENTION_DAYS: ${ZORVA_TELEMETRY_RETENTION_DAYS:-14}
+      ZO_TELEMETRY: "false"
+    volumes:
+      - openobserve-data:/data
+    healthcheck:
+      test: [CMD, /openobserve-health]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+
   server:
     image: ${ZORVA_SERVER_IMAGE:-localhost/zorva-server:local}
     restart: unless-stopped
@@ -27,6 +48,10 @@ services:
       MDM_ESCROW_MASTER_KEY: ${MDM_ESCROW_MASTER_KEY:?set MDM_ESCROW_MASTER_KEY}
       ZORVA_TLS_CERT_PATH: /run/zorva-tls/tls-cert.pem
       ZORVA_TLS_KEY_PATH: /run/zorva-tls/tls-key.pem
+      ZORVA_O2_URL: http://openobserve:5080
+      ZORVA_O2_USER: zorva-server@example.com
+      ZORVA_O2_PASSWORD: ${ZORVA_O2_PASSWORD:?set ZORVA_O2_PASSWORD}
+      ZORVA_TELEMETRY_RETENTION_DAYS: ${ZORVA_TELEMETRY_RETENTION_DAYS:-14}
     volumes:
       - "${ZORVA_TLS_DIR:?set ZORVA_TLS_DIR}:/run/zorva-tls:ro,Z"
     ports:
@@ -39,3 +64,4 @@ services:
 
 volumes:
   postgres-data:
+  openobserve-data:

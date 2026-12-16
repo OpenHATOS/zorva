@@ -11,6 +11,8 @@
 !server/crates/**
 !server/console/
 !server/console/**
+!server/deploy/
+!server/deploy/openobserve-health.rs
 server/console/node_modules/
 server/console/.nuxt/
 server/console/.output/

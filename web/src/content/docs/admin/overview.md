@@ -172,13 +172,14 @@ API and retains its configuration and PostgreSQL database.
 
 ## Run the server with Compose or Quadlet
 
-Build the management server and console image from the repository root.
+Build the management server and telemetry store images from the repository root.
 
 ```sh
 podman build -f server/Containerfile -t localhost/zorva-server:local .
+podman build -f server/deploy/Containerfile.openobserve -t localhost/zorva-openobserve:v1.2.0 .
 ```
 
-Both deployments keep PostgreSQL on a private container network. The API
+Both deployments keep PostgreSQL and OpenObserve on a private container network. The API
 serves the console over the same HTTPS endpoint as device sync.
 
 ### Compose
@@ -192,6 +193,8 @@ Set these values in a file named `zorva-compose.env` with mode `0600`.
 | `MDM_POLICY_SIGNING_KEY` | A key identifier, a colon, and a separate seed generated with `openssl rand -base64 32` |
 | `MDM_ESCROW_MASTER_KEY` | A separate key generated with `openssl rand -hex 32` |
 | `ZORVA_TLS_DIR` | Absolute path to a dedicated directory with `tls-cert.pem` and `tls-key.pem` |
+| `ZORVA_O2_PASSWORD` | A private password with uppercase and lowercase letters, a digit and a special character |
+| `ZORVA_TELEMETRY_RETENTION_DAYS` | Telemetry retention in days. The default is 14. |
 | `ZORVA_LISTEN_ADDR` | Host address reachable by enrolled devices. The default is `127.0.0.1`. |
 | `ZORVA_HOST_PORT` | Host HTTPS port. The default is `8080`. |
 
@@ -219,7 +222,8 @@ Copy the files from `server/deploy/quadlet/` to
   `DATABASE_URL=postgres://mdm:PASSWORD@postgres:5432/mdm`.
 - `tls/` with the same TLS files and permissions as above.
 
-Restrict both environment files to mode `0600`. For access from other
+Create `telemetry.env` as described in [Set up the telemetry store](../telemetry/).
+Restrict all environment files to mode `0600`. For access from other
 devices, set `PublishPort` in `zorva-server.container` to a reachable host
 address. Then reload the user systemd units and start the server.
 

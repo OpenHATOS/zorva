@@ -1,0 +1,12 @@
+# Build a small probe because the upstream runtime image has no shell or curl.
+FROM docker.io/library/rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS probe
+COPY server/deploy/openobserve-health.rs /tmp/openobserve-health.rs
+RUN rustc --edition=2024 -C opt-level=z -C panic=abort -C strip=symbols /tmp/openobserve-health.rs -o /openobserve-health
+
+# Podman Compose 1.6 translates exec health checks to shell form. BusyBox is
+# GPL-2.0-only and runs as a separate program: https://busybox.net/source.html
+FROM docker.io/library/busybox:1.37.0-glibc@sha256:555de78fa64c3a15fd442992286d06d568b3a7d704fb8c9bf628b435d529d2a2 AS health-shell
+
+FROM public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
+COPY --from=probe /openobserve-health /openobserve-health
+COPY --from=health-shell /bin/sh /bin/sh
