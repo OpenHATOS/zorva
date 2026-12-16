@@ -3879,6 +3879,90 @@ mod tests {
         assert!(matches!(result, Err(ApiError::Internal)));
     }
 
+    async fn check_duplicate_sign_in_key_registration(state: AppState) {
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let app = build_router(state.clone(), &[]);
+        let original = zorva_core::DeviceIdentityKey::generate(false).unwrap();
+        let duplicate = zorva_core::DeviceIdentityKey::generate(false).unwrap();
+        let credential_id = format!("test-{}", Uuid::new_v4());
+        for (key, expected) in [
+            (&original, StatusCode::CREATED),
+            (&duplicate, StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/passkey/register/start")
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let challenge: zorva_core::PasskeyChallengeResponse = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let request = zorva_core::PasskeyRegisterFinishRequest {
+                challenge_id: challenge.challenge_id,
+                credential_id: credential_id.clone(),
+                public_key_b64: key.public_key_b64(),
+                label: "test".into(),
+                signature_b64: key.sign_b64(challenge.challenge_b64.as_bytes()),
+            };
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/passkey/register/finish")
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let saved_key = match &state.store {
+            DeviceStore::Memory(store) => store.read().await.admin_auth.passkeys[&credential_id]
+                .record
+                .public_key_b64
+                .clone(),
+            DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, String>(
+                "SELECT public_key_b64 FROM admin_passkeys WHERE credential_id = $1",
+            )
+            .bind(&credential_id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        };
+        assert_eq!(saved_key, original.public_key_b64());
+    }
+
+    #[tokio::test]
+    async fn duplicate_sign_in_key_registration_preserves_original() {
+        check_duplicate_sign_in_key_registration(AppState::default()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_duplicate_sign_in_key_registration_preserves_original() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        check_duplicate_sign_in_key_registration(state).await;
+    }
+
     #[tokio::test]
     async fn openapi_methods_match_router_allow_headers() {
         let state = AppState::default();

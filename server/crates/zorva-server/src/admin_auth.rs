@@ -472,6 +472,7 @@ async fn create_challenge(
     params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
     request_body = PasskeyRegisterFinishSchema,
     responses((status = 201, description = "Sign-in key registered"),
+              (status = 400, description = "Sign-in key could not be registered"),
               (status = 401, description = "Missing session, invalid challenge or signature"),
               (status = 403, description = "Insufficient role or invalid CSRF token"),
               (status = 500, description = "Store failure")))]
@@ -491,7 +492,13 @@ pub(crate) async fn passkey_register_finish(
 
     match &state.store {
         DeviceStore::Memory(mem) => {
-            mem.write().await.admin_auth.passkeys.insert(
+            let mut store = mem.write().await;
+            if store.admin_auth.passkeys.contains_key(&req.credential_id) {
+                return Err(ApiError::BadRequest(
+                    "sign-in key could not be registered".to_owned(),
+                ));
+            }
+            store.admin_auth.passkeys.insert(
                 req.credential_id.clone(),
                 StoredPasskey {
                     user_id: session.user.id,
@@ -505,8 +512,8 @@ pub(crate) async fn passkey_register_finish(
             );
         }
         DeviceStore::Postgres(pool) => {
-            sqlx::query(
-                "INSERT INTO admin_passkeys (credential_id, user_id, public_key_b64, sign_count, label, created_at) VALUES ($1, $2, $3, 0, $4, $5)",
+            let result = sqlx::query(
+                "INSERT INTO admin_passkeys (credential_id, user_id, public_key_b64, sign_count, label, created_at) VALUES ($1, $2, $3, 0, $4, $5) ON CONFLICT (credential_id) DO NOTHING",
             )
             .bind(&req.credential_id)
             .bind(session.user.id)
@@ -516,6 +523,11 @@ pub(crate) async fn passkey_register_finish(
             .execute(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
+            if result.rows_affected() == 0 {
+                return Err(ApiError::BadRequest(
+                    "sign-in key could not be registered".to_owned(),
+                ));
+            }
         }
     }
     Ok(StatusCode::CREATED)

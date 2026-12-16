@@ -260,6 +260,7 @@ Zorva saves a sign-in key in your browser.
 After the first administrator is created, all other setup codes are rejected.
 Every administrator, including a Viewer, can sign out of their own session.
 If the server cannot end the session, sign-out fails and can be retried.
+The server rejects a sign-in key registration if its credential ID is already registered.
 On PostgreSQL, a failed account or sign-in key write leaves the setup code
 available for retry until it expires.
 

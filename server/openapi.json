@@ -5494,6 +5494,9 @@
           "201": {
             "description": "Sign-in key registered"
           },
+          "400": {
+            "description": "Sign-in key could not be registered"
+          },
           "401": {
             "description": "Missing session, invalid challenge or signature"
           },
