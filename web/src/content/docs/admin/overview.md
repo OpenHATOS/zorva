@@ -867,7 +867,7 @@ between scans can be missed. The read-only decision includes mass storage
 identified by an interface class. In read-only mode, when no observed class
 identifies mass storage, the decision is `unknown` if the device class is missing
 or invalid, or if not every interface in the active configuration has a readable
-class. The event records
+and valid class. An empty interface-class list is also `unknown`. The event records
 whether interface class information is complete. The agent records another event if device or
 interface class information changes after the first scan. The standalone
 service uses `EEP_USB_MODE`, `EEP_USB_ALLOWLIST` and `EEP_USB_INTERVAL_SECS`.

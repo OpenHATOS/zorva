@@ -135,6 +135,10 @@ impl UsbPolicy {
                 {
                     UsbDecision::ReadOnly
                 } else if !device.interface_classes_complete
+                    || device.interface_classes.is_empty()
+                    || !device.interface_classes.iter().all(|class| {
+                        class.len() == 2 && class.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
                     || !device.class.as_deref().is_some_and(|class| {
                         class.len() == 2 && class.bytes().all(|byte| byte.is_ascii_hexdigit())
                     })
@@ -460,6 +464,21 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn read_only_never_allows_malformed_or_empty_interface_classes() {
+        let policy = UsbPolicy {
+            mode: UsbMode::ReadOnly,
+            allowlist: vec![],
+        };
+        let mut candidate = device("1234", "5678", Some("00"));
+        candidate.interface_classes_complete = true;
+        assert_eq!(policy.evaluate(&candidate), UsbDecision::Unknown);
+        candidate.interface_classes = vec!["invalid".to_owned()];
+        assert_eq!(policy.evaluate(&candidate), UsbDecision::Unknown);
+        candidate.interface_classes.push("08".to_owned());
+        assert_eq!(policy.evaluate(&candidate), UsbDecision::ReadOnly);
     }
 
     #[test]
