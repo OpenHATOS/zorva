@@ -98,6 +98,10 @@ a report changed the device status when it arrived.
 
 ## Codes, recovery and re-enrolment
 
+If status shows **access denied, check certificate and enrolment**, the manager refused a sync.
+Check the device record on the manager. An expired certificate and a revoked device can both cause
+this message. The last sync time is the time of the last successful sync.
+
 - A preview does not use a code. Each successful enrolment uses one of the allowed uses.
 - After a timeout, check the device status before you try again.
 - For a lost response or expired certificate, ask the same manager for a fresh code **without a default pack**.

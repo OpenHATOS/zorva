@@ -37,6 +37,17 @@ fn is_cli_request(args: &[std::ffi::OsString]) -> bool {
         .any(|arg| arg == "telemetry" || arg == "status")
 }
 
+fn run_window() -> iced::Result {
+    let service_url = resolve_service_url();
+    iced::application(
+        move || App::new(service_url.clone()),
+        App::update,
+        App::view,
+    )
+    .title(App::title)
+    .run()
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_cli_request;
@@ -55,15 +66,4 @@ mod tests {
         ])));
         assert!(is_cli_request(&args(&["zorva", "--json", "status"])));
     }
-}
-
-fn run_window() -> iced::Result {
-    let service_url = resolve_service_url();
-    iced::application(
-        move || App::new(service_url.clone()),
-        App::update,
-        App::view,
-    )
-    .title(App::title)
-    .run()
 }

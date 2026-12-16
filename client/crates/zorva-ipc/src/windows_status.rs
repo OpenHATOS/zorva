@@ -444,7 +444,7 @@ const fn enrollment_label(enrollment: EnrollmentState) -> &'static str {
         EnrollmentState::Standalone => "standalone, no manager",
         EnrollmentState::Pending => "enrolment pending",
         EnrollmentState::Enrolled => "enrolled",
-        EnrollmentState::Revoked => "enrolment revoked",
+        EnrollmentState::Revoked => "access denied, check certificate and enrolment",
     }
 }
 
@@ -601,6 +601,18 @@ mod tests {
         assert!(text.contains("Compliance:    non-compliant (score 40)"));
         assert!(text.contains("Failing checks (1):\n  - disk.encryption"));
         assert!(text.contains("Data shared with the manager: none"));
+    }
+
+    #[test]
+    fn denied_sync_does_not_assert_that_the_manager_revoked_the_device() {
+        // A certificate that expired on the manager also produces a forbidden sync.
+        let mut snapshot = sample();
+        snapshot.manager.enrollment = EnrollmentState::Revoked;
+        snapshot.manager.host = Some("mgmt.example.test".to_owned());
+        let text = render_text(&snapshot);
+        assert!(
+            text.contains("mgmt.example.test (access denied, check certificate and enrolment)")
+        );
     }
 
     #[test]

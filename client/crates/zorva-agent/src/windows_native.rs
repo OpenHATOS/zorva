@@ -137,7 +137,8 @@ $update = Get-Section {
         $auto = New-Object -ComObject Microsoft.Update.AutoUpdate
         $searched = $auto.Results.LastSearchSuccessDate
         if ($null -ne $searched) {
-            $lastSearch = ([DateTime]$searched).ToUniversalTime().ToString('o')
+            # WUA returns a COM date that is already UTC with Kind Unspecified. Mark it as UTC only.
+            $lastSearch = [DateTime]::SpecifyKind([DateTime]$searched, [DateTimeKind]::Utc).ToString('o')
         }
     } catch {
         # A missing search history must not hide a pending restart.
@@ -1354,6 +1355,36 @@ mod tests {
             r#"{"reboot_required":false,"last_search_utc":"yesterday"}"#,
         );
         assert_eq!(snapshot.update, Probe::Gap(EvidenceGap::Failed));
+    }
+
+    #[test]
+    fn the_search_time_is_marked_utc_and_never_converted_from_local_time() {
+        // WUA returns LastSearchSuccessDate as a COM date that is already UTC, with
+        // DateTimeKind.Unspecified. ToUniversalTime would read it as local time (issue #65).
+        assert!(
+            SCRIPT.contains("[DateTime]::SpecifyKind([DateTime]$searched, [DateTimeKind]::Utc)"),
+            "the COM date must be marked UTC, not converted"
+        );
+        assert!(
+            !SCRIPT.contains("ToUniversalTime"),
+            "ToUniversalTime shifts a UTC COM date by the local offset"
+        );
+    }
+
+    #[test]
+    fn a_utc_search_time_from_the_script_keeps_its_utc_reading() {
+        // Guest from issue #65, Pacific time: the COM date is 02:19:19 UTC and must stay so.
+        let snapshot = snapshot_with(
+            DISK_ENCRYPTED,
+            r#"{"reboot_required":false,"last_search_utc":"2026-12-16T02:19:19.0000000Z"}"#,
+        );
+        assert_eq!(
+            snapshot.update,
+            Probe::Observed(UpdateState {
+                restart_required: false,
+                assessed_at: Some(utc("2026-12-16T02:19:19Z")),
+            })
+        );
     }
 
     #[test]
