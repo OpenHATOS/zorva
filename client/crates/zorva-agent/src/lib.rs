@@ -2068,10 +2068,17 @@ fn active_local_exceptions(
 }
 
 async fn build_local_checks_response(state: &ServiceState) -> zorva_ipc::LocalChecksResponse {
+    let guard = state.inner.read().await;
+    local_checks_from_state(state, &guard)
+}
+
+fn local_checks_from_state(
+    state: &ServiceState,
+    guard: &InnerState,
+) -> zorva_ipc::LocalChecksResponse {
     let catalog = state.check_engine.catalog().to_vec();
     let severities: BTreeMap<zorva_core::CheckId, zorva_core::Severity> =
         catalog.iter().map(|d| (d.id.clone(), d.severity)).collect();
-    let guard = state.inner.read().await;
     let results_ready = guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks);
     let results = if results_ready {
         guard.device.status.check_results.clone()

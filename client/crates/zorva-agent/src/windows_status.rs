@@ -19,7 +19,7 @@ use zorva_ipc::windows_status::{
 };
 
 use crate::host;
-use crate::{InnerState, ServiceState, build_local_checks_response};
+use crate::{InnerState, ServiceState, local_checks_from_state};
 
 /// Policy settings whose value is safe to show. Every other setting shows only its name.
 const KNOWN_BOOLEAN_SETTINGS: [&str; 2] = ["patches.auto_apply", "patches.offline_update"];
@@ -36,7 +36,7 @@ fn setting_value(name: &str, raw: &str) -> Option<bool> {
     if !KNOWN_BOOLEAN_SETTINGS.contains(&name) {
         return None;
     }
-    match raw.trim().to_ascii_lowercase().as_str() {
+    match raw.to_ascii_lowercase().as_str() {
         "true" | "1" => Some(true),
         "false" | "0" => Some(false),
         _ => None,
@@ -85,10 +85,10 @@ fn shared_categories(state: &ServiceState, guard: &InnerState) -> Vec<String> {
 
 /// Builds the snapshot from the live agent state. It contains no secrets, paths or identifiers.
 pub async fn snapshot(state: &ServiceState) -> WindowsStatusSnapshot {
-    let checks = build_local_checks_response(state).await;
     let now = Utc::now();
     let guard = state.inner.read().await;
 
+    let checks = local_checks_from_state(state, &guard);
     let enrollment = guard.device.enrollment;
     // Keep the host name only. Credentials, paths, ports and query strings stay on the agent.
     let host = guard
@@ -125,7 +125,9 @@ pub async fn snapshot(state: &ServiceState) -> WindowsStatusSnapshot {
             .spec
             .policies
             .iter()
-            .filter(|(name, _)| name.chars().count() <= MAX_STATUS_NAME_CHARS)
+            .filter(|(name, _)| {
+                name.chars().count() <= MAX_STATUS_NAME_CHARS && !name.chars().any(char::is_control)
+            })
             .map(|(name, raw)| SettingStatus {
                 name: name.clone(),
                 value: setting_value(name, raw),
@@ -389,8 +391,16 @@ mod tests {
     #[test]
     fn unknown_boolean_text_is_redacted_for_a_known_setting() {
         assert_eq!(setting_value("patches.auto_apply", "maybe"), None);
-        assert_eq!(setting_value("patches.auto_apply", " TRUE "), Some(true));
+        assert_eq!(setting_value("patches.auto_apply", " TRUE "), None);
         assert_eq!(setting_value("ci.offline-marker", "true"), None);
+    }
+
+    #[tokio::test]
+    async fn settings_with_control_characters_are_omitted() {
+        let state = ServiceState::new(&local_policy(&[("bad\0name", "x"), ("bad\nname", "x")]));
+        let settings = snapshot(&state).await.settings;
+        assert_eq!(settings.items.len(), 0);
+        assert!(settings.truncated);
     }
 
     #[tokio::test]

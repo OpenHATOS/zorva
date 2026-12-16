@@ -296,4 +296,8 @@ async fn service_publishes_sanitized_status_offline_and_after_restart() {
         !windows_sign_in::is_registered().expect("query sign-in entry"),
         "removal must remove the sign-in status view"
     );
+    // Retry cleanup after a partial uninstall left only the Run entry.
+    windows_sign_in::register(std::path::Path::new(env!("CARGO_BIN_EXE_zorvad"))).unwrap();
+    run_zorvad("--uninstall-service");
+    assert!(!windows_sign_in::is_registered().unwrap());
 }
