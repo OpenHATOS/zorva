@@ -53,6 +53,8 @@
         </dl>
       </div>
 
+      <DeviceHealth :device-id="device.id" />
+
       <div class="card" aria-labelledby="telemetry-settings-title">
         <h2 id="telemetry-settings-title">Telemetry settings</h2>
         <TelemetrySettings

@@ -50,6 +50,15 @@ system units and user session logs. Device users can inspect the settings.
 
 ### Read device metrics
 
+Open a device and find **Health** to see its latest CPU, memory, swap, root
+disk, load and uptime values. Swap shows a percentage when used and free
+values are available for the latest chart interval. Otherwise it shows used
+space in GiB. Memory and disk
+values at or above 85% have a warning. Select **1h**, **24h** or **7d** to
+change the CPU, memory and disk charts. **No data yet** means that the server
+has not received telemetry for the device. A separate message shows when the
+server cannot read the telemetry store.
+
 An Owner, Admin or Viewer can use the authenticated device metrics API.
 `GET /api/v1/devices/{id}/telemetry/summary` returns the latest values and
 the server's last receipt time. The summary uses the used memory and swap

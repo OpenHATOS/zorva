@@ -37,6 +37,9 @@ import type {
   StoredCheckPack,
   TelemetryPolicy,
   TelemetryStoreStatus,
+  TelemetrySummary,
+  TelemetrySeries,
+  TelemetryRange,
   UpsertGroupRequest,
 } from '~/types/mdm'
 
@@ -122,6 +125,15 @@ export function useMdmApi() {
 
   async function getTelemetryStoreStatus(): Promise<TelemetryStoreStatus> {
     return apiFetch<TelemetryStoreStatus>('/api/v1/telemetry/status')
+  }
+
+  async function getTelemetrySummary(id: string): Promise<TelemetrySummary> {
+    return apiFetch(`/api/v1/devices/${encodeURIComponent(id)}/telemetry/summary`)
+  }
+
+  async function getTelemetrySeries(id: string, metric: string, range: TelemetryRange): Promise<TelemetrySeries> {
+    const query = new URLSearchParams({ metric, range })
+    return apiFetch(`/api/v1/devices/${encodeURIComponent(id)}/telemetry/metrics?${query}`)
   }
 
   async function updateTelemetryPolicy(id: string, policy: TelemetryPolicy | null): Promise<DeviceSpec> {
@@ -372,6 +384,8 @@ export function useMdmApi() {
     listDevices,
     getDevice,
     getTelemetryStoreStatus,
+    getTelemetrySummary,
+    getTelemetrySeries,
     updateTelemetryPolicy,
     getDevicePackages,
     getDeviceProtectionEvents,

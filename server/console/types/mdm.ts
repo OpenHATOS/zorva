@@ -54,6 +54,9 @@ export interface MetricsPolicy { interval_secs: number }
 export interface LogsPolicy { min_priority: JournalPriority; include_user_sessions: boolean; exclude_units: string[] }
 export interface TelemetryPolicy { metrics: MetricsPolicy | null; logs: LogsPolicy | null }
 export interface TelemetryStoreStatus { configured: boolean; reachable: boolean; retention_days: number | null }
+export interface TelemetrySummary { last_data_at: string | null; values: Record<string, { value: number; labels: Record<string, string> }> }
+export interface TelemetrySeries { metric: string; unit: string; step_secs: number; series: { labels: Record<string, string>; points: [number, number][] }[] }
+export type TelemetryRange = '1h' | '24h' | '7d'
 
 export interface TelemetryStatus {
   metrics_on: boolean
