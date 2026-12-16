@@ -1176,7 +1176,9 @@ a different address. When the configured private management origin has a literal
 IP address, mesh registration reserves that address. An existing conflicting node
 is reported and keeps its address. DNS names and bootstrap assignments do not use
 that reservation. Bootstrap enrollment rejects an address that equals the literal
-private management IP, but does not select a replacement. Do not rely
+private management IP or an already registered mesh address, but does not select
+a replacement. The mesh check is not atomic with peer setup, so concurrent changes
+can still conflict. Do not rely
 on public bootstrap for multiple devices until
 the server has a shared, collision-safe allocation and recovery mechanism.
 The agent pauses mesh updates for a device with a saved or pending management

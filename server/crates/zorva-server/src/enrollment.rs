@@ -466,6 +466,27 @@ async fn issue_bootstrap(
             "bootstrap address conflicts with the private management address".to_owned(),
         ));
     }
+    let address_in_use = match &state.store {
+        DeviceStore::Memory(mem) => mem
+            .read()
+            .await
+            .mesh
+            .nodes
+            .values()
+            .any(|node| node.ipv4_cgnat == ipv4),
+        DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM mesh_nodes WHERE ipv4_cgnat = $1)",
+        )
+        .bind(ipv4.to_string())
+        .fetch_one(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?,
+    };
+    if address_in_use {
+        return Err(ApiError::BadRequest(
+            "bootstrap address conflicts with a registered mesh node".to_owned(),
+        ));
+    }
     let payload = WireGuardBootstrap {
         device_id,
         device_public_key_b64: public_key.trim().to_owned(),
@@ -1031,6 +1052,59 @@ mod tests {
         assert!(matches!(
             issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
             Err(ApiError::BadRequest(message)) if message.contains("management address")
+        ));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_an_existing_mesh_address() {
+        let state = public_enroll_state();
+        let device = DeviceId::new();
+        let (ipv4, ipv6) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let DeviceStore::Memory(memory) = &state.store else {
+            panic!("memory store required")
+        };
+        let owner = DeviceId::new();
+        memory.write().await.mesh.nodes.insert(
+            owner,
+            zorva_core::MeshNodeConfig {
+                device_id: owner,
+                ipv4_cgnat: ipv4,
+                ipv6_ula: Some(ipv6),
+                wireguard_pubkey: String::new(),
+                endpoints: Vec::new(),
+                advertised_subnets: Vec::new(),
+                magic_dns_label: "existing".to_owned(),
+            },
+        );
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("registered mesh node")
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_bootstrap_rejects_an_existing_mesh_address() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let mut state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        state.set_public_enroll(std::sync::Arc::new(
+            public_enroll_state().public_enroll().unwrap().clone(),
+        ));
+        let device = DeviceId::new();
+        let owner = DeviceId::new();
+        let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("PostgreSQL required")
+        };
+        sqlx::query("INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status) VALUES ($1, 'owner', 'linux', 'desktop', 'enrolled', '{}'::jsonb, '{}'::jsonb)")
+            .bind(owner.as_uuid()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO mesh_nodes (device_id, ipv4_cgnat, wireguard_pubkey, magic_dns_label, config, updated_at) VALUES ($1, $2, 'fixture', 'fixture', '{}'::jsonb, now())")
+            .bind(owner.as_uuid()).bind(ipv4.to_string()).execute(pool).await.unwrap();
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("registered mesh node")
         ));
     }
 
