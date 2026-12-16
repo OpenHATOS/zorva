@@ -704,6 +704,86 @@ fn ordered_osv_events(
     Some(ordered.into_iter().map(|(event, ..)| event).collect())
 }
 
+// Multiple limits form a union of versions below each limit, which is the
+// same as using the greatest limit. An asterisk represents infinity.
+fn osv_limit_and_events(
+    events: &[serde_json::Value],
+    scheme: VersionScheme,
+) -> Option<(Option<String>, Vec<serde_json::Value>)> {
+    let mut limit: Option<String> = None;
+    let mut infinite = false;
+    let mut other = Vec::new();
+    for event in events {
+        let object = event.as_object()?;
+        if object.len() != 1 {
+            return None;
+        }
+        let Some(value) = object.get("limit") else {
+            other.push(event.clone());
+            continue;
+        };
+        let value = value.as_str().filter(|value| !value.is_empty())?;
+        if value.contains('*') {
+            infinite = true;
+            continue;
+        }
+        compare_osv_versions(value, value, scheme)?;
+        if limit
+            .as_deref()
+            .is_none_or(|old| compare_osv_versions(value, old, scheme) == Some(Ordering::Greater))
+        {
+            limit = Some(value.to_owned());
+        }
+    }
+    Some((if infinite { None } else { limit }, other))
+}
+
+fn compare_osv_versions(a: &str, b: &str, scheme: VersionScheme) -> Option<Ordering> {
+    match scheme {
+        VersionScheme::Rpm
+            if crate::vuln::rpm_evr_is_comparable(a) && crate::vuln::rpm_evr_is_comparable(b) =>
+        {
+            Some(evr_cmp(a, b))
+        }
+        VersionScheme::Semver => Some(
+            semver::Version::parse(a)
+                .ok()?
+                .cmp_precedence(&semver::Version::parse(b).ok()?),
+        ),
+        _ => None,
+    }
+}
+
+fn cap_osv_ranges(
+    ranges: &mut Vec<VulnAdvisory>,
+    first: usize,
+    limit: &str,
+    scheme: VersionScheme,
+) {
+    let uncapped = ranges.split_off(first);
+    for mut advisory in uncapped {
+        if advisory
+            .introduced_version
+            .as_deref()
+            .is_some_and(|start| compare_osv_versions(start, limit, scheme) != Some(Ordering::Less))
+        {
+            continue;
+        }
+        let fixed_before_limit = !advisory.fixed_version.is_empty()
+            && compare_osv_versions(&advisory.fixed_version, limit, scheme)
+                .is_some_and(|ordering| ordering != Ordering::Greater);
+        let last_before_limit = advisory
+            .last_affected
+            .as_deref()
+            .is_some_and(|last| compare_osv_versions(last, limit, scheme) == Some(Ordering::Less));
+        if !fixed_before_limit && !last_before_limit {
+            limit.clone_into(&mut advisory.fixed_version);
+            advisory.last_affected = None;
+        }
+        ranges.push(advisory);
+    }
+}
+
 fn osv_range_scheme(range_type: Option<&str>, ecosystem: Option<&str>) -> VersionScheme {
     match range_type {
         Some("ECOSYSTEM")
@@ -763,6 +843,10 @@ fn validate_osv_affected_entry(entry: &serde_json::Value) -> Result<&str, String
 ///
 /// Returns a message when the record lacks an `id` or a usable `affected`
 /// array.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep record validation and range conversion together"
+)]
 pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisory>, String> {
     let id = record
         .get("id")
@@ -820,10 +904,16 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
                 continue;
             }
             // Keep a coverage marker for ranges that cannot be interpreted safely.
-            let Some(events) = ordered_osv_events(events, version_scheme) else {
+            let Some((limit, comparable_events)) = osv_limit_and_events(events, version_scheme)
+            else {
                 advisories.push(make_advisory("0", "", None, VersionScheme::Unsupported));
                 continue;
             };
+            let Some(events) = ordered_osv_events(&comparable_events, version_scheme) else {
+                advisories.push(make_advisory("0", "", None, VersionScheme::Unsupported));
+                continue;
+            };
+            let first_range_advisory = advisories.len();
             let mut introduced = None;
             for event in events {
                 if let Some(start) = event.get("introduced").and_then(serde_json::Value::as_str) {
@@ -842,6 +932,18 @@ pub fn advisories_from_osv(record: &serde_json::Value) -> Result<Vec<VulnAdvisor
             }
             if let Some(start) = introduced {
                 advisories.push(make_advisory(start, "", None, version_scheme));
+            }
+            if let Some(limit) = limit {
+                cap_osv_ranges(
+                    &mut advisories,
+                    first_range_advisory,
+                    &limit,
+                    version_scheme,
+                );
+                if advisories.len() == first_range_advisory {
+                    // Preserve an incomplete-coverage marker for an empty or contradictory range.
+                    advisories.push(make_advisory("0", "", None, VersionScheme::Unsupported));
+                }
             }
         }
         if let Some(versions) = entry.get("versions").and_then(serde_json::Value::as_array) {
@@ -1269,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn osv_skips_ranges_with_limits_or_empty_version_boundaries() {
+    fn osv_respects_limits_and_reports_empty_version_boundaries() {
         let document = serde_json::json!({
             "id": "FEDORA-2026-limits", "affected": [{"package": {"name": "example", "ecosystem": "Fedora"}, "ranges": [
                 {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3"}, {"limit": "2"}]},
@@ -1283,10 +1385,49 @@ mod tests {
             feed.iter()
                 .filter(|item| item.version_scheme == VersionScheme::Unsupported)
                 .count(),
-            2
+            1
         );
-        assert!(!feed.iter().any(|item| advisory_applies("1", item)));
+        assert!(feed.iter().any(|item| advisory_applies("1", item)));
+        assert!(!feed.iter().any(|item| advisory_applies("2", item)));
         assert!(feed.iter().any(|item| advisory_applies("4", item)));
+    }
+
+    #[test]
+    fn osv_semver_limits_bound_ranges_and_multiple_limits_form_a_union() {
+        let make_feed = |limits: serde_json::Value| {
+            let mut events = vec![serde_json::json!({"introduced":"1.0.0"})];
+            events.extend(limits.as_array().unwrap().iter().cloned());
+            let record = serde_json::json!({"id":"TEST-LIMIT", "affected":[{
+                "package":{"name":"app","ecosystem":"Flatpak"},
+                "ranges":[{"type":"SEMVER","events":events}]
+            }]});
+            advisories_from_osv_json(&record.to_string()).unwrap()
+        };
+        let feed = make_feed(serde_json::json!([{"limit":"2.0.0"}, {"limit":"3.0.0"}]));
+        assert!(feed.iter().any(|item| advisory_applies("2.5.0", item)));
+        assert!(!feed.iter().any(|item| advisory_applies("3.0.0", item)));
+        let unlimited = make_feed(serde_json::json!([{"limit":"2.0.0"}, {"limit":"*"}]));
+        assert!(unlimited.iter().any(|item| advisory_applies("3.0.0", item)));
+        let invalid = make_feed(serde_json::json!([{"limit":"invalid"}]));
+        assert_eq!(
+            ecosystem_coverage(&invalid, &[PackageSource::Flatpak]).unsupported_range_advisories,
+            ["TEST-LIMIT:app"]
+        );
+        for (end, limit, expected) in [
+            (serde_json::json!({"last_affected":"3.0.0"}), "2.0.0", false),
+            (serde_json::json!({"last_affected":"2.0.0"}), "3.0.0", true),
+            (serde_json::json!({"fixed":"2.0.0"}), "3.0.0", false),
+        ] {
+            let document = serde_json::json!({"id":"TEST-END", "affected":[{
+                "package":{"name":"app","ecosystem":"Flatpak"},
+                "ranges":[{"type":"SEMVER","events":[{"introduced":"1.0.0"},end,{"limit":limit}]}]
+            }]});
+            let feed = advisories_from_osv_json(&document.to_string()).unwrap();
+            assert_eq!(
+                feed.iter().any(|item| advisory_applies("2.0.0", item)),
+                expected
+            );
+        }
     }
 
     #[test]
