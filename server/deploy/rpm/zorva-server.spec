@@ -23,6 +23,8 @@ install -D -m 0644 "%{zorva_workspace}/deploy/systemd/mdm-api.service" \
     "%{buildroot}%{_unitdir}/mdm-api.service"
 install -D -m 0644 "%{zorva_workspace}/deploy/systemd/mdm-relay.service" \
     "%{buildroot}%{_unitdir}/mdm-relay.service"
+install -D -m 0644 "%{zorva_workspace}/deploy/systemd/mdm-api-wireguard.conf" \
+    "%{buildroot}%{_docdir}/%{name}/examples/mdm-api-wireguard.conf"
 install -D -m 0644 "%{zorva_workspace}/LICENSE" "%{buildroot}%{_licensedir}/%{name}/LICENSE"
 install -d -m 0700 "%{buildroot}%{_sysconfdir}/zorva"
 install -d -m 0755 "%{buildroot}%{_datadir}/zorva/console"
@@ -46,4 +48,5 @@ cp -R "%{zorva_console}/." "%{buildroot}%{_datadir}/zorva/console/"
 %{_bindir}/mdm-relay
 %{_unitdir}/mdm-api.service
 %{_unitdir}/mdm-relay.service
+%{_docdir}/%{name}/examples/mdm-api-wireguard.conf
 %{_datadir}/zorva/console
