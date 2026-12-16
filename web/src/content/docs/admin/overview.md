@@ -1171,6 +1171,7 @@ Tunnel. Set these values in `/etc/zorva/server.env`, then restart `zorva-server`
 | `ZORVA_WIREGUARD_PUBLIC_KEY` | Server WireGuard public key in Base64 |
 | `ZORVA_WIREGUARD_ENDPOINT` | Server WireGuard UDP endpoint, for example `203.0.113.5:51820` |
 | `ZORVA_PRIVATE_MANAGEMENT_URL` | Private HTTPS origin that the device uses after the tunnel is up |
+| `ZORVA_PRIVATE_MANAGEMENT_IPS` | Optional comma-separated management IP addresses to reserve from overlay allocation |
 | `ZORVA_WIREGUARD_INTERFACE` | Optional server interface, for example `wg-srv`. Set it to add each enrollment peer with `wg set`. |
 | `ZORVA_PUBLIC_ENROLL_TLS_CERT_PATH` | Optional certificate chain for the public listener, for example a Let's Encrypt certificate for the public name |
 | `ZORVA_PUBLIC_ENROLL_TLS_KEY_PATH` | Private key for that certificate; set both or neither |
@@ -1196,7 +1197,13 @@ The server checks these settings at startup. Both origins must use HTTPS. A
 private management IP must be inside `100.64.0.0/10` or `fd7a::/32`, which are
 the routes installed by the bootstrap client. If the private origin uses a DNS
 name, make its address reachable through those routes; startup cannot verify
-the DNS result on each device. The WireGuard key and endpoint must also be valid.
+the DNS result on each device. For a DNS name, list every management IP in
+`ZORVA_PRIVATE_MANAGEMENT_IPS`, for example `100.64.0.1,fd7a::1`, and update
+the setting when DNS changes. The server reserves the listed addresses and any
+literal IP in the management URL for bootstrap and mesh allocation. It does
+not resolve the name or discover other host peers. Missing addresses and
+concurrent bootstrap allocations can still conflict. The WireGuard key and
+endpoint must also be valid.
 
 When the public listener is configured, codes created in the console contain
 its public origin. Otherwise they use the console's management origin. API
