@@ -197,6 +197,7 @@ mod tests {
             protection_summary: None,
             mesh_state: None,
             agent: None,
+            telemetry: None,
             state: DeviceState::AtRisk,
         }
     }

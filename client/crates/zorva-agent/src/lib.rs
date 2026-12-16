@@ -610,6 +610,7 @@ impl ServiceState {
                 protection_summary: None,
                 mesh_state: None,
                 agent: None,
+                telemetry: None,
                 state: DeviceState::Stale,
             },
         };
@@ -5072,6 +5073,7 @@ mod tests {
             checks: Vec::new(),
             protection: None,
             host_isolation: None,
+            telemetry: None,
         };
         let valid_bundle = sign_test_bundle(&signing_key, device_id, 2, valid_spec.clone());
 
@@ -5092,6 +5094,7 @@ mod tests {
                 checks: Vec::new(),
                 protection: None,
                 host_isolation: None,
+                telemetry: None,
             },
         );
 
@@ -5208,6 +5211,7 @@ mod tests {
             checks: Vec::new(),
             protection: None,
             host_isolation: None,
+            telemetry: None,
         };
         let bundle = signing_key
             .sign(&zorva_core::PolicyBundlePayload {

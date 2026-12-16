@@ -584,6 +584,7 @@ mod tests {
             protection_summary: None,
             mesh_state: None,
             agent: None,
+            telemetry: None,
             state: DeviceState::Compliant,
         };
         assert!(grant.posture.matches_at(&status, &BTreeSet::new(), now));

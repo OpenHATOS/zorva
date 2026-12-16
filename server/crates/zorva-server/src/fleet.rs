@@ -370,6 +370,7 @@ pub(crate) async fn upsert_group(
     Extension(session): Extension<AdminSessionInfo>,
     Json(req): Json<UpsertGroupRequest>,
 ) -> Result<(StatusCode, Json<DeviceGroup>), ApiError> {
+    crate::packs::validate_telemetry_policy(&req.spec)?;
     if req.name.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "group name cannot be empty".to_owned(),

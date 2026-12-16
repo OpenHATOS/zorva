@@ -6008,6 +6008,47 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_openapi_matches_wire_fields() {
+        let api = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let policy = zorva_core::TelemetryPolicy {
+            metrics: Some(zorva_core::MetricsPolicy::default()),
+            logs: Some(zorva_core::LogsPolicy::default()),
+        };
+        let status = zorva_core::TelemetryStatus {
+            metrics_on: false,
+            logs_on: false,
+            last_upload_at: None,
+            spool_bytes: 0,
+            dropped_records: 0,
+            last_error: None,
+        };
+        let wire = serde_json::to_value(policy).unwrap();
+        for (name, value) in [
+            ("SyncTelemetryPolicySchema", wire.clone()),
+            ("SyncMetricsPolicySchema", wire["metrics"].clone()),
+            ("SyncLogsPolicySchema", wire["logs"].clone()),
+            (
+                "SyncTelemetryStatusSchema",
+                serde_json::to_value(status).unwrap(),
+            ),
+        ] {
+            let properties = api["components"]["schemas"][name]["properties"]
+                .as_object()
+                .unwrap();
+            for key in value.as_object().unwrap().keys() {
+                assert!(properties.contains_key(key), "{name} missing {key}");
+            }
+        }
+        for name in ["SyncDeviceSpecSchema", "SyncDeviceStatusSchema"] {
+            assert!(
+                api["components"]["schemas"][name]["properties"]
+                    .get("telemetry")
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "compares each sync inventory schema with shared wire types"
@@ -7014,6 +7055,7 @@ mod tests {
                     protection_summary: None,
                     mesh_state: None,
                     agent: None,
+                    telemetry: None,
                     state: zorva_core::DeviceState::Stale,
                 },
                 packages: None,
@@ -7099,6 +7141,7 @@ mod tests {
                 protection_summary: None,
                 mesh_state: None,
                 agent: None,
+                telemetry: None,
                 state: zorva_core::DeviceState::Stale,
             },
             packages: None,
@@ -7150,6 +7193,7 @@ mod tests {
                 protection_summary: None,
                 mesh_state: None,
                 agent: None,
+                telemetry: None,
                 state: zorva_core::DeviceState::Stale,
             },
             packages: None,

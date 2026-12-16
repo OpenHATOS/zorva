@@ -262,6 +262,7 @@ mod tests {
             checks: Vec::new(),
             protection: None,
             host_isolation: None,
+            telemetry: None,
         };
 
         let exec = MockExecutor {
@@ -313,6 +314,7 @@ mod tests {
             checks: Vec::new(),
             protection: None,
             host_isolation: None,
+            telemetry: None,
         };
 
         let exec = MockExecutor::default();

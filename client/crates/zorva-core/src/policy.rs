@@ -508,6 +508,7 @@ mod tests {
                 checks: Vec::new(),
                 protection: None,
                 host_isolation: None,
+                telemetry: None,
             },
         }
     }
@@ -739,5 +740,20 @@ mod tests {
             .verify(&bundle, device_id, 0, Utc::now())
             .expect_err("tampered checks must fail verification");
         assert_eq!(err, PolicyBundleError::InvalidSignature);
+    }
+
+    #[test]
+    fn signed_bundle_round_trips_telemetry_policy() {
+        let key = PolicySigningKey::generate("telemetry").unwrap();
+        let ring = PolicyKeyRing::from_keys(&[key.public_key()]).unwrap();
+        let id = DeviceId::new();
+        let mut payload = sample_payload(id, 1);
+        payload.spec.telemetry = Some(crate::TelemetryPolicy {
+            metrics: Some(crate::MetricsPolicy::default()),
+            logs: None,
+        });
+        let signed = key.sign(&payload).unwrap();
+        let verified = ring.verify(&signed, id, 0, Utc::now()).unwrap();
+        assert_eq!(verified.spec.telemetry, payload.spec.telemetry);
     }
 }

@@ -1217,6 +1217,7 @@ fn build_enrolled_device_record(
             protection_summary: None,
             mesh_state: None,
             agent: None,
+            telemetry: None,
             state: DeviceState::Stale,
         },
     }

@@ -3593,6 +3593,17 @@
               "string",
               "null"
             ]
+          },
+          "telemetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncTelemetryPolicySchema",
+                "description": "Reserved telemetry settings. Collection is not yet implemented."
+              }
+            ]
           }
         },
         "type": "object"
@@ -3761,6 +3772,17 @@
               "$ref": "#/components/schemas/SyncTamperEventSchema"
             },
             "type": "array"
+          },
+          "telemetry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncTelemetryStatusSchema",
+                "description": "Telemetry collector status, when reported."
+              }
+            ]
           }
         },
         "required": [
@@ -4245,6 +4267,42 @@
         },
         "type": "object"
       },
+      "SyncJournalPrioritySchema": {
+        "enum": [
+          "emerg",
+          "alert",
+          "crit",
+          "err",
+          "warning",
+          "notice",
+          "info",
+          "debug"
+        ],
+        "type": "string"
+      },
+      "SyncLogsPolicySchema": {
+        "properties": {
+          "exclude_units": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "include_user_sessions": {
+            "type": "boolean"
+          },
+          "min_priority": {
+            "$ref": "#/components/schemas/SyncJournalPrioritySchema"
+          }
+        },
+        "required": [
+          "min_priority",
+          "include_user_sessions",
+          "exclude_units"
+        ],
+        "type": "object"
+      },
       "SyncManagedRepoSchema": {
         "properties": {
           "baseurl": {
@@ -4288,6 +4346,21 @@
           "error"
         ],
         "type": "string"
+      },
+      "SyncMetricsPolicySchema": {
+        "properties": {
+          "interval_secs": {
+            "description": "Sample interval in seconds. Valid values are 15 through 3600.",
+            "format": "int32",
+            "maximum": 3600,
+            "minimum": 15,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "interval_secs"
+        ],
+        "type": "object"
       },
       "SyncPackageDataStatusSchema": {
         "enum": [
@@ -4821,6 +4894,72 @@
           "kind",
           "detail",
           "occurred_at"
+        ],
+        "type": "object"
+      },
+      "SyncTelemetryPolicySchema": {
+        "description": "Optional metrics and log settings.",
+        "properties": {
+          "logs": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncLogsPolicySchema"
+              }
+            ]
+          },
+          "metrics": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncMetricsPolicySchema"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SyncTelemetryStatusSchema": {
+        "properties": {
+          "dropped_records": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_upload_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "logs_on": {
+            "type": "boolean"
+          },
+          "metrics_on": {
+            "type": "boolean"
+          },
+          "spool_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "metrics_on",
+          "logs_on",
+          "spool_bytes",
+          "dropped_records"
         ],
         "type": "object"
       },
