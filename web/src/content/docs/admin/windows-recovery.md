@@ -55,7 +55,7 @@ Repair returned `0` in the recorded offline tests.
 Use this section when a computer restarts with no manager contact.
 
 1. Start the computer. The service starts before any user signs in.
-2. Run `zorva-cli status` after sign-in.
+2. After sign-in, run `"%ProgramFiles%\Zorva\zorva-cli.exe" status` in Command Prompt.
 3. Check the policy source and the policy sequence. The last signed policy stays in force.
 4. Check the `Reports waiting for the manager` line. The reports wait in the local queue.
 
@@ -63,7 +63,8 @@ The recorded offline test showed the local policy before any interactive user or
 
 ## Manager contact lost
 
-When the manager cannot be reached, the status shows `stale; last known policy stays in force`.
+Check the last successful sync time. The status can still show **recent** after contact stops.
+After more than 24 hours without another successful sync, the status shows **stale**.
 The agent keeps the last signed policy and runs its local checks.
 
 The queue holds at most 96 reports and 512 KiB. It drops reports older than 7 days.
@@ -82,8 +83,9 @@ An expired certificate and a revoked device can both cause this message.
 1. Open the device record in the console.
 2. If the device is revoked, stop here. A new code cannot restore a revoked identity. Contact your administrator.
 3. If the device is not revoked, ask the same manager for a fresh single-use code **without a default pack**.
-4. Run `"%ProgramFiles%\Zorva\zorva-cli.exe" enroll -` and follow the review again.
-5. Check that the last sync time changes and the revision returns.
+4. Open Command Prompt as administrator in its own console window.
+5. Run `"%ProgramFiles%\Zorva\zorva-cli.exe" enroll -` and follow the [review](/zorva/admin/windows-enrolment/).
+6. Check that the last sync time changes and the revision returns.
 
 The recorded test used a certificate record that had expired in an isolated database. It did not wait for the X.509 lifetime to end.
 A fresh code without a default pack restored sync, and the device kept its original record and assigned group.
@@ -98,7 +100,8 @@ Run this command in an elevated console to revert an unconfirmed trial now.
 & "C:\Program Files\Zorva\zorva-cli.exe" firewall-trial recover
 ```
 
-If the console stops, the scheduled tasks restore the previous value at the deadline or at the next boot. The recorded tests showed this recovery after a restart.
+If the console stops, scheduled tasks attempt recovery at the deadline or at the next boot.
+Check the profile with `Get-NetFirewallProfile`. Compare the active and persistent stores with the values in the review.
 
 If recovery fails, read [Review a Windows Firewall change](/zorva/admin/windows-firewall/#recovery-by-hand). Keep local access while you check the profile.
 
@@ -115,7 +118,7 @@ start "" /wait msiexec /x zorva-device-agent-<version>-x64.msi /qn /norestart
 echo %ERRORLEVEL%
 ```
 
-2. Check that the command returns `0`.
+2. Check for `0` or `3010`. Restart Windows if the command returns `3010`.
 3. Check that `sc.exe query ZorvaAgent` reports that the service does not exist.
 
 The recorded uninstall tests returned `0` on Windows 11 Home and Pro. Removal deleted the service, the CLI, the sign-in entry and the product. It kept the device ID, the identity and the local policy.
@@ -128,5 +131,12 @@ Do this only when the device must get a new record, or when the device is retire
 ## Move a device to another manager
 
 Windows has no local command to leave a manager. A device enrolled with one manager cannot enrol with another.
-To move it, remove the agent, delete `%ProgramData%\Zorva` and enrol again. The old record stays on the first manager.
+To change managers, first confirm that you can discard the identity and all unsent reports.
+
+1. Remove the agent.
+2. Delete `%ProgramData%\Zorva` only after you confirm removal.
+3. [Reinstall the agent](/zorva/admin/windows-installer/).
+4. [Enrol the new identity](/zorva/admin/windows-enrolment/) with the new manager.
+
+The old record stays on the first manager.
 This path is not part of the recorded tests.

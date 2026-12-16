@@ -38,8 +38,8 @@ The service checks the policy about once a minute. If the status does not change
 
 | Result | Meaning | What to do |
 |---|---|---|
-| Pass | The setting meets the baseline. | No action is needed. |
-| Fail | The setting does not meet the baseline. | Follow the next step that Zorva shows. |
+| Pass | The setting meets the active policy. | No action is needed. |
+| Fail | The setting does not meet the active policy. | Follow the next step that Zorva shows. |
 | Unknown | Zorva cannot confirm the setting yet. | Check the setting in Windows Settings or Windows Security. |
 | Error | Zorva could not read the setting. | Ask your administrator to check the service. |
 | Not applicable | The check does not apply to this computer. | No action is needed. |
@@ -60,10 +60,12 @@ The baseline does not change these settings. You change them in Windows Settings
 
 ## If a check shows Unknown
 
-1. Open **Settings**.
-2. Open the **Device encryption** page, or **Windows Update**.
-3. If the time of the last update check is in the future, check the date and time on the computer.
-4. Wait for the next check, then read the status again.
+- **Firewall** — In Windows Security, check **Firewall & network protection** for each profile.
+- **Defender** — Check **Virus & threat protection**. If another antivirus product is active, check its status.
+- **Encryption** — Check **Device encryption** or **Manage BitLocker**. Wait for encryption to finish.
+- **Restart** — Check the computer clock and run **Check for updates** in Windows Update.
+
+Read the status after the next check. If it still shows Unknown, contact your administrator.
 
 ## Firewall changes
 
@@ -71,7 +73,7 @@ A local administrator can start a trial for one firewall profile.
 
 - Keep the console window open until the change finishes.
 - Confirm only if you agree with the change and still have access.
-- If remote access stops, wait. Zorva restores the previous setting when it does not receive a confirmation in time.
+- If remote access stops, wait. Zorva attempts recovery at the deadline.
 - If the setting does not return to the previous state, ask your administrator.
 
 ## What your administrator can see

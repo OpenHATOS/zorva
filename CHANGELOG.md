@@ -11,6 +11,8 @@ release.
 
 ### Added
 
+- Administrators can select **No default pack** in Fleet Operations to issue a recovery code
+  without a new assignment. The default selection remains Recommended (issue #66).
 - Windows quick start and recovery documentation (issue #66). The website now has a support status
   page that lists the tested builds, the unverified Windows 10 and Enterprise editions, the four status
   checks and what they do not cover, and the data that a managed computer sends. It adds an administrator

@@ -119,3 +119,8 @@ test('each download has a verification command with a pinned workflow and tag', 
 		assert.ok(line.includes('--source-ref refs/tags/windows-v<version> --deny-self-hosted-runners'));
 	}
 });
+
+test('the recovery and enrollment guides describe a code without an assignment', () => {
+	assert.match(read('admin/windows-quick-start.md'), /No default pack/);
+	assert.match(read('admin/windows-recovery.md'), /without a default pack/);
+});

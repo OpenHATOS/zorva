@@ -50,7 +50,7 @@ Do not set this value as a machine-wide environment variable.
 ```powershell
 $ErrorActionPreference = 'Stop'
 $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\ZorvaAgent'
-$ca = 'C:\ProgramData\Zorva\pilot-ca.pem'
+$ca = Join-Path $env:ProgramData 'Zorva\pilot-ca.pem'
 if (!(Test-Path -LiteralPath $ca -PathType Leaf)) { throw 'Missing CA file' }
 $old = Get-ItemProperty -LiteralPath $key
 if ($old.PSObject.Properties['Environment']) {

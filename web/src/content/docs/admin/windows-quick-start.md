@@ -35,7 +35,7 @@ GitHub attestations identify the build. Windows can show an unknown publisher.
 1. Run `sc.exe query ZorvaAgent`.
 2. Check that the state is `RUNNING`.
 3. Run `"%ProgramFiles%\Zorva\zorva-cli.exe" status`.
-4. Read the policy source line. A standalone computer shows the built-in Windows baseline.
+4. Read the policy source line. A fresh installation without a local policy shows the built-in Windows baseline.
 
 Windows starts the service at boot under the `LocalService` account.
 
@@ -65,8 +65,8 @@ To use another path, set `ZORVA_LOCAL_POLICY_PATH` to the full path. Restart Win
 
 Stop here for standalone use. Enrolment sends device status to the [manager](/zorva/admin/windows-enrolment/).
 
-1. In the administrator console, open **Fleet Operations**. Create a single-use enrolment code.
-2. Do not add a default pack to the code. Assign the baseline in step 5.
+1. In **Fleet Operations**, set **Max uses** to 1 under **Guided Device Enrollment Codes**.
+2. Select **No default pack**, then **Generate Enrollment Code**. Assign the baseline in step 5.
 3. Open an administrator Command Prompt on the computer, in its own console window.
 4. Run `"%ProgramFiles%\Zorva\zorva-cli.exe" enroll -`.
 5. Paste the enrolment code and press Enter. Do not type the code on the command line.
@@ -78,6 +78,9 @@ Stop here for standalone use. Enrolment sends device status to the [manager](/zo
 The command stops with no change if a value does not match. Run it again to get a new review.
 
 ## 5. Assign the Windows baseline
+
+Wait for the first successful sync. Check the last sync time with `"%ProgramFiles%\Zorva\zorva-cli.exe" status`.
+The console needs the reported edition and build before you filter the list.
 
 1. In the console, open **Windows Fleet**.
 2. Set the **Edition** and **Build** filters to show the test computer.
