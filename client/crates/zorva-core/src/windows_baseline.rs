@@ -41,6 +41,27 @@ pub enum WindowsEdition {
     Unrecognized,
 }
 
+impl WindowsEdition {
+    /// Maps a Windows `EditionID` (or a label of the same kind) to a typed edition.
+    ///
+    /// Any label that starts with `Server` is `Server`. A label that this function does not
+    /// know is `Unrecognized`, which never qualifies for a check.
+    #[must_use]
+    pub fn from_edition_id(edition_id: &str) -> Self {
+        if edition_id.starts_with("Server") {
+            return Self::Server;
+        }
+        match edition_id {
+            "Core" | "CoreN" | "CoreCountrySpecific" | "CoreSingleLanguage" => Self::Home,
+            "Professional" | "ProfessionalN" => Self::Pro,
+            "Enterprise" | "EnterpriseN" => Self::Enterprise,
+            "Education" | "EducationN" => Self::Education,
+            // Long-term servicing editions such as EnterpriseS are not qualified.
+            _ => Self::Unrecognized,
+        }
+    }
+}
+
 /// Edition and build of the computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowsHost {

@@ -2,6 +2,7 @@
 
 pub mod agent_capabilities;
 pub mod alerts;
+pub mod assignment_compat;
 pub mod auth;
 pub mod builtin_packs;
 pub mod checks;

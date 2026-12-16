@@ -517,7 +517,7 @@ fn memory_posture(
             catalog.extend(device_catalog.clone());
         }
         let (state, _) = crate::checks_store::score_device_results(
-            device_id,
+            (device_id, dev_rec.record.platform),
             &dev_status.check_results,
             &guard.checks.status_since,
             &catalog,
@@ -823,7 +823,7 @@ async fn postgres_posture(
         let empty_catalog = BTreeMap::new();
         let catalog = scoring.catalogs.get(&device_id).unwrap_or(&empty_catalog);
         let (state, _) = crate::checks_store::score_device_results(
-            device_id,
+            (device_id, device.platform),
             &device.status.check_results,
             &scoring.status_times,
             catalog,

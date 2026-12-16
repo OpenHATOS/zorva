@@ -110,6 +110,10 @@ management server returns `422` when you try to queue one for a Windows
 device, even if the device claims the capability. Check re-evaluation remains
 available. See "Agent capabilities and command refusals" in the administrator overview.
 
+The server records each command it refuses to queue in the administrator audit log with the action
+`remote_command_denied`. The agent also refuses host isolation for Windows. It returns a failed
+result that starts with "Refused". The device command list shows that result.
+
 ## Built-in Windows baseline
 
 A standalone agent without a local policy file uses the built-in Windows baseline. The agent looks for the
@@ -147,7 +151,44 @@ An Unknown or Error result puts the device at risk unless the check has an activ
 An exception does not change the underlying result or count as evidence.
 
 On a standalone device, a local policy file replaces the baseline. Zorva runs only the checks in the file.
-A managed device uses the verified policy from its manager. While it waits for its first policy, it does not select the standalone baseline.
+A managed device runs the signed checks that apply to it, and it keeps each local check that the signed
+policy does not name. While it waits for its first policy, it does not select the standalone baseline.
+
+## Assign the Windows baseline to devices and groups
+
+Use the pack `windows-baseline` to assign the baseline to one device with `PUT /api/v1/devices/{id}/assignment`.
+Use the group pack field of `POST /api/v1/groups` to assign it to a group. The pack is report only.
+
+Preview the result before you save an assignment. A preview saves nothing.
+Include the session CSRF token in the `x-csrf-token` header for POST and PUT requests.
+
+- For one device, send the same body to `POST /api/v1/devices/{id}/assignment/preview`.
+- For a group, read `GET /api/v1/groups/{group_id}/assignment-preview`. It lists each member device.
+
+The device preview lists compatible checks. The group preview counts compatible checks for each member of the saved group.
+Both previews list excluded checks and give a reason for each exclusion.
+The preview and the signed policy use the same rules.
+
+| Reason | Meaning |
+| --- | --- |
+| `platform_mismatch` | The check is for another operating system. A Windows device does not receive Linux checks, and a Linux device does not receive Windows checks. |
+| `linux_only_control` | The control exists only on Linux, for example RPM, Flatpak or disk encryption. |
+| `unknown_check` | This server version does not know the check. |
+| `capability_missing` | The device does not report that it can evaluate checks. |
+| `unknown_build_identity` | The device did not report its Windows edition and build. |
+| `unqualified_edition` | The edition is not Home, Pro or Enterprise. Server, S mode, Education and LTSC editions are not qualified. |
+| `unqualified_build` | The build is not 19045 or 22000 and later. |
+| `enforcement_unsupported` | The check asks for enforcement. Baseline checks report only. |
+
+The server signs only the checks that apply to a device. The agent checks the same rules again before it runs them.
+A device that is not qualified gets no baseline check. The preview gives the reason for each excluded check.
+
+- **Managed checks:** a check that a signed assignment names is managed. The signed entry replaces a local
+  entry with the same check ID. If the managed check does not apply to the computer, the computer does not use the
+  local entry.
+- **Local checks:** a local check that the signed policy does not name stays in force. Its result stays on the device.
+  The service sends only results for assigned checks. Without assigned results the server cannot confirm compliance.
+- **Audit:** a saved assignment records how many checks were excluded for the device. A refused remote command is recorded.
 
 ## Check the result
 

@@ -11,6 +11,15 @@ release.
 
 ### Added
 
+- Windows baseline assignments. The pack `windows-baseline` can be assigned to a device or a
+  group. The server signs only the checks that apply to each device: Windows Home, Pro or
+  Enterprise on build 19045 or 22000 and later, with a device that reports it can evaluate checks.
+  Linux controls such as RPM, Flatpak and disk encryption never reach a Windows device, and Windows
+  checks never reach a Linux device. `POST /api/v1/devices/{id}/assignment/preview` and
+  `GET /api/v1/groups/{group_id}/assignment-preview` show the checks each device receives and the
+  reason for each exclusion. A preview saves nothing. The agent checks each signed policy again.
+  A signed check replaces a local check with the same ID. Unassigned local checks stay in force.
+  Refused remote commands are recorded in the administrator audit log.
 - Windows enrolment with an enrolment code. Run `zorva-cli enroll -` in an
   administrator console and paste the code on standard input. The command shows
   the manager host, the CA fingerprint, the policy keys and the default pack

@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::Path;
 use zorva_core::{
-    ClientCertBundle, CommandExecutionResultRequest, CommandLifecycle, DeviceId, RemoteCommandKind,
-    SignedRemoteCommand, sha256_fingerprint_hex, verify_remote_command,
+    ClientCertBundle, CommandExecutionResultRequest, CommandLifecycle, DeviceId,
+    EffectiveCapabilities, RemoteCommandKind, SignedRemoteCommand, sha256_fingerprint_hex,
+    verify_remote_command,
 };
 
 use crate::{ServiceState, device_http_client, guardrails, set_protection_isolation};
@@ -25,7 +26,7 @@ pub(super) async fn process(
     cert: &ClientCertBundle,
     mut commands: Vec<SignedRemoteCommand>,
 ) {
-    let (Some(state_path), Some(protection)) = (&state.state_path, &state.protection) else {
+    let Some(state_path) = &state.state_path else {
         return;
     };
     let scope = sha256_fingerprint_hex(format!("{device_id}\n{api_url}").as_bytes());
@@ -64,22 +65,39 @@ pub(super) async fn process(
             .as_ref()
             .is_none_or(|receipt| payload.sequence > receipt.sequence)
         {
-            let result =
-                set_protection_isolation(&state.inner, protection, isolate, Some(api_url)).await;
+            // The computer checks its own capabilities before it changes anything (`#60`).
+            // A refusal is a failed result, so the server records it.
+            let (lifecycle, message) = if let Some(protection) = &state.protection
+                && host_capabilities(state)
+                    .await
+                    .allows(payload.kind.required_capability())
+            {
+                let result =
+                    set_protection_isolation(&state.inner, protection, isolate, Some(api_url))
+                        .await;
+                let lifecycle = if result.is_ok() {
+                    CommandLifecycle::Succeeded
+                } else {
+                    CommandLifecycle::Failed
+                };
+                let message = match result {
+                    Ok(_) if isolate => "Host isolated".to_owned(),
+                    Ok(_) => "Host isolation released".to_owned(),
+                    Err(error) => format!("{error:?}"),
+                };
+                (lifecycle, message)
+            } else {
+                (
+                    CommandLifecycle::Failed,
+                    "Refused: host isolation is unavailable on this computer.".to_owned(),
+                )
+            };
             let receipt = Receipt {
                 sequence: payload.sequence,
                 command_id: payload.command_id.clone(),
                 result: CommandExecutionResultRequest {
-                    lifecycle: if result.is_ok() {
-                        CommandLifecycle::Succeeded
-                    } else {
-                        CommandLifecycle::Failed
-                    },
-                    message: Some(match result {
-                        Ok(_) if isolate => "Host isolated".to_owned(),
-                        Ok(_) => "Host isolation released".to_owned(),
-                        Err(error) => format!("{error:?}"),
-                    }),
+                    lifecycle,
+                    message: Some(message),
                 },
             };
             if let Err(error) = save_receipt(&path, &receipt) {
@@ -105,6 +123,13 @@ pub(super) async fn process(
             break;
         }
     }
+}
+
+/// Returns the capabilities of this computer. Windows has no enforcement, and Linux keeps the
+/// legacy enforcement that earlier releases allowed (`#60`).
+async fn host_capabilities(state: &ServiceState) -> EffectiveCapabilities {
+    let platform = state.inner.read().await.device.platform;
+    EffectiveCapabilities::for_device(platform, None)
 }
 
 fn load_receipt(path: &Path) -> std::io::Result<Option<Receipt>> {

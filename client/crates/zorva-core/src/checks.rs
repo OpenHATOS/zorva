@@ -716,6 +716,9 @@ pub struct DeviceAssignment {
     /// Resolved checks written into [`crate::DeviceSpec::checks`].
     #[serde(default)]
     pub resolved_checks: Vec<ResolvedCheck>,
+    /// Checks that this device does not receive, with the reasons (`#60`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_checks: Vec<crate::assignment_compat::Exclusion>,
     /// Last update timestamp.
     pub updated_at: DateTime<Utc>,
 }

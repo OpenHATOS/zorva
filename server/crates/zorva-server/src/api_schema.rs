@@ -489,8 +489,80 @@ pub(crate) struct DeviceAssignmentSchema {
     overrides: Vec<CheckOverrideSchema>,
     maintenance_window_utc: Option<String>,
     resolved_checks: Vec<ResolvedCheckSchema>,
+    /// Checks that this device does not receive, with the reasons. Recomputed on each read.
+    #[serde(default)]
+    excluded_checks: Vec<ExclusionSchema>,
     #[schema(format = DateTime)]
     updated_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[expect(
+    dead_code,
+    reason = "describes why a check is not assigned to a device"
+)]
+pub(crate) enum ExclusionReasonSchema {
+    PlatformMismatch,
+    LinuxOnlyControl,
+    UnknownCheck,
+    CapabilityMissing,
+    UnknownBuildIdentity,
+    UnqualifiedEdition,
+    UnqualifiedBuild,
+    EnforcementUnsupported,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(
+    dead_code,
+    reason = "describes one check that a device does not receive"
+)]
+pub(crate) struct ExclusionSchema {
+    check_id: String,
+    reason: ExclusionReasonSchema,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(
+    dead_code,
+    reason = "describes what an assignment would give one device"
+)]
+pub(crate) struct AssignmentPreviewSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    /// Platform label that the server used, for example `windows`.
+    platform: String,
+    pack_id: String,
+    pack_version: String,
+    compatible_checks: Vec<ResolvedCheckSchema>,
+    excluded_checks: Vec<ExclusionSchema>,
+    /// Fingerprint of the compatible checks, for comparison with the agent.
+    policy_fingerprint: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(
+    dead_code,
+    reason = "describes the effect of a group pack on one member"
+)]
+pub(crate) struct GroupMemberPreviewSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    platform: String,
+    compatible_check_count: u64,
+    excluded_checks: Vec<ExclusionSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(
+    dead_code,
+    reason = "describes the effect of a group pack on every member"
+)]
+pub(crate) struct GroupAssignmentPreviewSchema {
+    group_id: String,
+    pack_id: Option<String>,
+    members: Vec<GroupMemberPreviewSchema>,
 }
 
 #[derive(utoipa::ToSchema)]
