@@ -3749,6 +3749,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn viewer_cannot_mutate_documented_admin_routes() {
+        let state = AppState::default();
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let app = build_router(state, &[]);
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for (path, zone) in route_classification() {
+            if *zone != RouteZone::Admin {
+                continue;
+            }
+            let mut uri = String::new();
+            let mut parameter = false;
+            for ch in path.chars() {
+                match ch {
+                    '{' => {
+                        parameter = true;
+                        uri.push_str("00000000-0000-4000-8000-000000000001");
+                    }
+                    '}' => parameter = false,
+                    _ if !parameter => uri.push(ch),
+                    _ => {}
+                }
+            }
+            for method in ["post", "put", "patch", "delete"] {
+                if spec["paths"][*path].get(method).is_none() {
+                    continue;
+                }
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method.to_ascii_uppercase().as_str())
+                            .uri(&uri)
+                            .header(header::COOKIE, &cookie)
+                            .header("x-csrf-token", &csrf)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+                assert_eq!(
+                    response.headers().get(header::CONTENT_TYPE),
+                    Some(&HeaderValue::from_static("application/problem+json")),
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn openapi_methods_match_router_allow_headers() {
         let state = AppState::default();
         let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Admin).await;
