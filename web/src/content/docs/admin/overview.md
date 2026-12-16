@@ -851,7 +851,9 @@ When a scan detects a difference from the previous baseline,
 it reports an `integrity_changed` event with rule name `fim`; the summary names
 the change as `Added`, `Modified` or
 `Removed`, and a mode, owner or group change without a hash change is marked as
-a permission change. Files larger than 8 MiB are recorded without a digest, and
+a permission change. Events for a current hashed file include its SHA-256 in
+`file_sha256`; removed files, directories, and files above the hash limit do
+not have a current digest. Files larger than 8 MiB are recorded without a digest, and
 symbolic links are skipped. If a configured path has a symbolic link in a
 parent directory, the agent does not watch that path, and the scan fails and
 keeps the previous baseline. Use a path without symbolic links and check the

@@ -231,7 +231,10 @@ pub async fn run_fim_monitor(
                 let events: Vec<_> = fim::diff(&baseline, &current).into_iter().map(|change| {
                     SecurityEvent {
             network_src_ip: None,
-            file_sha256: None,
+            file_sha256: change.current.as_ref().and_then(|metadata| {
+                (!metadata.is_directory && !metadata.sha256.is_empty())
+                    .then(|| metadata.sha256.clone())
+            }),
             execution_outcome: None,
                         id: Uuid::new_v4(),
                         kind: EventKind::IntegrityChanged,
@@ -415,6 +418,12 @@ mod tests {
         })
         .await;
         let file = root.join("example");
+        let expected_hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"first"));
+        assert!(store.list_events(10).unwrap().iter().any(|event| {
+            event.target == file.to_string_lossy()
+                && event.summary.contains("Added")
+                && event.file_sha256.as_deref() == Some(expected_hash.as_str())
+        }));
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777;
         let new_mode = if mode == 0o600 { 0o644 } else { 0o600 };
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(new_mode)).unwrap();
@@ -435,6 +444,11 @@ mod tests {
                 && store.load_fim_baseline().unwrap().is_empty()
         })
         .await;
+        assert!(store.list_events(10).unwrap().iter().any(|event| {
+            event.target == file.to_string_lossy()
+                && event.summary.contains("Removed")
+                && event.file_sha256.is_none()
+        }));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("example"), b"second").unwrap();
         wait_for(|| {
@@ -549,6 +563,13 @@ mod tests {
             })
         })
         .await;
+        assert!(
+            store
+                .list_events(10)
+                .unwrap()
+                .iter()
+                .all(|event| event.file_sha256.is_none())
+        );
         shutdown.send(true).unwrap();
         task.await.unwrap();
         let saved = store.load_fim_baseline().unwrap();

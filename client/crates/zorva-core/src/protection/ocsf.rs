@@ -579,6 +579,11 @@ mod tests {
         let finding = json(&sample);
         assert!(finding.get("observables").is_none());
         assert_eq!(finding["unmapped"]["file_sha256"], "ab".repeat(32));
+        sample.kind = EventKind::IntegrityChanged;
+        let integrity = json(&sample);
+        assert_eq!(integrity["class_uid"], 2004);
+        assert_eq!(integrity["unmapped"]["target"], "/tmp/sample");
+        assert_eq!(integrity["unmapped"]["file_sha256"], "ab".repeat(32));
     }
 
     #[test]
