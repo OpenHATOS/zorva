@@ -3417,7 +3417,7 @@ mod tests {
                 duration_ms: 0,
             }];
             guard.checks.status_since.insert(
-                (id, check_id),
+                (id, check_id.clone()),
                 (
                     zorva_core::CheckStatus::Unknown,
                     zorva_core::CheckMode::Report,
@@ -3425,6 +3425,59 @@ mod tests {
                 ),
             );
         }
+        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        let Json(list) = list_devices(
+            State(state.clone()),
+            Query(DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
+        for status in [&detail.status, &listed.status] {
+            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
+            assert!(!status.compliant);
+            assert_eq!(status.check_results_complete, Some(true));
+        }
+        {
+            let mut guard = memory.write().await;
+            guard
+                .devices
+                .get_mut(&id)
+                .unwrap()
+                .record
+                .status
+                .check_results[0]
+                .status = zorva_core::CheckStatus::Fail;
+            guard.exceptions.exceptions.insert(
+                "temporary".to_owned(),
+                zorva_core::CheckException {
+                    exception_id: "temporary".to_owned(),
+                    check_id,
+                    scope_kind: zorva_core::ExceptionScope::Fleet,
+                    scope_target_id: None,
+                    reason: "temporary".to_owned(),
+                    created_by: "test".to_owned(),
+                    created_at: now - chrono::Duration::minutes(1),
+                    expires_at: now + chrono::Duration::minutes(1),
+                },
+            );
+        }
+        let Json(active) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(active.status.state, zorva_core::DeviceState::Compliant);
+        memory
+            .write()
+            .await
+            .exceptions
+            .exceptions
+            .get_mut("temporary")
+            .unwrap()
+            .expires_at = now - chrono::Duration::seconds(1);
         let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
             .await
             .unwrap();
@@ -3440,7 +3493,6 @@ mod tests {
         for status in [&detail.status, &listed.status] {
             assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
             assert!(!status.compliant);
-            assert_eq!(status.check_results_complete, Some(true));
         }
     }
 
@@ -3468,7 +3520,10 @@ mod tests {
             duration_ms: 0,
         }];
         assign_test_result_policy(&state, &mut sync).await;
-        assert_eq!(test_sync(&app, peer, &sync).await.status(), StatusCode::OK);
+        assert_eq!(
+            test_sync(&app, peer.clone(), &sync).await.status(),
+            StatusCode::OK
+        );
         let DeviceStore::Postgres(pool) = &state.store else {
             panic!("PostgreSQL required")
         };
@@ -3482,7 +3537,7 @@ mod tests {
             .await
             .unwrap();
         let Json(list) = list_devices(
-            State(state),
+            State(state.clone()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -3494,6 +3549,38 @@ mod tests {
             assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
             assert!(!status.compliant);
             assert_eq!(status.check_results_complete, Some(true));
+        }
+        sync.status.check_results[0].status = zorva_core::CheckStatus::Fail;
+        assert_eq!(test_sync(&app, peer, &sync).await.status(), StatusCode::OK);
+        sqlx::query("INSERT INTO check_exceptions (exception_id, check_id, scope_kind, reason, created_by, created_at, expires_at) VALUES ('fixture-exception', 'fixture.aging', 'fleet', 'temporary', 'test', $1, $2)")
+            .bind(now - chrono::Duration::minutes(1)).bind(now + chrono::Duration::minutes(1))
+            .execute(pool).await.unwrap();
+        let Json(active) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(active.status.state, zorva_core::DeviceState::Compliant);
+        sqlx::query(
+            "UPDATE check_exceptions SET expires_at = $1 WHERE exception_id = 'fixture-exception'",
+        )
+        .bind(now - chrono::Duration::seconds(1))
+        .execute(pool)
+        .await
+        .unwrap();
+        let Json(detail) = get_device(State(state.clone()), Path(id.to_string()))
+            .await
+            .unwrap();
+        let Json(list) = list_devices(
+            State(state.clone()),
+            Query(DevicesQuery {
+                needs_security_patches: false,
+            }),
+        )
+        .await
+        .unwrap();
+        let listed = list.devices.iter().find(|device| device.id == id).unwrap();
+        for status in [&detail.status, &listed.status] {
+            assert_eq!(status.state, zorva_core::DeviceState::AtRisk);
+            assert!(!status.compliant);
         }
     }
 
