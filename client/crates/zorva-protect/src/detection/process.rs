@@ -732,6 +732,7 @@ fn disable_trace_instance(instance_dir: &Path) {
 
 #[cfg(target_os = "linux")]
 fn initialize_trace_instance(instance_dir: &Path) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let mut setup = TraceSetup(Some(instance_dir));
     for tp in [
         "events/sched/sched_process_exec/enable",
@@ -743,7 +744,10 @@ fn initialize_trace_instance(instance_dir: &Path) -> Result<File, String> {
     }
     std::fs::write(instance_dir.join("tracing_on"), "1")
         .map_err(|error| format!("failed to enable tracing_on: {error}"))?;
-    let pipe = File::open(instance_dir.join("trace_pipe"))
+    let pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(instance_dir.join("trace_pipe"))
         .map_err(|error| format!("failed to open trace_pipe: {error}"))?;
     setup.0 = None;
     Ok(pipe)
@@ -866,11 +870,11 @@ fn run_trace_loop(
     let mut reader = BufReader::new(pipe_file);
     let mut raw_line = Vec::new();
     while !stop_bg.load(Ordering::Relaxed) {
-        raw_line.clear();
         match reader.read_until(b'\n', &mut raw_line) {
             Ok(0) => break,
             Ok(_) => {
-                let line = String::from_utf8_lossy(&raw_line);
+                let complete_line = std::mem::take(&mut raw_line);
+                let line = String::from_utf8_lossy(&complete_line);
                 let Some(ev) = parse_trace_line(&line) else {
                     continue;
                 };
@@ -926,6 +930,13 @@ fn run_trace_loop(
                     }
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if raw_line.len() > 1024 * 1024 {
+                    warn!("discarding oversized process trace record");
+                    raw_line.clear();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             Err(err) => {
                 if !stop_bg.load(Ordering::Relaxed) {
                     warn!(error = %err, "trace_pipe read error; stopping process monitor");
@@ -959,6 +970,43 @@ mod tests {
         .await
         .unwrap();
         assert!(!active.load(Ordering::Relaxed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nonblocking_trace_reader_handles_partial_records_and_idle_shutdown() {
+        use std::io::Write as _;
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(reader));
+        let store = Store::open_in_memory().unwrap();
+        let cache = Arc::new(RwLock::new(ProcessLineageCache::new()));
+        let cache_bg = Arc::clone(&cache);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let runtime = tokio::runtime::Handle::current();
+        let reader_task = tokio::task::spawn_blocking(move || {
+            run_trace_loop(file, &store, &cache_bg, &stop_bg, &runtime);
+        });
+
+        writer.write_all(b"parent-1 [000] d..1. 1.0: sched_process_fork: comm=parent pid=1 child_comm=child ").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(cache.read().await.snapshot(10).is_empty());
+        writer.write_all(b"child_pid=12345\n").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while cache.read().await.snapshot(10).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cache.read().await.snapshot(10)[0].pid, 12345);
+
+        stop.store(true, Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_secs(2), reader_task)
+            .await
+            .expect("idle trace reader did not stop")
+            .unwrap();
     }
 
     #[cfg(target_os = "linux")]
