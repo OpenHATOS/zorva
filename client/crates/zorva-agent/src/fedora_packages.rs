@@ -966,17 +966,44 @@ mod tests {
     #[test]
     #[ignore = "requires Fedora with cached DNF5 security advisory metadata"]
     fn cached_fedora_advisories_parse_without_losing_references_or_packages() {
-        let output = std::process::Command::new("dnf5")
-            .args([
-                "--cacheonly",
-                "--setopt=logdir=/tmp",
-                "advisory",
-                "info",
-                "--security",
-                "--available",
-                "--json",
-            ])
-            .output()
+        let installed = query_installed_rpms().expect("query installed RPM inventory");
+        assert!(!installed.is_empty(), "no installed RPM data to validate");
+        let installed_map: HashMap<(&str, &str), String> = installed
+            .iter()
+            .map(|package| {
+                (
+                    (package.name.as_str(), package.arch.as_str()),
+                    package.evr(),
+                )
+            })
+            .collect();
+        let mut updates = Command::new("dnf5");
+        updates.args([
+            "--cacheonly",
+            "--setopt=logdir=/tmp",
+            "check-upgrade",
+            "-q",
+            "--json",
+        ]);
+        let output = bounded_query(updates, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
+            .expect("run cached DNF5 update query");
+        assert!(
+            matches!(output.status.code(), Some(0 | 100)),
+            "cached DNF5 update query failed"
+        );
+        let update_json: Value = serde_json::from_slice(&output.stdout).expect("DNF5 update JSON");
+        parse_dnf5_upgrades_json(&update_json, &installed_map).expect("parse cached DNF5 updates");
+        let mut command = Command::new("dnf5");
+        command.args([
+            "--cacheonly",
+            "--setopt=logdir=/tmp",
+            "advisory",
+            "info",
+            "--security",
+            "--available",
+            "--json",
+        ]);
+        let output = bounded_query(command, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
             .expect("run cached DNF5 query");
         assert!(output.status.success(), "cached DNF5 query failed");
         let raw: serde_json::Value = serde_json::from_slice(&output.stdout).expect("DNF5 JSON");
