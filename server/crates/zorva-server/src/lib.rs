@@ -146,6 +146,8 @@ struct StoredDeviceCert {
     fingerprint_sha256: String,
     not_after: DateTime<Utc>,
     revoked_at: Option<DateTime<Utc>>,
+    /// SHA-256 of the device identity public key, when the certificate records one.
+    identity_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -752,6 +754,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route("/api/v1/policy-keys", get(get_policy_keys))
         .route("/api/v1/enroll/csr", post(enroll_csr))
         .route("/api/v1/enroll/code", post(enrollment::enroll_with_code))
+        .route("/api/v1/enroll/preview", post(enrollment::enroll_preview))
         .route("/api/v1/mesh/register", post(mesh::register_mesh_node))
         .route("/api/v1/mesh/map/{id}", get(mesh::get_network_map))
         .route("/api/v1/mesh/certs", post(mesh::issue_mesh_cert))
@@ -1121,6 +1124,7 @@ pub fn build_public_enroll_router(state: AppState) -> Router {
         .route("/api/v1/ca.pem", get(get_ca_pem))
         .route("/api/v1/policy-keys", get(get_policy_keys))
         .route("/api/v1/enroll/csr", post(enrollment::public_enroll_csr))
+        .route("/api/v1/enroll/preview", post(enrollment::enroll_preview))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
@@ -1296,6 +1300,7 @@ async fn healthz() -> &'static str {
     get_policy_keys,
     enroll_csr,
     enrollment::enroll_with_code,
+    enrollment::enroll_preview,
     mesh::list_resources,
     mesh::list_mesh_nodes,
     mesh::approve_mesh_subnets,
@@ -3112,7 +3117,15 @@ async fn renew_cert(
         .device_ca
         .issue_client_cert(req.csr.device_id, &pubkey, 86_400)
         .map_err(|_| ApiError::Internal)?;
-    store_device_cert(&state.store, req.csr.device_id, &cert, req.csr.tpm_backed).await?;
+    let identity = enrollment::csr_identity_sha256(&req.csr)?;
+    store_device_cert(
+        &state.store,
+        req.csr.device_id,
+        &cert,
+        req.csr.tpm_backed,
+        Some(&identity),
+    )
+    .await?;
 
     Ok(Json(CertRenewResponse {
         enrollment: EnrollmentState::Enrolled,
@@ -3185,11 +3198,19 @@ async fn store_device_cert(
     device_id: DeviceId,
     cert: &zorva_core::ClientCertBundle,
     tpm_backed: bool,
+    identity_sha256: Option<&str>,
 ) -> Result<(), ApiError> {
     match store {
         DeviceStore::Postgres(pool) => {
             let mut connection = pool.acquire().await.map_err(|_| ApiError::Internal)?;
-            store_postgres_device_cert(&mut connection, device_id, cert, tpm_backed).await?;
+            store_postgres_device_cert(
+                &mut connection,
+                device_id,
+                cert,
+                tpm_backed,
+                identity_sha256,
+            )
+            .await?;
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
@@ -3200,6 +3221,7 @@ async fn store_device_cert(
                     fingerprint_sha256: cert.fingerprint_sha256.clone(),
                     not_after: cert.not_after,
                     revoked_at: None,
+                    identity_sha256: identity_sha256.map(str::to_owned),
                 },
             );
         }
@@ -3207,14 +3229,15 @@ async fn store_device_cert(
     Ok(())
 }
 
-async fn store_postgres_device_cert(
+pub(crate) async fn store_postgres_device_cert(
     connection: &mut sqlx::PgConnection,
     device_id: DeviceId,
     cert: &zorva_core::ClientCertBundle,
     tpm_backed: bool,
+    identity_sha256: Option<&str>,
 ) -> Result<(), ApiError> {
     sqlx::query(
-                "INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after, tpm_backed) VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after, tpm_backed, identity_sha256) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(&cert.serial_hex)
             .bind(device_id.as_uuid())
@@ -3222,6 +3245,7 @@ async fn store_postgres_device_cert(
             .bind(cert.not_before)
             .bind(cert.not_after)
             .bind(tpm_backed)
+            .bind(identity_sha256)
             .execute(connection)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -7481,6 +7505,534 @@ mod tests {
         assert_eq!(sync_revoked.status(), StatusCode::FORBIDDEN);
     }
 
+    /// A code issued through the administrator API, with the bundle fields a device uses.
+    struct IssuedTestCode {
+        token: String,
+        pin: String,
+        code_id: String,
+    }
+
+    async fn issue_test_code(
+        app: &Router,
+        cookie: &str,
+        csrf: &str,
+        max_uses: u32,
+        default_pack_id: Option<&str>,
+    ) -> IssuedTestCode {
+        let body = serde_json::json!({
+            "max_uses": max_uses,
+            "default_pack_id": default_pack_id,
+            "api_url": "https://enrol.example.test",
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/enrollment-codes")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, cookie)
+                    .header("x-csrf-token", csrf)
+                    .body(Body::from(serde_json::to_vec(&body).expect("json")))
+                    .expect("code request"),
+            )
+            .await
+            .expect("issue code");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("code body");
+        let view: zorva_core::EnrollmentCodeView =
+            serde_json::from_slice(&bytes).expect("code view");
+        let compact = view.compact_code.expect("compact code on creation");
+        let bundle = zorva_core::EnrollmentCodeBundle::decode_compact(&compact).expect("bundle");
+        IssuedTestCode {
+            token: bundle.token,
+            pin: bundle.ca_fingerprint_sha256,
+            code_id: view.code_id,
+        }
+    }
+
+    fn code_enroll_request(
+        device_id: DeviceId,
+        identity: &zorva_core::DeviceIdentityKey,
+        code: &IssuedTestCode,
+    ) -> Request<Body> {
+        Request::post("/api/v1/enroll/csr")
+            .header("content-type", "application/json")
+            .header("x-enrollment-token", &code.token)
+            .header("x-enrollment-ca-pin", &code.pin)
+            .body(Body::from(
+                serde_json::to_vec(&CsrEnrollRequest {
+                    hostname: "win11-pro-01".to_owned(),
+                    platform: Platform::Windows,
+                    form_factor: FormFactor::Desktop,
+                    csr: identity.sign_csr(device_id),
+                    wireguard_pubkey_b64: None,
+                    wireguard_key_signature_b64: None,
+                })
+                .expect("serialize csr"),
+            ))
+            .expect("enroll request")
+    }
+
+    async fn enrolled_body(response: Response) -> CsrEnrollResponse {
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("enroll body");
+        serde_json::from_slice(&bytes).expect("enroll response")
+    }
+
+    async fn device_count(state: &AppState) -> usize {
+        match &state.store {
+            DeviceStore::Memory(mem) => mem.read().await.devices.len(),
+            DeviceStore::Postgres(_) => unreachable!("in-memory test state"),
+        }
+    }
+
+    async fn expire_device_certificates(state: &AppState, device_id: DeviceId) {
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!("in-memory test state");
+        };
+        let mut guard = mem.write().await;
+        for cert in guard.certificates.values_mut() {
+            if cert.device_id == device_id {
+                cert.not_after = Utc::now() - chrono::Duration::seconds(1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enrollment_code_cannot_enroll_a_second_device() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let code = issue_test_code(&app, &cookie, &csrf, 1, None).await;
+
+        let first = DeviceId::new();
+        let first_identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        let enrolled = app
+            .clone()
+            .oneshot(code_enroll_request(first, &first_identity, &code))
+            .await
+            .expect("first enrollment");
+        assert_eq!(enrolled.status(), StatusCode::CREATED);
+
+        let second = DeviceId::new();
+        let second_identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        let reused = app
+            .clone()
+            .oneshot(code_enroll_request(second, &second_identity, &code))
+            .await
+            .expect("reused code");
+        assert_eq!(reused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(device_count(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn same_identity_recovery_needs_a_fresh_code_and_preserves_the_record() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let code = issue_test_code(&app, &cookie, &csrf, 1, None).await;
+        let device_id = DeviceId::new();
+        let identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+
+        // The first response is treated as lost, so the device sends the same request again.
+        let first = enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(device_id, &identity, &code))
+                .await
+                .expect("first"),
+        )
+        .await;
+        let reused = app
+            .clone()
+            .oneshot(code_enroll_request(device_id, &identity, &code))
+            .await
+            .unwrap();
+        assert_eq!(reused.status(), StatusCode::FORBIDDEN);
+        let fresh = issue_test_code(&app, &cookie, &csrf, 1, None).await;
+        let retry = app
+            .clone()
+            .oneshot(code_enroll_request(device_id, &identity, &fresh))
+            .await
+            .expect("retry");
+        assert_eq!(retry.status(), StatusCode::OK);
+        let retried: CsrEnrollResponse = serde_json::from_slice(
+            &axum::body::to_bytes(retry.into_body(), 64 * 1024)
+                .await
+                .expect("retry body"),
+        )
+        .expect("retry response");
+
+        assert_eq!(device_count(&state).await, 1);
+        assert_eq!(retried.enrollment, EnrollmentState::Enrolled);
+        assert_ne!(
+            retried.certificate.fingerprint_sha256,
+            first.certificate.fingerprint_sha256
+        );
+
+        // The first code remains spent.
+        let DeviceStore::Memory(mem) = &state.store else {
+            unreachable!("in-memory test state");
+        };
+        let used = mem
+            .read()
+            .await
+            .enrollment
+            .codes
+            .get(&code.code_id)
+            .expect("code")
+            .view
+            .used_count;
+        assert_eq!(used, 1);
+
+        // Only the newest certificate can sync after the retry, and the retry keeps its records.
+        let mut sync = build_test_sync_req(device_id, "win11-pro-01");
+        sync.platform = Platform::Windows;
+        assert_eq!(
+            test_sync(
+                &app,
+                test_tls_peer(first.certificate.fingerprint_sha256),
+                &sync
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let ok = test_sync(
+            &app,
+            test_tls_peer(retried.certificate.fingerprint_sha256),
+            &sync,
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn different_identity_cannot_take_over_an_enrolled_device_id() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let code = issue_test_code(&app, &cookie, &csrf, 2, None).await;
+        let device_id = DeviceId::new();
+        let original = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(device_id, &original, &code))
+                .await
+                .expect("first"),
+        )
+        .await;
+
+        let impostor = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        let takeover = app
+            .clone()
+            .oneshot(code_enroll_request(device_id, &impostor, &code))
+            .await
+            .expect("takeover");
+        assert_eq!(takeover.status(), StatusCode::FORBIDDEN);
+        assert_eq!(device_count(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn expired_certificate_blocks_sync_and_renewal_until_the_same_identity_reenrolls() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let code = issue_test_code(&app, &cookie, &csrf, 1, None).await;
+        let device_id = DeviceId::new();
+        let identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        let first = enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(device_id, &identity, &code))
+                .await
+                .expect("first"),
+        )
+        .await;
+        let old_peer = test_tls_peer(first.certificate.fingerprint_sha256.clone());
+        expire_device_certificates(&state, device_id).await;
+
+        let sync = build_test_sync_req(device_id, "win11-pro-01");
+        assert_eq!(
+            test_sync(&app, old_peer.clone(), &sync).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let renewal = CertRenewRequest {
+            current_fingerprint_sha256: first.certificate.fingerprint_sha256.clone(),
+            csr: identity.sign_csr(device_id),
+        };
+        let renew =
+            post_json_with_peer(&app, "/api/v1/enroll/renew", &renewal, Some(old_peer)).await;
+        assert_eq!(renew.status(), StatusCode::FORBIDDEN);
+
+        // Recovery keeps the identity and consumes a fresh code.
+        let code = issue_test_code(&app, &cookie, &csrf, 1, None).await;
+        let recovered = app
+            .clone()
+            .oneshot(code_enroll_request(device_id, &identity, &code))
+            .await
+            .expect("recovery");
+        assert_eq!(recovered.status(), StatusCode::OK);
+        let recovered: CsrEnrollResponse = serde_json::from_slice(
+            &axum::body::to_bytes(recovered.into_body(), 64 * 1024)
+                .await
+                .expect("recovery body"),
+        )
+        .expect("recovery response");
+        assert_eq!(
+            test_sync(
+                &app,
+                test_tls_peer(recovered.certificate.fingerprint_sha256),
+                &sync
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(device_count(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn revoked_device_cannot_reenroll_with_its_old_identity() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let code = issue_test_code(&app, &cookie, &csrf, 2, None).await;
+        let device_id = DeviceId::new();
+        let identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(device_id, &identity, &code))
+                .await
+                .expect("first"),
+        )
+        .await;
+        let revoke = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{device_id}/revoke"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .expect("revoke request"),
+            )
+            .await
+            .expect("revoke");
+        assert_eq!(revoke.status(), StatusCode::OK);
+
+        let retry = app
+            .clone()
+            .oneshot(code_enroll_request(device_id, &identity, &code))
+            .await
+            .expect("revoked retry");
+        assert_eq!(retry.status(), StatusCode::FORBIDDEN);
+        assert_eq!(device_count(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn deliberate_reenrollment_creates_a_new_record_and_keeps_the_revoked_one() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let first_code = issue_test_code(&app, &cookie, &csrf, 1, None).await;
+        let old_device = DeviceId::new();
+        let old_identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        let old = enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(old_device, &old_identity, &first_code))
+                .await
+                .expect("first"),
+        )
+        .await;
+        let revoke = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/devices/{old_device}/revoke"))
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .expect("revoke request"),
+            )
+            .await
+            .expect("revoke");
+        assert_eq!(revoke.status(), StatusCode::OK);
+
+        let second_code = issue_test_code(&app, &cookie, &csrf, 1, None).await;
+        let new_device = DeviceId::new();
+        let new_identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        let fresh = enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(new_device, &new_identity, &second_code))
+                .await
+                .expect("reenroll"),
+        )
+        .await;
+        assert_eq!(device_count(&state).await, 2);
+
+        let mut sync = build_test_sync_req(new_device, "win11-pro-01");
+        sync.platform = Platform::Windows;
+        assert_eq!(
+            test_sync(
+                &app,
+                test_tls_peer(fresh.certificate.fingerprint_sha256),
+                &sync
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let old_sync = build_test_sync_req(old_device, "win11-pro-01");
+        assert_eq!(
+            test_sync(
+                &app,
+                test_tls_peer(old.certificate.fingerprint_sha256),
+                &old_sync
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_and_renewal_reject_a_certificate_bound_to_another_device() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let code = issue_test_code(&app, &cookie, &csrf, 2, None).await;
+        let device_a = DeviceId::new();
+        let identity_a = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(device_a, &identity_a, &code))
+                .await
+                .expect("a"),
+        )
+        .await;
+        let device_b = DeviceId::new();
+        let identity_b = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        let b = enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(device_b, &identity_b, &code))
+                .await
+                .expect("b"),
+        )
+        .await;
+        let b_peer = test_tls_peer(b.certificate.fingerprint_sha256.clone());
+
+        // B's certificate presents a sync for device A. The server must refuse it.
+        let spoofed = build_test_sync_req(device_a, "win11-pro-01");
+        assert_eq!(
+            test_sync(&app, b_peer.clone(), &spoofed).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // B's certificate cannot renew a certificate for device A either.
+        let renewal = CertRenewRequest {
+            current_fingerprint_sha256: b.certificate.fingerprint_sha256.clone(),
+            csr: identity_a.sign_csr(device_a),
+        };
+        let renew = post_json_with_peer(&app, "/api/v1/enroll/renew", &renewal, Some(b_peer)).await;
+        assert_eq!(renew.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn preview_describes_the_code_without_redeeming_it() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let code = issue_test_code(&app, &cookie, &csrf, 1, Some("essentials")).await;
+
+        let preview_request = || {
+            Request::post("/api/v1/enroll/preview")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&zorva_core::EnrollmentPreviewRequest {
+                        token: code.token.clone(),
+                        ca_fingerprint_sha256: code.pin.clone(),
+                    })
+                    .expect("json"),
+                ))
+                .expect("preview request")
+        };
+        let response = app
+            .clone()
+            .oneshot(preview_request())
+            .await
+            .expect("preview");
+        assert_eq!(response.status(), StatusCode::OK);
+        let preview: zorva_core::EnrollmentPreview = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("preview body"),
+        )
+        .expect("preview view");
+        assert_eq!(preview.ca_fingerprint_sha256, code.pin);
+        assert_eq!(preview.uses_remaining, 1);
+        assert_ne!(preview.policy_key_ids, Vec::<String>::new());
+        let pack = preview.default_pack.expect("default pack");
+        assert_eq!(pack.pack_id, "essentials");
+        assert!(pack.check_count > 0);
+        assert_eq!(
+            pack.checks.len(),
+            (pack.check_count as usize).min(zorva_core::ENROLLMENT_PREVIEW_MAX_CHECKS)
+        );
+
+        // Previewing does not use the code, so the device can still enroll with it.
+        let again = app.clone().oneshot(preview_request()).await.expect("again");
+        assert_eq!(again.status(), StatusCode::OK);
+        let device = DeviceId::new();
+        let identity = zorva_core::DeviceIdentityKey::generate(false).expect("key");
+        enrolled_body(
+            app.clone()
+                .oneshot(code_enroll_request(device, &identity, &code))
+                .await
+                .expect("enroll after preview"),
+        )
+        .await;
+
+        // Once the code is used up, the preview refuses it.
+        let exhausted = app
+            .clone()
+            .oneshot(preview_request())
+            .await
+            .expect("exhausted");
+        assert_eq!(exhausted.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_a_wrong_ca_pin_and_an_unknown_code() {
+        let state = AppState::in_memory(None);
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
+        let code = issue_test_code(&app, &cookie, &csrf, 1, None).await;
+        let wrong_pin = post_json(
+            &app,
+            "/api/v1/enroll/preview",
+            &zorva_core::EnrollmentPreviewRequest {
+                token: code.token.clone(),
+                ca_fingerprint_sha256: "00".repeat(32),
+            },
+        )
+        .await;
+        assert_eq!(wrong_pin.status(), StatusCode::FORBIDDEN);
+        let unknown = post_json(
+            &app,
+            "/api/v1/enroll/preview",
+            &zorva_core::EnrollmentPreviewRequest {
+                token: "not-a-real-token".to_owned(),
+                ca_fingerprint_sha256: code.pin.clone(),
+            },
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -7513,7 +8065,7 @@ mod tests {
             .device_ca
             .issue_client_cert(id, &public_key, 3600)
             .expect("device certificate");
-        store_device_cert(&state.store, id, &certificate, false)
+        store_device_cert(&state.store, id, &certificate, false, None)
             .await
             .expect("store certificate");
         let identity = reqwest::Identity::from_pem(

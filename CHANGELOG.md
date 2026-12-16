@@ -11,6 +11,23 @@ release.
 
 ### Added
 
+- Windows enrolment with an enrolment code. Run `zorva-cli enroll -` in an
+  administrator console and paste the code on standard input. The command shows
+  the manager host, the CA fingerprint, the policy keys and the default pack
+  before it enrols. The manager host and a policy code must be typed on the
+  console. The service rechecks both, and it refuses the enrolment if the review
+  changed. The device key stays in the service account's DPAPI and ACL protected
+  storage. Enrolment runs through an admin-only folder, `%ProgramData%\Zorva\enrollment`.
+  See the administrator guide, "Enrol a Windows computer".
+- Windows recovery: a fresh code without a default pack, the same device key and
+  the same manager recover the original record after certificate expiry.
+  Revocation blocks recovery. A code for another manager is refused until the device is unenrolled
+  locally, which the Windows release does not yet provide.
+- Management server: `POST /api/v1/enroll/preview` describes an enrolment code
+  without using it. The server records the identity of each device certificate
+  (migration `0034_device_certificate_identity`). A retry with the same identity
+  gets a certificate for the same record, and a different identity cannot take
+  over an enrolled device ID.
 - Optional `agent` object in device status. It carries the Windows edition,
   build, revision and architecture, the observation time, the sync protocol
   revision, and separate report and enforcement capability tokens. The server
@@ -59,6 +76,9 @@ release.
 
 ### Changed
 
+- On Windows, `zorva-cli enroll` takes the code only from standard input
+  (`enroll -`). A code given as an argument, or `--api-url`, is refused, because
+  other users can see command-line arguments.
 - Windows results no longer use the 24-hour grace period for Unknown or Error
   checks, and they no longer score 100 without an assessed check. A Windows
   computer with no assessed check is at risk and has score 0. Linux results

@@ -6,14 +6,15 @@ mod ocsf_log;
 mod proc_snapshot;
 #[cfg(target_os = "linux")]
 pub mod triage;
+#[cfg(any(windows, test))]
+mod windows_enroll;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use zorva_ipc::{
-    DEFAULT_SERVICE_URL, EnrollRequest, LocalServiceClient, Oo7SecretServiceStore, UnenrollRequest,
-    UserSecretStore as _,
-};
+use zorva_ipc::{DEFAULT_SERVICE_URL, LocalServiceClient, UnenrollRequest};
+#[cfg(not(windows))]
+use zorva_ipc::{EnrollRequest, Oo7SecretServiceStore, UserSecretStore as _};
 
 /// Command-line interface for managing a device via the local `OpenHATOS` MDM service.
 #[derive(Debug, Parser)]
@@ -411,6 +412,10 @@ pub enum CliError {
     /// Invalid enrollment code or arguments.
     #[error("{0}")]
     InvalidArgs(String),
+
+    /// Enrolment through the Windows service did not complete.
+    #[error("{0}")]
+    Enrollment(String),
 
     /// Failed to serialize JSON output.
     #[error("failed to format JSON output: {0}")]
@@ -963,6 +968,9 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 Ok(format_vulns_output(&vulns))
             }
         }
+        #[cfg(windows)]
+        Command::Enroll { code, api_url } => run_windows_enroll(code, api_url, cli.json).await,
+        #[cfg(not(windows))]
         Command::Enroll { code, api_url } => {
             let status = if let Some(mut raw_code) = code {
                 if raw_code == "-" {
@@ -1258,6 +1266,71 @@ fn format_protection_events(events: &[zorva_core::protection::SecurityEvent]) ->
         }
     }
     output
+}
+
+/// Enrols this Windows computer through the service's enrollment mailbox.
+///
+/// The code is read from standard input only, so it never appears in process arguments.
+/// The manager and the policy are confirmed on the console before the service enrols.
+#[cfg(windows)]
+async fn run_windows_enroll(
+    code: Option<String>,
+    api_url: Option<String>,
+    json: bool,
+) -> Result<String, CliError> {
+    if api_url.is_some() {
+        return Err(CliError::InvalidArgs(
+            "On Windows, enrol with an enrollment code: run `zorva enroll -` and paste the code \
+             on standard input."
+                .to_owned(),
+        ));
+    }
+    match code.as_deref() {
+        Some("-") => {}
+        Some(_) => {
+            return Err(CliError::InvalidArgs(
+                "On Windows, do not give the code as an argument, because other users can see \
+                 arguments. Run `zorva enroll -` and paste the code on standard input."
+                    .to_owned(),
+            ));
+        }
+        None => {
+            return Err(CliError::InvalidArgs(
+                "Run `zorva enroll -` and paste the enrollment code on standard input.".to_owned(),
+            ));
+        }
+    }
+    // Open the console first, so a run without one never sends a code to the service.
+    let console = std::fs::File::open("CONIN$").map_err(|_| {
+        CliError::Enrollment(
+            "Enrolment must be confirmed in an administrator console. Run it from an elevated \
+             Command Prompt or PowerShell window."
+                .to_owned(),
+        )
+    })?;
+    let mut console = std::io::BufReader::new(console);
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_line(&mut raw)
+        .map_err(|err| CliError::InvalidArgs(format!("could not read enrollment code: {err}")))?;
+    let code = windows_enroll::validate_code(&raw)?;
+    let program_data = std::env::var_os("ProgramData")
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+    let dir = zorva_ipc::windows_enrollment::mailbox_dir_in(&program_data);
+    if !dir.is_dir() {
+        return Err(CliError::Enrollment(
+            "The Zorva service has no enrollment folder. Start the ZorvaAgent service and try again."
+                .to_owned(),
+        ));
+    }
+    let message = windows_enroll::enroll_through_mailbox(&dir, &code, &mut console).await?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "status": "enrolled",
+            "message": message,
+        }))?);
+    }
+    Ok(message)
 }
 
 /// Shows the sanitized snapshot that the agent publishes on its local status pipe.

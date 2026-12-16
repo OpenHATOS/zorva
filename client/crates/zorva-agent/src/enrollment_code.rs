@@ -21,6 +21,146 @@ pub(crate) async fn enroll(
     if let Err(response) = authorize_mutation(&state, peer, PolkitAction::Enroll).await {
         return response.into_response();
     }
+    enroll_bundle(&state, bundle, ManagerRule::RequireUnenrolled).await
+}
+
+/// Which manager a code may enrol the device with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ManagerRule {
+    /// The device must have no manager. Used by the HTTP API.
+    RequireUnenrolled,
+    /// The device may have no manager, or the same manager again. A different manager is
+    /// refused until the device is unenrolled locally. Used by the Windows mailbox.
+    #[cfg(any(windows, test))]
+    SameManagerOnly,
+}
+
+/// Returns the reason a code may not enrol the device, or `None` when it may.
+pub(crate) fn manager_conflict(
+    current: Option<&str>,
+    origin: &str,
+    rule: ManagerRule,
+) -> Option<String> {
+    match (rule, current?, origin) {
+        (ManagerRule::RequireUnenrolled, _, _) => {
+            Some("A management server is already configured.".to_owned())
+        }
+        #[cfg(any(windows, test))]
+        (ManagerRule::SameManagerOnly, current, origin)
+            if current.trim_end_matches('/') == origin =>
+        {
+            None
+        }
+        #[cfg(any(windows, test))]
+        (ManagerRule::SameManagerOnly, _, _) => Some(
+            "This device is enrolled with another management server. Switching servers needs \
+             local unenrolment, which this Windows release does not provide."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Validates an enrollment origin and returns it without a trailing slash.
+///
+/// # Errors
+///
+/// Returns the reason when the origin is not an HTTPS server origin.
+pub(crate) fn validated_enrollment_origin(api_url: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(api_url.trim())
+        .map_err(|_| "Invalid enrollment server URL.".to_owned())?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err("The enrollment code must use an HTTPS server origin.".to_owned());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Asks the manager what the code will do. The code is not used.
+///
+/// The CA pin is checked before the code is sent. The returned origin is the one in the
+/// code, not the one the server reports, so the administrator reviews what the code names.
+///
+/// # Errors
+///
+/// Returns a reason when the origin is invalid, the server cannot be reached, the CA pin
+/// does not match, or the server refuses the code.
+#[cfg(any(windows, test))]
+pub(crate) async fn fetch_preview(
+    state: &ServiceState,
+    bundle: &EnrollmentCodeBundle,
+) -> Result<zorva_core::EnrollmentPreview, String> {
+    let api_url = validated_enrollment_origin(&bundle.api_url)?;
+    let unavailable = "Could not contact the enrollment server.".to_owned();
+    let ca = state
+        .http
+        .get(format!("{api_url}/api/v1/ca.pem"))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| unavailable.clone())?
+        .text()
+        .await
+        .map_err(|_| unavailable.clone())?;
+    if !matches_pin(&ca, &bundle.ca_fingerprint_sha256) {
+        return Err("The enrollment CA fingerprint does not match.".to_owned());
+    }
+    let response = state
+        .http
+        .post(format!("{api_url}/api/v1/enroll/preview"))
+        .json(&zorva_core::EnrollmentPreviewRequest {
+            token: bundle.token.clone(),
+            ca_fingerprint_sha256: bundle.ca_fingerprint_sha256.clone(),
+        })
+        .send()
+        .await
+        .map_err(|_| unavailable)?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "The server did not accept the enrollment code (HTTP {}).",
+            response.status().as_u16()
+        ));
+    }
+    let mut preview = response
+        .json::<zorva_core::EnrollmentPreview>()
+        .await
+        .map_err(|_| "The server returned an unreadable enrollment preview.".to_owned())?;
+    let mut trusted: Vec<_> = bundle
+        .trusted_policy_keys
+        .iter()
+        .map(|key| key.key_id.clone())
+        .collect();
+    trusted.sort();
+    preview.policy_key_ids.sort();
+    if trusted.is_empty()
+        || trusted != preview.policy_key_ids
+        || PolicyKeyRing::from_keys(&bundle.trusted_policy_keys).is_err()
+    {
+        return Err("The manager's policy keys do not match the enrollment code.".to_owned());
+    }
+    // Display the CA pin we actually checked, not an unverified response field.
+    preview
+        .ca_fingerprint_sha256
+        .clone_from(&bundle.ca_fingerprint_sha256);
+    preview.manager_origin = api_url;
+    Ok(preview)
+}
+
+/// Enrolls with an already validated bundle. The caller has checked who may enrol.
+pub(crate) async fn enroll_bundle(
+    state: &ServiceState,
+    bundle: EnrollmentCodeBundle,
+    rule: ManagerRule,
+) -> Response {
+    let api_url = match validated_enrollment_origin(&bundle.api_url) {
+        Ok(url) => url,
+        Err(detail) => return error(StatusCode::BAD_REQUEST, detail),
+    };
     let _enrollment = state.enrollment_lock.lock().await;
     let csr = {
         let guard = state.inner.read().await;
@@ -30,13 +170,10 @@ pub(crate) async fn enroll(
         if let (Some(pending), None) = (guard.pending_bootstrap.clone(), guard.api_url.as_ref()) {
             let keys = guard.code_policy_keys.clone();
             drop(guard);
-            return retry_pending_bootstrap(&state, &pending, &keys).await;
+            return retry_pending_bootstrap(state, &pending, &keys).await;
         }
-        if guard.api_url.is_some() {
-            return error(
-                StatusCode::CONFLICT,
-                "A management server is already configured.",
-            );
+        if let Some(detail) = manager_conflict(guard.api_url.as_deref(), &api_url, rule) {
+            return error(StatusCode::CONFLICT, detail);
         }
         let wireguard_pubkey_b64 = state.enrollment_wireguard_public_key();
         let wireguard_key_signature_b64 = match &wireguard_pubkey_b64 {
@@ -63,22 +200,6 @@ pub(crate) async fn enroll(
             wireguard_key_signature_b64,
         }
     };
-    let Ok(url) = reqwest::Url::parse(bundle.api_url.trim()) else {
-        return error(StatusCode::BAD_REQUEST, "Invalid enrollment server URL.");
-    };
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-    {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "The enrollment code must use an HTTPS server origin.",
-        );
-    }
     if bundle.trusted_policy_keys.is_empty()
         || PolicyKeyRing::from_keys(&bundle.trusted_policy_keys).is_err()
     {
@@ -87,7 +208,6 @@ pub(crate) async fn enroll(
             "The enrollment code must contain valid policy keys.",
         );
     }
-    let api_url = url.as_str().trim_end_matches('/');
     if csr.wireguard_pubkey_b64.is_some()
         && !state
             .identity_store
@@ -99,15 +219,15 @@ pub(crate) async fn enroll(
             "The device identity is not safely stored; enrollment was not attempted.",
         );
     }
-    let enrolled = match request_certificate(&state, api_url, &bundle, &csr).await {
+    let enrolled = match request_certificate(state, &api_url, &bundle, &csr).await {
         Ok(enrolled) => enrolled,
         Err((status, detail)) => return error(status, detail),
     };
-    if let Err(response) = stage_if_needed(&state, &bundle, &enrolled).await {
+    if let Err(response) = stage_if_needed(state, &bundle, &enrolled).await {
         return response;
     }
-    let bootstrap = apply_bootstrap(&state, &bundle, &enrolled).await;
-    finish_enrollment(&state, bundle, enrolled, bootstrap, api_url).await
+    let bootstrap = apply_bootstrap(state, &bundle, &enrolled).await;
+    finish_enrollment(state, bundle, enrolled, bootstrap, &api_url).await
 }
 
 pub(super) async fn finish_enrollment(
@@ -514,7 +634,7 @@ async fn probe_private_endpoint(
 async fn probe_private_endpoint(
     _state: &ServiceState,
     _certificate: &ClientCertBundle,
-    _origin: &str,
+    origin: &str,
 ) -> Result<(), String> {
     Err("WireGuard bootstrap probing is only supported on Linux".to_owned())
 }

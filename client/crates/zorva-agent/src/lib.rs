@@ -14,6 +14,9 @@ pub mod crypto_provider;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
 mod enrollment_code;
+// The mailbox runs only in the Windows service. Its tests still run on every platform.
+#[cfg(any(windows, test))]
+mod enrollment_mailbox;
 pub mod facts;
 pub mod fedora_packages;
 pub mod firewall_provider;
@@ -174,6 +177,10 @@ pub struct ServiceConfig {
     /// the loopback HTTP API, so local users get read-only status and no change endpoints.
     #[cfg(windows)]
     pub status_pipe: Option<String>,
+    /// Windows service mode: folder that receives enrollment requests from an elevated
+    /// administrator. The protected data folder grants access only to administrators and the
+    /// service account. `None` disables the mailbox.
+    pub enrollment_mailbox: Option<PathBuf>,
 }
 
 impl Default for ServiceConfig {
@@ -219,6 +226,7 @@ impl Default for ServiceConfig {
             mesh_relay_url: None,
             #[cfg(windows)]
             status_pipe: None,
+            enrollment_mailbox: None,
         }
     }
 }
@@ -1627,7 +1635,20 @@ where
 {
     #[cfg(windows)]
     if let Some(pipe) = config.status_pipe {
-        return windows_status::serve_status_pipe(&pipe, _state.clone(), shutdown).await;
+        let mailbox = config.enrollment_mailbox.clone().map(|dir| {
+            std::fs::create_dir_all(&dir)
+                .map(|()| tokio::spawn(enrollment_mailbox::run(_state.clone(), dir)))
+        });
+        let mailbox = match mailbox {
+            Some(Err(error)) => return Err(error),
+            Some(Ok(task)) => Some(task),
+            None => None,
+        };
+        let result = windows_status::serve_status_pipe(&pipe, _state.clone(), shutdown).await;
+        if let Some(task) = mailbox {
+            task.abort();
+        }
+        return result;
     }
     let bind_addr = config.bind_addr;
     #[cfg(unix)]
@@ -4410,7 +4431,7 @@ mod tests {
         }
     }
 
-    async fn spawn_https_mock(
+    pub(crate) async fn spawn_https_mock(
         app: Router,
         ca: &zorva_core::DeviceCa,
     ) -> (String, Certificate, tokio::task::JoinHandle<()>) {
@@ -4507,7 +4528,7 @@ mod tests {
         server.abort();
     }
 
-    fn mock_csr_route(ca: Arc<zorva_core::DeviceCa>) -> axum::routing::MethodRouter {
+    pub(crate) fn mock_csr_route(ca: Arc<zorva_core::DeviceCa>) -> axum::routing::MethodRouter {
         post(move |Json(req): Json<CsrEnrollRequest>| {
             let ca = Arc::clone(&ca);
             async move {
