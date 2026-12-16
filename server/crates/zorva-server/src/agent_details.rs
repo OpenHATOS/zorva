@@ -261,6 +261,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_existing_isolation_after_capability_withdrawal() {
+        let state = AppState::default();
+        let app = build_router(state.clone(), &[]);
+        let (cookie, csrf) = create_test_admin_session(&state, AdminRole::Owner).await;
+        let device = DeviceId::new();
+        let peer = enroll_test_peer(&app, device, "fedora").await;
+        let mut req = build_test_sync_req(device, "fedora");
+        req.platform = Platform::Fedora;
+        let post = |path: &str| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/devices/{device}/{path}"))
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"reason":"test recovery"}"#))
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        assert_eq!(sync(&app, &peer, &req).await, StatusCode::OK);
+        assert_eq!(post("isolate").await.unwrap().status(), StatusCode::OK);
+        req.status.agent = Some(details(&[]));
+        assert_eq!(sync(&app, &peer, &req).await, StatusCode::OK);
+        assert_eq!(
+            post("isolate").await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post("isolate/release").await.unwrap().status(),
+            StatusCode::OK
+        );
+        let record = crate::raw_device(&state.store, device).await.unwrap();
+        assert!(!record.spec.host_isolation.unwrap().isolated);
+    }
+
+    #[tokio::test]
     async fn declared_details_allow_only_the_enforcement_they_name() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);

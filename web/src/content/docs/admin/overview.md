@@ -526,7 +526,9 @@ The `agent` object is required to include `protocol_version` and
 capability token, is rejected with `422` and the stored status is not changed.
 
 The separate `/api/v1/devices/{id}/isolate` and `/isolate/release` endpoints
-also require host isolation support. They save a desired state in the device specification. The current agent does not
+also require host isolation support. An administrator can still clear an
+existing isolation setting after a device loses that capability. These endpoints
+save a desired state in the device specification. The current agent does not
 apply that field. A successful response from those endpoints does not mean the
 device is isolated or released. Use the signed commands above for remote action.
 
