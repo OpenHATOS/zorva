@@ -31,6 +31,14 @@ pub const fn runs_linux_providers(platform: Platform) -> bool {
     cfg!(target_os = "linux") && matches!(platform, Platform::Fedora | Platform::Hatos)
 }
 
+/// Whether the built-in Windows baseline checks may run for `platform`.
+///
+/// Both the host operating system and the configured platform must be Windows.
+#[must_use]
+pub const fn runs_windows_baseline(platform: Platform) -> bool {
+    cfg!(windows) && matches!(platform, Platform::Windows)
+}
+
 /// Whether the host operating system can run Linux command-line tools.
 ///
 /// Commands such as `systemctl`, `loginctl` and `systemd-creds` are only

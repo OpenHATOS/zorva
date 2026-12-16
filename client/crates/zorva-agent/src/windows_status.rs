@@ -11,15 +11,15 @@ use std::future::Future;
 use std::io;
 
 use chrono::Utc;
-use zorva_core::{CheckStatus, EnrollmentState};
+use zorva_core::{CheckResult, CheckStatus, EnrollmentState, Platform};
 use zorva_ipc::windows_status::{
-    ListView, MAX_STATUS_FAILING_CHECKS, MAX_STATUS_NAME_CHARS, MAX_STATUS_SETTINGS, ManagerStatus,
-    PolicySource, PolicyStatus, ResultsStatus, SettingStatus, SyncStatus,
-    WINDOWS_STATUS_SCHEMA_VERSION, WindowsStatusSnapshot,
+    CheckLine, ListView, MAX_STATUS_CHECK_LINES, MAX_STATUS_FAILING_CHECKS, MAX_STATUS_NAME_CHARS,
+    MAX_STATUS_SETTINGS, ManagerStatus, PolicySource, PolicyStatus, ResultsStatus, SettingStatus,
+    SyncStatus, WINDOWS_STATUS_SCHEMA_VERSION, WindowsStatusSnapshot,
 };
 
 use crate::host;
-use crate::{InnerState, ServiceState, local_checks_from_state};
+use crate::{InnerState, ServiceState, local_checks_from_state, windows_baseline};
 
 /// Policy settings whose value is safe to show. Every other setting shows only its name.
 const KNOWN_BOOLEAN_SETTINGS: [&str; 2] = ["patches.auto_apply", "patches.offline_update"];
@@ -83,6 +83,59 @@ fn shared_categories(state: &ServiceState, guard: &InnerState) -> Vec<String> {
     shared
 }
 
+/// Builds one check line for the status view.
+///
+/// Built-in checks show their fixed summary. Other checks show none, because their
+/// summaries can hold engine text. The next step is the built-in hint, or a fixed text for the status.
+fn check_line(result: &CheckResult) -> CheckLine {
+    let built_in = windows_baseline::is_baseline_check(&result.check_id);
+    let hint = if built_in {
+        result.remediation_hint.clone()
+    } else {
+        None
+    };
+    CheckLine {
+        check_id: result.check_id.clone(),
+        status: result.status,
+        summary: built_in.then(|| result.summary.clone()),
+        next_step: hint.or_else(|| generic_next_step(result.status).map(str::to_owned)),
+    }
+}
+
+const fn generic_next_step(status: CheckStatus) -> Option<&'static str> {
+    match status {
+        CheckStatus::Pass | CheckStatus::NotApplicable => None,
+        CheckStatus::Fail => Some("Review this setting in the policy."),
+        CheckStatus::Unknown => {
+            Some("This agent does not run this check. Check the setting by hand.")
+        }
+        CheckStatus::Error => {
+            Some("Run the check again. If the error repeats, contact the administrator.")
+        }
+    }
+}
+
+fn policy_source(state: &ServiceState, guard: &InnerState) -> PolicySource {
+    // Report the source of the policy that is enforced, not of the configured file.
+    if guard.active_bundle.is_some() {
+        PolicySource::SignedBundle
+    } else if state
+        .local_policy
+        .as_ref()
+        .is_some_and(|local| *local == guard.device.spec)
+    {
+        PolicySource::LocalFile
+    } else if guard.device.platform == Platform::Windows
+        && state.local_policy.is_none()
+        && !guard.device.spec.checks.is_empty()
+        && guard.device.spec == windows_baseline::standalone_spec(None, guard.device.platform)
+    {
+        PolicySource::BuiltInBaseline
+    } else {
+        PolicySource::None
+    }
+}
+
 /// Builds the snapshot from the live agent state. It contains no secrets, paths or identifiers.
 pub async fn snapshot(state: &ServiceState) -> WindowsStatusSnapshot {
     let now = Utc::now();
@@ -105,19 +158,7 @@ pub async fn snapshot(state: &ServiceState) -> WindowsStatusSnapshot {
         (_, Some(_)) => SyncStatus::Stale,
     };
 
-    // Report the source of the policy that is enforced, not of the configured file.
-    let source = if guard.active_bundle.is_some() {
-        PolicySource::SignedBundle
-    } else if state
-        .local_policy
-        .as_ref()
-        .is_some_and(|local| *local == guard.device.spec)
-    {
-        PolicySource::LocalFile
-    } else {
-        PolicySource::None
-    };
-
+    let source = policy_source(state, &guard);
     let policy_total = guard.device.spec.policies.len();
     let settings = capped_list(
         guard
@@ -158,6 +199,10 @@ pub async fn snapshot(state: &ServiceState) -> WindowsStatusSnapshot {
         MAX_STATUS_FAILING_CHECKS,
     );
 
+    let all_lines: Vec<CheckLine> = checks.results.iter().map(check_line).collect();
+    let line_total = all_lines.len();
+    let check_lines = capped_list(all_lines, line_total, MAX_STATUS_CHECK_LINES);
+
     let data_shared = if enrollment == EnrollmentState::Enrolled {
         shared_categories(state, &guard)
     } else {
@@ -188,6 +233,7 @@ pub async fn snapshot(state: &ServiceState) -> WindowsStatusSnapshot {
             error,
             not_applicable,
             failing_checks,
+            checks: check_lines,
         },
         data_shared,
     }

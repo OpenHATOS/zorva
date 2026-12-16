@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use zorva_core::{CheckId, DeviceState, EnrollmentState};
+use zorva_core::{CheckId, CheckStatus, DeviceState, EnrollmentState};
 
 /// Named pipe on which the Windows agent publishes its status snapshot.
 pub const WINDOWS_STATUS_PIPE_NAME: &str = r"\\.\pipe\ZorvaAgentStatus";
@@ -24,6 +24,9 @@ pub const MAX_STATUS_SETTINGS: usize = 64;
 
 /// Most failing check IDs included in one snapshot.
 pub const MAX_STATUS_FAILING_CHECKS: usize = 64;
+
+/// Most check result lines included in one snapshot.
+pub const MAX_STATUS_CHECK_LINES: usize = 16;
 
 /// Longest setting name or check ID included in one snapshot.
 pub const MAX_STATUS_NAME_CHARS: usize = 128;
@@ -95,6 +98,8 @@ pub enum PolicySource {
     LocalFile,
     /// A signed policy bundle from the management server is applied.
     SignedBundle,
+    /// No local policy file exists, so the built-in Windows baseline is applied in report mode.
+    BuiltInBaseline,
 }
 
 /// Compliance summary from the most recent check evaluation.
@@ -116,6 +121,24 @@ pub struct ResultsStatus {
     pub not_applicable: u32,
     /// IDs of the failing checks, capped at [`MAX_STATUS_FAILING_CHECKS`].
     pub failing_checks: ListView<CheckId>,
+    /// One line per check with its status and local next step, capped at [`MAX_STATUS_CHECK_LINES`].
+    #[serde(default)]
+    pub checks: ListView<CheckLine>,
+}
+
+/// One check result line. The text is fixed by Zorva. It never holds provider output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckLine {
+    /// Check identifier.
+    pub check_id: CheckId,
+    /// Outcome of the check.
+    pub status: CheckStatus,
+    /// Fixed summary. Present only for the built-in Windows checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Local next step for the user or administrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
 }
 
 /// A list that the agent may cap. `total` counts every item, and `truncated` is true when `items` holds fewer.
@@ -127,6 +150,16 @@ pub struct ListView<T> {
     pub total: u32,
     /// Whether some items were left out of `items`.
     pub truncated: bool,
+}
+
+impl<T> Default for ListView<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            total: 0,
+            truncated: false,
+        }
+    }
 }
 
 /// One applied policy setting. The value is shown only for known boolean settings.
@@ -311,6 +344,24 @@ pub fn render_text(snapshot: &WindowsStatusSnapshot) -> String {
             }
             write_truncation(&mut out, &results.failing_checks);
         }
+        if results.checks.total > 0 {
+            let _ = writeln!(out, "{}:", list_heading("Check results", &results.checks));
+            for line in &results.checks.items {
+                let _ = writeln!(
+                    out,
+                    "  - {}: {}",
+                    line.check_id,
+                    check_status_label(line.status)
+                );
+                if let Some(summary) = &line.summary {
+                    let _ = writeln!(out, "      {summary}");
+                }
+                if let Some(next) = &line.next_step {
+                    let _ = writeln!(out, "      Next: {next}");
+                }
+            }
+            write_truncation(&mut out, &results.checks);
+        }
     } else {
         let _ = writeln!(out, "Compliance:    not evaluated yet");
     }
@@ -375,6 +426,17 @@ const fn policy_source_label(source: PolicySource) -> &'static str {
         PolicySource::None => "none",
         PolicySource::LocalFile => "local policy file",
         PolicySource::SignedBundle => "signed policy from the manager",
+        PolicySource::BuiltInBaseline => "built-in Windows baseline (report mode)",
+    }
+}
+
+const fn check_status_label(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Pass => "pass",
+        CheckStatus::Fail => "fail",
+        CheckStatus::Error => "error",
+        CheckStatus::Unknown => "unknown",
+        CheckStatus::NotApplicable => "not applicable",
     }
 }
 
@@ -425,6 +487,16 @@ mod tests {
                 not_applicable: 1,
                 failing_checks: ListView {
                     items: vec![CheckId::parse("disk.encryption").expect("valid id")],
+                    total: 1,
+                    truncated: false,
+                },
+                checks: ListView {
+                    items: vec![CheckLine {
+                        check_id: CheckId::parse("disk.encryption").expect("valid id"),
+                        status: zorva_core::CheckStatus::Fail,
+                        summary: None,
+                        next_step: Some("Turn on device encryption.".to_owned()),
+                    }],
                     total: 1,
                     truncated: false,
                 },

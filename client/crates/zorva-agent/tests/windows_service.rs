@@ -14,12 +14,21 @@ use std::time::{Duration, Instant};
 use tokio::net::windows::named_pipe::ClientOptions;
 use windows_service::service::{ServiceStartType, ServiceState};
 use zorva_agent::{windows_host, windows_sign_in};
-use zorva_core::EnrollmentState;
+use zorva_core::{CheckStatus, DeviceState, EnrollmentState};
 use zorva_ipc::windows_status::{
     WINDOWS_STATUS_PIPE_NAME, WindowsStatusError, WindowsStatusSnapshot, read_windows_status,
 };
 
 const POLICY_KEY: &str = "ci.offline-marker";
+/// The two service tests install the same service, so they must not run at the same time.
+static SERVICE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The four built-in Windows checks that the agent applies without a policy file.
+const BASELINE_CHECKS: [&str; 4] = [
+    "windows.firewall.enabled",
+    "windows.defender.realtime",
+    "windows.disk.protected",
+    "windows.update.restart",
+];
 /// Bound for the first read after start. The pipe exists before the service reports running.
 const FIRST_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bound for the pipe to disappear after a stop.
@@ -100,6 +109,41 @@ fn assert_offline_policy_is_applied(snapshot: &WindowsStatusSnapshot) {
     assert!(!snapshot.settings.truncated, "{snapshot:?}");
 }
 
+/// Checks the built-in baseline that starts without a policy file.
+///
+/// This build has no native reader, so every baseline check is `Unknown`. It is
+/// never a pass, and the device is not compliant.
+fn assert_builtin_baseline_is_applied(snapshot: &WindowsStatusSnapshot) {
+    assert_eq!(snapshot.schema_version, 1, "{snapshot:?}");
+    assert_eq!(
+        snapshot.manager.enrollment,
+        EnrollmentState::Standalone,
+        "{snapshot:?}"
+    );
+    assert_eq!(
+        snapshot.policy.source,
+        zorva_ipc::windows_status::PolicySource::BuiltInBaseline,
+        "the baseline must be applied on startup without a file: {snapshot:?}"
+    );
+    assert!(snapshot.results.evaluated, "{snapshot:?}");
+    assert_eq!(snapshot.results.checks.total, 4, "{snapshot:?}");
+    for id in BASELINE_CHECKS {
+        let line = snapshot
+            .results
+            .checks
+            .items
+            .iter()
+            .find(|line| line.check_id.as_str() == id)
+            .unwrap_or_else(|| panic!("missing {id}: {snapshot:?}"));
+        assert_eq!(line.status, CheckStatus::Unknown, "{id}: {snapshot:?}");
+        assert!(line.summary.is_some(), "{id}: {snapshot:?}");
+        assert!(line.next_step.is_some(), "{id}: {snapshot:?}");
+    }
+    assert_eq!(snapshot.results.state, DeviceState::AtRisk, "{snapshot:?}");
+    assert_eq!(snapshot.results.score, 0, "{snapshot:?}");
+    assert_eq!(snapshot.results.pass, 0, "{snapshot:?}");
+}
+
 /// Checks that the snapshot exposes only the documented fields and no private data.
 fn assert_sanitized(snapshot: &WindowsStatusSnapshot, folder: &std::path::Path) {
     let json = serde_json::to_string(snapshot).expect("encode");
@@ -172,6 +216,7 @@ fn check_standard_user() {
 #[tokio::test]
 #[ignore = "installs and runs the Windows service; run only by the elevated Windows CI job"]
 async fn service_publishes_sanitized_status_offline_and_after_restart() {
+    let _serial = SERVICE_SERIAL.lock().await;
     assert_eq!(
         std::env::var(OPT_IN_VARIABLE).as_deref(),
         Ok(OPT_IN_VALUE),
@@ -300,4 +345,86 @@ async fn service_publishes_sanitized_status_offline_and_after_restart() {
     windows_sign_in::register(std::path::Path::new(env!("CARGO_BIN_EXE_zorvad"))).unwrap();
     run_zorvad("--uninstall-service");
     assert!(!windows_sign_in::is_registered().unwrap());
+}
+
+#[tokio::test]
+#[ignore = "installs and runs the Windows service; run only by the elevated Windows CI job"]
+async fn service_applies_the_windows_baseline_on_startup_without_a_policy_file() {
+    let _serial = SERVICE_SERIAL.lock().await;
+    assert_eq!(
+        std::env::var(OPT_IN_VARIABLE).as_deref(),
+        Ok(OPT_IN_VALUE),
+        "set {OPT_IN_VARIABLE}={OPT_IN_VALUE} on a dedicated elevated runner to run this test"
+    );
+    let folder = windows_host::program_data_dir();
+    assert!(
+        std::fs::symlink_metadata(&folder).is_err(),
+        "{} already exists; remove it on this dedicated runner before the test",
+        folder.display()
+    );
+    assert!(
+        windows_host::current_state().is_err(),
+        "the Zorva agent service is already registered; remove it before the test"
+    );
+    assert!(
+        !windows_sign_in::is_registered().expect("query sign-in entry"),
+        "the sign-in status entry already exists; remove it before the test"
+    );
+
+    run_zorvad("--install-service");
+    let _cleanup = Installation(folder.clone());
+    // No policy file is written, so the agent must start with its built-in baseline.
+    assert!(
+        !folder.join("agent-policy.json").exists(),
+        "the test must start without a local policy file"
+    );
+
+    if let Err(error) = windows_host::start() {
+        let diagnostic =
+            std::fs::read_to_string(folder.join("service-last-error.txt")).unwrap_or_default();
+        panic!("service start failed: {error}, {diagnostic}");
+    }
+    // The agent can publish a pending snapshot before the first evaluation.
+    let first = tokio::time::timeout(FIRST_READ_TIMEOUT, async {
+        loop {
+            let status = read_status_within(FIRST_READ_TIMEOUT)
+                .await
+                .expect("status pipe after start");
+            if status.results.evaluated {
+                break status;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("initial baseline evaluation");
+    assert_builtin_baseline_is_applied(&first);
+    assert_sanitized(&first, &folder);
+
+    // The sign-in view shows each check, its status and the built-in policy source.
+    let text = windows_sign_in::status_text().await;
+    assert!(
+        text.contains("Policy source: built-in Windows baseline (report mode)"),
+        "{text}"
+    );
+    assert!(text.contains("windows.firewall.enabled"), "{text}");
+    assert!(
+        !text.contains(folder.display().to_string().as_str()),
+        "{text}"
+    );
+
+    windows_host::stop().expect("service stops within its bounded wait");
+    assert_eq!(
+        windows_host::current_state().expect("state"),
+        ServiceState::Stopped
+    );
+    run_zorvad("--uninstall-service");
+    assert!(
+        windows_host::current_state().is_err(),
+        "service must be removed"
+    );
+    assert!(
+        !windows_sign_in::is_registered().expect("query sign-in entry"),
+        "removal must remove the sign-in status view"
+    );
 }

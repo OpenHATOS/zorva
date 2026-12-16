@@ -21,6 +21,7 @@ pub mod repo_audit;
 pub mod reports;
 pub mod storage;
 pub mod vuln;
+pub mod windows_baseline;
 
 pub use alerts::*;
 pub use auth::*;

@@ -102,6 +102,37 @@ Delete `%ProgramData%\Zorva` only when you no longer need the device identity or
 Deleting it removes the identity. The device then needs enrolment again. Do this after removal, as an administrator.
 :::
 
+## Built-in Windows baseline
+
+A standalone agent without a policy file at `%ProgramData%\Zorva\agent-policy.json` uses the built-in
+Windows baseline. The baseline runs in report mode. It reads settings only and never changes them.
+
+| Check | Setting | Result in this release |
+| --- | --- | --- |
+| `windows.firewall.enabled` | Each firewall profile: Domain, Private and Public | Unknown |
+| `windows.defender.realtime` | Defender real-time protection and signature age | Unknown |
+| `windows.disk.protected` | Protection and encryption progress of the system volume | Unknown |
+| `windows.update.restart` | A restart that is pending for installed updates | Unknown |
+
+This release has no reader for these settings. Each check therefore reports Unknown, and no check reports Pass.
+Check the settings in Windows Security. The status view shows a next step for each check.
+
+- **Pass:** the setting meets the baseline.
+- **Fail:** the setting does not meet the baseline. The next step says what to change.
+- **Unknown:** Zorva cannot confirm the setting. Unknown is never counted as a pass.
+- **Error:** Zorva could not read the setting, usually because the agent lacks access rights.
+- **Not applicable:** Windows Server and S mode are outside this baseline.
+
+The baseline targets Home, Pro and Enterprise on Windows 10 22H2 (build 19045) and Windows 11
+(build 22000 and later). These rules describe applicability. Client testing is still in progress.
+
+The local score is 0 until at least one active check gives Pass or Fail.
+An Unknown or Error result puts the device at risk unless the check has an active exception.
+An exception does not change the underlying result or count as evidence.
+
+On a standalone device, a local policy file replaces the baseline. Zorva runs only the checks in the file.
+A managed device uses the verified policy from its manager. While it waits for its first policy, it does not select the standalone baseline.
+
 ## Check the result
 
 Run `.\zorva-cli.exe status` from `%ProgramFiles%\Zorva` to see the management status and policy source.
