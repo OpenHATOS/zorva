@@ -1174,8 +1174,10 @@ The current public bootstrap derives a tunnel address from the device identifier
 Different devices can receive the same address, and mesh registration can select
 a different address. When the configured private management origin has a literal
 IP address, mesh registration reserves that address. An existing conflicting node
-is reported and keeps its address. DNS names and bootstrap allocations are not yet
-covered by that reservation. Do not rely on public bootstrap for multiple devices until
+is reported and keeps its address. DNS names and bootstrap assignments do not use
+that reservation. Bootstrap enrollment rejects an address that equals the literal
+private management IP, but does not select a replacement. Do not rely
+on public bootstrap for multiple devices until
 the server has a shared, collision-safe allocation and recovery mechanism.
 The agent pauses mesh updates for a device with a saved or pending management
 bootstrap. The mesh status explains why. This prevents a mesh update from

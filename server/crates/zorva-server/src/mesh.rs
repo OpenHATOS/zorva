@@ -249,7 +249,7 @@ pub(crate) async fn register_mesh_node(
     }
 }
 
-fn literal_management_address(origin: &str) -> Option<std::net::IpAddr> {
+pub(crate) fn literal_management_address(origin: &str) -> Option<std::net::IpAddr> {
     reqwest::Url::parse(origin).ok().and_then(|url| {
         url.host_str().and_then(|host| {
             host.trim_matches(['[', ']'])

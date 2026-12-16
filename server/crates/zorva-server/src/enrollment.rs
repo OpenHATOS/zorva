@@ -460,6 +460,12 @@ async fn issue_bootstrap(
         ));
     }
     let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device_id));
+    if crate::mesh::literal_management_address(&config.private_management_url) == Some(ipv4.into())
+    {
+        return Err(ApiError::BadRequest(
+            "bootstrap address conflicts with the private management address".to_owned(),
+        ));
+    }
     let payload = WireGuardBootstrap {
         device_id,
         device_public_key_b64: public_key.trim().to_owned(),
@@ -1011,6 +1017,20 @@ mod tests {
         assert!(matches!(
             issue_bootstrap(&state, device, Some("   ")).await,
             Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_the_literal_management_address() {
+        let mut state = public_enroll_state();
+        let device = DeviceId::new();
+        let (address, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let mut config = state.public_enroll().unwrap().clone();
+        config.private_management_url = format!("https://{address}:8443");
+        state.set_public_enroll(std::sync::Arc::new(config));
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("management address")
         ));
     }
 
