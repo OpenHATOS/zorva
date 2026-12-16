@@ -294,6 +294,8 @@ extended session. Check the database connection and retry the request.
 The server rejects a sign-in key registration if its credential ID is already registered.
 On PostgreSQL, a failed account or sign-in key write leaves the setup code
 available for retry until it expires.
+The Owner account, sign-in key, setup-code use, and success audit record commit
+together. If the audit record cannot be stored, setup can be retried.
 
 For future visits, select **Sign in with this browser**. Use the same browser
 profile and HTTPS address. If you clear its site data, you lose the browser

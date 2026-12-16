@@ -318,6 +318,14 @@ pub(crate) async fn complete_bootstrap(
         sign_count: 0,
         label: req.label.unwrap_or_else(|| "Owner Passkey".to_owned()),
     };
+    let audit = AdminAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        actor: Some(email.clone()),
+        action: "bootstrap".to_owned(),
+        outcome: "success".to_owned(),
+        detail: "created owner admin".to_owned(),
+        occurred_at: now,
+    };
 
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -366,6 +374,7 @@ pub(crate) async fn complete_bootstrap(
                     record: passkey,
                 },
             );
+            guard.admin_auth.audit_events.push(audit);
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
@@ -418,18 +427,13 @@ pub(crate) async fn complete_bootstrap(
             .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
+            sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
+                .bind(&audit.event_id).bind(&audit.actor).bind(&audit.action).bind(&audit.outcome)
+                .bind(&audit.detail).bind(audit.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
             tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
 
-    record_admin_audit(
-        &state.store,
-        Some(&user.email),
-        "bootstrap",
-        "success",
-        "created owner admin",
-    )
-    .await;
     issue_session_response(&state.store, user, StatusCode::CREATED).await
 }
 

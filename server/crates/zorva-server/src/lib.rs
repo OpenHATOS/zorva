@@ -8002,6 +8002,19 @@ mod tests {
             .expect("call");
         assert_eq!(first.status(), StatusCode::CREATED);
         assert!(first.headers().contains_key(header::SET_COOKIE));
+        let DeviceStore::Memory(mem) = &state.store else {
+            panic!("expected memory store")
+        };
+        assert_eq!(
+            mem.read()
+                .await
+                .admin_auth
+                .audit_events
+                .iter()
+                .filter(|event| event.action == "bootstrap" && event.outcome == "success")
+                .count(),
+            1
+        );
 
         // Reuse must fail with 401.
         let second = app
@@ -8042,6 +8055,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests bootstrap failure and retry across the full transaction"
+    )]
     async fn postgres_bootstrap_failure_rolls_back_and_closes_after_first_admin() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
         let control = PgPool::connect(&url).await.unwrap();
@@ -8103,8 +8120,38 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+        sqlx::query("CREATE FUNCTION zorva_test_reject_bootstrap_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test failure'; END $$")
+            .execute(pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER zorva_test_reject_bootstrap_audit BEFORE INSERT ON admin_audit_events FOR EACH ROW EXECUTE FUNCTION zorva_test_reject_bootstrap_audit()")
+            .execute(pool).await.unwrap();
+        let failed = app.clone().oneshot(submit(&request)).await.unwrap();
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let unused: bool = sqlx::query_scalar(
+            "SELECT used_at IS NULL FROM admin_bootstrap_tokens WHERE token_hash = $1",
+        )
+        .bind(hash_token_hex(&first_token))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(unused);
+        let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_users")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_passkeys")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!((admins, keys), (0, 0));
+        sqlx::query("DROP TRIGGER zorva_test_reject_bootstrap_audit ON admin_audit_events")
+            .execute(pool)
+            .await
+            .unwrap();
         let success = app.clone().oneshot(submit(&request)).await.unwrap();
         assert_eq!(success.status(), StatusCode::CREATED);
+        let audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_audit_events WHERE action = 'bootstrap' AND outcome = 'success'")
+            .fetch_one(pool).await.unwrap();
+        assert_eq!(audits, 1);
         let mut other = request;
         other.token = second_token;
         other.email = "other@example.test".into();
