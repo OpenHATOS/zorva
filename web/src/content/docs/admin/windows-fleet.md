@@ -32,7 +32,7 @@ The saved pack can differ from the Windows baseline.
 A preview saves nothing. The server signs only the checks that apply to a computer. Each computer
 checks the signed policy again before it runs the checks.
 
-The baseline targets Windows Home, Pro and Enterprise. Windows 10 and Enterprise remain unverified in client tests. It applies to Windows 10 22H2 (build 19045) and to Windows 11.
+The baseline targets Windows Home, Pro and Enterprise. Windows 10 and Enterprise remain unverified in client tests. It applies to Windows 10 22H2 (build 19045) and to Windows 11. For the tested builds, see [Windows support status and limits](/zorva/reference/windows-support-matrix/).
 Windows Server, S mode and LTSC editions are excluded.
 
 ## Windows 10 support

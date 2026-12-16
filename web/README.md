@@ -35,6 +35,8 @@ Run these commands in this folder.
 | `npm run dev` | Starts a local server at `http://localhost:4321` |
 | `npm run build` | Builds the site into `dist/` |
 | `npm run preview` | Shows the built site from `dist/` |
+| `npm test` | Runs the tests of the Windows pages and the internal links of the source. Node built-in test runner, no extra packages |
+| `npm run check:links` | Checks the internal links and anchors of the built site in `dist/`. Run after `npm run build`. Set `CHECK_EXTERNAL=1` to request external links too |
 
 ## License
 

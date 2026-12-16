@@ -12,6 +12,10 @@ Use the [GitHub releases](https://github.com/OpenHATOS/zorva/releases) page to f
 If there is no such tag, there is no published Windows installer.
 Developers can build a test MSI from source with `client/deploy/windows/build-msi.ps1`.
 
+Before you install, read [Windows support status and limits](/zorva/reference/windows-support-matrix/).
+For a step-by-step pilot, read [Windows quick start for administrators](/zorva/admin/windows-quick-start/).
+For upgrade rollback, offline recovery and removal, read [Recover, roll back and remove the Windows agent](/zorva/admin/windows-recovery/).
+
 ## What the installer does
 
 - Copies `zorvad.exe` and `zorva-cli.exe` to `%ProgramFiles%\Zorva`.
@@ -35,9 +39,9 @@ Run `gh auth status` first. If you have no active account on GitHub.com, run `gh
 Replace `<version>` with the release version, for example `0.1.0`.
 
 ```
-gh attestation verify zorva-device-agent-<version>-x64.msi --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version>
-gh attestation verify zorvad.exe --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version>
-gh attestation verify zorva-cli.exe --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version>
+gh attestation verify zorva-device-agent-<version>-x64.msi --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version> --deny-self-hosted-runners
+gh attestation verify zorvad.exe --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version> --deny-self-hosted-runners
+gh attestation verify zorva-cli.exe --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version> --deny-self-hosted-runners
 ```
 
 Each command must print a successful verification. Do not install a file that fails verification.
@@ -144,7 +148,8 @@ the restart state. The status view shows a next step for each check.
 - **Not applicable:** Windows Server is outside this baseline. Zorva does not support installation in S mode.
 
 The baseline targets Home, Pro and Enterprise on Windows 10 22H2 (build 19045) and Windows 11
-(build 22000 and later). These rules describe applicability. Client testing is still in progress.
+(build 22000 and later). These rules describe applicability. Only Windows 11 Home and Pro, build 26300.9457, are tested.
+Windows 10 and Enterprise are not verified. See [Windows support status and limits](/zorva/reference/windows-support-matrix/).
 
 The local score is 0 until at least one active check gives Pass or Fail.
 An Unknown or Error result puts the device at risk unless the check has an active exception.

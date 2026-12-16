@@ -11,6 +11,14 @@ release.
 
 ### Added
 
+- Windows quick start and recovery documentation (issue #66). The website now has a support status
+  page that lists the tested builds, the unverified Windows 10 and Enterprise editions, the four status
+  checks and what they do not cover, and the data that a managed computer sends. It adds an administrator
+  walkthrough from MSI install to a mixed-fleet report, a procedure for a private HTTPS pilot certificate
+  authority that sets `ZORVA_TLS_CA_PATH` for the agent service only, and recovery steps for rollback,
+  offline restart, lost manager contact, certificate expiry, firewall trial recovery and removal. A user
+  guide explains what the device user sees. General availability remains on hold. The website build
+  now runs tests for its Windows pages and checks its internal links.
 - Opt-in Windows Firewall trial with automatic recovery (issue #64). `zorva-cli firewall-trial
   enable <domain|private|public>` runs in an elevated console. It reads the firewall locally, takes
   the typed profile name and review code, and saves the previous values in a journal before any
