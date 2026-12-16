@@ -267,3 +267,13 @@ test('preview errors explain missing permission and a lost session', () => {
   assert.match(previewErrorMessage(401), /sign in/i)
   assert.match(previewErrorMessage(500), /could not/i)
 })
+
+test('only a known empty spec with complete checks needs no policy timestamp', () => {
+  const status = { ...healthyStatus(), policy_statuses: [] }
+  const spec = { target_os_version: null, policies: {}, packages: [] }
+  assert.equal(classifyDeviceHealth(status, NOW, spec).kind, 'healthy')
+  assert.equal(classifyDeviceHealth(status, NOW).kind, 'incomplete')
+  assert.equal(classifyDeviceHealth(status, NOW, { ...spec, policies: { firewall: 'on' } }).kind, 'incomplete')
+  assert.equal(classifyDeviceHealth(status, NOW, { ...spec, protection: { report_events: true } }).kind, 'incomplete')
+  assert.equal(classifyDeviceHealth({ ...status, check_results_complete: false }, NOW, spec).kind, 'incomplete')
+})

@@ -3,6 +3,7 @@ import type { DeviceRecord, GroupMemberPreview } from '~/types/mdm'
 import {
   EXCLUSION_NEXT_STEP,
   EXCLUSION_REASON_TEXT,
+  checksOnly,
   classifyDeviceHealth,
   deviceFreshness,
   filterWindowsDevices,
@@ -53,7 +54,8 @@ const rows = computed(() =>
     return {
       device,
       support: windowsSupportWarning(host, now.value),
-      health: classifyDeviceHealth(device.status, now.value),
+      checksOnly: checksOnly(device.status, device.spec),
+      health: classifyDeviceHealth(device.status, now.value, device.spec),
       freshness: deviceFreshness(device.status, now.value),
     }
   }),
@@ -341,10 +343,13 @@ async function onRefresh() {
                 <div class="muted">{{ formatTime(row.freshness.lastFullSync.at) }}</div>
               </td>
               <td data-label="Policy check">
-                <span class="badge" :class="row.freshness.policyCheck.state === 'current' ? 'badge-ok' : 'sev-moderate'">
-                  {{ stateLabel(row.freshness.policyCheck.state) }}
-                </span>
-                <div class="muted">{{ formatTime(row.freshness.policyCheck.at) }}</div>
+                <span v-if="row.checksOnly">Checks only</span>
+                <template v-else>
+                  <span class="badge" :class="row.freshness.policyCheck.state === 'current' ? 'badge-ok' : 'sev-moderate'">
+                    {{ stateLabel(row.freshness.policyCheck.state) }}
+                  </span>
+                  <div class="muted">{{ formatTime(row.freshness.policyCheck.at) }}</div>
+                </template>
               </td>
               <td data-label="Evidence age">
                 <span class="badge" :class="row.freshness.evidence.state === 'current' ? 'badge-ok' : 'sev-moderate'">

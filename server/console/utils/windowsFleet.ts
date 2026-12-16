@@ -1,3 +1,5 @@
+import type { DeviceSpec } from '../types/mdm'
+
 /**
  * Windows fleet helpers for the console (#62).
  *
@@ -235,7 +237,7 @@ function hasFutureTimestamp(status: DeviceStatusLike, now: number): boolean {
  * 6. Missing completeness, empty results, all results not applicable or unknown is incomplete.
  * 7. Only confirmed compliance with at least one passing check is healthy.
  */
-export function classifyDeviceHealth(status: DeviceStatusLike, now: number): DeviceHealth {
+export function classifyDeviceHealth(status: DeviceStatusLike, now: number, spec?: DeviceSpec): DeviceHealth {
   const checks = status.check_results ?? []
   const failed = checks.filter(check => check.status === 'fail' || check.status === 'error')
   if (failed.length > 0) {
@@ -276,7 +278,7 @@ export function classifyDeviceHealth(status: DeviceStatusLike, now: number): Dev
   }
   const timeUnknown =
     freshness.lastFullSync.state !== 'current' ||
-    freshness.policyCheck.state !== 'current' ||
+    (freshness.policyCheck.state !== 'current' && !checksOnly(status, spec)) ||
     freshness.evidence.state !== 'current'
   if (timeUnknown) {
     return {
@@ -334,4 +336,15 @@ export function previewErrorMessage(status: number): string {
   if (status === 401) return 'Your administrator session has ended. Sign in again to preview assignments.'
   if (status === 403) return 'Your role does not have permission to preview assignments. Ask an owner or administrator for access.'
   return 'Could not load the preview. Try again. If the problem continues, check the server log.'
+}
+
+export function checksOnly(status: DeviceStatusLike, spec?: DeviceSpec): boolean {
+  return !!spec && spec.target_os_version === null && spec.packages?.length === 0 &&
+    !!spec.policies && Object.keys(spec.policies).length === 0 &&
+    Object.entries(spec).every(([key, value]) =>
+      key === 'checks' || key === 'policies' || value == null || value === false ||
+      (Array.isArray(value) && value.length === 0)
+    ) &&
+    status.policy_statuses?.length === 0 && status.check_results_complete === true &&
+    !!status.check_results?.length
 }
