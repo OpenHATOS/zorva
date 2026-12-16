@@ -1026,6 +1026,9 @@ pub(crate) struct SyncDeviceStatusSchema {
     mesh_state: Option<SyncMeshStateSchema>,
     /// Agent build identity and capability declarations. Absent on older agents.
     agent: Option<SyncAgentDetailsSchema>,
+    /// Telemetry collector status, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    telemetry: Option<SyncTelemetryStatusSchema>,
     #[serde(default)]
     state: DeviceStateSchema,
 }
@@ -1119,6 +1122,60 @@ pub(crate) struct SyncDeviceSpecSchema {
     checks: Vec<ResolvedCheckSchema>,
     protection: Option<SyncProtectionPolicySchema>,
     host_isolation: Option<SyncIsolationSchema>,
+    /// Reserved telemetry settings. Collection is not yet implemented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    telemetry: Option<SyncTelemetryPolicySchema>,
+}
+
+/// Optional metrics and log settings.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes telemetry policy")]
+pub(crate) struct SyncTelemetryPolicySchema {
+    metrics: Option<SyncMetricsPolicySchema>,
+    logs: Option<SyncLogsPolicySchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes telemetry policy")]
+pub(crate) struct SyncMetricsPolicySchema {
+    /// Sample interval in seconds. Valid values are 15 through 3600.
+    #[schema(minimum = 15, maximum = 3600)]
+    interval_secs: u32,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes telemetry policy")]
+pub(crate) struct SyncLogsPolicySchema {
+    min_priority: SyncJournalPrioritySchema,
+    include_user_sessions: bool,
+    #[schema(max_items = 64)]
+    exclude_units: Vec<String>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "kebab-case")]
+#[expect(dead_code, reason = "describes journal priority")]
+pub(crate) enum SyncJournalPrioritySchema {
+    Emerg,
+    Alert,
+    Crit,
+    Err,
+    Warning,
+    Notice,
+    Info,
+    Debug,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes telemetry status")]
+pub(crate) struct SyncTelemetryStatusSchema {
+    metrics_on: bool,
+    logs_on: bool,
+    #[schema(format = DateTime)]
+    last_upload_at: Option<String>,
+    spool_bytes: u64,
+    dropped_records: u64,
+    last_error: Option<String>,
 }
 
 #[derive(utoipa::ToSchema)]

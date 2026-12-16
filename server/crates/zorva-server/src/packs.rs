@@ -832,6 +832,15 @@ pub(crate) async fn assign_device_pack(
     Ok(Json(assignment))
 }
 
+pub(crate) fn validate_telemetry_policy(spec: &DeviceSpec) -> Result<(), ApiError> {
+    if let Some(policy) = &spec.telemetry {
+        policy
+            .validate()
+            .map_err(|error| ApiError::BadRequest(format!("invalid telemetry policy: {error}")))?;
+    }
+    Ok(())
+}
+
 fn retain_matching_confirmations(previous: &[ResolvedCheck], current: &mut [ResolvedCheck]) {
     let previous: BTreeMap<_, _> = previous
         .iter()
@@ -976,6 +985,7 @@ pub(crate) async fn update_device_spec(
             "admin or owner role required".to_owned(),
         ));
     }
+    validate_telemetry_policy(&new_spec)?;
     let uuid = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);
@@ -1186,6 +1196,99 @@ mod tests {
     #[tokio::test]
     async fn memory_spec_update_preserves_assigned_checks() {
         verify_spec_update_preserves_assigned_checks(AppState::default()).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_telemetry_is_rejected_before_device_or_group_save() {
+        verify_telemetry_policy_validation(AppState::default()).await;
+    }
+
+    async fn verify_telemetry_policy_validation(state: AppState) {
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        crate::tests::register_test_device(&app, device, "telemetry-fixture").await;
+        let session = owner_session(Utc::now());
+        let bad = DeviceSpec {
+            telemetry: Some(zorva_core::TelemetryPolicy {
+                metrics: Some(zorva_core::MetricsPolicy { interval_secs: 14 }),
+                logs: None,
+            }),
+            ..Default::default()
+        };
+        let result = update_device_spec(
+            State(state.clone()),
+            Extension(session.clone()),
+            Path(device.to_string()),
+            Json(bad.clone()),
+        )
+        .await;
+        assert!(matches!(result, Err(ApiError::BadRequest(_))));
+        let group = zorva_core::UpsertGroupRequest {
+            name: "invalid".into(),
+            priority: None,
+            tags: vec![],
+            spec: bad,
+            pack_id: None,
+            pack_version: None,
+            check_overrides: vec![],
+            device_ids: vec![],
+        };
+        let result = crate::fleet::upsert_group(
+            State(state.clone()),
+            Extension(session.clone()),
+            Json(group),
+        )
+        .await;
+        assert!(matches!(result, Err(ApiError::BadRequest(_))));
+        match &state.store {
+            DeviceStore::Memory(mem) => {
+                let guard = mem.read().await;
+                assert!(guard.devices[&device].record.spec.telemetry.is_none());
+                assert!(guard.fleet.groups.is_empty());
+            }
+            DeviceStore::Postgres(pool) => {
+                let mut tx = pool.begin().await.unwrap();
+                assert!(
+                    lock_device_spec(&mut tx, device)
+                        .await
+                        .unwrap()
+                        .telemetry
+                        .is_none()
+                );
+                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_groups")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                assert_eq!(count, 0);
+                tx.commit().await.unwrap();
+            }
+        }
+        let valid = DeviceSpec {
+            telemetry: Some(zorva_core::TelemetryPolicy {
+                metrics: Some(zorva_core::MetricsPolicy::default()),
+                logs: None,
+            }),
+            ..Default::default()
+        };
+        let Json(saved) = update_device_spec(
+            State(state),
+            Extension(session),
+            Path(device.to_string()),
+            Json(valid.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.telemetry, valid.telemetry);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_telemetry_policy_validation() {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        verify_telemetry_policy_validation(state).await;
     }
 
     #[tokio::test]

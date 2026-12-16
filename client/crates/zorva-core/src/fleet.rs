@@ -303,6 +303,9 @@ pub fn merge_device_spec(group_spec: &DeviceSpec, device_spec: &DeviceSpec) -> D
             .report_events
             .or(group_protection.report_events);
     }
+    if device_spec.telemetry.is_some() {
+        merged.telemetry.clone_from(&device_spec.telemetry);
+    }
     merged
 }
 
@@ -311,6 +314,29 @@ mod tests {
     use super::*;
     use crate::{CheckId, CheckMode};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn telemetry_override_can_disable_inherited_signals() {
+        let parent = DeviceSpec {
+            telemetry: Some(crate::TelemetryPolicy {
+                metrics: Some(crate::MetricsPolicy::default()),
+                logs: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_device_spec(&parent, &DeviceSpec::default()).telemetry,
+            parent.telemetry
+        );
+        let child = DeviceSpec {
+            telemetry: Some(crate::TelemetryPolicy::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_device_spec(&parent, &child).telemetry,
+            child.telemetry
+        );
+    }
 
     #[test]
     fn merges_global_then_group_then_device_with_child_precedence() {

@@ -48,7 +48,23 @@ export interface PackageInventory {
   security_advisories: SecurityAdvisory[]
 }
 
+export type JournalPriority = 'emerg' | 'alert' | 'crit' | 'err' | 'warning' | 'notice' | 'info' | 'debug'
+
+export interface MetricsPolicy { interval_secs: number }
+export interface LogsPolicy { min_priority: JournalPriority; include_user_sessions: boolean; exclude_units: string[] }
+export interface TelemetryPolicy { metrics: MetricsPolicy | null; logs: LogsPolicy | null }
+
+export interface TelemetryStatus {
+  metrics_on: boolean
+  logs_on: boolean
+  last_upload_at: string | null
+  spool_bytes: number
+  dropped_records: number
+  last_error: string | null
+}
+
 export interface DeviceSpec {
+  telemetry?: TelemetryPolicy | null
   target_os_version: string | null
   policies: Record<string, string>
   packages: string[]
@@ -157,6 +173,7 @@ export interface DiskEncryptionPosture {
 }
 
 export interface DeviceStatus {
+  telemetry?: TelemetryStatus | null
   os_version: string
   compliant: boolean
   state?: 'compliant' | 'at_risk' | 'non_compliant' | 'stale'

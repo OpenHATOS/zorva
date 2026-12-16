@@ -1,0 +1,39 @@
+{
+  "took": 1,
+  "took_detail": {
+    "total": 1,
+    "cache_took": 0,
+    "file_list_took": 0,
+    "wait_in_queue": 0,
+    "idx_took": 0,
+    "search_took": 1
+  },
+  "hits": [
+    {
+      "_timestamp": 1797444359080715,
+      "body": "zorva spike searchable marker",
+      "dropped_attributes_count": 0,
+      "host_name": "spike-host",
+      "zorva_device_id": "spike-device-001"
+    }
+  ],
+  "total": 1,
+  "from": 0,
+  "size": 10,
+  "cached_ratio": 0,
+  "scan_size": 0,
+  "idx_scan_size": 0,
+  "scan_records": 1,
+  "trace_id": "01a280092fda76f3b30cff521e50cfc1",
+  "is_partial": false,
+  "result_cache_ratio": 0,
+  "order_by": "desc",
+  "order_by_metadata": [
+    [
+      "_timestamp",
+      "desc"
+    ]
+  ],
+  "is_histogram_eligible": true,
+  "peak_memory_usage": 0.0
+}

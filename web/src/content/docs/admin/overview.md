@@ -1064,6 +1064,11 @@ after enrolment. It retains its last verified policy while offline.
 
 ## Standalone device policy
 
+The device spec accepts an optional `telemetry` section for future metrics and
+log collection. Telemetry collection is not yet available. Leave the section
+absent until the telemetry service and agent collectors are complete. Invalid
+sampling intervals or excluded unit names are rejected when policy is saved.
+
 Save the device spec as JSON. Use the default path for your system.
 
 - On Fedora, use `/etc/zorva/agent-policy.json`.

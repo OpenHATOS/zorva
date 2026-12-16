@@ -265,6 +265,7 @@ mod tests {
             checks: Vec::new(),
             protection: None,
             host_isolation: None,
+            telemetry: None,
         };
 
         let ctx = ReconcileContext {

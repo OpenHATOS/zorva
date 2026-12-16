@@ -23,6 +23,7 @@ pub mod relay;
 pub mod repo_audit;
 pub mod reports;
 pub mod storage;
+pub mod telemetry;
 pub mod vuln;
 pub mod windows_baseline;
 pub mod windows_firewall_change;
@@ -47,6 +48,7 @@ pub use policy::*;
 pub use repo_audit::*;
 pub use reports::*;
 pub use storage::*;
+pub use telemetry::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -366,6 +368,9 @@ pub struct DeviceSpec {
     /// Emergency host isolation state triggered by an admin (`#24`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_isolation: Option<FirewallIsolationState>,
+    /// Optional telemetry settings; absent means telemetry is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetryPolicy>,
 }
 
 /// Endpoint protection settings carried in local and signed device policy.
@@ -442,6 +447,9 @@ pub struct DeviceStatus {
     /// Agent build identity and capability declarations (`#58`). Absent on older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentDetails>,
+    /// Most recent telemetry status, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetryStatus>,
     /// Aggregate compliance state computed from active check results.
     #[serde(default)]
     pub state: DeviceState,
@@ -711,6 +719,7 @@ mod tests {
                 checks: Vec::new(),
                 protection: None,
                 host_isolation: None,
+                telemetry: None,
             },
             status: DeviceStatus {
                 os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),
@@ -741,6 +750,7 @@ mod tests {
                 protection_summary: None,
                 mesh_state: None,
                 agent: None,
+                telemetry: None,
                 state: DeviceState::Stale,
             },
         };
