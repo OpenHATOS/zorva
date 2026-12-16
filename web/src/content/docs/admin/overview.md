@@ -601,6 +601,8 @@ chains. Root can read recent events and tracked processes through
 `/v1/protect/events` and `/v1/protect/processes` on the agent’s Unix socket.
 The engine health status marks the process monitor inactive if its trace reader stops.
 The monitor attempts to disable its tracepoints when setup fails or the reader stops.
+During shutdown, the service waits up to two seconds for the reader and logs a
+warning if it has not stopped.
 When protection event sync is enabled, the management server receives the
 suspicious process alert. Process arguments and lineage stay local.
 Executable digests are collected from the running process when available. If

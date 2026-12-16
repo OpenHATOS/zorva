@@ -1673,7 +1673,7 @@ impl ProtectionRuntime {
             let _ = tokio::task::spawn_blocking(move || handle.shutdown()).await;
         }
         if let Some(handle) = self.process_monitor {
-            handle.shutdown();
+            handle.shutdown_and_wait().await;
         }
         for handle in self.tasks {
             let _ = handle.await;

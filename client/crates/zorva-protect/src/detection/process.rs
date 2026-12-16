@@ -706,6 +706,8 @@ pub struct ProcessMonitorHandle {
     active: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     instance_dir: std::path::PathBuf,
+    #[cfg(target_os = "linux")]
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl ProcessMonitorHandle {
@@ -715,6 +717,24 @@ impl ProcessMonitorHandle {
         self.active.store(false, Ordering::Relaxed);
         #[cfg(target_os = "linux")]
         disable_trace_instance(&self.instance_dir);
+    }
+
+    pub(crate) async fn shutdown_and_wait(self) {
+        self.shutdown();
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !self.thread.is_finished() {
+                if tokio::time::Instant::now() >= deadline {
+                    warn!("process monitor did not stop within two seconds");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            if self.thread.join().is_err() {
+                warn!("process monitor reader thread panicked");
+            }
+        }
     }
 }
 
@@ -823,17 +843,19 @@ pub(crate) async fn spawn_process_monitor_with_activity(
         let instance_bg = instance_dir.clone();
         active.store(true, Ordering::Relaxed);
 
-        if let Err(error) = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("eep-proc-monitor".to_owned())
             .spawn(move || {
                 let _activity = MonitorActivity(active_bg, instance_bg);
                 run_trace_loop(pipe_file, &store, &cache, &stop_bg, &rt_handle);
-            })
-        {
-            active.store(false, Ordering::Relaxed);
-            disable_trace_instance(&instance_dir);
-            return Err(format!("failed to spawn process monitor thread: {error}"));
-        }
+            }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                active.store(false, Ordering::Relaxed);
+                disable_trace_instance(&instance_dir);
+                return Err(format!("failed to spawn process monitor thread: {error}"));
+            }
+        };
         setup.0 = None;
         drop(setup);
 
@@ -842,6 +864,7 @@ pub(crate) async fn spawn_process_monitor_with_activity(
             stop,
             active,
             instance_dir,
+            thread,
         })
     }
 }
@@ -1007,6 +1030,53 @@ mod tests {
             .await
             .expect("idle trace reader did not stop")
             .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn monitor_shutdown_waits_for_reader_cleanup() {
+        let instance = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            finished_bg.store(true, Ordering::Relaxed);
+        });
+        let handle = ProcessMonitorHandle {
+            stop,
+            active: Arc::new(AtomicBool::new(true)),
+            instance_dir: instance.path().to_owned(),
+            thread,
+        };
+        handle.shutdown_and_wait().await;
+        assert!(finished.load(Ordering::Relaxed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn monitor_shutdown_does_not_wait_forever_for_stalled_reader() {
+        let instance = tempfile::tempdir().unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        let handle = ProcessMonitorHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            active: Arc::new(AtomicBool::new(true)),
+            instance_dir: instance.path().to_owned(),
+            thread,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            handle.shutdown_and_wait(),
+        )
+        .await
+        .expect("monitor shutdown exceeded its deadline");
+        release.send(()).unwrap();
     }
 
     #[cfg(target_os = "linux")]
