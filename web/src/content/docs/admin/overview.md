@@ -701,7 +701,8 @@ queries back to the Zorva filter.
 Set `ZORVA_PROTECTION_EXEC_TIMEOUT_MS=2000` to enable the Linux execution
 guard in the configured download directories. The guard blocks files
 that match a blocking rule. It allows execution if a scan times out or
-fails. It needs a Linux kernel with fanotify permission events and the
+fails. The timeout includes waiting for threat rules and a scan worker.
+It needs a Linux kernel with fanotify permission events and the
 permission to use them.
 
 Set `ZORVA_PROTECTION_AUDIT_ONLY=true` to record blocked verdicts without

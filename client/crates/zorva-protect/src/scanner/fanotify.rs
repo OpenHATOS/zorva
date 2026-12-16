@@ -264,6 +264,25 @@ mod linux_impl {
     use crate::scanner::yara::YaraRuleSet;
     use crate::store::Store;
 
+    pub(crate) async fn scan_with_deadline<T, F, Fut>(
+        deadline: tokio::time::Instant,
+        threats: &RwLock<ThreatIndex>,
+        scan: F,
+    ) -> Option<(T, ThreatIndex)>
+    where
+        F: FnOnce(ThreatIndex) -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        tokio::time::timeout_at(deadline, async {
+            let index = threats.read().await.clone();
+            let result = scan(index.clone()).await?;
+            Some((result, index))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     struct FanotifyCleanupGuard {
         active_flag: Arc<AtomicBool>,
         fanotify: Arc<Fanotify>,
@@ -678,11 +697,9 @@ mod linux_impl {
         let deadline = tokio::time::Instant::now() + policy.timeout;
 
         runtime_handle.spawn(async move {
-            let allow_index = threats_c.read().await.clone();
-            let timed = tokio::time::timeout_at(deadline, async {
+            let scan_path = resolved_path.clone();
+            let timed = scan_with_deadline(deadline, &threats_c, |scan_index| async move {
                 let permit = slots_c.acquire_owned().await.ok()?;
-                let scan_index = allow_index.clone();
-                let scan_path = resolved_path.clone();
                 let scan_res = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     scan_reader_with_yara(file, file_size, &scan_path, &scan_index, &yara_c)
@@ -691,12 +708,14 @@ mod linux_impl {
                 .ok()?;
                 Some(scan_res)
             })
-            .await
-            .ok()
-            .flatten();
+            .await;
 
-            let (decision, cacheable) =
-                evaluate_timed_scan(timed, &policy, &|sha| allow_index.is_hash_allowlisted(sha));
+            let (decision, cacheable) = match timed {
+                Some((result, index)) => evaluate_timed_scan(Some(result), &policy, &|sha| {
+                    index.is_hash_allowlisted(sha)
+                }),
+                None => evaluate_timed_scan(None, &policy, &|_| false),
+            };
             if cacheable && let Ok(mut guard) = cache_c.lock() {
                 guard.insert(cache_key, decision.clone());
             }
@@ -955,6 +974,28 @@ pub fn start_fanotify_monitor(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn threat_lock_wait_obeys_scan_deadline() {
+        let threats = tokio::sync::RwLock::new(crate::feeds::ThreatIndex::default());
+        let guard = threats.write().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::linux_impl::scan_with_deadline(deadline, &threats, |_| async { Some(()) }),
+        )
+        .await
+        .expect("deadline must include threat lock wait");
+        assert!(result.is_none());
+        drop(guard);
+        let result = super::linux_impl::scan_with_deadline(
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            &threats,
+            |_| async { Some(()) },
+        )
+        .await;
+        assert!(result.is_some());
+    }
 
     #[test]
     fn verdict_cache_evicts_oldest_and_separates_policy_gen_and_ext() {
