@@ -1224,12 +1224,13 @@ Verify it with the keys in the enrollment code.
 
 The current public bootstrap derives a tunnel address from the device identifier.
 Different devices can receive the same address, and mesh registration can select
-a different address. When the configured private management origin has a literal
-IP address, mesh registration reserves that address. An existing conflicting node
-is reported and keeps its address. DNS names and bootstrap assignments do not use
-that reservation. Bootstrap enrollment rejects an address that equals the literal
-private management IP or an already registered mesh address, but does not select
-a replacement. It also rejects a public key already used by a registered mesh node.
+a different address. Mesh registration reserves the management URL's literal IP
+and the addresses listed in `ZORVA_PRIVATE_MANAGEMENT_IPS`. An existing
+conflicting node is reported and keeps its address. Bootstrap enrollment rejects
+an address that equals a reserved management IP or an already registered mesh
+address, but does not select a replacement. It also rejects a public key already
+used by a registered mesh node. The server does not resolve DNS names for this
+check.
 These checks do not cover unmanaged peers and are not atomic with peer setup, so
 concurrent changes can still conflict. Do not rely
 on public bootstrap for multiple devices until
