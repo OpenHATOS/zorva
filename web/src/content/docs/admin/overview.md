@@ -503,6 +503,9 @@ Name a private node in `/api/v1/mesh/resources` and grant access to it in
 PostgreSQL. An enrolled device can fetch its signed map from
 `GET /api/v1/mesh/map/{id}`. When a required check fails, the next map
 omits the peer and rules that depended on that check.
+For grants that require a compliance state, the server recalculates that state
+when it builds the map. Expired exceptions and persistent unavailable checks
+can therefore change access without another device sync.
 A mesh node can request a short-lived TLS certificate for its own
 `mesh.internal` hostname. Supply the Base64 encoding of the 32-byte
 Ed25519 service public key. Keep the service private key on the node.
@@ -1433,7 +1436,9 @@ including when another channel already accepted the same warning. Completed
 warning records become eligible for removal 30 days after the exception expires.
 
 For an enrolled device that has not checked in for more than seven days, the
-server schedules one stale-device warning. It does not repeat that warning while
+server marks the device stale in device list and detail responses and schedules
+one stale-device warning. A complete last-reported check snapshot remains
+available for inspection. The server does not repeat the warning while
 the same check-in remains the latest. A later check-in cancels queued warnings
 for the old stale period; a delivery already in flight may still arrive. A later
 period of inactivity can generate a new warning. Completed stale-warning records for recovered or removed devices
