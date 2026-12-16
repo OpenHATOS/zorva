@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 # Publish the unified crates after the import and VM verification.
@@ -37,9 +37,9 @@ undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates
-zorva-core = { version = "0.1.0", path = "crates/zorva-core" }
-zorva-mesh = { version = "0.1.0", path = "crates/zorva-mesh" }
-zorva-ipc = { version = "0.1.0", path = "crates/zorva-ipc" }
+zorva-core = { version = "0.2.0", path = "crates/zorva-core" }
+zorva-mesh = { version = "0.2.0", path = "crates/zorva-mesh" }
+zorva-ipc = { version = "0.2.0", path = "crates/zorva-ipc" }
 
 # Async & HTTP
 axum = "0.8"
@@ -69,8 +69,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Endpoint protection dependencies
 ed25519-dalek = "3.0"
-eep-client = { version = "0.1.0", path = "crates/eep-client" }
-zorva-protect = { version = "0.1.0", path = "crates/zorva-protect" }
+eep-client = { version = "0.2.0", path = "crates/eep-client" }
+zorva-protect = { version = "0.2.0", path = "crates/zorva-protect" }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 ipnet = { version = "2.11", features = ["serde"] }
