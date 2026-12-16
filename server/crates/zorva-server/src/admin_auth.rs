@@ -21,6 +21,8 @@ use zorva_core::{
 /// Cookie name holding the opaque admin session token.
 pub const SESSION_COOKIE_NAME: &str = "mdm_session";
 const OIDC_STATE_COOKIE_NAME: &str = "__Host-zorva_oidc_state";
+const OIDC_RESPONSE_LIMIT: usize = 1024 * 1024;
+const OIDC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Idle timeout for admin sessions (30 minutes).
 const SESSION_IDLE_MINUTES: i64 = 30;
 /// Bootstrap setup token lifetime (1 hour).
@@ -768,6 +770,34 @@ struct OidcUserInfoResponse {
     name: Option<String>,
 }
 
+async fn oidc_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+) -> Result<T, ApiError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > OIDC_RESPONSE_LIMIT as u64)
+    {
+        return Err(ApiError::Unauthorized(
+            "OIDC response is too large".to_owned(),
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ApiError::Unauthorized("OIDC response failed".to_owned()))?
+    {
+        if chunk.len() > OIDC_RESPONSE_LIMIT.saturating_sub(body.len()) {
+            return Err(ApiError::Unauthorized(
+                "OIDC response is too large".to_owned(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| ApiError::Unauthorized("invalid OIDC response".to_owned()))
+}
+
 fn oidc_state_matches_browser(headers: &HeaderMap, state: &str) -> bool {
     let mut cookies = headers
         .get_all(header::COOKIE)
@@ -853,7 +883,11 @@ pub(crate) async fn oidc_callback(
         ));
     }
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(OIDC_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|_| ApiError::Internal)?;
     let token_res = client
         .post(&oidc.token_url)
         .form(&[
@@ -869,10 +903,7 @@ pub(crate) async fn oidc_callback(
     if !token_res.status().is_success() {
         return Err(ApiError::Unauthorized("OIDC token rejected".to_owned()));
     }
-    let token_body: OidcTokenResponse = token_res
-        .json()
-        .await
-        .map_err(|_| ApiError::Unauthorized("invalid OIDC token payload".to_owned()))?;
+    let token_body: OidcTokenResponse = oidc_json(token_res).await?;
 
     let info_res = client
         .get(&oidc.userinfo_url)
@@ -883,10 +914,7 @@ pub(crate) async fn oidc_callback(
     if !info_res.status().is_success() {
         return Err(ApiError::Unauthorized("OIDC userinfo rejected".to_owned()));
     }
-    let info: OidcUserInfoResponse = info_res
-        .json()
-        .await
-        .map_err(|_| ApiError::Unauthorized("invalid OIDC userinfo payload".to_owned()))?;
+    let info: OidcUserInfoResponse = oidc_json(info_res).await?;
 
     let email = info.email.trim().to_ascii_lowercase();
     if !info.email_verified || email.is_empty() {

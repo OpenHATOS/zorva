@@ -319,6 +319,9 @@ with `email_verified: true`; otherwise sign-in fails. Configure the provider
 to supply that claim before upgrading. Accounts are currently matched by email,
 and the server does not validate an OIDC ID token or bind accounts to an issuer
 and subject. Use a trusted provider and restrict its account provisioning.
+The server does not follow redirects from the token or user-info endpoints.
+Each request has a 10-second timeout, and each response is limited to 1 MiB.
+Configure the final provider endpoint URLs directly.
 
 For a source deployment, build the console with Node.js 24 and set
 `ZORVA_CONSOLE_DIR` to the absolute path to the generated directory.

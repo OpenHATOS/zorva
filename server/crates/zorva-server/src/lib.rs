@@ -8106,6 +8106,21 @@ mod tests {
                 post(|| async { Json(serde_json::json!({"access_token":"test"})) }),
             )
             .route(
+                "/token-redirect",
+                post(|| async { axum::response::Redirect::temporary("/token") }),
+            )
+            .route(
+                "/redirect",
+                get(|| async { axum::response::Redirect::temporary("/valid") }),
+            )
+            .route(
+                "/valid",
+                get(|| async {
+                    Json(serde_json::json!({"email":"owner@example.test","email_verified":true}))
+                }),
+            )
+            .route("/large", get(|| async { "x".repeat(1024 * 1024 + 1) }))
+            .route(
                 "/false",
                 get(|| async {
                     Json(serde_json::json!({"email":"owner@example.test","email_verified":false}))
@@ -8135,13 +8150,35 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, mock).await;
         });
-        for endpoint in ["false", "missing", "empty", "error"] {
+        for endpoint in [
+            "false",
+            "missing",
+            "empty",
+            "error",
+            "redirect",
+            "large",
+            "token-redirect",
+        ] {
             let state = AppState::in_memory_with_oidc(OidcConfig {
                 client_id: "client".into(),
                 client_secret: "secret".into(),
                 auth_url: format!("http://{addr}/auth"),
-                token_url: format!("http://{addr}/token"),
-                userinfo_url: format!("http://{addr}/{endpoint}"),
+                token_url: format!(
+                    "http://{addr}/{}",
+                    if endpoint == "token-redirect" {
+                        "token-redirect"
+                    } else {
+                        "token"
+                    }
+                ),
+                userinfo_url: format!(
+                    "http://{addr}/{}",
+                    if endpoint == "token-redirect" {
+                        "valid"
+                    } else {
+                        endpoint
+                    }
+                ),
                 redirect_uri: "https://example.test/callback".into(),
             });
             if endpoint == "false" {
