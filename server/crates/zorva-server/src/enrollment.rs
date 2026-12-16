@@ -466,18 +466,18 @@ async fn issue_bootstrap(
             "bootstrap address conflicts with the private management address".to_owned(),
         ));
     }
-    let address_in_use = match &state.store {
-        DeviceStore::Memory(mem) => mem
-            .read()
-            .await
-            .mesh
-            .nodes
-            .values()
-            .any(|node| node.ipv4_cgnat == ipv4),
-        DeviceStore::Postgres(pool) => sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM mesh_nodes WHERE ipv4_cgnat = $1)",
+    let (address_in_use, key_in_use) = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            let nodes = &guard.mesh.nodes;
+            (nodes.values().any(|node| node.ipv4_cgnat == ipv4),
+             nodes.values().any(|node| node.wireguard_pubkey == public_key.trim()))
+        }
+        DeviceStore::Postgres(pool) => sqlx::query_as::<_, (bool, bool)>(
+            "SELECT EXISTS (SELECT 1 FROM mesh_nodes WHERE ipv4_cgnat = $1), EXISTS (SELECT 1 FROM mesh_nodes WHERE wireguard_pubkey = $2)",
         )
         .bind(ipv4.to_string())
+        .bind(public_key.trim())
         .fetch_one(pool)
         .await
         .map_err(|_| ApiError::Internal)?,
@@ -485,6 +485,11 @@ async fn issue_bootstrap(
     if address_in_use {
         return Err(ApiError::BadRequest(
             "bootstrap address conflicts with a registered mesh node".to_owned(),
+        ));
+    }
+    if key_in_use {
+        return Err(ApiError::BadRequest(
+            "bootstrap public key conflicts with a registered mesh node".to_owned(),
         ));
     }
     let payload = WireGuardBootstrap {
@@ -1080,6 +1085,16 @@ mod tests {
             issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
             Err(ApiError::BadRequest(message)) if message.contains("registered mesh node")
         ));
+        {
+            let mut guard = memory.write().await;
+            let node = guard.mesh.nodes.get_mut(&owner).unwrap();
+            node.ipv4_cgnat = "192.0.2.1".parse().unwrap();
+            node.wireguard_pubkey = "ZGV2aWNlLWtleQ==".to_owned();
+        }
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("public key")
+        ));
     }
 
     #[tokio::test]
@@ -1105,6 +1120,12 @@ mod tests {
         assert!(matches!(
             issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
             Err(ApiError::BadRequest(message)) if message.contains("registered mesh node")
+        ));
+        sqlx::query("UPDATE mesh_nodes SET ipv4_cgnat = '192.0.2.1', wireguard_pubkey = 'ZGV2aWNlLWtleQ==' WHERE device_id = $1")
+            .bind(owner.as_uuid()).execute(pool).await.unwrap();
+        assert!(matches!(
+            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            Err(ApiError::BadRequest(message)) if message.contains("public key")
         ));
     }
 

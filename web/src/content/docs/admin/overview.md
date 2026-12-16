@@ -1177,8 +1177,9 @@ IP address, mesh registration reserves that address. An existing conflicting nod
 is reported and keeps its address. DNS names and bootstrap assignments do not use
 that reservation. Bootstrap enrollment rejects an address that equals the literal
 private management IP or an already registered mesh address, but does not select
-a replacement. The mesh check is not atomic with peer setup, so concurrent changes
-can still conflict. Do not rely
+a replacement. It also rejects a public key already used by a registered mesh node.
+These checks do not cover unmanaged peers and are not atomic with peer setup, so
+concurrent changes can still conflict. Do not rely
 on public bootstrap for multiple devices until
 the server has a shared, collision-safe allocation and recovery mechanism.
 The agent pauses mesh updates for a device with a saved or pending management
