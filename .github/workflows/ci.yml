@@ -164,8 +164,10 @@ jobs:
       - name: Install Linux build dependencies
         if: steps.detect.outputs.present == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
+          # All three packages come from Ubuntu. Ignore unrelated vendor feeds on the runner.
+          sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${sources[@]}" update
+          sudo apt-get "${sources[@]}" install -y pkg-config libxkbcommon-dev libwayland-dev
 
       - name: Install Cargo check tools
         if: steps.detect.outputs.present == 'true'

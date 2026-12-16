@@ -8,10 +8,9 @@ sidebar:
 The Zorva Device Agent MSI installs the agent as a Windows service on one computer.
 Run the commands in a 64-bit Command Prompt (cmd.exe). Open it as administrator for install, repair, upgrade and removal.
 
-:::caution[No release is published yet]
-The commands on this page apply to the first Windows release. Until that release is
-published, build the MSI from the source code. The build script is `client/deploy/windows/build-msi.ps1`.
-:::
+Use the [GitHub releases](https://github.com/OpenHATOS/zorva/releases) page to find a tag that starts with `windows-v`.
+If there is no such tag, there is no published Windows installer.
+Developers can build a test MSI from source with `client/deploy/windows/build-msi.ps1`.
 
 ## What the installer does
 
@@ -98,5 +97,7 @@ Deleting it removes the identity. The device then needs enrolment again. Do this
 
 ## Check the result
 
-Run `.\zorva-cli.exe status` from `%ProgramFiles%\Zorva` to see the management status and the applied policy.
+Run `.\zorva-cli.exe status` from `%ProgramFiles%\Zorva` to see the management status and policy source.
+The list of settings can be incomplete. The view shows values only for recognized Boolean values of
+`patches.auto_apply` and `patches.offline_update`. It hides other values.
 Run `sc.exe query ZorvaAgent` to see the service state.
