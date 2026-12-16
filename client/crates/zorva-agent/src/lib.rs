@@ -3137,6 +3137,19 @@ async fn revoke_current_connection(state: &ServiceState, manager: &str, serial: 
 }
 
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
+    sync_with_trial(state, None).await
+}
+
+/// A managed trial requires an authenticated round trip after the local change.
+/// Only the profile and test state leave the device. Never send the approval ID.
+async fn sync_with_trial(
+    state: &ServiceState,
+    trial: Option<(
+        DeviceId,
+        &str,
+        zorva_core::windows_baseline::FirewallProfile,
+    )>,
+) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
     let (api_url, token, existing_cert) = {
@@ -3169,6 +3182,16 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
     prepare_sync_certificate(state, &api_url, token.as_deref(), existing_cert.as_ref()).await;
 
     let (mut payload, last_seq, cert) = build_sync_payload(state).await;
+    if let Some((device, origin, profile)) = trial {
+        if payload.device_id != device || origin != api_url || payload.platform != Platform::Windows
+        {
+            return Err(management_unavailable(state, "The firewall trial manager changed.").await);
+        }
+        payload.status.facts.insert(
+            "windows.firewall.trial".into(),
+            format!("{} enabled, awaiting confirmation", profile.label()),
+        );
+    }
     let Some(cert) = cert else {
         return Err(
             management_unavailable(state, "No enrolled device certificate is available.").await,

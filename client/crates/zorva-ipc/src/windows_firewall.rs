@@ -38,6 +38,15 @@ pub enum FirewallRequest {
         /// Profile to review.
         profile: FirewallProfile,
     },
+    /// Require a fresh signed full sync after a managed trial write.
+    ConfirmTrial {
+        /// Single-use identifier issued when this computer accepted the signed approval.
+        approval: String,
+        /// Digest of the exact change the administrator reviewed.
+        review_digest: String,
+        /// Profile that is now enabled.
+        profile: FirewallProfile,
+    },
     /// Gives local consent to a review that the service returned.
     Approve {
         /// Manager signature for this review on an enrolled computer.

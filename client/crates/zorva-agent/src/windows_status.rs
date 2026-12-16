@@ -502,7 +502,9 @@ mod tests {
         for secret in [
             "deploy",
             "pw-secret",
-            "8443",
+            // A timestamp can contain the same four digits in its fractional seconds.
+            ":8443",
+            "\"8443\"",
             "/api",
             "url-secret",
             "enrol-secret",

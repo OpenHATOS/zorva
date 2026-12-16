@@ -27,6 +27,7 @@ pub mod telemetry;
 pub mod vuln;
 pub mod windows_baseline;
 pub mod windows_firewall_change;
+pub mod windows_firewall_trial;
 
 pub use agent_capabilities::*;
 pub use alerts::*;

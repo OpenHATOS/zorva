@@ -69,6 +69,14 @@ struct PendingReview {
 #[derive(Default)]
 pub(crate) struct Sessions {
     pending: HashMap<String, PendingReview>,
+    managed_trial: Option<ManagedTrial>,
+}
+
+struct ManagedTrial {
+    approval: String,
+    review: EnableReview,
+    origin: String,
+    expires: Instant,
 }
 
 /// Facts with every value unknown. The decision blocks on any unknown value that it uses.
@@ -161,6 +169,11 @@ pub(crate) fn process_pending(
                 }
                 handle_review(dir, context, deps, sessions, profile, now)
             }
+            Ok(FirewallRequest::ConfirmTrial {
+                approval,
+                review_digest,
+                profile,
+            }) => confirm_trial(dir, deps, sessions, approval, &review_digest, profile),
             Ok(FirewallRequest::Approve {
                 managed,
                 session,
@@ -279,7 +292,7 @@ fn handle_approve(
     };
     let reviewed = pending.review;
     let profile = reviewed.facts.profile;
-    let reject = |reason| {
+    let reject = |reason: &Rejection| {
         refuse(
             dir,
             context.device_id,
@@ -347,25 +360,122 @@ fn handle_approve(
             if let Err(detail) = write_audit(dir, &event) {
                 return audit_failure(&detail);
             }
+            let approval = uuid::Uuid::new_v4().to_string();
+            sessions.managed_trial = guard.as_ref().and_then(|inner| {
+                if !reviewed.enrolled {
+                    return None;
+                }
+                let mut reviewed = reviewed;
+                reviewed.expires_at = reviewed.expires_at.min(managed?.payload.expires_at);
+                Some(ManagedTrial {
+                    origin: inner.api_url.clone()?,
+                    review: reviewed,
+                    approval: approval.clone(),
+                    expires: pending.expires,
+                })
+            });
             FirewallResponse::Approved {
-                approval: uuid::Uuid::new_v4().to_string(),
+                approval,
                 profile,
                 basis: authorized.basis,
             }
         }
-        Err(rejection) => refuse(
-            dir,
-            context.device_id,
-            profile,
-            &reviewed.digest,
-            &rejection,
-            now,
-        ),
+        Err(rejection) => reject(&rejection),
     }
 }
 
-/// Records a refusal and returns it. When the record cannot be written, the response is a
-/// failure, so the administrator never receives a refusal that has no record.
+/// Consume a managed approval once, even if the new read or remote round trip fails.
+fn confirm_trial(
+    dir: &Path,
+    deps: &Deps<'_>,
+    sessions: &mut Sessions,
+    approval: String,
+    digest: &str,
+    profile: FirewallProfile,
+) -> FirewallResponse {
+    let failed = || FirewallResponse::Failed {
+        detail: "No fresh manager acknowledgement. Recover the trial locally.".into(),
+    };
+    // An expired mailbox request must not consume a newer approval.
+    if !sessions.managed_trial.as_ref().is_some_and(|trial| {
+        trial.approval == approval
+            && trial.review.digest == digest
+            && trial.review.facts.profile == profile
+    }) {
+        return failed();
+    }
+    let Some(trial) = sessions.managed_trial.take() else {
+        return failed();
+    };
+    if Instant::now() >= trial.expires || Utc::now() >= trial.review.expires_at {
+        return failed();
+    }
+    let Some(state) = deps.live else {
+        return failed();
+    };
+    let mut expected = trial.review.facts.clone();
+    expected.active_enabled = Some(true);
+    expected.persistent_enabled = Some(true);
+    if deps.evidence.facts(profile) != expected || deps.stopping.load(Ordering::Acquire) {
+        return failed();
+    }
+    if !tokio::runtime::Handle::current().block_on(acknowledge(state, &trial))
+        || deps.stopping.load(Ordering::Acquire)
+        || Instant::now() >= trial.expires
+        || Utc::now() >= trial.review.expires_at
+    {
+        return failed();
+    }
+    let basis = ApprovalBasis::LocalConsentAndManagedAuthorization;
+    let event = audit_event(
+        trial.review.device_id,
+        profile,
+        AuditOutcome::Approved,
+        "managed_trial_acknowledged",
+        Some(basis),
+        digest,
+        Utc::now(),
+    );
+    if let Err(detail) = write_audit(dir, &event) {
+        return audit_failure(&detail);
+    }
+    FirewallResponse::Approved {
+        approval,
+        profile,
+        basis,
+    }
+}
+
+async fn acknowledge(state: &crate::ServiceState, trial: &ManagedTrial) -> bool {
+    let device = trial.review.device_id;
+    let matches = |inner: &crate::InnerState| {
+        inner.device.id == device
+            && inner.api_url.as_deref() == Some(trial.origin.as_str())
+            && inner.device.enrollment == zorva_core::EnrollmentState::Enrolled
+    };
+    let sequence = {
+        let guard = state.inner.read().await;
+        if !matches(&guard) {
+            return false;
+        }
+        guard.last_policy_sequence
+    };
+    crate::windows_native::invalidate_snapshot();
+    let request = crate::sync_with_trial(
+        state,
+        Some((device, &trial.origin, trial.review.facts.profile)),
+    );
+    let Ok(Ok(outcome)) = tokio::time::timeout(Duration::from_secs(60), request).await else {
+        return false;
+    };
+    let guard = state.inner.read().await;
+    outcome.remote_synced
+        && matches(&guard)
+        && guard.last_policy_sequence > sequence
+        && guard.active_bundle.is_some()
+        && guard.last_sync == Some(outcome.timestamp)
+}
+
 fn refuse(
     dir: &Path,
     device_id: DeviceId,
@@ -646,6 +756,52 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    #[test]
+    fn managed_trial_cannot_reuse_an_approval_after_lost_contact() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = FirewallProfile::Private;
+        let review = review(
+            device(),
+            true,
+            CheckMode::Enforce,
+            ready(profile),
+            Utc::now(),
+        );
+        let mut sessions = Sessions {
+            managed_trial: Some(ManagedTrial {
+                approval: "issued".to_owned(),
+                origin: "https://example.invalid".to_owned(),
+                expires: Instant::now() + SESSION_LIFETIME,
+                review: review.clone(),
+            }),
+            ..Sessions::default()
+        };
+        let mut post = ready(profile);
+        post.active_enabled = Some(true);
+        post.persistent_enabled = Some(true);
+        let evidence = FakeEvidence::new(post);
+        let (key, ring) = keys();
+        let managed = FakeManaged { key, issue: false };
+        for _ in 0..2 {
+            let response = exchange(
+                dir.path(),
+                &FirewallRequest::ConfirmTrial {
+                    approval: "issued".to_owned(),
+                    review_digest: review.digest.clone(),
+                    profile,
+                },
+                ctx(true, CheckMode::Enforce),
+                &evidence,
+                &managed,
+                &ring,
+                &mut sessions,
+            );
+            assert!(matches!(response, FirewallResponse::Failed { .. }));
+            assert!(sessions.managed_trial.is_none());
+        }
+        assert_eq!(audit_of(dir.path()), Vec::new());
     }
 
     fn keys() -> (PolicySigningKey, PolicyKeyRing) {

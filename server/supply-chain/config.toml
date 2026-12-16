@@ -72,6 +72,11 @@ criteria = "safe-to-deploy"
 version = "3.0.12"
 criteria = "safe-to-deploy"
 
+[[exemptions.anyhow]]
+version = "1.0.105"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
 [[exemptions.approx]]
 version = "0.5.1"
 criteria = "safe-to-deploy"
@@ -768,6 +773,11 @@ criteria = "safe-to-deploy"
 version = "1.70.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.itertools]]
+version = "0.15.0"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
 [[exemptions.itoa]]
 version = "1.0.19"
 criteria = "safe-to-deploy"
@@ -1032,6 +1042,21 @@ criteria = "safe-to-deploy"
 version = "1.70.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.opentelemetry]]
+version = "0.33.1"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
+[[exemptions.opentelemetry-proto]]
+version = "0.33.1"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
+[[exemptions.opentelemetry_sdk]]
+version = "0.33.1"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
 [[exemptions.orbclient]]
 version = "0.3.55"
 criteria = "safe-to-deploy"
@@ -1135,6 +1160,16 @@ criteria = "safe-to-deploy"
 [[exemptions.profiling]]
 version = "1.0.18"
 criteria = "safe-to-deploy"
+
+[[exemptions.prost]]
+version = "0.14.6"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
+[[exemptions.prost-derive]]
+version = "0.14.6"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
 
 [[exemptions.quick-xml]]
 version = "0.41.0"

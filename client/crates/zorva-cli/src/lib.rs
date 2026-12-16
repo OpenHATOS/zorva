@@ -1,6 +1,8 @@
 //! Zorva command-line interface (`zorva-cli`).
 //!
 //! Communicates with the local `zorvad` daemon over IPC.
+#[cfg(any(windows, test))]
+mod firewall_trial;
 mod ocsf_log;
 #[cfg(target_os = "linux")]
 mod proc_snapshot;
@@ -97,7 +99,7 @@ pub enum Command {
         api_url: Option<String>,
     },
     /// Review, then give local consent to turn on one Windows Firewall profile. Windows only.
-    /// This release records the consent and changes nothing on the computer.
+    /// This command records consent without a firewall write.
     EnableFirewall {
         /// Ask for approval of one change. Omit for a read-only preview.
         #[arg(long)]
@@ -105,6 +107,14 @@ pub enum Command {
         /// Profile to review: `domain`, `private` or `public`.
         #[arg(value_name = "PROFILE")]
         profile: String,
+    },
+    /// Turn on one Windows Firewall profile for a trial with local recovery. Opt-in. Windows only.
+    /// Recovery is scheduled before the change. It reverts the change unless the code is typed in
+    /// time, and after a restart.
+    FirewallTrial {
+        /// Trial action.
+        #[command(subcommand)]
+        action: FirewallTrialAction,
     },
     /// Trigger an immediate sync with the configured remote `mdm-api` server.
     Sync,
@@ -132,6 +142,24 @@ pub enum Command {
         #[command(subcommand)]
         action: CertAction,
     },
+}
+
+/// Actions under `zorva-cli firewall-trial`.
+#[derive(Debug, Subcommand)]
+pub enum FirewallTrialAction {
+    /// Review, give local consent, then turn on one profile with recovery in place.
+    Enable {
+        /// Profile to turn on: `domain`, `private` or `public`.
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+    },
+    /// Revert an unconfirmed trial now.
+    Recover,
+    /// Check for a reboot or an expired deadline.
+    #[command(hide = true)]
+    RecoverDue,
+    /// Clear the suspension after repeated failed trials.
+    ClearSuspension,
 }
 
 /// Telemetry actions.
@@ -474,6 +502,13 @@ pub enum CliError {
     reason = "Top-level CLI command dispatcher covering status, inventory, enroll, sync, and checks"
 )]
 pub async fn run(cli: Cli) -> Result<String, CliError> {
+    #[cfg(windows)]
+    if let Command::FirewallTrial { action } = cli.command {
+        let json = cli.json;
+        return tokio::task::spawn_blocking(move || run_windows_firewall_trial(action, json))
+            .await
+            .map_err(|_| CliError::Firewall("Trial interrupted. Check local recovery.".into()))?;
+    }
     let client = LocalServiceClient::new(cli.service_url)?;
 
     match cli.command {
@@ -1014,6 +1049,12 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
         Command::EnableFirewall { .. } => Err(CliError::InvalidArgs(
             "Windows Firewall changes run only on Windows. Nothing was changed.".to_owned(),
         )),
+        #[cfg(windows)]
+        Command::FirewallTrial { .. } => unreachable!("handled before IPC setup"),
+        #[cfg(not(windows))]
+        Command::FirewallTrial { .. } => Err(CliError::InvalidArgs(
+            "Windows Firewall trials run only on Windows. Nothing was changed.".to_owned(),
+        )),
         #[cfg(not(windows))]
         Command::Enroll { code, api_url } => {
             let status = if let Some(mut raw_code) = code {
@@ -1375,6 +1416,101 @@ async fn run_windows_enroll(
         }))?);
     }
     Ok(message)
+}
+
+/// Runs one firewall trial action. The trial reads the firewall itself and changes the profile only
+/// after the review, the typed consent and the recovery schedule are in place.
+#[cfg(windows)]
+fn run_windows_firewall_trial(action: FirewallTrialAction, json: bool) -> Result<String, CliError> {
+    let trial_dir = firewall_trial::TrialDir::new(PathBuf::from(firewall_trial::TRIAL_DIR));
+    let host = firewall_trial::WindowsHost;
+    let message = match action {
+        FirewallTrialAction::Recover | FirewallTrialAction::RecoverDue => {
+            firewall_trial::recover_at(
+                &host,
+                &trial_dir,
+                &zorva_core::windows_firewall_trial::Utc::now,
+                matches!(action, FirewallTrialAction::Recover),
+            )
+            .map_err(CliError::Firewall)?
+        }
+        FirewallTrialAction::ClearSuspension => {
+            trial_dir.prepare(&host).map_err(CliError::Firewall)?;
+            firewall_trial::clear_suspension(&trial_dir).map_err(CliError::Firewall)?
+        }
+        FirewallTrialAction::Enable { profile } => {
+            run_windows_firewall_trial_enable(&profile, &host, &trial_dir)?
+        }
+    };
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "message": message,
+        }))?);
+    }
+    Ok(message)
+}
+
+/// Reviews one profile from local facts, takes the typed consent, then runs the trial.
+#[cfg(windows)]
+fn run_windows_firewall_trial_enable(
+    profile: &str,
+    host: &firewall_trial::WindowsHost,
+    trial_dir: &firewall_trial::TrialDir,
+) -> Result<String, CliError> {
+    use std::io::BufRead as _;
+    let profile = windows_firewall::parse_profile(profile)?;
+    // Open the console before anything changes, so a run without one changes nothing.
+    let console = std::fs::File::open("CONIN$").map_err(|_| {
+        CliError::Firewall(
+            "The firewall trial must be confirmed in an administrator console. Run it from an \
+             elevated Command Prompt or PowerShell window."
+                .to_owned(),
+        )
+    })?;
+    let mut console = std::io::BufReader::new(console);
+    trial_dir.prepare(host).map_err(CliError::Firewall)?;
+    let mailbox =
+        zorva_ipc::windows_firewall::mailbox_dir_in(std::path::Path::new(r"C:\ProgramData"));
+    let runtime = tokio::runtime::Handle::current();
+    eprintln!(
+        "Trial requested. After approval Zorva will schedule recovery and turn on this profile. Keep local access available."
+    );
+    let approved = runtime.block_on(windows_firewall::enable_through_mailbox(
+        &mailbox,
+        profile,
+        true,
+        &mut console,
+    ))?;
+    let (review, approval) = approved
+        .grant
+        .ok_or_else(|| CliError::Firewall("Approval is required.".into()))?;
+    firewall_trial::preflight(
+        &review,
+        trial_dir,
+        zorva_core::windows_firewall_trial::Utc::now(),
+    )
+    .map_err(CliError::Firewall)?;
+    let manager = firewall_trial::Manager {
+        mailbox: &mailbox,
+        review: &review,
+        approval: &approval,
+    };
+    let wait = move |code: &str, remaining: std::time::Duration| {
+        eprintln!(
+            "Type the code {code} within {} seconds to keep the change. Otherwise Zorva reverts it.",
+            remaining.as_secs()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = console.read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        rx.recv_timeout(remaining).ok()
+    };
+    let clock = || zorva_core::windows_firewall_trial::Utc::now();
+    firewall_trial::execute_with_manager(&review, host, trial_dir, &clock, wait, &manager)
+        .map_err(CliError::Firewall)
 }
 
 /// Reviews one Windows Firewall profile through the service and records local consent.

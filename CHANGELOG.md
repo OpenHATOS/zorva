@@ -11,6 +11,15 @@ release.
 
 ### Added
 
+- Opt-in Windows Firewall trial with automatic recovery (issue #64). `zorva-cli firewall-trial
+  enable <domain|private|public>` runs in an elevated console. It reads the firewall locally, takes
+  the typed profile name and review code, and saves the previous values in a journal before any
+  write. It schedules boot and deadline recovery, writes only the persistent store, and checks the
+  active store. The change stays only after the typed code arrives in time. Otherwise, or after a
+  restart, Zorva reverts only its own change. Repeated failed trials suspend new trials until an
+  administrator clears the suspension. Enrolled computers also require a fresh signed
+  response from the manager after the trial write. The service keeps the `LocalService` account and its report-only
+  baseline.
 - Windows Firewall enable review, preview and approval (issue #63). `zorva-cli enable-firewall
   <domain|private|public>` runs in an elevated console. It reviews one profile and shows the
   active and persistent settings, Group Policy and domain control, other management, the current
@@ -22,8 +31,7 @@ release.
   before it records the approval. A standalone computer needs local consent. An enrolled computer
   also needs an administrator to sign the review in Windows Fleet. Each confirmation and each refusal
   is written to `%ProgramData%\Zorva\firewall\firewall-enable-audit.jsonl` before the answer is
-  shown. **This release does not change the firewall.** Writes wait for a tested rollback (issue
-  #64). See the administrator guide, "Review a Windows Firewall change".
+  shown. The review command makes no firewall changes. See the administrator guide, "Review a Windows Firewall change".
 - The service saves each signed policy and revision together before activation. It rejects
   older cached policies and keeps the previous policy if a save fails. Administrators can read
   queued report history at `GET /api/v1/devices/{id}/reports`.
