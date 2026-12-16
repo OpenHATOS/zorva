@@ -1346,6 +1346,8 @@ available package source. A scoped record does not prove that the export covers
 all packages or advisories. The [OSV data-source list](https://google.github.io/osv.dev/data/)
 does not list Fedora or Flatpak; use a suitable export and the Fedora package
 manager's own advisory results for those packages.
+The agent associates a Fedora advisory with an update by exact package name
+and, when the advisory includes an architecture, the update's architecture.
 To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The refresh rejects invalid CVE

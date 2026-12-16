@@ -644,12 +644,22 @@ pub fn correlate_updates_with_advisories(
     advisories: &[SecurityAdvisory],
 ) {
     for update in updates {
-        let prefix = format!("{}-", update.name);
         for adv in advisories {
-            let matches_pkg = adv
-                .packages
-                .iter()
-                .any(|p| p == &update.name || p.starts_with(&prefix));
+            let matches_pkg = adv.packages.iter().any(|package| {
+                if package == &update.name {
+                    return true;
+                }
+                let Some(nev) = package.strip_suffix(&format!(".{}", update.arch)) else {
+                    return false;
+                };
+                let Some((name_version, release)) = nev.rsplit_once('-') else {
+                    return false;
+                };
+                let Some((name, version)) = name_version.rsplit_once('-') else {
+                    return false;
+                };
+                name == update.name && !version.is_empty() && !release.is_empty()
+            });
             if matches_pkg {
                 let replace = update.severity.is_none_or(|cur| adv.severity > cur);
                 if replace {
@@ -788,6 +798,45 @@ mod tests {
         assert_eq!(pkgs[0].evr(), "1.0.0-1.fc45");
         assert_eq!(pkgs[1].name, "openssl-libs");
         assert_eq!(pkgs[1].evr(), "1:3.2.4-1.fc45");
+    }
+
+    #[test]
+    fn advisory_correlation_requires_exact_package_and_architecture() {
+        let advisory = |package: &str| SecurityAdvisory {
+            id: "FEDORA-TEST".to_owned(),
+            title: "fixture".to_owned(),
+            severity: AdvisorySeverity::Important,
+            cves: Vec::new(),
+            packages: vec![package.to_owned()],
+            issued_at: None,
+        };
+        let update = || AvailableUpdate {
+            name: "example".to_owned(),
+            current_version: None,
+            available_version: "2-1.fc45".to_owned(),
+            arch: "x86_64".to_owned(),
+            repository: "updates".to_owned(),
+            advisory_id: None,
+            severity: None,
+        };
+        for package in [
+            "example-extra",
+            "example-extra-2-1.fc45.x86_64",
+            "example-2-1.fc45.aarch64",
+        ] {
+            let mut updates = [update()];
+            correlate_updates_with_advisories(&mut updates, &[advisory(package)]);
+            assert_eq!(updates[0].advisory_id, None, "{package}");
+        }
+        for package in ["example", "example-2-1.fc45.x86_64"] {
+            let mut updates = [update()];
+            correlate_updates_with_advisories(&mut updates, &[advisory(package)]);
+            assert_eq!(
+                updates[0].advisory_id.as_deref(),
+                Some("FEDORA-TEST"),
+                "{package}"
+            );
+        }
     }
 
     #[test]
