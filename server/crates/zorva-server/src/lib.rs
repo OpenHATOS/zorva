@@ -4292,6 +4292,11 @@ mod tests {
             .unwrap(),
         };
         assert_eq!(saved_key, original.public_key_b64());
+        let audits = match &state.store {
+            DeviceStore::Memory(mem) => mem.read().await.admin_auth.audit_events.iter().filter(|event| event.action == "passkey_register" && event.outcome == "success").count(),
+            DeviceStore::Postgres(pool) => usize::try_from(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM admin_audit_events WHERE action = 'passkey_register' AND outcome = 'success'").fetch_one(pool).await.unwrap()).unwrap(),
+        };
+        assert_eq!(audits, 1);
     }
 
     #[tokio::test]
@@ -4307,6 +4312,97 @@ mod tests {
             .await
             .unwrap();
         check_duplicate_sign_in_key_registration(state).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_sign_in_key_registration_rolls_back_when_audit_fails() {
+        async fn register(
+            app: &Router,
+            cookie: &str,
+            csrf: &str,
+            key: &zorva_core::DeviceIdentityKey,
+        ) -> StatusCode {
+            let start = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/passkey/register/start")
+                        .header(header::COOKIE, cookie)
+                        .header("x-csrf-token", csrf)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start.status(), StatusCode::OK);
+            let challenge: zorva_core::PasskeyChallengeResponse = serde_json::from_slice(
+                &axum::body::to_bytes(start.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let finish = zorva_core::PasskeyRegisterFinishRequest {
+                challenge_id: challenge.challenge_id,
+                credential_id: "audit-fixture".into(),
+                public_key_b64: key.public_key_b64(),
+                label: "test".into(),
+                signature_b64: key.sign_b64(challenge.challenge_b64.as_bytes()),
+            };
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/passkey/register/finish")
+                        .header(header::COOKIE, cookie)
+                        .header("x-csrf-token", csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&finish).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
+        let state = AppState::connect_postgres(&url, None, None, None)
+            .await
+            .unwrap();
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let DeviceStore::Postgres(pool) = &state.store else {
+            panic!("expected PostgreSQL")
+        };
+        sqlx::query("CREATE FUNCTION test_reject_key_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action = 'passkey_register' THEN RAISE EXCEPTION 'fixture'; END IF; RETURN NEW; END $$").execute(pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER test_reject_key_audit BEFORE INSERT ON admin_audit_events FOR EACH ROW EXECUTE FUNCTION test_reject_key_audit()")
+            .execute(pool).await.unwrap();
+        let app = build_router(state.clone(), &[]);
+        let key = zorva_core::DeviceIdentityKey::generate(false).unwrap();
+        assert_eq!(
+            register(&app, &cookie, &csrf, &key).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let keys: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM admin_passkeys WHERE credential_id = 'audit-fixture'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(keys, 0);
+        sqlx::query("DROP TRIGGER test_reject_key_audit ON admin_audit_events")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION test_reject_key_audit()")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            register(&app, &cookie, &csrf, &key).await,
+            StatusCode::CREATED
+        );
+        let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_audit_events WHERE action = 'passkey_register' AND outcome = 'success'").fetch_one(pool).await.unwrap();
+        assert_eq!(audits, 1);
     }
 
     #[tokio::test]

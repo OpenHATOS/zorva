@@ -166,7 +166,7 @@ pub struct AdminAuditEvent {
     /// Actor email/ID if known.
     #[serde(default)]
     pub actor: Option<String>,
-    /// Event action (`bootstrap`, `passkey_login`, `oidc_login`, `login_failed`, `role_change`, `logout`).
+    /// Event action (`bootstrap`, `passkey_register`, `passkey_login`, `oidc_login`, `login_failed`, `role_change`, `logout`).
     pub action: String,
     /// Outcome (`success` or `failure`).
     pub outcome: String,

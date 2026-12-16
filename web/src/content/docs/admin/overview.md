@@ -288,6 +288,9 @@ Zorva saves a sign-in key in your browser.
 After the first administrator is created, all other setup codes are rejected.
 Every administrator, including a Viewer, can sign out of their own session.
 The authenticated sign-in key registration API also permits Viewers to register a key for their own account.
+Successful sign-in key registration creates an administrator audit record. On
+PostgreSQL, the key and record commit together. If the audit write fails, start
+registration again to obtain a new challenge.
 If the server cannot end the session, sign-out fails and can be retried.
 If PostgreSQL cannot renew a session, the request fails instead of reporting an
 extended session. Check the database connection and retry the request.

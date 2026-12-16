@@ -526,6 +526,15 @@ pub(crate) async fn passkey_register_finish(
     )
     .map_err(|_| ApiError::Unauthorized("invalid passkey registration signature".to_owned()))?;
 
+    let audit = AdminAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        actor: Some(session.user.email.clone()),
+        action: "passkey_register".to_owned(),
+        outcome: "success".to_owned(),
+        detail: "registered a sign-in key".to_owned(),
+        occurred_at: Utc::now(),
+    };
+
     match &state.store {
         DeviceStore::Memory(mem) => {
             let mut store = mem.write().await;
@@ -546,8 +555,10 @@ pub(crate) async fn passkey_register_finish(
                     },
                 },
             );
+            store.admin_auth.audit_events.push(audit);
         }
         DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
             let result = sqlx::query(
                 "INSERT INTO admin_passkeys (credential_id, user_id, public_key_b64, sign_count, label, created_at) VALUES ($1, $2, $3, 0, $4, $5) ON CONFLICT (credential_id) DO NOTHING",
             )
@@ -556,7 +567,7 @@ pub(crate) async fn passkey_register_finish(
             .bind(&req.public_key_b64)
             .bind(&req.label)
             .bind(Utc::now())
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
             if result.rows_affected() == 0 {
@@ -564,6 +575,10 @@ pub(crate) async fn passkey_register_finish(
                     "sign-in key could not be registered".to_owned(),
                 ));
             }
+            sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
+                .bind(&audit.event_id).bind(&audit.actor).bind(&audit.action).bind(&audit.outcome)
+                .bind(&audit.detail).bind(audit.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
     Ok(StatusCode::CREATED)
