@@ -1127,6 +1127,13 @@ mod tests {
             issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
             Err(ApiError::BadRequest(message)) if message.contains("public key")
         ));
+        // These partial records only model address and key collisions. Remove
+        // the owner and its cascading mesh row before other tests list devices.
+        sqlx::query("DELETE FROM devices WHERE id = $1")
+            .bind(owner.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

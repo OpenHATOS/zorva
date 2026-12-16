@@ -1,0 +1,204 @@
+name: Windows release
+
+# Runs only for tags such as windows-v0.1.0. Other tags, including the release-plz
+# tags, do not start this workflow. Pushing a tag is the only way to start a release.
+on:
+  push:
+    tags:
+      - 'windows-v[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build the MSI and executables
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Derive the version from the tag
+        id: version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#windows-v}"
+          echo "semver=$version" >> "$GITHUB_OUTPUT"
+          IFS=. read -r major minor patch <<< "$version"
+          echo "failing=$major.$minor.$((patch + 1))" >> "$GITHUB_OUTPUT"
+
+      - name: Build the executables
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p zorva-agent -p zorva-cli
+
+      - name: Install the pinned WiX Toolset
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+
+      - name: Build the release MSI and the test installers
+        shell: pwsh
+        env:
+          SEMVER: ${{ steps.version.outputs.semver }}
+          FAILING: ${{ steps.version.outputs.failing }}
+        run: |
+          $bin = Join-Path $PWD 'target\x86_64-pc-windows-msvc\release'
+          $dist = Join-Path (Split-Path $PWD) 'dist'
+          $tests = Join-Path (Split-Path $PWD) 'test-installers'
+          # The release MSI is the one the test and the release both use.
+          ./deploy/windows/build-msi.ps1 -SemVer $env:SEMVER -BinDir $bin -OutDir $dist
+          # Test-only installers: an older version, and a newer version that fails on purpose.
+          ./deploy/windows/build-msi.ps1 -SemVer 0.0.1 -BinDir $bin -OutDir $tests
+          ./deploy/windows/build-msi.ps1 -SemVer $env:FAILING -BinDir $bin -OutDir $tests -TestFailure
+          Copy-Item (Join-Path $bin 'zorvad.exe'), (Join-Path $bin 'zorva-cli.exe') -Destination $dist
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files
+          path: |
+            dist/*.exe
+            dist/*.msi
+          if-no-files-found: error
+
+      - name: Upload the test installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-installers
+          path: test-installers/*.msi
+          if-no-files-found: error
+
+  lifecycle-test:
+    name: Test the MSI lifecycle on Windows
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/release
+
+      - name: Download the test installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: test-installers
+          path: ${{ runner.temp }}/test
+
+      - name: Run the lifecycle test
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          ZORVA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $release = Join-Path $env:RUNNER_TEMP 'release'
+          $test = Join-Path $env:RUNNER_TEMP 'test'
+          $version = $env:TAG.Substring('windows-v'.Length)
+          $failing = (Get-ChildItem $test -Filter '*test-failing.msi').FullName
+          $v2 = Get-ChildItem $release -Filter 'zorva-device-agent-*-x64.msi' | Select-Object -First 1
+          ./deploy/windows/tests/Test-ZorvaMsi.ps1 `
+            -V1Msi (Join-Path $test 'zorva-device-agent-0.0.1-x64.msi') -V1Version '0.0.1' `
+            -V2Msi $v2.FullName -V2Version $version `
+            -FailingMsi $failing -LogDir (Join-Path $env:RUNNER_TEMP 'logs')
+
+      - name: Keep the installer logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lifecycle-logs
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: warn
+
+  attest:
+    name: Attest the tested files
+    needs: [build, lifecycle-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: dist
+
+      - name: Attest the MSI and both executables
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            dist/zorva-device-agent-*-x64.msi
+            dist/zorvad.exe
+            dist/zorva-cli.exe
+
+  verify:
+    name: Verify the attestations
+    needs: attest
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: dist
+
+      - name: Verify each file came from this workflow and tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in dist/zorva-device-agent-*-x64.msi dist/zorvad.exe dist/zorva-cli.exe; do
+            gh attestation verify "$file" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/windows-release.yml" \
+              --source-ref "refs/tags/$GITHUB_REF_NAME" \
+              --deny-self-hosted-runners
+          done
+
+  publish:
+    name: Publish the verified files
+    needs: [build, lifecycle-test, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: dist
+
+      - name: Create the release from the same files that were tested
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --notes "Verify all three downloads before installation. See https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/web/src/content/docs/admin/windows-installer.md for instructions. These files use GitHub keyless attestations and do not have Authenticode signatures." \
+            --title "Zorva Device Agent ${GITHUB_REF_NAME#windows-v}" \
+            dist/zorva-device-agent-*-x64.msi dist/zorvad.exe dist/zorva-cli.exe

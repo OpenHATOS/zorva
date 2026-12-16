@@ -1,0 +1,110 @@
+---
+title: Install, repair and remove the Windows agent
+description: Install the Zorva Device Agent with its MSI, verify the files, upgrade, repair and remove it.
+sidebar:
+  order: 4
+---
+
+The Zorva Device Agent MSI installs the agent as a Windows service on one computer.
+Run the commands in a 64-bit Command Prompt (cmd.exe). Open it as administrator for install, repair, upgrade and removal.
+
+Use the [GitHub releases](https://github.com/OpenHATOS/zorva/releases) page to find a tag that starts with `windows-v`.
+If there is no such tag, there is no published Windows installer.
+Developers can build a test MSI from source with `client/deploy/windows/build-msi.ps1`.
+
+## What the installer does
+
+- Copies `zorvad.exe` and `zorva-cli.exe` to `%ProgramFiles%\Zorva`.
+- Creates `%ProgramData%\Zorva` before the service starts. Only SYSTEM, Administrators
+  and the `LocalService` account can access this folder.
+- Registers the `ZorvaAgent` service. The service starts at boot and runs as `LocalService`.
+- Adds a per-machine sign-in entry, `ZorvaDeviceStatus`, that shows the device status
+  at each sign-in.
+
+The installer does not sign the files with an Authenticode certificate. Check the files
+with the attestations described below.
+
+## Verify the files before you install
+
+Download the MSI, `zorvad.exe` and `zorva-cli.exe` from the same Windows release into one folder.
+Open Command Prompt in that folder for verification and all MSI commands.
+
+Each release file has a build attestation from the release workflow. Install
+[GitHub CLI](https://cli.github.com/) and run these commands on a computer you trust.
+Run `gh auth status` first. If you have no active account on GitHub.com, run `gh auth login --hostname github.com` as a standard user.
+Replace `<version>` with the release version, for example `0.1.0`.
+
+```
+gh attestation verify zorva-device-agent-<version>-x64.msi --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version>
+gh attestation verify zorvad.exe --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version>
+gh attestation verify zorva-cli.exe --repo OpenHATOS/zorva --signer-workflow OpenHATOS/zorva/.github/workflows/windows-release.yml --source-ref refs/tags/windows-v<version>
+```
+
+Each command must print a successful verification. Do not install a file that fails verification.
+
+GitHub keyless signatures identify the build workflow and tag. The files have no Authenticode signature. Windows can show an unknown publisher.
+Verify the files before you transfer them to an offline computer.
+
+## Install
+
+Interactive install: double-click the MSI, then follow the steps.
+
+Unattended install, with no windows:
+
+```
+start "" /wait msiexec /i zorva-device-agent-<version>-x64.msi /qn /norestart /l*v "%TEMP%\zorva-install.log"
+echo %ERRORLEVEL%
+```
+
+The installer returns `0` on success. It returns `3010` if Windows asks for a restart.
+Read the log file if the return value is any other number.
+
+## Repair
+
+Repair replaces missing or changed program files and restores the service and sign-in entry.
+It keeps the identity, policy and queued reports.
+
+```
+start "" /wait msiexec /famus zorva-device-agent-<version>-x64.msi /qn /norestart
+echo %ERRORLEVEL%
+```
+
+## Upgrade
+
+Run the newer MSI in the same way as a new install. The installer stops the old service,
+replaces the files and starts the new service. The identity, policy and queued reports stay in
+`%ProgramData%\Zorva`.
+
+If an upgrade fails, Windows Installer restores the previous version. The data folder is not changed.
+Installing an older version than the one on the computer is refused. Remove the newer version first
+if you need an older one.
+
+## Remove
+
+Remove the program with **Settings > Apps > Installed apps**, or run:
+
+```
+start "" /wait msiexec /x zorva-device-agent-<version>-x64.msi /qn /norestart
+echo %ERRORLEVEL%
+```
+
+Removal does the following:
+
+- Stops and deletes the `ZorvaAgent` service.
+- Removes the sign-in entry.
+- Deletes `%ProgramFiles%\Zorva`.
+
+Removal keeps `%ProgramData%\Zorva`. This folder holds the device identity, the last
+policy and any reports that have not been sent. A new install reads the same folder.
+
+:::caution
+Delete `%ProgramData%\Zorva` only when you no longer need the device identity or the queued reports.
+Deleting it removes the identity. The device then needs enrolment again. Do this after removal, as an administrator.
+:::
+
+## Check the result
+
+Run `.\zorva-cli.exe status` from `%ProgramFiles%\Zorva` to see the management status and policy source.
+The list of settings can be incomplete. The view shows values only for recognized Boolean values of
+`patches.auto_apply` and `patches.offline_update`. It hides other values.
+Run `sc.exe query ZorvaAgent` to see the service state.

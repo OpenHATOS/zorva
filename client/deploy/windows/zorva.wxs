@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Zorva Device Agent per-machine installer.
+
+  Build with WiX Toolset v5 (pinned in the release workflow). Pass ProductVersion,
+  BinDir (folder with zorvad.exe and zorva-cli.exe) and optionally ZorvaTestFailure=1.
+  The test-only failure action is never present in a release build.
+
+  The data folder C:\ProgramData\Zorva is created by the agent
+  with a private DACL, before the service is installed. No component owns it, and no
+  step removes it, so identity, policy and queued reports survive uninstall and upgrade.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <?ifndef ProductVersion?>
+    <?define ProductVersion = "0.0.0.0"?>
+  <?endif?>
+  <?ifndef ZorvaTestFailure?>
+    <?define ZorvaTestFailure = "0"?>
+  <?endif?>
+
+  <Package Name="Zorva Device Agent"
+           Manufacturer="OpenHATOS"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="D22FEAE5-B0DE-4F01-986A-DC71A7D29384"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of Zorva Device Agent is installed. Uninstall it before you install an older version." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Feature Id="Agent" Title="Zorva Device Agent" Level="1">
+      <ComponentGroupRef Id="AgentComponents" />
+    </Feature>
+
+    <!-- Interactive install, repair and removal. msiexec /qn gives the same actions unattended. -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseFile)" />
+    <ui:WixUI Id="WixUI_Minimal" />
+
+    <!-- The protected-folder step runs before the service is registered and started. -->
+    <CustomAction Id="PrepareDataFolder"
+                  FileRef="ZorvadExe"
+                  ExeCommand="--prepare-data-folder"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <?if $(var.ZorvaTestFailure) = "1"?>
+    <!-- Test builds only: fails an upgrade after the files change, to test rollback. -->
+    <CustomAction Id="FailUpgradeForTest"
+                  FileRef="ZorvaCliExe"
+                  ExeCommand="--invalid-msi-test-option"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+    <?endif?>
+
+    <InstallExecuteSequence>
+      <Custom Action="PrepareDataFolder" Before="InstallServices" Condition="NOT REMOVE" />
+      <?if $(var.ZorvaTestFailure) = "1"?>
+      <Custom Action="FailUpgradeForTest" After="InstallFiles" Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE" />
+      <?endif?>
+    </InstallExecuteSequence>
+  </Package>
+
+  <Fragment>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Zorva" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="AgentComponents" Directory="INSTALLFOLDER">
+      <Component Id="ZorvadComponent" Guid="49F9C4E5-B660-4D8F-A31D-8F3096175297" Bitness="always64">
+        <File Id="ZorvadExe" Name="zorvad.exe" Source="$(var.BinDir)\zorvad.exe" KeyPath="yes" />
+        <ServiceInstall Id="ZorvaAgentService"
+                        Name="ZorvaAgent"
+                        DisplayName="Zorva Device Agent"
+                        Description="Enforces the local Zorva policy and reports device status without a user session."
+                        Type="ownProcess"
+                        Start="auto"
+                        ErrorControl="normal"
+                        Account="NT AUTHORITY\LocalService"
+                        Arguments="--service" />
+        <ServiceControl Id="ZorvaAgentControl"
+                        Name="ZorvaAgent"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <Component Id="ZorvaCliComponent" Guid="881C88B5-E615-4C50-8964-B1DA1DB98ABA" Bitness="always64">
+        <File Id="ZorvaCliExe" Name="zorva-cli.exe" Source="$(var.BinDir)\zorva-cli.exe" KeyPath="yes" />
+      </Component>
+
+      <!-- Shows the device status at each interactive sign-in. Removed with the product. -->
+      <Component Id="SignInComponent" Guid="23788BE3-702E-475F-8E5A-3A03EDC478D4" Bitness="always64">
+        <RegistryValue Id="SignInRunValue"
+                       Root="HKLM"
+                       Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                       Name="ZorvaDeviceStatus"
+                       Type="string"
+                       Value="&quot;[#ZorvadExe]&quot; --sign-in"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
