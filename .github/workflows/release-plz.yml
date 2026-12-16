@@ -9,14 +9,57 @@ on:
       - 'rust-toolchain.toml'
       - '.github/workflows/release-plz.yml'
       - '.github/release-plz-*.toml'
+      - 'scripts/check-release-dependencies.py'
+      - 'scripts/wait-release-ci.sh'
+      - 'scripts/test-wait-release-ci.sh'
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
+  wait-for-ci:
+    name: Wait for CI on the release commit
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      publishable: ${{ steps.packages.outputs.publishable }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check for publishable crates
+        id: packages
+        run: |
+          set -euo pipefail
+          publishable=false
+          for workspace in client server; do
+            metadata="$(cargo metadata --locked --no-deps --format-version 1 \
+              --manifest-path "$workspace/Cargo.toml")"
+            if jq -e 'any(.packages[]; .publish != [])' <<< "$metadata" >/dev/null; then
+              publishable=true
+            fi
+          done
+          echo "publishable=$publishable" >> "$GITHUB_OUTPUT"
+      - name: Test the CI gate
+        if: steps.packages.outputs.publishable == 'true'
+        run: bash scripts/test-wait-release-ci.sh
+      - name: Wait for the matching CI run
+        if: steps.packages.outputs.publishable == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/wait-release-ci.sh
+
   release:
     name: Publish client and server releases
-    if: github.ref == 'refs/heads/main'
+    needs: wait-for-ci
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (needs.wait-for-ci.result == 'success' && needs.wait-for-ci.outputs.publishable == 'true'))
     runs-on: ubuntu-latest
     concurrency:
       group: release-plz-main
@@ -59,9 +102,16 @@ jobs:
         if: steps.packages.outputs.client == 'true' || steps.packages.outputs.server == 'true'
         env:
           GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           CLIENT_PUBLISHABLE: ${{ steps.packages.outputs.client }}
           SERVER_PUBLISHABLE: ${{ steps.packages.outputs.server }}
         run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo 'The selected commit is no longer main; skip publication.' >&2
+            exit 1
+          fi
           args=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             args+=(--dry-run)

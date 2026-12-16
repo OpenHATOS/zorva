@@ -238,10 +238,12 @@ The check prevents a package from allowing an older published dependency when
 the source may use APIs added in the new version. It does not replace package
 verification or a trusted-publishing test.
 Publication remains disabled on `main`. If it is enabled, a push to `main`
-can publish eligible packages and create releases; a manual workflow run is
-still a dry run. The workflow processes the client workspace before the server
-workspace so that shared client crates can be published first. Release runs
-are serialized to avoid concurrent publication attempts.
+can publish eligible packages and create releases after CI passes for that
+commit. The workflow stops if `main` moves, CI fails, or CI has not passed
+within 30 minutes. A manual workflow run is still a dry run. The workflow
+processes the client workspace before the server workspace so that shared
+client crates can be published first. Release runs are serialized to avoid
+concurrent publication attempts.
 
 Use **Run workflow** on `main` in the [Release-plz workflow](https://github.com/OpenHATOS/zorva/actions/workflows/release-plz.yml)
 for a dry run. This checks eligible packages without creating a PR, tag, or
