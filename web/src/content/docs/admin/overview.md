@@ -36,7 +36,35 @@ If the agent cannot read the state or device key, it stops. Restore the affected
 
 To stop the service, run `sc.exe stop ZorvaAgent`.
 To remove the service registration, run `zorvad.exe --uninstall-service`.
+This also removes the sign-in status entry described below.
 The data folder and device key stay on the computer.
+
+## See the device status on Windows
+
+The Windows service publishes status through a local, read-only named pipe
+(`\\.\pipe\ZorvaAgentStatus`). The service rejects remote connections.
+Local users cannot change policy through this pipe.
+
+Run `zorva-cli status` to see the same information that appears at sign-in.
+Add `--json` for structured output.
+The `--install-service` command registers `ZorvaDeviceStatus` under
+`HKLM\Software\Microsoft\Windows\CurrentVersion\Run`.
+
+The status view includes these details.
+
+- The manager host name, enrolment state and last sync time
+- The policy source and names of the active settings
+- The check results and IDs of failed checks
+- The categories of data that the agent shares with the manager
+
+The view shows the values of `patches.auto_apply` and `patches.offline_update`
+when they have a known Boolean value. It hides other values and private keys.
+Long lists show the number of omitted items.
+An independent device has no manager and shares no data.
+
+If the service stops, the CLI and sign-in view show that status.
+An administrator can start the service with `sc.exe start ZorvaAgent`.
+The pipe serves up to eight readers at a time. If a request times out, try again.
 
 ## Install release RPMs
 

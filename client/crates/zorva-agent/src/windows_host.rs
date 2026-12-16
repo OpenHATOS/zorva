@@ -212,10 +212,18 @@ pub fn install(executable: &Path) -> Result<(), ServiceError> {
 /// Returns a [`ServiceError`] if the service cannot be stopped or deleted.
 pub fn uninstall() -> Result<(), ServiceError> {
     let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+    let service = match manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    )?;
+    ) {
+        Err(ServiceError::Winapi(err))
+            if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            return Ok(());
+        }
+        result => result?,
+    };
     stop_if_necessary(&service)?;
     service.delete()
 }

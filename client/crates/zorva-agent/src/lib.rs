@@ -59,6 +59,9 @@ use identity::DeviceIdentityStore;
 pub mod windows_acl;
 #[cfg(windows)]
 pub mod windows_host;
+#[cfg(windows)]
+pub mod windows_sign_in;
+pub mod windows_status;
 use reconciler::{ReconcileContext, ReconciliationEngine, ReconciliationReport};
 use reqwest::{Certificate, Client, ClientBuilder, Identity};
 use secrets::DaemonSecretStore;
@@ -165,6 +168,10 @@ pub struct ServiceConfig {
     pub mesh_endpoint: Option<SocketAddr>,
     /// HTTPS origin for deployments that send mesh traffic through a relay.
     pub mesh_relay_url: Option<reqwest::Url>,
+    /// Windows service mode: publish the status snapshot on this named pipe instead of serving
+    /// the loopback HTTP API, so local users get read-only status and no change endpoints.
+    #[cfg(windows)]
+    pub status_pipe: Option<String>,
 }
 
 impl Default for ServiceConfig {
@@ -208,6 +215,8 @@ impl Default for ServiceConfig {
             protection_event_sync: false,
             mesh_endpoint: None,
             mesh_relay_url: None,
+            #[cfg(windows)]
+            status_pipe: None,
         }
     }
 }
@@ -1333,7 +1342,7 @@ where
 
     let mesh_owns_teardown =
         shutdown_state.mesh.is_some() && (protection.is_none() || !config.protection_ip_filter);
-    let result = serve_ipc(config, app, shutdown).await;
+    let result = serve_ipc(config, app, &shutdown_state, shutdown).await;
     shutdown_runtime(&shutdown_state, protection, mesh_owns_teardown).await;
     result
 }
@@ -1595,10 +1604,19 @@ async fn attach_protection_peer(
     next.run(request).await
 }
 
-async fn serve_ipc<F>(config: ServiceConfig, app: Router, shutdown: F) -> std::io::Result<()>
+async fn serve_ipc<F>(
+    config: ServiceConfig,
+    app: Router,
+    _state: &ServiceState,
+    shutdown: F,
+) -> std::io::Result<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    #[cfg(windows)]
+    if let Some(pipe) = config.status_pipe {
+        return windows_status::serve_status_pipe(&pipe, _state.clone(), shutdown).await;
+    }
     let bind_addr = config.bind_addr;
     #[cfg(unix)]
     if let Some(socket_path) = config.socket_path {
@@ -2050,10 +2068,17 @@ fn active_local_exceptions(
 }
 
 async fn build_local_checks_response(state: &ServiceState) -> zorva_ipc::LocalChecksResponse {
+    let guard = state.inner.read().await;
+    local_checks_from_state(state, &guard)
+}
+
+fn local_checks_from_state(
+    state: &ServiceState,
+    guard: &InnerState,
+) -> zorva_ipc::LocalChecksResponse {
     let catalog = state.check_engine.catalog().to_vec();
     let severities: BTreeMap<zorva_core::CheckId, zorva_core::Severity> =
         catalog.iter().map(|d| (d.id.clone(), d.severity)).collect();
-    let guard = state.inner.read().await;
     let results_ready = guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks);
     let results = if results_ready {
         guard.device.status.check_results.clone()

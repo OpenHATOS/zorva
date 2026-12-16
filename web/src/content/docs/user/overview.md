@@ -9,7 +9,14 @@ sidebar:
 These commands apply to development builds that include the local protection engine.
 :::
 
-## Check your device
+## Check your Windows computer
+
+When you sign in, Zorva shows the manager, policy source, check results and data that the agent shares.
+Run `zorva-cli status` to see this information again.
+If the service is unavailable, ask your administrator to check `ZorvaAgent`.
+An empty list of checks does not mean that your computer complies with policy.
+
+## Check your Fedora device
 
 Run `zorva-cli status` to see enrolment, policy check count, and protection
 status. Use `zorva-cli protect status` for protection details and

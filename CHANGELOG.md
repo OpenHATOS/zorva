@@ -22,9 +22,14 @@ release.
   updates of npm and Cargo packages after CI passes.
 - CI workflow in `.github/workflows/ci.yml` that builds the documentation
   website and runs the Rust checks for each workspace that exists.
+- Windows device status: a read-only snapshot on the local named pipe
+  `\\.\pipe\ZorvaAgentStatus`, shown by `zorva-cli status` and in a sign-in
+  message box registered at install time.
 
 ### Changed
 
 - The server license is AGPL-3.0-only.
+- On Windows, the agent service no longer serves the loopback HTTP API. Its
+  clients use the read-only status pipe instead.
 
 [Unreleased]: https://github.com/OpenHATOS/zorva/commits/main

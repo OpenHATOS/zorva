@@ -21,9 +21,13 @@ chrono.workspace = true
 zorva-core.workspace = true
 reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 reqwest-legacy = { package = "reqwest", version = "0.13", default-features = false, features = ["json", "rustls"], optional = true }
 url = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+tokio.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
