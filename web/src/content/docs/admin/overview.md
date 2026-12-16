@@ -775,7 +775,10 @@ setting cannot contain commas or colons. The agent records file SHA-256 and the
 mode, owner and group of files and directories in its SQLite store. It rescans
 every `ZORVA_PROTECTION_FIM_INTERVAL_SECS`
 seconds (default 60, minimum 1) and also scans after relevant file-system
-notifications. When a scan detects a difference from the previous baseline,
+notifications.
+If the watcher reports lost notifications, the agent rebuilds its watches and
+scans the configured paths again. Periodic scans continue if watching fails.
+When a scan detects a difference from the previous baseline,
 it reports an `integrity_changed` event with rule name `fim`; the summary names
 the change as `Added`, `Modified` or
 `Removed`, and a mode, owner or group change without a hash change is marked as

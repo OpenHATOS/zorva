@@ -61,6 +61,12 @@ fn queue_watcher_event(
     needs_restart: &AtomicBool,
 ) {
     let relevant = match result {
+        Ok(event) if event.need_rescan() => {
+            // Events may have been lost, including directory-creation events
+            // needed to install recursive watches. Rebuild and scan all roots.
+            needs_restart.store(true, Ordering::Release);
+            true
+        }
         Ok(event) => relevant_event(&event, roots),
         Err(error) => {
             tracing::warn!(%error, "file integrity watcher reported an error");
@@ -327,6 +333,23 @@ mod tests {
         assert!(restart.swap(false, Ordering::AcqRel));
         assert!(receiver.try_recv().is_ok());
         assert!(!restart.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn watcher_rescan_flag_forces_a_scan_and_restart_even_for_an_unrelated_access() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let restart = AtomicBool::new(false);
+        let roots = vec![PathBuf::from("/etc/ssh")];
+        let event = Event::new(NotifyEventKind::Access(notify::event::AccessKind::Any))
+            .add_path(PathBuf::from("/unrelated"))
+            .set_flag(notify::event::Flag::Rescan);
+        queue_watcher_event(Ok(event.clone()), &roots, &sender, &restart);
+        assert!(restart.swap(false, Ordering::AcqRel));
+        assert!(receiver.try_recv().is_ok());
+        sender.try_send(()).unwrap();
+        queue_watcher_event(Ok(event), &roots, &sender, &restart);
+        assert!(restart.load(Ordering::Acquire));
+        assert!(receiver.try_recv().is_ok());
     }
 
     #[cfg(unix)]
