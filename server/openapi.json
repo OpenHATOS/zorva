@@ -5501,7 +5501,7 @@
             "description": "Missing session, invalid challenge or signature"
           },
           "403": {
-            "description": "Insufficient role or invalid CSRF token"
+            "description": "Invalid CSRF token"
           },
           "500": {
             "description": "Store failure"
@@ -5546,7 +5546,7 @@
             "description": "Missing administrator session"
           },
           "403": {
-            "description": "Insufficient role or invalid CSRF token"
+            "description": "Invalid CSRF token"
           },
           "500": {
             "description": "Store failure"
