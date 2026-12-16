@@ -37,7 +37,19 @@ release.
 - Installer guide for administrators, with verification, repair, upgrade and
   removal. The removal steps explain that the data folder is kept.
 
+- Built-in Windows baseline in report mode with four checks:
+  `windows.firewall.enabled`, `windows.defender.realtime`,
+  `windows.disk.protected` and `windows.update.restart`. The agent applies it
+  on a Windows computer when no local policy file exists. Every check reports
+  Unknown in this release because no native reader exists yet. Unknown is never
+  a pass. The status view shows each result with a local next step.
+
 ### Changed
+
+- Windows results no longer use the 24-hour grace period for Unknown or Error
+  checks, and they no longer score 100 without an assessed check. A Windows
+  computer with no assessed check is at risk and has score 0. Linux results
+  are unchanged.
 
 - Removing the Windows agent keeps `%ProgramData%\Zorva`, which holds the
   device identity, the last policy and unsent reports. The installer never

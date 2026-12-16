@@ -16,6 +16,10 @@ Run `zorva-cli status` to see this information again.
 If the service is unavailable, ask your administrator to check `ZorvaAgent`.
 An empty list of checks does not mean that your computer complies with policy.
 
+Zorva checks four Windows settings: the firewall, Microsoft Defender real-time protection, encryption of the system
+drive, and a pending restart for updates. In this release Zorva cannot read these settings yet, so each check shows
+Unknown. Unknown is not a pass. Open Windows Security to check each setting. The status view lists the next step for each check.
+
 ## Remove Zorva from a Windows computer
 
 Removing the agent does not delete its data. The device identity, the last policy

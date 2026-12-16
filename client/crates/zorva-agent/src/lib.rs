@@ -57,6 +57,7 @@ use chrono::{DateTime, Utc};
 use identity::DeviceIdentityStore;
 #[cfg(windows)]
 pub mod windows_acl;
+pub mod windows_baseline;
 #[cfg(windows)]
 pub mod windows_host;
 #[cfg(windows)]
@@ -428,11 +429,10 @@ impl ServiceState {
             device_id,
             persisted,
         );
-        if api_url.is_none()
-            && active_bundle.is_none()
-            && let Some(policy) = &config.local_policy
-        {
-            initial_spec.clone_from(policy);
+        if api_url.is_none() && active_bundle.is_none() {
+            // A local policy file is authoritative. Without one, Windows starts with the baseline.
+            initial_spec =
+                windows_baseline::standalone_spec(config.local_policy.as_ref(), config.platform);
         }
 
         let cached_checks = persisted
@@ -531,6 +531,12 @@ impl ServiceState {
             check_engine.register(Arc::new(surface_provider::SurfaceCheckProvider));
             check_engine.register(Arc::new(backup_provider::BackupCheckProvider));
             check_engine.register(Arc::new(integrity_provider::IntegrityCheckProvider));
+        }
+        // The Windows baseline is the only provider set that runs on a Windows host.
+        if host::runs_windows_baseline(config.platform) {
+            check_engine.register(Arc::new(windows_baseline::WindowsBaselineProvider::new(
+                Arc::new(windows_baseline::NativeEvidence),
+            )));
         }
 
         let state = Self {
@@ -721,12 +727,14 @@ impl ServiceState {
             .filter(|result| !excepted.contains(&result.check_id))
             .cloned()
             .collect();
-        let check_state = compute_device_state(&scored_results);
+        let base_state = compute_device_state(&scored_results);
 
         let mut guard = self.inner.write().await;
         if guard.device.spec != spec {
             return report;
         }
+        let check_state =
+            recorded_state(guard.device.platform, base_state, &check_results, &excepted);
         guard.evaluated_checks = Some(spec.checks);
         guard.check_results_fresh = true;
         guard
@@ -2077,6 +2085,20 @@ async fn build_local_checks_response(state: &ServiceState) -> zorva_ipc::LocalCh
     local_checks_from_state(state, &guard)
 }
 
+/// Device state stored for a recorded evaluation. Windows results follow the baseline rules.
+fn recorded_state(
+    platform: Platform,
+    base_state: DeviceState,
+    results: &[zorva_core::CheckResult],
+    excepted: &std::collections::BTreeSet<zorva_core::CheckId>,
+) -> DeviceState {
+    if platform == Platform::Windows {
+        windows_baseline::assess(base_state, 0, results, excepted).0
+    } else {
+        base_state
+    }
+}
+
 fn local_checks_from_state(
     state: &ServiceState,
     guard: &InnerState,
@@ -2096,7 +2118,7 @@ fn local_checks_from_state(
         .min()
         .unwrap_or(guard.device.status.last_seen);
     let excepted = active_local_exceptions(&guard.device.spec.checks, Utc::now());
-    let (computed_state, score) = zorva_core::compute_device_compliance(
+    let (computed_state, computed_score) = zorva_core::compute_device_compliance(
         &results,
         &severities,
         &excepted,
@@ -2104,9 +2126,15 @@ fn local_checks_from_state(
         Utc::now(),
         7,
     );
+    // Windows results follow the stricter baseline rules. Other platforms keep RFC-0002 § 8.
+    let (scored_state, score) = if guard.device.platform == Platform::Windows {
+        windows_baseline::assess(computed_state, computed_score, &results, &excepted)
+    } else {
+        (computed_state, computed_score)
+    };
     zorva_ipc::LocalChecksResponse {
         state: if results_ready {
-            computed_state
+            scored_state
         } else {
             DeviceState::Stale
         },
@@ -2424,7 +2452,11 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.management_bootstrap = None;
         guard.active_bundle = None;
         guard.client_cert = None;
-        guard.replace_spec(state.local_policy.clone().unwrap_or_default());
+        let platform = guard.device.platform;
+        guard.replace_spec(windows_baseline::standalone_spec(
+            state.local_policy.as_ref(),
+            platform,
+        ));
         guard.device.enrollment = EnrollmentState::Revoked;
         guard.device.status.applied_policy_sequence = None;
         guard.device.status.facts.remove("cert_serial");
@@ -2756,9 +2788,12 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
             protection_state,
             protection_summary,
             mesh_state: Some(mesh_state),
+            // A Windows evaluation with no results is not a complete assessment.
             check_results_complete: Some(
                 guard.check_results_fresh
-                    && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks),
+                    && guard.evaluated_checks.as_ref() == Some(&guard.device.spec.checks)
+                    && (guard.device.platform != Platform::Windows
+                        || !guard.device.status.check_results.is_empty()),
             ),
             check_policy_fingerprint: guard
                 .evaluated_checks
@@ -3512,6 +3547,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create test directory");
         let path = dir.join("state.json");
         let config = ServiceConfig {
+            // This test checks the Linux cache rules, where an empty evaluation is complete.
+            platform: Platform::Fedora,
             state_path: Some(path.clone()),
             local_policy: Some(
                 serde_json::from_str(
@@ -3576,7 +3613,7 @@ mod tests {
 
         let changed = ServiceState::with_persisted_state(
             &ServiceConfig {
-                local_policy: None,
+                local_policy: Some(DeviceSpec::default()),
                 ..config
             },
             Some(&saved),
@@ -4691,6 +4728,7 @@ mod tests {
         let state_path = temp_dir.join("state.json");
 
         let pre_state = test_state(&ServiceConfig {
+            platform: Platform::Fedora,
             state_path: Some(state_path.clone()),
             trusted_policy_keys: vec![signing_key.public_key()],
             ..ServiceConfig::default()
@@ -4730,6 +4768,7 @@ mod tests {
         .await;
 
         let state = test_state(&ServiceConfig {
+            platform: Platform::Fedora,
             api_url: Some(api_url),
             management_ca: Some(management_ca),
             state_path: Some(state_path),
@@ -5147,7 +5186,11 @@ mod tests {
 
         let mut engine = checks::CheckEngine::default();
         engine.register(Arc::new(StubProvider));
-        let state = ServiceState::new(&ServiceConfig::default()).with_check_engine(engine);
+        let state = ServiceState::new(&ServiceConfig {
+            platform: Platform::Fedora,
+            ..ServiceConfig::default()
+        })
+        .with_check_engine(engine);
         {
             let mut guard = state.inner.write().await;
             guard.device.spec.checks.push(zorva_core::ResolvedCheck {
@@ -5697,7 +5740,16 @@ mod platform_gate_tests {
         assert!(open_protection_store(&config).unwrap().is_none());
         let state = ServiceState::new(&config);
 
-        assert_eq!(state.check_engine.catalog(), &[]);
+        // Windows registers only the built-in baseline (on a Windows host) and never a Linux check.
+        let expected = if cfg!(windows) { 4 } else { 0 };
+        assert_eq!(state.check_engine.catalog().len(), expected);
+        assert!(
+            state
+                .check_engine
+                .catalog()
+                .iter()
+                .all(|d| d.area == "windows")
+        );
         assert!(state.mesh.is_none());
         assert!(!state.collect_packages);
         assert!(!state.apply_package_remediation);
@@ -5826,5 +5878,118 @@ mod startup_identity_tests {
             "not-a-sealed-key"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod windows_rules_tests {
+    use super::*;
+    use zorva_core::CheckStatus;
+
+    fn checks_policy(ids: &[&str]) -> DeviceSpec {
+        let checks: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({"check_id": id, "mode": "report"}))
+            .collect();
+        serde_json::from_value(serde_json::json!({ "checks": checks })).expect("check policy")
+    }
+
+    fn state_for(platform: Platform, policy: Option<DeviceSpec>) -> ServiceState {
+        ServiceState::new(&ServiceConfig {
+            platform,
+            local_policy: policy,
+            ..ServiceConfig::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn linux_unknown_check_keeps_the_rfc_grace_period() {
+        // Linux is unchanged: a fresh Unknown result is still within the 24-hour grace period.
+        let state = state_for(
+            Platform::Fedora,
+            Some(checks_policy(&["windows.firewall.enabled"])),
+        );
+        state.reconcile_now().await;
+        let response = build_local_checks_response(&state).await;
+        assert_eq!(response.results[0].status, CheckStatus::Unknown);
+        assert_eq!(response.state, DeviceState::Compliant);
+    }
+
+    #[tokio::test]
+    async fn windows_unknown_check_is_at_risk_in_the_status_and_the_record() {
+        let state = state_for(
+            Platform::Windows,
+            Some(checks_policy(&["windows.firewall.enabled"])),
+        );
+        state.reconcile_now().await;
+        let response = build_local_checks_response(&state).await;
+        assert_eq!(response.results[0].status, CheckStatus::Unknown);
+        assert_eq!(
+            response.state,
+            DeviceState::AtRisk,
+            "an unresolved Windows check gets no grace period"
+        );
+        assert_eq!(response.score, 0);
+
+        let guard = state.inner.read().await;
+        assert_eq!(guard.device.status.state, DeviceState::AtRisk);
+        assert!(!guard.device.status.compliant);
+    }
+
+    #[tokio::test]
+    async fn windows_empty_assessment_is_not_compliant_and_scores_zero() {
+        let state = state_for(Platform::Windows, Some(DeviceSpec::default()));
+        state.reconcile_now().await;
+        let response = build_local_checks_response(&state).await;
+        assert_eq!(response.results.len(), 0);
+        assert_eq!(response.state, DeviceState::AtRisk);
+        assert_eq!(response.score, 0, "RFC scoring gives 100 for no weight");
+
+        let (payload, _, _) = build_sync_payload(&state).await;
+        assert!(!payload.status.compliant);
+        assert_eq!(
+            payload.status.check_results_complete,
+            Some(false),
+            "an empty Windows evaluation is not sent as a complete assessment"
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_empty_assessment_keeps_the_rfc_scoring() {
+        let state = state_for(Platform::Fedora, None);
+        state.reconcile_now().await;
+        let response = build_local_checks_response(&state).await;
+        assert_eq!(response.state, DeviceState::Compliant);
+        assert_eq!(response.score, 100);
+        let (payload, _, _) = build_sync_payload(&state).await;
+        assert!(payload.status.compliant);
+        assert_eq!(payload.status.check_results_complete, Some(true));
+    }
+
+    #[tokio::test]
+    async fn status_view_shows_results_and_next_steps_without_provider_text() {
+        let state = state_for(
+            Platform::Windows,
+            Some(checks_policy(&[
+                "windows.firewall.enabled",
+                "updates.automatic_enabled",
+            ])),
+        );
+        state.reconcile_now().await;
+        let snapshot = windows_status::snapshot(&state).await;
+        assert_eq!(snapshot.results.state, DeviceState::AtRisk);
+        assert_eq!(snapshot.results.checks.total, 2);
+        let lines = &snapshot.results.checks.items;
+        assert!(
+            lines.iter().all(|line| line.next_step.is_some()),
+            "every result has a local next step: {lines:?}"
+        );
+        // Only built-in checks show a summary. The other check has no summary text.
+        let other = lines
+            .iter()
+            .find(|line| line.check_id.as_str() == "updates.automatic_enabled")
+            .expect("line for the other check");
+        assert_eq!(other.summary, None);
+        assert_eq!(other.status, CheckStatus::Unknown);
     }
 }

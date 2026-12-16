@@ -1,0 +1,267 @@
+//! Shared Windows baseline definitions and scoring for the client and server.
+
+use crate::{
+    CheckDefinition, CheckId, CheckMode, CheckPack, CheckResult, CheckStatus, DeviceState,
+    PackEntry, RemediationKind, ResolvedCheck, Severity,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Built-in pack identifier shown by the status view.
+pub const PACK_ID: &str = "windows-baseline";
+/// Version of the built-in pack.
+pub const PACK_VERSION: &str = "1.0.0";
+/// Firewall profiles must all be on.
+pub const FIREWALL_ENABLED: &str = "windows.firewall.enabled";
+/// Defender real-time protection must be on with current signatures.
+pub const DEFENDER_REALTIME: &str = "windows.defender.realtime";
+/// The system volume must be protected and encrypted.
+pub const DISK_PROTECTED: &str = "windows.disk.protected";
+/// No restart may be pending for installed updates.
+pub const UPDATE_RESTART: &str = "windows.update.restart";
+
+/// Largest signature age, in days, that still counts as current.
+pub const MAX_SIGNATURE_AGE_DAYS: u32 = 7;
+
+/// Windows editions. Only client editions can be assessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsEdition {
+    /// Windows Home.
+    Home,
+    /// Windows Pro.
+    Pro,
+    /// Windows Enterprise.
+    Enterprise,
+    /// Windows Education. Not qualified by this baseline.
+    Education,
+    /// Windows Server. Excluded from this baseline.
+    Server,
+    /// Windows in S mode. Excluded from this baseline.
+    SMode,
+    /// Any edition that the reader does not recognize.
+    Unrecognized,
+}
+
+/// Edition and build of the computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsHost {
+    /// Windows edition.
+    pub edition: WindowsEdition,
+    /// Windows build number, for example `19045` or `22631`.
+    pub build: u32,
+}
+
+/// Inclusive range of Windows build numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildRange {
+    /// Lowest build in the range.
+    pub min: u32,
+    /// Highest build in the range.
+    pub max: u32,
+}
+
+/// Editions and builds for which a check gives a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applicability {
+    /// Client editions that the check qualifies.
+    pub editions: &'static [WindowsEdition],
+    /// Build ranges that the check qualifies.
+    pub builds: &'static [BuildRange],
+}
+
+/// Qualified client editions: Home, Pro and Enterprise.
+const QUALIFIED_EDITIONS: &[WindowsEdition] = &[
+    WindowsEdition::Home,
+    WindowsEdition::Pro,
+    WindowsEdition::Enterprise,
+];
+
+/// Qualified builds: Windows 10 22H2 (19045) and Windows 11 (22000 and later).
+const QUALIFIED_BUILDS: &[BuildRange] = &[
+    BuildRange {
+        min: 19045,
+        max: 19045,
+    },
+    BuildRange {
+        min: 22000,
+        max: u32::MAX,
+    },
+];
+
+/// Applicability shared by the four baseline checks.
+pub const BASELINE_APPLICABILITY: Applicability = Applicability {
+    editions: QUALIFIED_EDITIONS,
+    builds: QUALIFIED_BUILDS,
+};
+
+/// Static definition of one baseline check.
+#[derive(Debug, Clone, Copy)]
+pub struct BaselineCheck {
+    /// Stable check identifier.
+    pub id: &'static str,
+    /// Short English title.
+    pub title: &'static str,
+    /// Check description.
+    pub description: &'static str,
+    /// Severity of a failure.
+    pub severity: Severity,
+    /// Editions and builds for which the check gives a result.
+    pub applicability: Applicability,
+    /// Generic next step shown in the catalog.
+    pub remediation: &'static str,
+}
+
+/// The four baseline checks. Each one is report-only.
+pub const BASELINE_CHECKS: [BaselineCheck; 4] = [
+    BaselineCheck {
+        id: FIREWALL_ENABLED,
+        title: "Windows Firewall is on",
+        description: "Every firewall profile (Domain, Private and Public) filters traffic.",
+        severity: Severity::High,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Turn on the firewall for each profile in Windows Security.",
+    },
+    BaselineCheck {
+        id: DEFENDER_REALTIME,
+        title: "Defender real-time protection is on",
+        description: "Microsoft Defender runs real-time protection with current signatures.",
+        severity: Severity::High,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Turn on real-time protection and update protection in Windows Security.",
+    },
+    BaselineCheck {
+        id: DISK_PROTECTED,
+        title: "System volume is protected",
+        description: "The system volume has protection on and encryption has finished.",
+        severity: Severity::High,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Turn on device encryption for the system volume in Windows Settings.",
+    },
+    BaselineCheck {
+        id: UPDATE_RESTART,
+        title: "No update restart is pending",
+        description: "Windows Update reports no restart that finishes installed updates.",
+        severity: Severity::Medium,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Restart this computer when Windows Update asks for it.",
+    },
+];
+
+/// Returns `true` when `id` names one of the four baseline checks.
+#[must_use]
+pub fn is_baseline_check(id: &CheckId) -> bool {
+    BASELINE_CHECKS.iter().any(|check| check.id == id.as_str())
+}
+
+/// Returns the catalog definitions of the baseline checks.
+#[must_use]
+pub fn definitions() -> Vec<CheckDefinition> {
+    BASELINE_CHECKS
+        .iter()
+        .filter_map(|check| {
+            Some(CheckDefinition {
+                id: CheckId::parse(check.id).ok()?,
+                title: check.title.to_owned(),
+                description: check.description.to_owned(),
+                area: "windows".to_owned(),
+                severity: check.severity,
+                default_mode: CheckMode::Report,
+                remediation_kind: RemediationKind::Manual,
+                remediation_hint: check.remediation.to_owned(),
+                requires_confirmation: false,
+                reboot_required: false,
+                params: Vec::new(),
+                references: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+/// Windows assignments stay separate from the Linux pack list.
+#[must_use]
+pub fn report_pack() -> CheckPack {
+    CheckPack {
+        id: PACK_ID.to_owned(),
+        name: "Windows baseline".to_owned(),
+        description: "Report firewall, antivirus, disk protection and pending restarts.".to_owned(),
+        version: PACK_VERSION.to_owned(),
+        entries: definitions()
+            .into_iter()
+            .map(|def| PackEntry {
+                check_id: def.id,
+                mode: def.default_mode,
+                params: BTreeMap::new(),
+            })
+            .collect(),
+    }
+}
+
+/// Resolves the built-in report pack for standalone use.
+#[must_use]
+pub fn default_checks() -> Vec<ResolvedCheck> {
+    report_pack()
+        .entries
+        .into_iter()
+        .map(|entry| ResolvedCheck {
+            check_id: entry.check_id,
+            mode: entry.mode,
+            params: entry.params,
+            auto_confirm: false,
+            confirmed: false,
+            opt_in_fix: false,
+            settings_key: None,
+            excepted_until: None,
+        })
+        .collect()
+}
+
+/// Applies the Windows rules to a computed device state and score.
+///
+/// The RFC-0002 § 8 scoring gives a 24-hour grace to `Unknown` and `Error`, and
+/// gives a score of 100 when there is no weight. Windows does neither:
+/// - A check that is not resolved (`Unknown` or `Error`, not excepted) is at risk at once.
+/// - With no assessed check (no `Pass`, `Fail` or excepted result), the device is
+///   at risk and its score is 0.
+///
+/// `Pass` and `Fail` results, and excepted results, count as assessed.
+/// Other platforms do not use this function.
+#[must_use]
+pub fn assess(
+    base_state: DeviceState,
+    base_score: u8,
+    results: &[CheckResult],
+    excepted: &BTreeSet<CheckId>,
+) -> (DeviceState, u8) {
+    let mut assessed: u32 = 0;
+    let mut unresolved = false;
+    for result in results {
+        if result.mode == CheckMode::Off || result.status == CheckStatus::NotApplicable {
+            continue;
+        }
+        let accepted = excepted.contains(&result.check_id);
+        match result.status {
+            CheckStatus::Pass | CheckStatus::Fail => assessed = assessed.saturating_add(1),
+            CheckStatus::Unknown | CheckStatus::Error if accepted => {
+                assessed = assessed.saturating_add(1);
+            }
+            CheckStatus::Unknown | CheckStatus::Error => unresolved = true,
+            CheckStatus::NotApplicable => {}
+        }
+    }
+    if assessed == 0 {
+        let state = match base_state {
+            DeviceState::Stale => DeviceState::Stale,
+            DeviceState::NonCompliant => DeviceState::NonCompliant,
+            DeviceState::Compliant | DeviceState::AtRisk => DeviceState::AtRisk,
+        };
+        return (state, 0);
+    }
+    if unresolved {
+        let state = match base_state {
+            DeviceState::Stale => DeviceState::Stale,
+            DeviceState::NonCompliant => DeviceState::NonCompliant,
+            DeviceState::Compliant | DeviceState::AtRisk => DeviceState::AtRisk,
+        };
+        return (state, base_score);
+    }
+    (base_state, base_score)
+}
