@@ -118,7 +118,7 @@ fn facts_lines(text: &mut String, facts: &ProfileFacts) {
 pub(crate) fn render_review(review: &EnableReview) -> String {
     let profile = review.facts.profile;
     let mut text = String::new();
-    text.push_str("Firewall change review. Nothing changes in this release.\n\n");
+    text.push_str("Firewall change review. This review alone changes nothing.\n\n");
     let _ = writeln!(text, "Device:            {}", review.device_id.as_uuid());
     let _ = writeln!(text, "Profile:           {}", profile.label());
     if review.facts.active_enabled == Some(false) {
@@ -196,7 +196,7 @@ async fn wait_for_answer(
 }
 
 #[cfg(windows)]
-fn prompt_line(console: &mut impl BufRead, label: &str) -> Result<String, CliError> {
+pub(crate) fn prompt_line(console: &mut impl BufRead, label: &str) -> Result<String, CliError> {
     let mut stderr = std::io::stderr();
     let _ = write!(stderr, "{label}");
     let _ = stderr.flush();
@@ -212,6 +212,7 @@ fn prompt_line(console: &mut impl BufRead, label: &str) -> Result<String, CliErr
 #[cfg(windows)]
 pub(crate) struct Outcome {
     /// `approved` when the approval was recorded. Nothing else reaches this type.
+    pub grant: Option<(Box<EnableReview>, String)>,
     pub status: &'static str,
     /// Fixed text for the administrator.
     pub message: String,
@@ -265,6 +266,7 @@ pub(crate) async fn enable_through_mailbox(
     let _ = stderr.flush();
     if !request_approval {
         return Ok(Outcome {
+            grant: None,
             status: "preview",
             message: "Preview complete. Nothing changed.".into(),
         });
@@ -314,21 +316,53 @@ pub(crate) async fn enable_through_mailbox(
         }
     };
     match answer {
-        FirewallResponse::Approved { .. } => Ok(Outcome {
-            status: "approved",
-            message: format!(
-                "Local consent recorded for the {} profile. This release does not change the \
+        FirewallResponse::Approved {
+            approval,
+            profile: confirmed,
+            basis,
+        } if confirmed == profile
+            && review.facts.profile == profile
+            && review.outcome == (ReviewOutcome::Ready { basis }) =>
+        {
+            Ok(Outcome {
+                grant: Some((review, approval)),
+                status: "approved",
+                message: format!(
+                    "Local consent recorded for the {} profile. This review does not change the \
                  firewall, and the audit log records this approval.",
-                profile.label()
-            ),
-        }),
+                    profile.label()
+                ),
+            })
+        }
         FirewallResponse::Refused { detail, .. } | FirewallResponse::Failed { detail } => {
             Err(CliError::Firewall(detail))
         }
-        FirewallResponse::Review { .. } => Err(CliError::Firewall(
-            "The service answered with a review. Nothing was approved.".to_owned(),
-        )),
+        FirewallResponse::Approved { .. } | FirewallResponse::Review { .. } => {
+            Err(CliError::Firewall(
+                "The service answered with a review. Nothing was approved.".to_owned(),
+            ))
+        }
     }
+}
+
+#[cfg(windows)]
+pub(crate) async fn confirm_trial(
+    dir: &Path,
+    review: &EnableReview,
+    approval: &str,
+    remaining: Duration,
+) -> bool {
+    let request = FirewallRequest::ConfirmTrial {
+        approval: approval.to_owned(),
+        review_digest: review.digest.clone(),
+        profile: review.facts.profile,
+    };
+    let Ok(id) = write_request(dir, &request) else {
+        return false;
+    };
+    matches!(wait_for_answer(dir, &id, remaining.min(Duration::from_secs(110))).await,
+        Ok(FirewallResponse::Approved { approval: issued, profile, basis: ApprovalBasis::LocalConsentAndManagedAuthorization })
+            if issued == approval && profile == review.facts.profile)
 }
 
 #[cfg(test)]
@@ -384,7 +418,7 @@ mod tests {
             facts(FirewallProfile::Private),
         );
         let text = render_review(&review);
-        assert!(text.contains("Nothing changes in this release."));
+        assert!(text.contains("This review alone changes nothing."));
         assert!(text.contains("Profile:           Private"));
         assert!(text.contains("off -> on"));
         assert!(text.contains("4 enabled inbound allow rules"));

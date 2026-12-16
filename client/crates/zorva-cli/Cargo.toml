@@ -17,6 +17,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 uuid.workspace = true
 zorva-core.workspace = true

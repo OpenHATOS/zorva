@@ -151,85 +151,8 @@ $update = Get-Section {
 @{ host = $hostInfo; firewall = $firewall; defender = $defender; disk = $disk; update = $update } | ConvertTo-Json -Compress -Depth 4
 ";
 
-/// Read-only script for the firewall enable review. It is separate from [`SCRIPT`], so a
-/// slow firewall query never delays or fails the baseline snapshot. It prints only the section
-/// object. It changes no firewall setting, rule or policy.
 #[cfg(any(windows, test))]
-const FIREWALL_CONTROL_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-function Get-Section([scriptblock]$read) {
-    try {
-        & $read
-    } catch {
-        # E_ACCESSDENIED
-        if ($_.Exception.HResult -eq -2147024891) {
-            return @{ error = 'denied' }
-        }
-        # REGDB_E_CLASSNOTREG: the COM class is not registered on this computer
-        if ($_.Exception.HResult -eq -2147221164) {
-            return @{ error = 'missing' }
-        }
-        return @{ error = 'failed' }
-    }
-}
-$firewallControl = Get-Section {
-    # Reads only. It never changes a firewall setting, a rule or a policy.
-    $policy = New-Object -ComObject HNetCfg.FwPolicy2
-    $initialMask = $policy.CurrentProfileTypes
-    $initialState = $policy.LocalPolicyModifyState
-    $activeRows = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
-    $persistentRows = @(Get-NetFirewallProfile -PolicyStore PersistentStore)
-    $inboundRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
-    # Windows creates enrollment registry entries even on unmanaged Home computers.
-    # Ask only for registration state. Do not request a user principal name.
-    Add-Type -Namespace Zorva -Name Management -MemberDefinition @'
-[System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
-[System.Runtime.InteropServices.DllImport("MDMRegistration.dll", ExactSpelling=true)]
-public static extern int IsDeviceRegisteredWithManagement(out int registered, uint length, System.IntPtr upn);
-'@
-    $registered = 0
-    $result = [Zorva.Management]::IsDeviceRegisteredWithManagement([ref]$registered, 0, [IntPtr]::Zero)
-    if ($result -ne 0) { throw 'Unknown management state' }
-    $mdmEnrolled = ($registered -ne 0)
-    $computer = Get-CimInstance -ClassName Win32_ComputerSystem -Property PartOfDomain -ErrorAction Stop
-    if ($null -eq $computer.PartOfDomain -or $null -eq $policy.CurrentProfileTypes -or $null -eq $policy.LocalPolicyModifyState) { throw 'Incomplete policy' }
-    $gpoNames = @{ Domain = 'DomainProfile'; Private = 'StandardProfile'; Public = 'PublicProfile' }
-    $profilesOut = @()
-    foreach ($name in @('Domain', 'Private', 'Public')) {
-        $activeRow = $activeRows | Where-Object { [string]$_.Name -eq $name } | Select-Object -First 1
-        $persistentRow = $persistentRows | Where-Object { [string]$_.Name -eq $name } | Select-Object -First 1
-        $activeValue = $null
-        if ($activeRow) { $activeValue = [string]$activeRow.Enabled }
-        $persistentValue = $null
-        if ($persistentRow) { $persistentValue = [string]$persistentRow.Enabled }
-        $gpoPath = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\' + $gpoNames[$name]
-        $gpoControlled = $false
-        if (Test-Path -LiteralPath $gpoPath) {
-            $gpoControlled = [bool](@((Get-ItemProperty -LiteralPath $gpoPath).PSObject.Properties.Name) -contains 'EnableFirewall')
-        }
-        $ruleCount = @($inboundRules | Where-Object { ([string]$_.Profile) -match ('Any|' + $name) }).Count
-        $profilesOut += @{
-            name = $name
-            active = $activeValue
-            persistent = $persistentValue
-            gpo = $gpoControlled
-            inbound_allow_rules = $ruleCount
-        }
-    }
-    if ($null -eq $initialMask -or $null -eq $initialState -or
-        $initialState -ne $policy.LocalPolicyModifyState -or $initialMask -ne $policy.CurrentProfileTypes) {
-        throw 'Network profile changed during review'
-    }
-    @{
-        current_profile_types = [int]$initialMask
-        local_policy_modify = [int]$initialState
-        domain_joined = [bool]$computer.PartOfDomain
-        other_management = $mdmEnrolled
-        profiles = $profilesOut
-    }
-}
-$firewallControl | ConvertTo-Json -Compress -Depth 5
-"#;
+use zorva_core::windows_firewall_change::FIREWALL_CONTROL_SCRIPT;
 
 /// Typed result of one reader run. Each probe has its own observation or gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -835,17 +758,7 @@ pub(crate) fn replace_durable(
     temp: tempfile::NamedTempFile,
     path: &std::path::Path,
 ) -> std::io::Result<()> {
-    const REPLACE: &str = r#"
-$ErrorActionPreference = 'Stop'
-Add-Type -Namespace Zorva -Name FileCommit -MemberDefinition @'
-[System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
-[System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling=true, CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
-public static extern bool MoveFileExW(string source, string destination, uint flags);
-'@
-# MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-if (-not [Zorva.FileCommit]::MoveFileExW($env:ZORVA_TEMP_PATH, $env:ZORVA_FINAL_PATH, 9)) { exit 1 }
-'committed'
-"#;
+    use zorva_core::windows_firewall_change::REPLACE_DURABLE as REPLACE;
     temp.as_file().sync_all()?;
     let source = temp.into_temp_path();
     let output = run_with_paths(

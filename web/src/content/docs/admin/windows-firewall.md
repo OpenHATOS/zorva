@@ -1,6 +1,6 @@
 ---
 title: Review a Windows Firewall change
-description: Review what turning on one Windows Firewall profile would change, confirm it on the console, and read the audit record. This release records consent and does not change the firewall.
+description: Review what turning on one Windows Firewall profile would change, confirm it on the console, and read the audit record. Use a separate trial with automatic recovery to enable one profile.
 sidebar:
   order: 6
 ---
@@ -8,10 +8,9 @@ sidebar:
 Use this guide to review a change to a Windows Firewall profile. The review shows the current
 state, the risk for remote access and the approvals that the change needs. Each request covers one profile.
 
-:::note[This release does not change the firewall]
-In this release, a confirmed review records your local consent in the audit log. It does not
-turn on the profile. Zorva changes the firewall only in a later release, after a tested rollback
-is available. Until then, every confirmation is a record, not a change.
+:::caution[Keep local access]
+The review command records consent only. The separate trial can disconnect remote sessions.
+Use a disposable test computer with local access. Do not upgrade or remove Zorva during a trial.
 :::
 
 ## Before you start
@@ -100,6 +99,71 @@ Keep the review and response private. A new review needs a new signature.
 A confirmation is refused when the firewall state changes after the review, even if the change
 would still be allowed. Run the review again after any change to the profile.
 
+## Trial with automatic recovery
+
+Use a trial when you want to turn on one profile and keep it on only after you check it. The trial
+is separate from the review and needs its own explicit command. It does not change the
+report-only baseline.
+
+```text
+zorva-cli firewall-trial enable public
+```
+
+Use the installed CLI in an elevated console. This trial requires Windows on drive C and the default MSI paths.
+The local service checks the profile and records consent. The trial reads the profile again before the write.
+Standalone computers need no network connection.
+
+Before any write, Zorva does the following:
+
+- It saves the previous values of the profile in a journal.
+- It schedules two Windows tasks that run recovery. The first runs at every start. The second runs
+  at the deadline and repeats each minute for one hour. Both run the installed `zorva-cli.exe` with
+  the arguments `firewall-trial recover-due`.
+
+Zorva then turns the profile on in the persistent store and reads the active store to check the
+result. The console shows a code. Type it within five minutes to keep the change.
+
+If you do not type the code in time, if you restart the computer first, or if the console stops,
+Zorva turns the profile back to its previous value. It changes only the value that it wrote. If
+someone changed the profile after the trial, Zorva keeps that change and writes nothing.
+
+The trial data is in `C:\Program Files\Zorva\firewall-trial`. Only administrators and SYSTEM can
+use it. Zorva creates this folder only when it is missing. If the folder already exists, Zorva checks
+its owner and access, and it does not change them. A link or a reparse point at any trial path stops
+the trial before it writes anything.
+
+An enrolled computer requires the signed approval above. After you type the code, Zorva starts a new
+authenticated sync. It sends the profile name and trial state. The same manager must return a newer
+signed policy before the deadline. Otherwise Zorva starts recovery. A domain join, Group Policy or
+another MDM provider blocks the trial.
+
+If Windows cannot read the profile, the service leaves recovery pending. Check the profile locally.
+The scheduled tasks retry every minute for up to one hour. A later boot also triggers recovery.
+A write that sets the same value again cannot be distinguished from the original write.
+
+### Recovery by hand
+
+To revert an unconfirmed trial now, run the following command in an elevated console.
+
+```text
+zorva-cli firewall-trial recover
+```
+
+If the result says the profile could not be verified, check the profile with
+`Get-NetFirewallProfile` and correct it. Zorva does not guess.
+
+### Suspension
+
+Two trials that end in recovery suspend new trials. A confirmed trial resets the count. After you
+check the computer, clear the suspension.
+
+```text
+zorva-cli firewall-trial clear-suspension
+```
+
+Each trial writes an event line to `trial.log` in the trial folder. The line never contains the typed
+code.
+
 ## Audit record
 
 Every confirmation and every refused review is written to the audit log before the answer is
@@ -119,5 +183,4 @@ cannot start a change.
 ## Remove the review
 
 A review is held in the service's memory only. It is removed when you confirm it, when it expires,
-or when the service stops. Nothing is written to the firewall, so there is nothing to undo in this
-release.
+or when the service stops. To end an active trial, use the recovery command above.
