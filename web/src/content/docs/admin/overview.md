@@ -1170,7 +1170,16 @@ existing interface. Recovery pauses while host isolation is active. Check the
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the
-code stays usable for a retry. The server requests termination of a peer command
+code stays usable for a retry. The packaged `mdm-api` systemd unit runs as a
+dynamic user without `CAP_NET_ADMIN`, so it cannot modify a host WireGuard
+interface with its default settings. A container also needs access to the host
+network namespace and the necessary network administration privilege to modify
+a host interface. Granting that privilege gives the server broad control over
+the host network. With the default unit, automatic peer provisioning is not
+available; leaving `ZORVA_WIREGUARD_INTERFACE` unset requires a separate method
+to add peers.
+
+The server requests termination of a peer command
 that runs longer than ten seconds. A timeout can leave the peer changed even though enrollment
 failed. Check the server interface and resolve any conflict before a retry.
 Without the setting, add the returned public key and address to the server
