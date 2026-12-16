@@ -29,6 +29,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Datelike, Utc};
 use serde::Deserialize;
 use zorva_core::windows_baseline::{WindowsEdition, WindowsHost};
+use zorva_core::windows_firewall_change::{LocalPolicyModify, ProfileFacts};
 use zorva_core::{AGENT_PROTOCOL_VERSION, AgentDetails, CAPABILITY_CHECKS_EVALUATE, Platform};
 
 use crate::windows_baseline::{
@@ -150,6 +151,76 @@ $update = Get-Section {
 @{ host = $hostInfo; firewall = $firewall; defender = $defender; disk = $disk; update = $update } | ConvertTo-Json -Compress -Depth 4
 ";
 
+/// Read-only script for the firewall enable review. It is separate from [`SCRIPT`], so a
+/// slow firewall query never delays or fails the baseline snapshot. It prints only the section
+/// object. It changes no firewall setting, rule or policy.
+#[cfg(any(windows, test))]
+const FIREWALL_CONTROL_SCRIPT: &str = r"
+$ErrorActionPreference = 'Stop'
+function Get-Section([scriptblock]$read) {
+    try {
+        & $read
+    } catch {
+        # E_ACCESSDENIED
+        if ($_.Exception.HResult -eq -2147024891) {
+            return @{ error = 'denied' }
+        }
+        # REGDB_E_CLASSNOTREG: the COM class is not registered on this computer
+        if ($_.Exception.HResult -eq -2147221164) {
+            return @{ error = 'missing' }
+        }
+        return @{ error = 'failed' }
+    }
+}
+$firewallControl = Get-Section {
+    # Reads only. It never changes a firewall setting, a rule or a policy.
+    $policy = New-Object -ComObject HNetCfg.FwPolicy2
+    $activeRows = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
+    $persistentRows = @(Get-NetFirewallProfile -PolicyStore PersistentStore)
+    $inboundRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
+    $mdmEnrolled = $false
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Enrollments') {
+        foreach ($enrollment in @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Enrollments' -ErrorAction Stop)) {
+            $provider = (Get-ItemProperty -LiteralPath $enrollment.PSPath -ErrorAction Stop).ProviderID
+            if ($provider) { $mdmEnrolled = $true }
+        }
+    }
+    $computer = Get-CimInstance -ClassName Win32_ComputerSystem -Property PartOfDomain -ErrorAction Stop
+    if ($null -eq $computer.PartOfDomain -or $null -eq $policy.CurrentProfileTypes -or $null -eq $policy.LocalPolicyModifyState) { throw 'Incomplete policy' }
+    $gpoNames = @{ Domain = 'DomainProfile'; Private = 'StandardProfile'; Public = 'PublicProfile' }
+    $profilesOut = @()
+    foreach ($name in @('Domain', 'Private', 'Public')) {
+        $activeRow = $activeRows | Where-Object { [string]$_.Name -eq $name } | Select-Object -First 1
+        $persistentRow = $persistentRows | Where-Object { [string]$_.Name -eq $name } | Select-Object -First 1
+        $activeValue = $null
+        if ($activeRow) { $activeValue = [string]$activeRow.Enabled }
+        $persistentValue = $null
+        if ($persistentRow) { $persistentValue = [string]$persistentRow.Enabled }
+        $gpoPath = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsFirewall\' + $gpoNames[$name]
+        $gpoControlled = $false
+        if (Test-Path -LiteralPath $gpoPath) {
+            $gpoControlled = [bool](@((Get-ItemProperty -LiteralPath $gpoPath).PSObject.Properties.Name) -contains 'EnableFirewall')
+        }
+        $ruleCount = @($inboundRules | Where-Object { ([string]$_.Profile) -match ('Any|' + $name) }).Count
+        $profilesOut += @{
+            name = $name
+            active = $activeValue
+            persistent = $persistentValue
+            gpo = $gpoControlled
+            inbound_allow_rules = $ruleCount
+        }
+    }
+    @{
+        current_profile_types = [int]$policy.CurrentProfileTypes
+        local_policy_modify = [int]$policy.LocalPolicyModifyState
+        domain_joined = [bool]$computer.PartOfDomain
+        other_management = $mdmEnrolled
+        profiles = $profilesOut
+    }
+}
+$firewallControl | ConvertTo-Json -Compress -Depth 5
+";
+
 /// Typed result of one reader run. Each probe has its own observation or gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSnapshot {
@@ -249,6 +320,29 @@ struct RawSnapshot {
     defender: Section<RawDefender>,
     disk: Section<RawDisk>,
     update: Section<RawUpdate>,
+}
+
+/// Read-only facts for the firewall enable review. Every value is optional.
+#[derive(Deserialize)]
+struct RawFirewallControl {
+    /// `CurrentProfileTypes` mask: Domain 0x1, Private 0x2, Public 0x4.
+    current_profile_types: Option<u32>,
+    /// `LocalPolicyModifyState` value: 0 allowed, 1 Group Policy override, 2 inbound blocked.
+    local_policy_modify: Option<u32>,
+    domain_joined: Option<bool>,
+    other_management: Option<bool>,
+    profiles: Option<Vec<RawProfileControl>>,
+}
+
+#[derive(Deserialize)]
+struct RawProfileControl {
+    name: Option<String>,
+    /// `Enabled` text of the active store: `True`, `False` or `NotConfigured`.
+    active: Option<String>,
+    /// `Enabled` text of the persistent store.
+    persistent: Option<String>,
+    gpo: Option<bool>,
+    inbound_allow_rules: Option<u32>,
 }
 
 /// One section of the script output: its values, or the error that the script reported.
@@ -423,6 +517,97 @@ fn firewall_probe(raw: RawFirewall) -> Probe<Vec<FirewallProfileState>> {
             enabled: public,
         },
     ])
+}
+
+/// Parses the output of `FIREWALL_CONTROL_SCRIPT`. Text that is not the expected shape gives
+/// a failed gap for every profile.
+#[must_use]
+pub fn parse_firewall_control(text: &str) -> Probe<Vec<ProfileFacts>> {
+    match serde_json::from_str::<Section<RawFirewallControl>>(text) {
+        Ok(section_value) => section(section_value, firewall_control_probe),
+        Err(_) => Probe::Gap(EvidenceGap::Failed),
+    }
+}
+
+/// Reads the firewall facts for the enable review. It runs its own script, so it never shares
+/// the baseline snapshot and is never cached. Each review and each approval reads again.
+#[must_use]
+pub fn firewall_control() -> Probe<Vec<ProfileFacts>> {
+    read_firewall_control_device()
+}
+
+#[cfg(windows)]
+fn read_firewall_control_device() -> Probe<Vec<ProfileFacts>> {
+    match run_script(FIREWALL_CONTROL_SCRIPT) {
+        Ok(text) => parse_firewall_control(&text),
+        Err(()) => Probe::Gap(EvidenceGap::Failed),
+    }
+}
+
+/// This build is not Windows, so no firewall reader exists.
+#[cfg(not(windows))]
+fn read_firewall_control_device() -> Probe<Vec<ProfileFacts>> {
+    Probe::Gap(EvidenceGap::NotImplemented)
+}
+
+/// Maps the `Enabled` text of a store. Any other text, including `NotConfigured`, is unknown.
+fn stored_enabled(text: Option<&str>) -> Option<bool> {
+    match text {
+        Some("True") => Some(true),
+        Some("False") => Some(false),
+        _ => None,
+    }
+}
+
+fn local_policy_modify_from(value: u32) -> LocalPolicyModify {
+    match value {
+        0 => LocalPolicyModify::Allowed,
+        1 => LocalPolicyModify::GroupPolicyOverride,
+        2 => LocalPolicyModify::InboundBlocked,
+        _ => LocalPolicyModify::Unrecognized,
+    }
+}
+
+/// Builds one set of facts per profile. A missing profile row or a missing top-level value
+/// fails the whole section, so no profile gets a guessed value.
+fn firewall_control_probe(raw: RawFirewallControl) -> Probe<Vec<ProfileFacts>> {
+    let (Some(current), Some(domain_joined), Some(other), Some(rows)) = (
+        raw.current_profile_types,
+        raw.domain_joined,
+        raw.other_management,
+        raw.profiles,
+    ) else {
+        return Probe::Gap(EvidenceGap::Failed);
+    };
+    if rows.len() != 3 || current & !7 != 0 {
+        return Probe::Gap(EvidenceGap::Failed);
+    }
+    let local = raw.local_policy_modify.map(local_policy_modify_from);
+    let mut facts = Vec::with_capacity(3);
+    for profile in [
+        FirewallProfile::Domain,
+        FirewallProfile::Private,
+        FirewallProfile::Public,
+    ] {
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.name.as_deref() == Some(profile.label()))
+        else {
+            return Probe::Gap(EvidenceGap::Failed);
+        };
+        facts.push(ProfileFacts {
+            profile,
+            active_enabled: stored_enabled(row.active.as_deref()),
+            persistent_enabled: stored_enabled(row.persistent.as_deref()),
+            // A domain join is management by the domain, so it counts as Group Policy control.
+            group_policy_controlled: row.gpo.map(|gpo| gpo || domain_joined),
+            other_management: Some(other),
+            is_current_profile: Some(current & profile.profile_bit() != 0),
+            local_policy_modify: local,
+            inbound_allow_rules: row.inbound_allow_rules,
+        });
+    }
+    Probe::Observed(facts)
 }
 
 fn defender_probe(raw: RawDefender) -> Probe<DefenderState> {
@@ -1522,5 +1707,192 @@ mod agent_identity_tests {
         assert_eq!(details.edition, None);
         assert_eq!(details.build, Some(19044));
         assert_eq!(details.validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod firewall_control_tests {
+    use super::*;
+
+    /// Healthy baseline sections. The firewall probe is separate and is not part of them.
+    const BASE: &str = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":1},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
+
+    /// A control section with every profile consistent, Private current and no domain join.
+    fn consistent(profiles: &str) -> String {
+        format!(
+            r#"{{"current_profile_types":2,"local_policy_modify":0,"domain_joined":false,"other_management":false,"profiles":{profiles}}}"#
+        )
+    }
+
+    fn rows(active: &str, persistent: &str, gpo: &str, rules: u32) -> String {
+        format!(
+            r#"[{{"name":"Domain","active":{active},"persistent":{persistent},"gpo":{gpo},"inbound_allow_rules":{rules}}},{{"name":"Private","active":{active},"persistent":{persistent},"gpo":{gpo},"inbound_allow_rules":{rules}}},{{"name":"Public","active":{active},"persistent":{persistent},"gpo":{gpo},"inbound_allow_rules":{rules}}}]"#
+        )
+    }
+
+    fn facts_of(text: &str) -> Vec<ProfileFacts> {
+        match parse_firewall_control(text) {
+            Probe::Observed(facts) => facts,
+            Probe::Gap(gap) => panic!("expected facts, got {gap:?}"),
+        }
+    }
+
+    #[test]
+    fn the_firewall_script_is_read_only_and_the_baseline_script_is_unchanged() {
+        for write in [
+            "Set-NetFirewall",
+            "Enable-NetFirewall",
+            "Disable-NetFirewall",
+            "New-NetFirewallRule",
+            "Remove-NetFirewall",
+            "Set-ItemProperty",
+            "New-ItemProperty",
+            "Remove-Item",
+        ] {
+            assert!(
+                !FIREWALL_CONTROL_SCRIPT.contains(write),
+                "{write} must not appear"
+            );
+        }
+        assert!(FIREWALL_CONTROL_SCRIPT.contains("-PolicyStore ActiveStore"));
+        assert!(FIREWALL_CONTROL_SCRIPT.contains("-PolicyStore PersistentStore"));
+        assert!(!SCRIPT.contains("firewall_control"));
+        assert!(SCRIPT.ends_with(
+            "@{ host = $hostInfo; firewall = $firewall; defender = $defender; disk = $disk; update = $update } | ConvertTo-Json -Compress -Depth 4\n"
+        ));
+    }
+
+    #[test]
+    fn each_profile_gets_its_own_row_and_the_current_profile_bit() {
+        let facts = facts_of(&consistent(&rows(r#""False""#, r#""False""#, "false", 3)));
+        assert_eq!(
+            facts.iter().map(|f| f.profile).collect::<Vec<_>>(),
+            vec![
+                FirewallProfile::Domain,
+                FirewallProfile::Private,
+                FirewallProfile::Public
+            ]
+        );
+        assert_eq!(facts[0].is_current_profile, Some(false));
+        assert_eq!(facts[1].is_current_profile, Some(true));
+        assert_eq!(facts[2].is_current_profile, Some(false));
+        assert!(facts.iter().all(|f| f.active_enabled == Some(false)));
+        assert!(facts.iter().all(|f| f.persistent_enabled == Some(false)));
+        assert!(facts.iter().all(|f| f.inbound_allow_rules == Some(3)));
+        assert!(
+            facts
+                .iter()
+                .all(|f| f.local_policy_modify == Some(LocalPolicyModify::Allowed))
+        );
+        assert!(
+            facts
+                .iter()
+                .all(|f| f.group_policy_controlled == Some(false))
+        );
+        assert!(facts.iter().all(|f| f.other_management == Some(false)));
+    }
+
+    #[test]
+    fn a_not_configured_store_value_is_unknown_and_never_off() {
+        let facts = facts_of(&consistent(&rows(
+            r#""NotConfigured""#,
+            r#""False""#,
+            "false",
+            0,
+        )));
+        assert!(facts.iter().all(|f| f.active_enabled.is_none()));
+        assert!(facts.iter().all(|f| f.persistent_enabled == Some(false)));
+    }
+
+    #[test]
+    fn a_null_gpo_value_is_unknown_and_a_domain_join_counts_as_group_policy() {
+        let unknown = facts_of(&consistent(&rows(r#""False""#, r#""False""#, "null", 0)));
+        assert!(unknown.iter().all(|f| f.group_policy_controlled.is_none()));
+
+        let joined = r#"{"current_profile_types":2,"local_policy_modify":0,"domain_joined":true,"other_management":false,"profiles":"#.to_owned()
+            + &rows(r#""False""#, r#""False""#, "false", 0)
+            + "}";
+        let facts = facts_of(&joined);
+        assert!(
+            facts
+                .iter()
+                .all(|f| f.group_policy_controlled == Some(true))
+        );
+    }
+
+    #[test]
+    fn local_policy_codes_map_to_typed_values_and_unknown_codes_are_kept() {
+        for (code, expected) in [
+            (0, LocalPolicyModify::Allowed),
+            (1, LocalPolicyModify::GroupPolicyOverride),
+            (2, LocalPolicyModify::InboundBlocked),
+            (9, LocalPolicyModify::Unrecognized),
+        ] {
+            let control = format!(
+                r#"{{"current_profile_types":2,"local_policy_modify":{code},"domain_joined":false,"other_management":true,"profiles":{}}}"#,
+                rows(r#""False""#, r#""False""#, "false", 0)
+            );
+            let facts = facts_of(&control);
+            assert!(
+                facts
+                    .iter()
+                    .all(|f| f.local_policy_modify == Some(expected))
+            );
+            assert!(facts.iter().all(|f| f.other_management == Some(true)));
+        }
+    }
+
+    #[test]
+    fn a_missing_profile_row_fails_the_whole_section() {
+        let partial = r#"[{"name":"Domain","active":"False","persistent":"False","gpo":false,"inbound_allow_rules":0},{"name":"Private","active":"False","persistent":"False","gpo":false,"inbound_allow_rules":0}]"#;
+        assert_eq!(
+            parse_firewall_control(&consistent(partial)),
+            Probe::Gap(EvidenceGap::Failed)
+        );
+    }
+
+    #[test]
+    fn a_missing_top_level_value_fails_the_section_only() {
+        let no_profile_types =
+            r#"{"local_policy_modify":0,"domain_joined":false,"other_management":false,"profiles":"#
+                .to_owned()
+                + &rows(r#""False""#, r#""False""#, "false", 0) + "}";
+        assert_eq!(
+            parse_firewall_control(&no_profile_types),
+            Probe::Gap(EvidenceGap::Failed)
+        );
+    }
+
+    #[test]
+    fn a_denied_control_read_is_an_access_gap_and_leaves_the_baseline_observed() {
+        assert_eq!(
+            parse_firewall_control(r#"{"error":"denied"}"#),
+            Probe::Gap(EvidenceGap::AccessDenied)
+        );
+        let snapshot = parse_snapshot(BASE);
+        assert!(matches!(snapshot.firewall, Probe::Observed(_)));
+        assert!(matches!(snapshot.update, Probe::Observed(_)));
+    }
+
+    #[test]
+    fn a_firewall_control_key_in_baseline_output_does_not_change_the_baseline() {
+        let open = BASE.strip_suffix('}').expect("object");
+        let extra = format!(r#"{open},"firewall_control":{{"error":"denied"}}}}"#);
+        let snapshot = parse_snapshot(&extra);
+        assert!(matches!(snapshot.firewall, Probe::Observed(_)));
+        assert!(matches!(snapshot.defender, Probe::Observed(_)));
+        assert_eq!(snapshot, parse_snapshot(BASE));
+    }
+
+    #[test]
+    fn malformed_control_output_is_a_gap_and_never_a_guess() {
+        assert_eq!(
+            parse_firewall_control(r#"{"unexpected":true}"#),
+            Probe::Gap(EvidenceGap::Failed)
+        );
+        assert_eq!(
+            parse_firewall_control("not json"),
+            Probe::Gap(EvidenceGap::Failed)
+        );
     }
 }

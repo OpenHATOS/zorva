@@ -6821,6 +6821,82 @@
         ]
       }
     },
+    "/api/v1/devices/{id}/firewall/authorize": {
+      "post": {
+        "operationId": "authorize",
+        "parameters": [
+          {
+            "description": "Device identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "review from the local CLI and confirmation in the form Public abcd1234",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Signed approval for this device, profile and review until its original expiry"
+          },
+          "400": {
+            "description": "Invalid device identifier or JSON"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Unknown device"
+          },
+          "422": {
+            "description": "Review is blocked, stale or does not match the confirmation"
+          },
+          "500": {
+            "description": "Signing or audit failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Authorize one local review. Submit the CLI review object and the typed profile and code.",
+        "tags": [
+          "firewall_approval"
+        ]
+      }
+    },
     "/api/v1/devices/{id}/firmware": {
       "get": {
         "operationId": "get_device_firmware",

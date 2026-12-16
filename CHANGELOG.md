@@ -11,6 +11,19 @@ release.
 
 ### Added
 
+- Windows Firewall enable review, preview and approval (issue #63). `zorva-cli enable-firewall
+  <domain|private|public>` runs in an elevated console. It reviews one profile and shows the
+  active and persistent settings, Group Policy and domain control, other management, the current
+  profile and its local policy state, the inbound allow rules and the remote access risk. It
+  blocks the change when a value cannot be read, when the stores disagree, when Group Policy,
+  a domain join or another management provider controls the profile, when the profile is already
+  on, when local policy locks it, or without a one-time `--request-approval` request. A confirmation needs
+  the profile name and a review code typed on the console. The service checks the review again
+  before it records the approval. A standalone computer needs local consent. An enrolled computer
+  also needs an administrator to sign the review in Windows Fleet. Each confirmation and each refusal
+  is written to `%ProgramData%\Zorva\firewall\firewall-enable-audit.jsonl` before the answer is
+  shown. **This release does not change the firewall.** Writes wait for a tested rollback (issue
+  #64). See the administrator guide, "Review a Windows Firewall change".
 - The service saves each signed policy and revision together before activation. It rejects
   older cached policies and keeps the previous policy if a save fails. Administrators can read
   queued report history at `GET /api/v1/devices/{id}/reports`.

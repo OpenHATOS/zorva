@@ -27,6 +27,7 @@ An empty list of checks gives no evidence that the computer complies with policy
 
 To preview baseline assignments, see [Windows fleet](/zorva/admin/windows-fleet/).
 To enrol a Windows computer with a manager, see [Enrol a Windows computer](/zorva/admin/windows-enrolment/).
+To review a change to a Windows Firewall profile, see [Review a Windows Firewall change](/zorva/admin/windows-firewall/).
 
 Windows starts the service at boot under the built-in `LocalService` account.
 The agent uses Windows DPAPI to protect the device key and enrolment token for that account.

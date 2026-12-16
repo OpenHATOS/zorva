@@ -25,6 +25,7 @@ pub mod reports;
 pub mod storage;
 pub mod vuln;
 pub mod windows_baseline;
+pub mod windows_firewall_change;
 
 pub use agent_capabilities::*;
 pub use alerts::*;

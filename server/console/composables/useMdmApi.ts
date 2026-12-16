@@ -359,6 +359,10 @@ export function useMdmApi() {
     getDeviceAssignment,
     assignDevicePack,
     previewDeviceAssignment,
+    authorizeFirewall: (id: string, review: object, confirmation: string) =>
+      apiFetch<object>(`/api/v1/devices/${encodeURIComponent(id)}/firewall/authorize`, {
+        method: "POST", body: { review, confirmation },
+      }),
     previewGroupAssignment,
     listGroups,
     createGroup,

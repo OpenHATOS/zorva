@@ -4812,6 +4812,7 @@ name = "zorva-cli"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "chrono",
  "clap",
  "reqwest 0.12.28",
  "serde_json",

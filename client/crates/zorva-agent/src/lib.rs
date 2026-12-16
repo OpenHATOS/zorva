@@ -17,8 +17,11 @@ mod enrollment_code;
 // The mailbox runs only in the Windows service. Its tests still run on every platform.
 #[cfg(any(windows, test))]
 mod enrollment_mailbox;
+// The firewall enable review also runs only in the Windows service, and its tests run everywhere.
 pub mod facts;
 pub mod fedora_packages;
+#[cfg(any(windows, test))]
+mod firewall_enable;
 pub mod firewall_provider;
 pub mod firmware;
 pub mod flatpak;
@@ -182,6 +185,9 @@ pub struct ServiceConfig {
     /// administrator. The protected data folder grants access only to administrators and the
     /// service account. `None` disables the mailbox.
     pub enrollment_mailbox: Option<PathBuf>,
+    /// Windows service mode: folder that receives firewall enable reviews and approvals from an
+    /// elevated administrator. It also holds the audit log. `None` disables the mailbox.
+    pub firewall_mailbox: Option<PathBuf>,
 }
 
 impl Default for ServiceConfig {
@@ -228,6 +234,7 @@ impl Default for ServiceConfig {
             #[cfg(windows)]
             status_pipe: None,
             enrollment_mailbox: None,
+            firewall_mailbox: None,
         }
     }
 }
@@ -1802,8 +1809,20 @@ where
             Some(Ok(task)) => Some(task),
             None => None,
         };
+        let firewall = config.firewall_mailbox.clone().map(|dir| {
+            std::fs::create_dir_all(&dir)
+                .map(|()| tokio::spawn(firewall_enable::run(_state.clone(), dir)))
+        });
+        let firewall = match firewall {
+            Some(Err(error)) => return Err(error),
+            Some(Ok(task)) => Some(task),
+            None => None,
+        };
         let result = windows_status::serve_status_pipe(&pipe, _state.clone(), shutdown).await;
         if let Some(task) = mailbox {
+            task.abort();
+        }
+        if let Some(task) = firewall {
             task.abort();
         }
         return result;

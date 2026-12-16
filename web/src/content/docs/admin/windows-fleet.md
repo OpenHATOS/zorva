@@ -8,7 +8,7 @@ sidebar:
 The **Windows Fleet** page in the administrator console shows the Windows computers in your fleet.
 Open it from the **Windows Fleet** button on the Managed Fleet page.
 
-The page only reads data. It does not change any policy or assignment.
+Filters and previews do not change assignments. An owner or administrator can also [sign a local firewall review](../windows-firewall/) separately.
 
 ## Filter by edition and build
 
