@@ -1,0 +1,815 @@
+//! Native reader for the Windows baseline. It reads the host edition and build,
+//! the Windows Firewall profiles and the Defender status. It changes nothing.
+//!
+//! The reader runs one fixed, read-only Windows PowerShell script with
+//! `-EncodedCommand`. No value from the device, the policy or the environment
+//! is placed in the script. Firewall profiles come from the `INetFwPolicy2`
+//! COM object (`HNetCfg.FwPolicy2`). Defender status comes from
+//! `Get-MpComputerStatus`. The edition and build come from the `CurrentVersion`
+//! registry key. The process has a deadline and its output has a size limit.
+//!
+//! Each section of the script output is read on its own. A failed section gives
+//! a gap for its probes only. Output that does not match the expected shape gives
+//! a gap for every probe. This module contains no `unsafe` code.
+
+use std::io::{self, Read};
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use zorva_core::windows_baseline::{WindowsEdition, WindowsHost};
+
+use crate::windows_baseline::{
+    DefenderMode, DefenderState, EvidenceGap, FirewallProfile, FirewallProfileState, Probe,
+};
+
+/// Longest time that one script run may take. The child process is killed after it.
+#[cfg(windows)]
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest output that the reader accepts from the script.
+#[cfg(windows)]
+const OUTPUT_LIMIT: u64 = 16 * 1024;
+/// Time that the reader waits for the output reader after the process ends.
+#[cfg(windows)]
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a snapshot stays valid, so the four checks share one script run.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(10);
+/// Pause between checks of the process state.
+#[cfg(windows)]
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Read-only script. It prints one JSON object with one section per probe group.
+/// A failed section prints `{"error":"denied"}` or `{"error":"failed"}`.
+#[cfg(any(windows, test))]
+const SCRIPT: &str = r"
+$ErrorActionPreference = 'Stop'
+function Get-Section([scriptblock]$read) {
+    try {
+        & $read
+    } catch {
+        if ($_.Exception.HResult -eq -2147024891) {
+            return @{ error = 'denied' }
+        }
+        return @{ error = 'failed' }
+    }
+}
+$hostInfo = Get-Section {
+    $v = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    @{
+        edition_id = $v.EditionID
+        installation_type = $v.InstallationType
+        build = $v.CurrentBuildNumber
+    }
+}
+$firewall = Get-Section {
+    $policy = New-Object -ComObject HNetCfg.FwPolicy2
+    @{
+        domain = $policy.FirewallEnabled(1)
+        private = $policy.FirewallEnabled(2)
+        public = $policy.FirewallEnabled(4)
+    }
+}
+$defender = Get-Section {
+    $status = Get-MpComputerStatus
+    @{
+        mode = $status.AMRunningMode
+        realtime = $status.RealTimeProtectionEnabled
+        antivirus = $status.AntivirusEnabled
+        signature_age_days = $status.AntivirusSignatureAge
+    }
+}
+@{ host = $hostInfo; firewall = $firewall; defender = $defender } | ConvertTo-Json -Compress -Depth 4
+";
+
+/// Typed result of one reader run. Each probe has its own observation or gap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSnapshot {
+    /// Edition and build.
+    pub host: Probe<WindowsHost>,
+    /// Firewall profiles, in the order Domain, Private, Public.
+    pub firewall: Probe<Vec<FirewallProfileState>>,
+    /// Defender status.
+    pub defender: Probe<DefenderState>,
+}
+
+impl NativeSnapshot {
+    /// Snapshot in which every probe has the same gap.
+    #[must_use]
+    pub fn all_gaps(gap: EvidenceGap) -> Self {
+        Self {
+            host: Probe::Gap(gap),
+            firewall: Probe::Gap(gap),
+            defender: Probe::Gap(gap),
+        }
+    }
+}
+
+/// Maps the registry edition ID and installation type to a typed edition.
+///
+/// Server installations are excluded before any edition ID is read. Edition IDs
+/// that this function does not know give `Unrecognized`, which never passes.
+#[must_use]
+pub fn edition_from(edition_id: &str, installation_type: &str) -> WindowsEdition {
+    if installation_type.starts_with("Server") || edition_id.starts_with("Server") {
+        return WindowsEdition::Server;
+    }
+    match edition_id {
+        "Core" | "CoreN" | "CoreCountrySpecific" | "CoreSingleLanguage" => WindowsEdition::Home,
+        "Professional" | "ProfessionalN" => WindowsEdition::Pro,
+        "Enterprise" | "EnterpriseN" => WindowsEdition::Enterprise,
+        "Education" | "EducationN" => WindowsEdition::Education,
+        _ => WindowsEdition::Unrecognized,
+    }
+}
+
+/// Maps the `AMRunningMode` text to a Defender mode. Unknown text gives `None`.
+///
+/// Passive text contains "Passive", for example `Passive Mode` or `SxS Passive Mode`.
+#[must_use]
+pub fn defender_mode(text: &str) -> Option<DefenderMode> {
+    match text {
+        "Normal" => Some(DefenderMode::Active),
+        // EDR block mode alone does not establish that Defender is the primary antivirus.
+        other if other.contains("Passive") => Some(DefenderMode::Passive),
+        _ => None,
+    }
+}
+
+/// Script output in the shape that [`SCRIPT`] prints.
+#[derive(Deserialize)]
+struct RawSnapshot {
+    host: Section<RawHost>,
+    firewall: Section<RawFirewall>,
+    defender: Section<RawDefender>,
+}
+
+/// One section of the script output: its values, or the error that the script reported.
+///
+/// `Error` comes first. Every value field is optional, so an error object would
+/// otherwise also parse as a `Value` with no fields set.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Section<T> {
+    Error { error: String },
+    Value(T),
+}
+
+// Every value is an `Option`. A JSON `null` stays `None` and is never turned into a
+// default such as `false` or an empty string. A `None` in a required field is a failed read.
+
+#[derive(Deserialize)]
+struct RawHost {
+    edition_id: Option<String>,
+    installation_type: Option<String>,
+    build: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+struct RawFirewall {
+    domain: Option<bool>,
+    private: Option<bool>,
+    public: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RawDefender {
+    mode: Option<String>,
+    realtime: Option<bool>,
+    antivirus: Option<bool>,
+    /// Not reported is a valid observation, so `null` is `None` and is not a failure.
+    signature_age_days: Option<u32>,
+}
+
+/// Turns one section into its probe. A section that reports an error gives a gap.
+fn section<T, U>(section: Section<T>, to_probe: impl FnOnce(T) -> Probe<U>) -> Probe<U> {
+    match section {
+        Section::Value(value) => to_probe(value),
+        Section::Error { error } if error == "denied" => Probe::Gap(EvidenceGap::AccessDenied),
+        Section::Error { .. } => Probe::Gap(EvidenceGap::Failed),
+    }
+}
+
+fn host_probe(raw: RawHost) -> Probe<WindowsHost> {
+    let (Some(edition_id), Some(installation_type), Some(build)) =
+        (raw.edition_id, raw.installation_type, raw.build)
+    else {
+        return Probe::Gap(EvidenceGap::Failed);
+    };
+    let Ok(build) = build.trim().parse::<u32>() else {
+        return Probe::Gap(EvidenceGap::Failed);
+    };
+    Probe::Observed(WindowsHost {
+        edition: edition_from(&edition_id, &installation_type),
+        build,
+    })
+}
+
+fn firewall_probe(raw: RawFirewall) -> Probe<Vec<FirewallProfileState>> {
+    let (Some(domain), Some(private), Some(public)) = (raw.domain, raw.private, raw.public) else {
+        return Probe::Gap(EvidenceGap::Failed);
+    };
+    Probe::Observed(vec![
+        FirewallProfileState {
+            profile: FirewallProfile::Domain,
+            enabled: domain,
+        },
+        FirewallProfileState {
+            profile: FirewallProfile::Private,
+            enabled: private,
+        },
+        FirewallProfileState {
+            profile: FirewallProfile::Public,
+            enabled: public,
+        },
+    ])
+}
+
+fn defender_probe(raw: RawDefender) -> Probe<DefenderState> {
+    let (Some(mode), Some(realtime), Some(antivirus)) = (raw.mode, raw.realtime, raw.antivirus)
+    else {
+        return Probe::Gap(EvidenceGap::Failed);
+    };
+    match defender_mode(&mode) {
+        Some(mode) => Probe::Observed(DefenderState {
+            mode,
+            realtime_on: realtime,
+            antivirus_on: antivirus,
+            signature_age_days: raw.signature_age_days,
+        }),
+        None => Probe::Gap(EvidenceGap::Failed),
+    }
+}
+
+/// Parses the script output into typed probes.
+///
+/// Text that is not the expected JSON gives a gap for every probe.
+#[must_use]
+pub fn parse_snapshot(text: &str) -> NativeSnapshot {
+    let Ok(raw) = serde_json::from_str::<RawSnapshot>(text) else {
+        return NativeSnapshot::all_gaps(EvidenceGap::Failed);
+    };
+    NativeSnapshot {
+        host: section(raw.host, host_probe),
+        firewall: section(raw.firewall, firewall_probe),
+        defender: section(raw.defender, defender_probe),
+    }
+}
+
+/// Encodes `script` as the UTF-16LE base64 text that `-EncodedCommand` expects.
+#[must_use]
+pub fn encode_command(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    STANDARD.encode(bytes)
+}
+
+/// Reads at most `limit` bytes from `reader` into `out`.
+///
+/// # Errors
+///
+/// Returns an error when the reader has more than `limit` bytes, or when reading fails.
+pub fn read_bounded(reader: impl Read, limit: u64, out: &mut Vec<u8>) -> io::Result<()> {
+    reader.take(limit.saturating_add(1)).read_to_end(out)?;
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reader output is longer than the limit",
+        ));
+    }
+    Ok(())
+}
+
+/// Cached snapshot and the generation in which it was read.
+struct CachedSnapshot {
+    generation: u64,
+    taken: Instant,
+    snapshot: NativeSnapshot,
+}
+
+/// Snapshot cache with a generation counter.
+///
+/// [`SnapshotCache::invalidate`] moves the generation on. A snapshot is stored
+/// only when the generation did not change while it was read. So a read that
+/// started before a policy change is never reused after it. The lock is held only
+/// to read or write the entry, never while the script runs.
+pub struct SnapshotCache {
+    generation: AtomicU64,
+    entry: Mutex<Option<CachedSnapshot>>,
+}
+
+impl Default for SnapshotCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SnapshotCache {
+    /// Creates an empty cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            entry: Mutex::new(None),
+        }
+    }
+
+    /// Drops the cached snapshot and makes every read in progress uncacheable.
+    pub fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *self.entry.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Returns the cached snapshot while it is fresh, or runs `read` and caches its result.
+    pub fn get_or_read(&self, read: impl FnOnce() -> NativeSnapshot) -> NativeSnapshot {
+        let start = self.generation.load(Ordering::SeqCst);
+        {
+            let entry = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = entry.as_ref()
+                && cached.generation == start
+                && cached.taken.elapsed() < SNAPSHOT_TTL
+            {
+                return cached.snapshot.clone();
+            }
+        }
+        let snapshot = read();
+        if self.generation.load(Ordering::SeqCst) == start {
+            *self.entry.lock().unwrap_or_else(PoisonError::into_inner) = Some(CachedSnapshot {
+                generation: start,
+                taken: Instant::now(),
+                snapshot: snapshot.clone(),
+            });
+        }
+        snapshot
+    }
+}
+
+/// Process-wide snapshot cache, dropped on every policy change.
+static SNAPSHOTS: SnapshotCache = SnapshotCache::new();
+
+/// Returns the current snapshot. A cached snapshot is reused for `SNAPSHOT_TTL`
+/// until [`invalidate_snapshot`] is called.
+#[must_use]
+pub fn current() -> NativeSnapshot {
+    SNAPSHOTS.get_or_read(read_device)
+}
+
+/// Drops the cached snapshot. Call it on every policy change, so the next check reads the device.
+pub fn invalidate_snapshot() {
+    SNAPSHOTS.invalidate();
+}
+
+/// Runs the script on Windows. Any failure gives a gap for every probe.
+#[cfg(windows)]
+fn read_device() -> NativeSnapshot {
+    match run_script(SCRIPT) {
+        Ok(text) => parse_snapshot(&text),
+        Err(()) => NativeSnapshot::all_gaps(EvidenceGap::Failed),
+    }
+}
+
+/// This build is not Windows, so no reader exists.
+#[cfg(not(windows))]
+fn read_device() -> NativeSnapshot {
+    NativeSnapshot::all_gaps(EvidenceGap::NotImplemented)
+}
+
+/// Runs the fixed script with Windows PowerShell from the system folder.
+///
+/// The process is killed when it passes `PROBE_TIMEOUT`. Its output is read with
+/// a size limit. The console window is hidden.
+#[cfg(windows)]
+fn run_script(script: &str) -> Result<String, ()> {
+    use std::os::windows::process::CommandExt as _;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    /// Process creation flag that gives the process no console window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let executable = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let encoded = encode_command(script);
+    let mut child = Command::new(executable)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-NoLogo",
+            "-EncodedCommand",
+            encoded.as_str(),
+        ])
+        .env_remove("PSModulePath")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|_| ())?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return Err(());
+    };
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let result = read_bounded(stdout, OUTPUT_LIMIT, &mut out).map(|()| out);
+        let _ = sender.send(result);
+    });
+
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(());
+            }
+        }
+    };
+    if !status.success() {
+        return Err(());
+    }
+    let bytes = receiver
+        .recv_timeout(OUTPUT_TIMEOUT)
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    String::from_utf8(bytes).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEALTHY: &str = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":1}}"#;
+
+    #[test]
+    fn client_editions_map_to_the_qualified_editions() {
+        assert_eq!(edition_from("Core", "Client"), WindowsEdition::Home);
+        assert_eq!(edition_from("CoreN", "Client"), WindowsEdition::Home);
+        assert_eq!(
+            edition_from("CoreCountrySpecific", "Client"),
+            WindowsEdition::Home
+        );
+        assert_eq!(edition_from("Professional", "Client"), WindowsEdition::Pro);
+        assert_eq!(edition_from("ProfessionalN", "Client"), WindowsEdition::Pro);
+        assert_eq!(
+            edition_from("Enterprise", "Client"),
+            WindowsEdition::Enterprise
+        );
+        assert_eq!(
+            edition_from("Education", "Client"),
+            WindowsEdition::Education
+        );
+    }
+
+    #[test]
+    fn server_installations_are_excluded_whatever_the_edition_id() {
+        assert_eq!(
+            edition_from("ServerStandard", "Server"),
+            WindowsEdition::Server
+        );
+        assert_eq!(
+            edition_from("ServerDatacenter", "Server Core"),
+            WindowsEdition::Server
+        );
+        assert_eq!(
+            edition_from("Professional", "Server"),
+            WindowsEdition::Server
+        );
+    }
+
+    #[test]
+    fn unknown_edition_ids_are_unrecognized_and_never_pass() {
+        assert_eq!(
+            edition_from("SomeFutureEdition", "Client"),
+            WindowsEdition::Unrecognized
+        );
+        assert_eq!(edition_from("", ""), WindowsEdition::Unrecognized);
+    }
+
+    #[test]
+    fn defender_mode_text_maps_to_active_or_passive() {
+        assert_eq!(defender_mode("Normal"), Some(DefenderMode::Active));
+        assert_eq!(defender_mode("EDR Block Mode"), None);
+        assert_eq!(defender_mode("Passive Mode"), Some(DefenderMode::Passive));
+        assert_eq!(
+            defender_mode("SxS Passive Mode"),
+            Some(DefenderMode::Passive)
+        );
+        assert_eq!(defender_mode("Disabled"), None);
+        assert_eq!(defender_mode(""), None);
+    }
+
+    #[test]
+    fn healthy_output_gives_every_probe_its_value() {
+        let snapshot = parse_snapshot(HEALTHY);
+        assert_eq!(
+            snapshot.host,
+            Probe::Observed(WindowsHost {
+                edition: WindowsEdition::Pro,
+                build: 22631,
+            })
+        );
+        assert_eq!(
+            snapshot.defender,
+            Probe::Observed(DefenderState {
+                mode: DefenderMode::Active,
+                realtime_on: true,
+                antivirus_on: true,
+                signature_age_days: Some(1),
+            })
+        );
+    }
+
+    #[test]
+    fn each_firewall_profile_keeps_its_own_state_in_order() {
+        let text = r#"{"host":{"edition_id":"Core","installation_type":"Client","build":"19045"},"firewall":{"domain":true,"private":false,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        let snapshot = parse_snapshot(text);
+        assert_eq!(
+            snapshot.firewall,
+            Probe::Observed(vec![
+                FirewallProfileState {
+                    profile: FirewallProfile::Domain,
+                    enabled: true,
+                },
+                FirewallProfileState {
+                    profile: FirewallProfile::Private,
+                    enabled: false,
+                },
+                FirewallProfileState {
+                    profile: FirewallProfile::Public,
+                    enabled: true,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_missing_firewall_profile_key_is_a_failed_read_and_not_a_disabled_profile() {
+        let text = r#"{"host":{"edition_id":"Core","installation_type":"Client","build":"19045"},"firewall":{"domain":true,"private":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        let snapshot = parse_snapshot(text);
+        assert_eq!(snapshot.firewall, Probe::Gap(EvidenceGap::Failed));
+        assert!(matches!(snapshot.host, Probe::Observed(_)));
+    }
+
+    #[test]
+    fn denied_and_failed_sections_stay_separate() {
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"error":"denied"},"defender":{"error":"failed"}}"#;
+        let snapshot = parse_snapshot(text);
+        assert!(matches!(snapshot.host, Probe::Observed(_)));
+        assert_eq!(snapshot.firewall, Probe::Gap(EvidenceGap::AccessDenied));
+        assert_eq!(snapshot.defender, Probe::Gap(EvidenceGap::Failed));
+    }
+
+    #[test]
+    fn a_null_signature_age_is_not_reported_and_not_zero() {
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":null}}"#;
+        let snapshot = parse_snapshot(text);
+        assert_eq!(
+            snapshot.defender,
+            Probe::Observed(DefenderState {
+                mode: DefenderMode::Active,
+                realtime_on: true,
+                antivirus_on: true,
+                signature_age_days: None,
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_defender_mode_text_is_a_failed_read() {
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Disabled","realtime":false,"antivirus":true,"signature_age_days":0}}"#;
+        assert_eq!(
+            parse_snapshot(text).defender,
+            Probe::Gap(EvidenceGap::Failed)
+        );
+    }
+
+    #[test]
+    fn a_build_that_is_not_a_number_is_a_failed_read() {
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"twenty"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        assert_eq!(parse_snapshot(text).host, Probe::Gap(EvidenceGap::Failed));
+    }
+
+    #[test]
+    fn malformed_output_fails_every_probe() {
+        for text in ["", "not json", "{}", "[1,2,3]"] {
+            assert_eq!(
+                parse_snapshot(text),
+                NativeSnapshot::all_gaps(EvidenceGap::Failed),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_encoding_is_utf16_little_endian_base64() {
+        assert_eq!(encode_command("A"), "QQA=");
+        assert_eq!(encode_command("AB"), "QQBCAA==");
+    }
+
+    #[test]
+    fn output_at_the_limit_is_accepted_and_one_byte_more_is_refused() {
+        let mut out = Vec::new();
+        read_bounded(&b"abcd"[..], 4, &mut out).expect("at the limit");
+        assert_eq!(out, b"abcd");
+
+        let mut out = Vec::new();
+        assert!(read_bounded(&b"abcde"[..], 4, &mut out).is_err());
+    }
+
+    #[test]
+    fn the_script_contains_no_setting_change_command() {
+        let lower = SCRIPT.to_ascii_lowercase();
+        for verb in [
+            "set-",
+            "enable-",
+            "disable-",
+            "start-",
+            "stop-",
+            "restart-",
+            "remove-",
+            "add-",
+            "new-item",
+            "new-itemproperty",
+            "remove-item",
+            "invoke-expression",
+            "register-",
+            "unregister-",
+            "install-",
+            "uninstall-",
+            "update-",
+            "clear-",
+            "reset-",
+            "copy-",
+            "move-",
+            "rename-",
+            "write-",
+            "set-mppreference",
+            "-verb",
+        ] {
+            assert!(!lower.contains(verb), "script must not contain {verb}");
+        }
+    }
+
+    #[test]
+    fn the_script_does_not_cast_values_to_bool_or_string() {
+        assert!(!SCRIPT.contains("[bool]"), "a null must not become false");
+        assert!(
+            !SCRIPT.contains("[string]"),
+            "a null must not become an empty text"
+        );
+    }
+
+    #[test]
+    fn antivirus_enabled_false_is_observed_as_antivirus_off() {
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":false,"signature_age_days":0}}"#;
+        assert_eq!(
+            parse_snapshot(text).defender,
+            Probe::Observed(DefenderState {
+                mode: DefenderMode::Active,
+                realtime_on: true,
+                antivirus_on: false,
+                signature_age_days: Some(0),
+            })
+        );
+    }
+
+    #[test]
+    fn a_null_antivirus_state_is_a_failed_read_and_not_antivirus_off() {
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":null,"signature_age_days":0}}"#;
+        assert_eq!(
+            parse_snapshot(text).defender,
+            Probe::Gap(EvidenceGap::Failed)
+        );
+    }
+
+    #[test]
+    fn a_null_realtime_state_is_a_failed_read_and_not_realtime_off() {
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":null,"antivirus":true,"signature_age_days":0}}"#;
+        assert_eq!(
+            parse_snapshot(text).defender,
+            Probe::Gap(EvidenceGap::Failed)
+        );
+    }
+
+    #[test]
+    fn a_null_firewall_state_is_a_failed_read_and_not_a_disabled_profile() {
+        let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":null},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        assert_eq!(
+            parse_snapshot(text).firewall,
+            Probe::Gap(EvidenceGap::Failed)
+        );
+    }
+
+    #[test]
+    fn a_null_edition_or_installation_type_is_a_failed_read() {
+        let null_installation = r#"{"host":{"edition_id":"Professional","installation_type":null,"build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        assert_eq!(
+            parse_snapshot(null_installation).host,
+            Probe::Gap(EvidenceGap::Failed)
+        );
+        let null_edition = r#"{"host":{"edition_id":null,"installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":0}}"#;
+        assert_eq!(
+            parse_snapshot(null_edition).host,
+            Probe::Gap(EvidenceGap::Failed)
+        );
+    }
+
+    #[test]
+    fn a_snapshot_is_reused_until_it_is_invalidated() {
+        let cache = SnapshotCache::new();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            NativeSnapshot::all_gaps(EvidenceGap::Failed)
+        };
+        cache.get_or_read(read);
+        cache.get_or_read(read);
+        assert_eq!(reads.get(), 1, "the second check reuses the first read");
+        cache.invalidate();
+        cache.get_or_read(read);
+        assert_eq!(reads.get(), 2, "a policy change must force a new read");
+    }
+
+    #[test]
+    fn a_read_that_straddles_an_invalidation_is_not_cached() {
+        let cache = SnapshotCache::new();
+        cache.get_or_read(|| {
+            cache.invalidate();
+            NativeSnapshot::all_gaps(EvidenceGap::Failed)
+        });
+        let reads = std::cell::Cell::new(0);
+        cache.get_or_read(|| {
+            reads.set(reads.get() + 1);
+            NativeSnapshot::all_gaps(EvidenceGap::Failed)
+        });
+        assert_eq!(
+            reads.get(),
+            1,
+            "the earlier read predates the policy change"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn this_build_reports_every_probe_as_not_implemented() {
+        assert_eq!(
+            current(),
+            NativeSnapshot::all_gaps(EvidenceGap::NotImplemented)
+        );
+    }
+
+    /// Run only by the native Windows CI job, on a runner whose edition and build it knows.
+    ///
+    /// The job sets `ZORVA_EXPECT_WINDOWS_EDITION` to `Server`, `Home`, `Pro` or `Enterprise`,
+    /// and `ZORVA_EXPECT_WINDOWS_BUILD` to the build number that it read from the registry.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads the real Windows state; run only by the native Windows CI job"]
+    fn native_reader_matches_the_runner_edition_and_build() {
+        let expected_edition = std::env::var("ZORVA_EXPECT_WINDOWS_EDITION")
+            .expect("set ZORVA_EXPECT_WINDOWS_EDITION on the native runner");
+        let expected_build: u32 = std::env::var("ZORVA_EXPECT_WINDOWS_BUILD")
+            .expect("set ZORVA_EXPECT_WINDOWS_BUILD on the native runner")
+            .parse()
+            .expect("build number");
+        let edition = match expected_edition.as_str() {
+            "Server" => WindowsEdition::Server,
+            "Home" => WindowsEdition::Home,
+            "Pro" => WindowsEdition::Pro,
+            "Enterprise" => WindowsEdition::Enterprise,
+            other => panic!("unknown expected edition {other}"),
+        };
+        let snapshot = current();
+        assert_eq!(
+            snapshot.host,
+            Probe::Observed(WindowsHost {
+                edition,
+                build: expected_build,
+            }),
+            "{snapshot:?}"
+        );
+        if edition == WindowsEdition::Server {
+            for check in &zorva_core::windows_baseline::BASELINE_CHECKS {
+                let verdict = crate::windows_baseline::evaluate_check(
+                    check.id,
+                    &crate::windows_baseline::NativeEvidence,
+                )
+                .expect("baseline check");
+                assert_eq!(
+                    verdict.status,
+                    zorva_core::CheckStatus::NotApplicable,
+                    "{}",
+                    check.id
+                );
+            }
+        }
+    }
+}

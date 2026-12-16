@@ -1144,9 +1144,9 @@ mod tests {
         annotate_known_exploited(&mut entries, &catalog);
         assert!(entries[0].known_exploited);
         assert_eq!(entries[0].known_exploited_cves, ["CVE-2026-5678"]);
-        annotate_known_exploited(&mut entries, &Default::default());
+        annotate_known_exploited(&mut entries, &std::collections::BTreeSet::new());
         assert!(!entries[0].known_exploited);
-        assert!(entries[0].known_exploited_cves.is_empty());
+        assert_eq!(entries[0].known_exploited_cves.len(), 0);
     }
 
     #[test]

@@ -247,6 +247,37 @@ jobs:
       - name: Verify that Windows reports unsupported Unix file metadata
         run: cargo test --locked -p zorva-protect --lib capture_reports_unsupported_without_placeholder_metadata
 
+      - name: Read the runner edition and build from the registry
+        # Reads the edition and build of this runner with a separate PowerShell process.
+        # The native reader test compares its own result with these values.
+        id: runner
+        shell: pwsh
+        run: |
+          $version = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          if ($version.InstallationType -like 'Server*') {
+            $edition = 'Server'
+          } elseif ($version.EditionID -eq 'Core') {
+            $edition = 'Home'
+          } elseif ($version.EditionID -eq 'Professional') {
+            $edition = 'Pro'
+          } elseif ($version.EditionID -eq 'Enterprise') {
+            $edition = 'Enterprise'
+          } else {
+            throw "Unrecognized runner edition: $($version.EditionID)"
+          }
+          "edition=$edition" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build=$($version.CurrentBuildNumber)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "Runner edition: $edition, build: $($version.CurrentBuildNumber), installation: $($version.InstallationType)"
+
+      - name: Check that the native reader matches the runner
+        # Runs the native reader on this runner. The test fails when the edition or build differs
+        # from the registry values above. On a Server runner, the baseline is not applicable.
+        timeout-minutes: 5
+        env:
+          ZORVA_EXPECT_WINDOWS_EDITION: ${{ steps.runner.outputs.edition }}
+          ZORVA_EXPECT_WINDOWS_BUILD: ${{ steps.runner.outputs.build }}
+        run: cargo test --locked -p zorva-agent --lib native_reader_matches_the_runner_edition_and_build -- --ignored
+
       - name: Run the Windows agent service end to end
         # Installs zorvad as a service on this dedicated elevated runner, then starts
         # and stops it with bounded waits. It checks the local policy from the status

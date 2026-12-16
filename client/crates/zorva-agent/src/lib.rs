@@ -60,6 +60,7 @@ pub mod windows_acl;
 pub mod windows_baseline;
 #[cfg(windows)]
 pub mod windows_host;
+pub mod windows_native;
 #[cfg(windows)]
 pub mod windows_sign_in;
 pub mod windows_status;
@@ -296,6 +297,8 @@ struct InnerState {
 
 impl InnerState {
     fn replace_spec(&mut self, spec: DeviceSpec) {
+        // Evidence read before a policy change must not answer checks of the new policy.
+        windows_native::invalidate_snapshot();
         if self.device.spec.checks != spec.checks {
             self.evaluated_checks = None;
             self.check_results_fresh = false;
@@ -5923,7 +5926,7 @@ mod windows_rules_tests {
     async fn windows_unknown_check_is_at_risk_in_the_status_and_the_record() {
         let state = state_for(
             Platform::Windows,
-            Some(checks_policy(&["windows.firewall.enabled"])),
+            Some(checks_policy(&["windows.unsupported.fixture"])),
         );
         state.reconcile_now().await;
         let response = build_local_checks_response(&state).await;
@@ -5975,7 +5978,7 @@ mod windows_rules_tests {
         let state = state_for(
             Platform::Windows,
             Some(checks_policy(&[
-                "windows.firewall.enabled",
+                "windows.unsupported.fixture",
                 "updates.automatic_enabled",
             ])),
         );

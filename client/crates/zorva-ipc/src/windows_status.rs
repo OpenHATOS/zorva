@@ -330,7 +330,7 @@ pub fn render_text(snapshot: &WindowsStatusSnapshot) -> String {
         );
         let _ = writeln!(
             out,
-            "Checks:        {} pass, {} fail, {} error, {} not applicable",
+            "Checks:        {} pass, {} fail, {} error or unknown, {} not applicable",
             results.pass, results.fail, results.error, results.not_applicable
         );
         if results.failing_checks.total > 0 {
