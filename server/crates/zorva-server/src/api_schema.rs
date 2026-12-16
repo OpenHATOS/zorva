@@ -1122,7 +1122,7 @@ pub(crate) struct SyncDeviceSpecSchema {
     checks: Vec<ResolvedCheckSchema>,
     protection: Option<SyncProtectionPolicySchema>,
     host_isolation: Option<SyncIsolationSchema>,
-    /// Reserved telemetry settings. Collection is not yet implemented.
+    /// Optional telemetry settings. Missing settings leave telemetry off unless inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     telemetry: Option<SyncTelemetryPolicySchema>,
 }

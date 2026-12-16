@@ -3710,7 +3710,7 @@
               },
               {
                 "$ref": "#/components/schemas/SyncTelemetryPolicySchema",
-                "description": "Reserved telemetry settings. Collection is not yet implemented."
+                "description": "Optional telemetry settings. Missing settings leave telemetry off unless inherited."
               }
             ]
           }
@@ -7960,6 +7960,83 @@
           }
         ],
         "tags": []
+      }
+    },
+    "/api/v1/devices/{id}/telemetry-policy": {
+      "put": {
+        "operationId": "update",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SyncTelemetryPolicySchema"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Device telemetry override, or null to remove it"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncDeviceSpecSchema"
+                }
+              }
+            },
+            "description": "Saved device specification"
+          },
+          "400": {
+            "description": "Invalid device ID or telemetry policy"
+          },
+          "401": {
+            "description": "Administrator session required"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Policy or audit storage failed"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "tags": [
+          "telemetry::policy"
+        ]
       }
     },
     "/api/v1/devices/{id}/telemetry/metrics": {

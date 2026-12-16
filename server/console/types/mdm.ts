@@ -53,6 +53,7 @@ export type JournalPriority = 'emerg' | 'alert' | 'crit' | 'err' | 'warning' | '
 export interface MetricsPolicy { interval_secs: number }
 export interface LogsPolicy { min_priority: JournalPriority; include_user_sessions: boolean; exclude_units: string[] }
 export interface TelemetryPolicy { metrics: MetricsPolicy | null; logs: LogsPolicy | null }
+export interface TelemetryStoreStatus { configured: boolean; reachable: boolean; retention_days: number | null }
 
 export interface TelemetryStatus {
   metrics_on: boolean

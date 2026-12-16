@@ -53,6 +53,19 @@
         </dl>
       </div>
 
+      <div class="card" aria-labelledby="telemetry-settings-title">
+        <h2 id="telemetry-settings-title">Telemetry settings</h2>
+        <TelemetrySettings
+          :policy="device.spec.telemetry ?? null"
+          :store="telemetryStore"
+          :store-error="!!telemetryStoreError"
+          :can-edit="canEditTelemetry"
+          :busy="savingTelemetry"
+          @save="saveTelemetry"
+        />
+        <p v-if="telemetryMessage" :class="{ error: telemetryFailed }" :role="telemetryFailed ? 'alert' : 'status'">{{ telemetryMessage }}</p>
+      </div>
+
       <div class="card" aria-labelledby="protection-events-title">
         <div class="title-row">
           <h2 id="protection-events-title">Protection events</h2>
@@ -438,7 +451,7 @@
 
 <script setup lang="ts">
 import { buildAssignmentOverrides } from '~/utils/assignment'
-import type { CheckMode } from '~/types/mdm'
+import type { CheckMode, TelemetryPolicy } from '~/types/mdm'
 const route = useRoute()
 const id = computed(() => String(route.params.id))
 const {
@@ -452,6 +465,9 @@ const {
   listPacks,
   getDeviceAssignment,
   assignDevicePack,
+  session,
+  getTelemetryStoreStatus,
+  updateTelemetryPolicy,
 } = useMdmApi()
 
 const protectionLabels = { protected: 'Protected', degraded: 'Degraded', isolated: 'Isolated' }
@@ -464,6 +480,34 @@ const { data: device, pending, error } = await useAsyncData(
   () => `device-${id.value}`,
   () => getDevice(id.value),
 )
+const { data: telemetryStore, error: telemetryStoreError } = await useLazyAsyncData('telemetry-store-status', getTelemetryStoreStatus)
+const canEditTelemetry = computed(() => session.value?.user.role === 'owner' || session.value?.user.role === 'admin')
+const savingTelemetry = ref(false)
+const telemetryMessage = ref('')
+const telemetryFailed = ref(false)
+watch(id, () => { telemetryMessage.value = ''; telemetryFailed.value = false })
+
+async function saveTelemetry(policy: TelemetryPolicy | null) {
+  if (savingTelemetry.value || !canEditTelemetry.value) return
+  const targetId = id.value
+  savingTelemetry.value = true
+  telemetryMessage.value = ''
+  telemetryFailed.value = false
+  try {
+    const saved = await updateTelemetryPolicy(targetId, policy)
+    if (id.value === targetId && device.value?.id === targetId) {
+      device.value.spec = saved
+      telemetryMessage.value = 'Telemetry settings saved. The device receives them at its next sync.'
+    }
+  } catch {
+    if (id.value === targetId) {
+      telemetryFailed.value = true
+      telemetryMessage.value = 'Could not confirm the save. Check the device settings before retrying.'
+    }
+  } finally {
+    savingTelemetry.value = false
+  }
+}
 
 const {
   data: protectionEvents,

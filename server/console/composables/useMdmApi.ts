@@ -17,6 +17,7 @@ import type {
   DeviceGroup,
   DeviceListResponse,
   DeviceRecord,
+  DeviceSpec,
   EnqueueCommandRequest,
   EnrollmentCodeView,
   FirmwareInventory,
@@ -34,6 +35,8 @@ import type {
   RolloutRing,
   SignedRemoteCommand,
   StoredCheckPack,
+  TelemetryPolicy,
+  TelemetryStoreStatus,
   UpsertGroupRequest,
 } from '~/types/mdm'
 
@@ -41,9 +44,11 @@ export function useMdmApi() {
   const config = useRuntimeConfig()
   const baseUrl = String(config.public.apiBase).replace(/\/$/, '')
   const csrfToken = useState<string | null>('mdm_csrf_token', () => null)
+  const session = useState<AdminSessionInfo | null>('mdm_session', () => null)
 
   function updateSessionCsrf(info: AdminSessionInfo | null) {
     csrfToken.value = info?.csrf_token ?? null
+    session.value = info
   }
 
   async function apiFetch<T>(path: string, init: Record<string, unknown> = {}): Promise<T> {
@@ -62,9 +67,14 @@ export function useMdmApi() {
   }
 
   async function getAuthMe(): Promise<AdminSessionInfo> {
-    const info = await apiFetch<AdminSessionInfo>('/api/v1/auth/me')
-    updateSessionCsrf(info)
-    return info
+    try {
+      const info = await apiFetch<AdminSessionInfo>('/api/v1/auth/me')
+      updateSessionCsrf(info)
+      return info
+    } catch (error) {
+      updateSessionCsrf(null)
+      throw error
+    }
   }
 
   async function completeBootstrap(payload: BootstrapCompleteRequest): Promise<AdminSessionInfo> {
@@ -108,6 +118,18 @@ export function useMdmApi() {
 
   async function getDevice(id: string): Promise<DeviceRecord> {
     return apiFetch<DeviceRecord>(`/api/v1/devices/${encodeURIComponent(id)}`)
+  }
+
+  async function getTelemetryStoreStatus(): Promise<TelemetryStoreStatus> {
+    return apiFetch<TelemetryStoreStatus>('/api/v1/telemetry/status')
+  }
+
+  async function updateTelemetryPolicy(id: string, policy: TelemetryPolicy | null): Promise<DeviceSpec> {
+    return apiFetch<DeviceSpec>(`/api/v1/devices/${encodeURIComponent(id)}/telemetry-policy`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(policy),
+    })
   }
 
   async function getDeviceProtectionEvents(id: string): Promise<ProtectionEvent[]> {
@@ -340,6 +362,7 @@ export function useMdmApi() {
   return {
     baseUrl,
     csrfToken,
+    session,
     getAuthMe,
     completeBootstrap,
     startPasskeyLogin,
@@ -348,6 +371,8 @@ export function useMdmApi() {
     logout,
     listDevices,
     getDevice,
+    getTelemetryStoreStatus,
+    updateTelemetryPolicy,
     getDevicePackages,
     getDeviceProtectionEvents,
     getDeviceFlatpaks,

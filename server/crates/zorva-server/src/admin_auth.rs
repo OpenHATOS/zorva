@@ -1997,6 +1997,7 @@ const ROUTES: &[(&str, RouteZone)] = &[
     ("/api/v1/devices/{id}", RouteZone::Admin),
     ("/api/v1/devices/{id}/telemetry/summary", RouteZone::Admin),
     ("/api/v1/devices/{id}/telemetry/metrics", RouteZone::Admin),
+    ("/api/v1/devices/{id}/telemetry-policy", RouteZone::Admin),
     ("/api/v1/devices/{id}/protection/events", RouteZone::Admin),
     ("/api/v1/devices/{id}/packages", RouteZone::Admin),
     ("/api/v1/devices/{id}/assignment", RouteZone::Admin),
