@@ -23,7 +23,13 @@ For local metrics and more detail, see [What Zorva sends to your organization](/
 ## Check your Windows computer
 
 When you sign in, Zorva shows the manager, policy source, check results and data that the agent shares.
-Run `zorva-cli status` to see this information again.
+To see the latest results, open PowerShell and run this command.
+
+```powershell
+& "$env:ProgramFiles\Zorva\zorva-cli.exe" status
+```
+
+This command reads the last results. By default, the service checks the policy every minute.
 If the service is unavailable, ask your administrator to check `ZorvaAgent`.
 An empty list of checks does not mean that your computer complies with policy.
 
@@ -37,7 +43,7 @@ If the device encryption or restart check shows Unknown, the check lacks evidenc
 Check **Device encryption** and **Windows Update** in Settings. Unknown is not a pass.
 Windows Update can record a future time if the clock was ahead during its last check.
 Check the date and time on the computer. Correct them only if necessary.
-Check for updates in Windows Update, then run the Zorva check again.
+Check for updates in Windows Update. Wait for the next automatic check, then read the status again.
 
 ## Remove Zorva from a Windows computer
 
