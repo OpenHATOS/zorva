@@ -153,7 +153,7 @@ podman run --rm -v "$stage:/src:ro,z" -v "$stage/out:/out:z" fedora:45 bash -lc 
   dnf -y -q install make rpm-build selinux-policy-devel gzip tar diffutils
   rpmbuild -bb /src/client/deploy/rpm/zorva-agent-selinux.spec \
     --define "_topdir /tmp/top" --define "_rpmdir /out" \
-    --define "debug_package %{nil}" --define "zorva_version 0.1.0" \
+    --define "debug_package %{nil}" --define "zorva_version 0.2.0" \
     --define "zorva_workspace /src/client" \
     --define "zorva_binaries /nonexistent"'
 rpm -qpl "$stage/out/noarch/"*.rpm

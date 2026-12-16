@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
@@ -27,7 +27,7 @@ undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates
-zorva-core = { version = "0.1.0", path = "../client/crates/zorva-core" }
+zorva-core = { version = "0.2.0", path = "../client/crates/zorva-core" }
 
 # Async & HTTP
 axum = "0.8"

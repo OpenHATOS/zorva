@@ -21,7 +21,7 @@ tokio.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zorva-cli = { path = "../zorva-cli", version = "0.1.0" }
+zorva-cli = { path = "../zorva-cli", version = "0.2.0" }
 
 [dev-dependencies]
 axum.workspace = true
