@@ -193,17 +193,15 @@ GitHub Actions updates. It does not update the frozen source trees under
 
 ## Rust releases
 
-[Release-plz](https://release-plz.dev/docs/github/quickstart) prepares a
-separate release PR for the client and server workspaces. A release PR
-stays open for review and runs the required checks. Merge it to publish
-the packages and create GitHub releases. Package tags have the form
-`<package>-v<version>`. Close a release PR and push to `main` to
-regenerate it when necessary.
+[Release-plz](https://release-plz.dev/docs/github/quickstart) can prepare
+release PRs for the client and server workspaces. That job is removed while
+the temporary direct-to-`main` workflow in `AGENTS.md` is in effect. Do not
+open release branches or PRs during this period. Package tags have the form
+`<package>-v<version>`.
 
-Install a GitHub App on this repository with write access to contents
-and pull requests. Set the Actions variable `RELEASE_APP_CLIENT_ID`
-and the Actions secret `RELEASE_APP_PRIVATE_KEY`. The App opens release
-PRs so GitHub starts their required checks.
+The release PR job requires a GitHub App with write access to contents and
+pull requests, the Actions variable `RELEASE_APP_CLIENT_ID`, and the Actions
+secret `RELEASE_APP_PRIVATE_KEY`. Restore that job only after the temporary git workflow is removed.
 
 The first version of each crate needs an initial manual publish on
 crates.io. After that publish, add `OpenHATOS/zorva` as the trusted
@@ -222,10 +220,14 @@ replacing `publish.workspace = true`. Publish in dependency order.
 The EEP compatibility crates stay private. Enable publication for the
 unified crates individually after the first release and trusted publisher
 setup. The workspace defaults keep the compatibility crates private.
+Publication remains disabled on `main`. If it is enabled, a push to `main`
+can publish eligible packages and create releases; a manual workflow run is
+still a dry run.
 
 Use **Run workflow** on `main` in the [Release-plz workflow](https://github.com/OpenHATOS/zorva/actions/workflows/release-plz.yml)
-for a dry run. This checks packaging without creating a PR, tag, or
-release. Review the log for workspaces or packages that the run skips.
+for a dry run. This checks eligible packages without creating a PR, tag, or
+release. A workspace with no publishable packages is skipped. Review the log
+for skipped workspaces or packages.
 
 ## Keep the documentation current
 
