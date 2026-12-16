@@ -49,23 +49,24 @@ known-exploited list, including the CISA KEV catalog. Use `--osv-url` and
 files. Matching includes installed
 Flatpak applications and runtimes when Flatpak reports a version and the feed
 lists them. Runtimes without a reported version are not checked. The
-agent sees the Flatpak installations available to its service account; it may
-not see installations in another user's home directory. The command compares
-RPM versions offline and lists the fixed version and the
-upgrade command for each match. It marks advisories with known exploitation.
+agent sees system Flatpak installations and reports sent by user-session
+collectors. It may not see a user's installation if that collector has not
+reported. The command compares versions offline and lists a fixed version and
+an upgrade command when available. It marks advisories with known exploitation.
 When several versions of a package are installed, it checks each distinct
 version.
 For OSV records, it checks each affected range from its introduced version up
 to, but not including, its fixed version. It includes `last_affected` versions
 and open-ended ranges where no fix is reported. It uses SemVer ordering for
-`SEMVER` ranges and RPM ordering for `ECOSYSTEM` ranges. It matches `Fedora`
+`SEMVER` ranges and RPM ordering for Fedora `ECOSYSTEM` ranges. It matches `Fedora`
 advisories only to Fedora RPMs and `Fedora:<release>` advisories only when the
 release is known and matches. It matches `Flatpak` advisories only to Flatpak
 applications and runtimes. It skips other named ecosystems. Advisories without
 an ecosystem can still match, but the CLI and desktop warn that those matches
 are uncertain. Select a feed whose package names and version rules match the
 device. The matcher also checks explicitly listed OSV versions for exact
-matches. It skips Git commit ranges and ranges with `limit` events. Invalid
+matches. Supported `limit` events bound the range without identifying a fix.
+It cannot order Git commit ranges or unsupported ecosystem ranges. Invalid
 SemVer versions cannot be matched as ranges. The results are
 not a complete list of vulnerabilities. The matcher excludes records whose
 withdrawal time has passed.
