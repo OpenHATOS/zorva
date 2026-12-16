@@ -866,6 +866,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             get(telemetry::query::metric_series),
         )
         .route(
+            "/api/v1/devices/{id}/telemetry-policy",
+            axum::routing::put(telemetry::policy::update),
+        )
+        .route(
             "/api/v1/devices/{id}/protection/events",
             get(protection_events::list_recent),
         )
@@ -1368,6 +1372,7 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     telemetry::ingest::ingest_logs,
     telemetry::query::metric_summary,
     telemetry::query::metric_series,
+    telemetry::policy::update,
     admin_auth::logout,
     admin_auth::list_admin_users,
     admin_auth::update_admin_role,

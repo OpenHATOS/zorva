@@ -16,7 +16,7 @@
           <input v-model="securityOnlyFilter" type="checkbox">
           Unapplied security patches only
         </label>
-        <button type="button" :disabled="pending" @click="refresh()">
+        <button type="button" :disabled="pending || savingTelemetry" @click="refresh()">
           {{ pending ? 'Refreshing...' : 'Refresh' }}
         </button>
       </div>
@@ -66,9 +66,26 @@
       No matching devices found. Create an enrollment code in <NuxtLink to="/fleet">Fleet Operations</NuxtLink>.
     </p>
 
-    <table v-else class="device-table">
+    <div v-if="!error && canEditTelemetry && (selectedDevices.length || telemetryMessage)" class="card bulk-telemetry" aria-labelledby="bulk-telemetry-title">
+      <h2 id="bulk-telemetry-title">Telemetry settings<span v-if="selectedDevices.length"> for {{ selectedDevices.length }} selected device(s)</span></h2>
+      <TelemetrySettings v-if="selectedDevices.length"
+        bulk
+        :store="telemetryStore"
+        :store-error="!!telemetryStoreError"
+        :can-edit="canEditTelemetry"
+        :busy="savingTelemetry"
+        submit-label="Apply to selected devices"
+        @save="saveBulkTelemetry"
+      />
+      <p v-if="telemetryMessage" :class="{ error: failedTelemetry.length > 0 }" :role="failedTelemetry.length ? 'alert' : 'status'">{{ telemetryMessage }}</p>
+      <ul v-if="failedTelemetry.length"><li v-for="item in failedTelemetry" :key="item.id">{{ item.name }}</li></ul>
+    </div>
+
+    <div v-if="!error && filteredDevices.length > 0" class="table-scroll" role="region" aria-label="Managed devices" tabindex="0">
+    <table class="device-table">
       <thead>
         <tr>
+          <th v-if="canEditTelemetry"><input type="checkbox" :checked="allVisibleSelected" :indeterminate.prop="someVisibleSelected && !allVisibleSelected" :disabled="savingTelemetry" aria-label="Select all visible devices" @change="toggleVisible"></th>
           <th>Hostname</th>
           <th>State</th>
           <th>OS / Platform</th>
@@ -84,6 +101,7 @@
           :key="device.id"
           :class="{ 'row-security-alert': device.status.package_summary.security_updates_count > 0 }"
         >
+          <td v-if="canEditTelemetry"><input v-model="selectedIds" type="checkbox" :value="device.id" :disabled="savingTelemetry" :aria-label="`Select ${device.hostname}`"></td>
           <td>
             <NuxtLink :to="`/devices/${device.id}`" class="device-link">
               {{ device.hostname }}
@@ -126,14 +144,22 @@
         </tr>
       </tbody>
     </table>
+    </div>
   </section>
 </template>
 
 <script setup lang="ts">
-const { baseUrl, listDevices, getFleetCompliance } = useMdmApi()
+import type { TelemetryPolicy } from '~/types/mdm'
+const { baseUrl, listDevices, getFleetCompliance, getTelemetryStoreStatus, updateTelemetryPolicy, session } = useMdmApi()
 const securityOnlyFilter = ref(false)
 const { data: devices, pending, error, refresh } = await useAsyncData('devices', () => listDevices(false))
 const { data: compliance } = await useAsyncData('fleet-compliance', () => getFleetCompliance())
+const { data: telemetryStore, error: telemetryStoreError } = await useLazyAsyncData('telemetry-store-status', getTelemetryStoreStatus)
+const canEditTelemetry = computed(() => session.value?.user.role === 'owner' || session.value?.user.role === 'admin')
+const selectedIds = ref<string[]>([])
+const savingTelemetry = ref(false)
+const telemetryMessage = ref('')
+const failedTelemetry = ref<{ id: string; name: string }[]>([])
 
 const allDevices = computed(() => devices.value ?? [])
 const totalDevices = computed(() => allDevices.value.length)
@@ -151,6 +177,40 @@ const filteredDevices = computed(() =>
     ? allDevices.value.filter(d => d.status.package_summary.security_updates_count > 0)
     : allDevices.value,
 )
+const selectedDevices = computed(() => allDevices.value.filter(device => selectedIds.value.includes(device.id)))
+const allVisibleSelected = computed(() => filteredDevices.value.length > 0 && filteredDevices.value.every(device => selectedIds.value.includes(device.id)))
+const someVisibleSelected = computed(() => filteredDevices.value.some(device => selectedIds.value.includes(device.id)))
+
+function toggleVisible(event: Event) {
+  const selected = (event.target as HTMLInputElement).checked
+  const visible = new Set(filteredDevices.value.map(device => device.id))
+  selectedIds.value = selected
+    ? [...new Set([...selectedIds.value, ...visible])]
+    : selectedIds.value.filter(id => !visible.has(id))
+}
+
+async function saveBulkTelemetry(policy: TelemetryPolicy | null) {
+  const targets = [...selectedDevices.value]
+  if (!canEditTelemetry.value || savingTelemetry.value || !targets.length) return
+  savingTelemetry.value = true
+  telemetryMessage.value = ''
+  failedTelemetry.value = []
+  const failedIds: string[] = []
+  for (const target of targets) {
+    try {
+      target.spec = await updateTelemetryPolicy(target.id, policy)
+    } catch {
+      failedIds.push(target.id)
+      failedTelemetry.value.push({ id: target.id, name: target.hostname })
+    }
+  }
+  selectedIds.value = failedIds
+  const saved = targets.length - failedIds.length
+  telemetryMessage.value = failedIds.length
+    ? `Saved ${saved} of ${targets.length}. Could not confirm the remaining saves; check those devices before retrying.`
+    : `Telemetry settings saved for ${saved} device(s). They receive them at the next sync.`
+  savingTelemetry.value = false
+}
 </script>
 
 <style scoped>
@@ -165,7 +225,12 @@ const filteredDevices = computed(() =>
 .actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 1rem;
+}
+
+@media (max-width: 700px) {
+  .header-row { align-items: flex-start; flex-direction: column; }
 }
 
 .toggle {
@@ -192,6 +257,14 @@ const filteredDevices = computed(() =>
   gap: 0.35rem;
 }
 
+.bulk-telemetry {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  padding: 1.5rem;
+  margin-bottom: 1rem;
+}
+
 .kpi-card.kpi-alert {
   border-color: #dc2626;
   background: #fef2f2;
@@ -212,6 +285,8 @@ const filteredDevices = computed(() =>
   background: #ffffff;
   border: 1px solid #e5e7eb;
 }
+
+.table-scroll { overflow-x: auto; }
 
 .device-table th,
 .device-table td {

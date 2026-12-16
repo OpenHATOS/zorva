@@ -15,8 +15,8 @@ period and the result of the store's HTTP health check.
 
 The server accepts device metrics and logs over the management connection.
 Linux agents can collect metrics. Log collection and telemetry views are not
-complete. Keep device telemetry policy off until those components are
-complete.
+complete. A log policy does not start collection until a supported agent is
+available.
 
 The ingest endpoints require a current device certificate and an effective
 policy that enables the signal. The server replaces device identity fields
@@ -26,7 +26,38 @@ contain at most 4 MiB compressed and 16 MiB after decompression. If the store
 is unavailable, the server returns HTTP 503 for telemetry requests; other
 server functions remain available.
 
+### Set device telemetry policy
+
+1. Open a device in the console.
+2. Open **Telemetry settings**.
+3. Select **Use device settings**.
+4. Select **Send health metrics** if you need metrics.
+5. Set the metrics interval from 15 to 3600 seconds.
+6. Save the settings.
+
+The device receives the signed policy at its next sync. To change multiple
+devices, select them on **Managed Fleet** and apply telemetry settings. The
+console reports each save that it could not confirm. Check those devices before
+you retry.
+
+Select **Use group settings** to remove a device override. A group policy can
+then enable telemetry. To turn telemetry off for a device, use device settings
+and clear both signals. An Owner or Admin can change these settings. A Viewer
+can read them but cannot save changes.
+
+System logs can contain user names and file names. The policy can exclude
+system units and user session logs. Device users can inspect the settings.
+
 ### Read device metrics
+
+Open a device and find **Health** to see its latest CPU, memory, swap, root
+disk, load and uptime values. Swap shows a percentage when used and free
+values are available for the latest chart interval. Otherwise it shows used
+space in GiB. Memory and disk
+values at or above 85% have a warning. Select **1h**, **24h** or **7d** to
+change the CPU, memory and disk charts. **No data yet** means that the server
+has not received telemetry for the device. A separate message shows when the
+server cannot read the telemetry store.
 
 An Owner, Admin or Viewer can use the authenticated device metrics API.
 `GET /api/v1/devices/{id}/telemetry/summary` returns the latest values and
