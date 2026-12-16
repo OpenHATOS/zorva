@@ -127,6 +127,10 @@ pub enum EncryptionProgress {
     Complete,
     /// Encryption is still running.
     InProgress,
+    /// Windows paused encryption before completion.
+    Paused,
+    /// Decryption is active or paused.
+    Decrypting,
     /// Windows did not report progress.
     NotReported,
 }
@@ -370,6 +374,21 @@ fn disk_verdict(probe: Probe<DiskState>) -> Verdict {
         Probe::Observed(state) => state,
     };
     match (state.protection, state.progress) {
+        (_, EncryptionProgress::InProgress) => Verdict::new(
+            CheckStatus::Unknown,
+            "Encryption of the system volume is still in progress.",
+            "Wait until encryption finishes, then run the check again.",
+        ),
+        (_, EncryptionProgress::Paused) => Verdict::new(
+            CheckStatus::Unknown,
+            "Encryption of the system volume is paused.",
+            "Check the encryption progress in Windows Settings.",
+        ),
+        (_, EncryptionProgress::Decrypting) => Verdict::new(
+            CheckStatus::Fail,
+            "Decryption of the system volume has started.",
+            "Check device encryption in Windows Settings.",
+        ),
         (DiskProtection::Suspended, _) => Verdict::new(
             CheckStatus::Fail,
             "Protection of the system volume is suspended.",
@@ -384,11 +403,6 @@ fn disk_verdict(probe: Probe<DiskState>) -> Verdict {
             CheckStatus::Unknown,
             "The protection status was not reported.",
             "Check device encryption for the system volume in Windows Settings.",
-        ),
-        (DiskProtection::Protected, EncryptionProgress::InProgress) => Verdict::new(
-            CheckStatus::Unknown,
-            "Encryption of the system volume is still in progress.",
-            "Wait until encryption finishes, then run the check again.",
         ),
         (DiskProtection::Protected, EncryptionProgress::NotReported) => Verdict::new(
             CheckStatus::Unknown,
@@ -898,6 +912,21 @@ mod tests {
     fn disk_distinguishes_suspended_partial_and_unavailable_states() {
         let mut evidence = healthy();
         let cases = [
+            (
+                DiskProtection::Unprotected,
+                EncryptionProgress::InProgress,
+                CheckStatus::Unknown,
+            ),
+            (
+                DiskProtection::Unprotected,
+                EncryptionProgress::Paused,
+                CheckStatus::Unknown,
+            ),
+            (
+                DiskProtection::Unprotected,
+                EncryptionProgress::Decrypting,
+                CheckStatus::Fail,
+            ),
             (
                 DiskProtection::Suspended,
                 EncryptionProgress::Complete,

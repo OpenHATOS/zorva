@@ -282,7 +282,7 @@ fn section<T, U>(section: Section<T>, to_probe: impl FnOnce(T) -> Probe<U>) -> P
 /// Maps the volume statuses to a disk probe.
 ///
 /// Windows does not report a suspended state directly. Protection that is off on a
-/// volume that is encrypted, or whose encryption is paused, is reported as suspended.
+/// fully encrypted volume is reported as suspended.
 /// Protection that is off on a volume that is not encrypted is reported as unprotected.
 /// Recovery keys are never read.
 fn disk_probe(raw: RawDisk) -> Probe<DiskState> {
@@ -294,12 +294,14 @@ fn disk_probe(raw: RawDisk) -> Probe<DiskState> {
     let progress = match conversion {
         None | Some(0) => EncryptionProgress::NotReported,
         Some(1) => EncryptionProgress::Complete,
-        Some(_) => EncryptionProgress::InProgress,
+        Some(2) => EncryptionProgress::InProgress,
+        Some(4) => EncryptionProgress::Paused,
+        Some(_) => EncryptionProgress::Decrypting,
     };
     let protection = match (raw.protection_status, conversion) {
         (None | Some(2), _) | (Some(0), None) => DiskProtection::NotReported,
         (Some(1), _) => DiskProtection::Protected,
-        (Some(0), Some(1 | 2 | 4)) => DiskProtection::Suspended,
+        (Some(0), Some(1)) => DiskProtection::Suspended,
         (Some(0), Some(_)) => DiskProtection::Unprotected,
         (Some(_), _) => return Probe::Gap(EvidenceGap::Failed),
     };
@@ -926,7 +928,13 @@ mod tests {
             (
                 "0",
                 "4",
-                DiskProtection::Suspended,
+                DiskProtection::Unprotected,
+                EncryptionProgress::Paused,
+            ),
+            (
+                "0",
+                "2",
+                DiskProtection::Unprotected,
                 EncryptionProgress::InProgress,
             ),
             (
@@ -939,7 +947,7 @@ mod tests {
                 "0",
                 "3",
                 DiskProtection::Unprotected,
-                EncryptionProgress::InProgress,
+                EncryptionProgress::Decrypting,
             ),
             (
                 "2",

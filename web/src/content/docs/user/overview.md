@@ -20,7 +20,7 @@ On a standalone computer, the built-in baseline checks the firewall, Microsoft D
 and Windows Update restarts. It names each firewall profile that is off. If Defender is passive, check your
 other antivirus app. Zorva cannot confirm that app protects the computer. These checks do not change your settings.
 
-If the device encryption or restart check shows Unknown, Zorva cannot read that setting on this computer.
+If the device encryption or restart check shows Unknown, the check lacks evidence or encryption is incomplete.
 Check **Device encryption** and **Windows Update** in Settings. Unknown is not a pass.
 
 ## Remove Zorva from a Windows computer
