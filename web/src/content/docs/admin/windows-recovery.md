@@ -118,6 +118,9 @@ Two trials that end in recovery suspend new trials. Clear the suspension only af
 ## Remove the agent
 
 Removal keeps the data folder.
+Before removal, recover any unconfirmed firewall trial using the command in [Interrupted firewall trial](#interrupted-firewall-trial).
+Check the saved values against both firewall stores. If recovery fails, reconcile the values by hand before removal.
+Removal deletes the CLI that the scheduled recovery tasks use.
 
 1. Run this command in an administrator Command Prompt:
 

@@ -52,7 +52,9 @@ The full matrix is in [Windows support status and limits](/zorva/reference/windo
 1. Verify all three files with the commands in [Install, repair and remove the Windows agent](/zorva/admin/windows-installer/).
 2. Use only the three release files from the tag. Do not use the CI test MSIs.
 3. Run the offline install check on its MSI on a disposable computer with no network.
-   Check the status, the local policy and the sign-in view.
+   Check that installation succeeds and the service is `RUNNING`.
+   Set a local policy as described in the [administrator quick start](/zorva/admin/windows-quick-start/#3-set-a-local-policy-for-a-standalone-computer).
+   Check that CLI status shows the local policy source and that the sign-in status shows the same source and no manager.
 4. Start the pilot in this order. Do not start the next step until the stop rules have been checked.
    1. One local computer with no manager. Use a local policy file in report mode.
    2. A small mixed fleet in report mode. Include a control computer that does not run Windows.
@@ -91,6 +93,8 @@ When a stop rule applies:
 
 ### Computer
 
+- Before removal, recover any unconfirmed firewall trial and verify the saved values in both firewall stores.
+  If recovery fails, reconcile the values by hand first. See [Interrupted firewall trial](/zorva/admin/windows-recovery/#interrupted-firewall-trial).
 - Remove the agent with the MSI, as described in [Recover, roll back and remove the Windows agent](/zorva/admin/windows-recovery/).
   Removal stops the service and keeps `%ProgramData%\Zorva`.
 - Do not delete `%ProgramData%\Zorva` as part of a rollback. The folder holds the device identity and any reports that have not been sent.
@@ -104,7 +108,7 @@ The first pilot had no earlier attested Windows client. This affects the rollbac
 - The downgrade test used test MSIs 0.0.1 and 0.0.2. The CI workflow built them as CI artifacts, not release files.
   Windows refused the older MSI with `1603` and kept the newer version.
 - In a rollback, no published older client is available to install.
-  Remove the agent and remove the baseline from the manager instead.
+  Recover any unconfirmed firewall trial, remove the agent and remove the baseline from the manager.
 - Before general availability, the release gate needs downgrade and mixed-version tests.
   Those tests are not recorded.
 

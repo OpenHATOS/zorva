@@ -122,7 +122,7 @@ The device identity and device key stay in protected storage that only SYSTEM, A
 - The installers are not signed with Authenticode. Verify the files with GitHub attestations.
   See [Install, repair and remove the Windows agent](/zorva/admin/windows-installer/).
 - The pilot had no earlier attested Windows client for a rollback test. See [the rollout page](/zorva/admin/windows-rollout/#no-earlier-attested-client).
-- The live MSI and managed pilot records use commit `9efabbd`. The release tag points to a later commit, so run the offline install check on the release MSI before you use it.
+- The live MSI and managed pilot records use commit `9efabbd`. The release tag points to a later commit, so run the [offline install check](/zorva/admin/windows-rollout/#before-the-pilot) on the release MSI before you use it.
 - Sleep and standby are not tested. The test virtual machine reports no supported standby state.
 - The tests used US and German regional settings with English display. Other display languages are not tested.
 - These cases have fixture coverage only: suspended protection, another antivirus product, a denied probe and a required restart.
