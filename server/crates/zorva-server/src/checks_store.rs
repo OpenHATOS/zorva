@@ -709,12 +709,21 @@ pub(crate) async fn get_fleet_compliance(
     }))
 }
 
+pub(crate) async fn build_compliance_report_input(
+    state: &AppState,
+) -> Result<(ComplianceReportInput, BTreeMap<CheckId, CheckDefinition>), ApiError> {
+    let mut records = crate::raw_devices(&state.store).await?;
+    crate::project_check_freshness_for_many(&state.store, &mut records).await?;
+    build_compliance_report_input_for_records(state, records).await
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "combines per-device results and catalogs for both storage backends"
 )]
-pub(crate) async fn build_compliance_report_input(
+pub(crate) async fn build_compliance_report_input_for_records(
     state: &AppState,
+    records: Vec<zorva_core::DeviceRecord>,
 ) -> Result<(ComplianceReportInput, BTreeMap<CheckId, CheckDefinition>), ApiError> {
     let now = Utc::now();
     let Json(definitions) = list_check_catalog(State(state.clone())).await?;
@@ -724,8 +733,6 @@ pub(crate) async fn build_compliance_report_input(
         .collect();
     let exceptions = crate::exceptions::load_all_exceptions(&state.store).await?;
     let status_times = status_times(&state.store, None).await?;
-    let mut records = crate::raw_devices(&state.store).await?;
-    crate::project_check_freshness_for_many(&state.store, &mut records).await?;
     let current_policies: HashMap<_, _> = records
         .into_iter()
         .map(|device| {

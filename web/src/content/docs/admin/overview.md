@@ -1438,7 +1438,8 @@ warning records become eligible for removal 30 days after the exception expires.
 For an enrolled device that has not checked in for more than seven days, the
 server marks the device stale in device list and detail responses and schedules
 one stale-device warning. A complete last-reported check snapshot remains
-available for inspection. The server does not repeat the warning while
+available for inspection. Device views recalculate compliance using current
+exceptions and the time that checks have been unavailable. The server does not repeat the warning while
 the same check-in remains the latest. A later check-in cancels queued warnings
 for the old stale period; a delivery already in flight may still arrive. A later
 period of inactivity can generate a new warning. Completed stale-warning records for recovered or removed devices
