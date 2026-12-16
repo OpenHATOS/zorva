@@ -109,6 +109,12 @@ RPM so the packaged module takes effect. The package loads the module
 and applies the file labels on installation and upgrade. Removing the
 package removes its module and restores the default file labels.
 
+The [Fedora 45 pre-release candidate](https://github.com/OpenHATOS/zorva/releases/tag/v0.1.0-fedora.1)
+contains the tested agent and optional policy RPMs, along with the server RPM
+and checksums. These RPMs are unsigned and come from an older commit; the
+checksums detect corruption but do not authenticate the publisher. Use the
+agent and policy RPMs from the same candidate together.
+
 The packaged agent uses the `org.openhatos.zorva.*` Polkit action names.
 Update custom Polkit rules for enrolment, sync, unenrolment, and check
 actions to match the new prefix before upgrading. During a rolling
