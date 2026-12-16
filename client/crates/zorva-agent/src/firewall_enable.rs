@@ -394,15 +394,18 @@ fn confirm_trial(
     let failed = || FirewallResponse::Failed {
         detail: "No fresh manager acknowledgement. Recover the trial locally.".into(),
     };
+    // An expired mailbox request must not consume a newer approval.
+    if !sessions.managed_trial.as_ref().is_some_and(|trial| {
+        trial.approval == approval
+            && trial.review.digest == digest
+            && trial.review.facts.profile == profile
+    }) {
+        return failed();
+    }
     let Some(trial) = sessions.managed_trial.take() else {
         return failed();
     };
-    if trial.approval != approval
-        || trial.review.digest != digest
-        || trial.review.facts.profile != profile
-        || Instant::now() >= trial.expires
-        || Utc::now() >= trial.review.expires_at
-    {
+    if Instant::now() >= trial.expires || Utc::now() >= trial.review.expires_at {
         return failed();
     }
     let Some(state) = deps.live else {

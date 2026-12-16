@@ -121,7 +121,9 @@ Before any write, Zorva does the following:
   the arguments `firewall-trial recover-due`.
 
 Zorva then turns the profile on in the persistent store and reads the active store to check the
-result. The console shows a code. Type it within five minutes to keep the change.
+result. The console shows a code and the time left. Type the code before the deadline.
+The trial lasts up to five minutes. On an enrolled computer, the original review can expire
+earlier. Leave time for the sync and the final check. Keep the client installed until the trial ends.
 
 If you do not type the code in time, if you restart the computer first, or if the console stops,
 Zorva turns the profile back to its previous value. It changes only the value that it wrote. If

@@ -489,6 +489,13 @@ pub enum CliError {
     reason = "Top-level CLI command dispatcher covering status, inventory, enroll, sync, and checks"
 )]
 pub async fn run(cli: Cli) -> Result<String, CliError> {
+    #[cfg(windows)]
+    if let Command::FirewallTrial { action } = cli.command {
+        let json = cli.json;
+        return tokio::task::spawn_blocking(move || run_windows_firewall_trial(action, json))
+            .await
+            .map_err(|_| CliError::Firewall("Trial interrupted. Check local recovery.".into()))?;
+    }
     let client = LocalServiceClient::new(cli.service_url)?;
 
     match cli.command {
@@ -1024,14 +1031,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
             "Windows Firewall changes run only on Windows. Nothing was changed.".to_owned(),
         )),
         #[cfg(windows)]
-        Command::FirewallTrial { action } => {
-            let json = cli.json;
-            tokio::task::spawn_blocking(move || run_windows_firewall_trial(action, json))
-                .await
-                .map_err(|_| {
-                    CliError::Firewall("Trial interrupted. Check local recovery.".into())
-                })?
-        }
+        Command::FirewallTrial { .. } => unreachable!("handled before IPC setup"),
         #[cfg(not(windows))]
         Command::FirewallTrial { .. } => Err(CliError::InvalidArgs(
             "Windows Firewall trials run only on Windows. Nothing was changed.".to_owned(),

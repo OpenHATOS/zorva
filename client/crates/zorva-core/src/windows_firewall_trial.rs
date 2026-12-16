@@ -37,8 +37,12 @@ pub const SUSPEND_AFTER_FAILURES: u32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrialState {
-    /// The journal is written. The firewall write may or may not have started.
+    /// The journal is written. No firewall write has started.
     Armed,
+    /// A persistent write was requested. Readback is pending.
+    Writing,
+    /// A restore started. Verify both stores before recording recovery.
+    Restoring,
     /// The write finished. The trial waits for confirmation.
     Applied,
     /// Confirmation passed. The change stays. Recovery does nothing.
@@ -86,6 +90,8 @@ pub struct TrialJournal {
     pub deadline: DateTime<Utc>,
     /// Lifecycle state.
     pub state: TrialState,
+    /// Commit the outcome and the failure count together.
+    pub ledger: SuspensionLedger,
 }
 
 /// Count of failed trials. A suspended ledger refuses new trials.
@@ -201,7 +207,15 @@ pub fn plan_start(
         previous: StoreValues { active, persistent },
         boot_id: boot_id.to_owned(),
         armed_at: now,
-        deadline: now + Duration::seconds(TRIAL_LIFETIME_SECS),
+        ledger: ledger.clone(),
+        deadline: {
+            let end = now + Duration::seconds(TRIAL_LIFETIME_SECS);
+            if review.enrolled {
+                end.min(review.expires_at)
+            } else {
+                end
+            }
+        },
         state: TrialState::Armed,
     })
 }
@@ -209,8 +223,10 @@ pub fn plan_start(
 /// Returns true when recovery must run now. Final trials never need recovery.
 #[must_use]
 pub fn recovery_due(journal: &TrialJournal, now: DateTime<Utc>, boot_id: &str) -> bool {
-    matches!(journal.state, TrialState::Armed | TrialState::Applied)
-        && (now >= journal.deadline || boot_id != journal.boot_id)
+    matches!(
+        journal.state,
+        TrialState::Armed | TrialState::Writing | TrialState::Restoring | TrialState::Applied
+    ) && (now >= journal.deadline || boot_id != journal.boot_id)
 }
 
 /// What recovery does with the firewall setting.
@@ -228,7 +244,7 @@ pub enum RecoveryAction {
 
 /// Decides the recovery action from a fresh read of the profile.
 ///
-/// A mixed state is restored only while the trial is `Armed`, because a partial write is
+/// A mixed state is restored only while the trial is `Writing`, because a partial write is
 /// possible then. After `Applied`, a mixed state means an external edit, so it is kept.
 #[must_use]
 pub fn plan_recovery(journal: &TrialJournal, current: &ProfileFacts) -> RecoveryAction {
@@ -242,8 +258,14 @@ pub fn plan_recovery(journal: &TrialJournal, current: &ProfileFacts) -> Recovery
     let now = StoreValues { active, persistent };
     if now == journal.previous {
         RecoveryAction::AlreadyPrevious
+    } else if journal.state == TrialState::Armed {
+        RecoveryAction::PreserveExternal
+    } else if journal.state == TrialState::Restoring
+        && now.persistent == journal.previous.persistent
+    {
+        RecoveryAction::ManualRequired("the active store has not confirmed the restore")
     } else if now == ZORVA_VALUE
-        || (journal.state == TrialState::Armed && now.persistent == ZORVA_VALUE.persistent)
+        || (journal.state == TrialState::Writing && now.persistent == ZORVA_VALUE.persistent)
     {
         RecoveryAction::RestorePrevious
     } else {
@@ -466,7 +488,10 @@ mod tests {
     #[test]
     fn an_enrolled_review_needs_both_approvals() {
         let mut enrolled = ready_review(true);
-        assert!(plan_start(&enrolled, &SuspensionLedger::default(), "b", now()).is_ok());
+        let late = enrolled.expires_at - Duration::seconds(30);
+        let trial =
+            plan_start(&enrolled, &SuspensionLedger::default(), "b", late).expect("approved");
+        assert_eq!(trial.deadline, enrolled.expires_at);
         enrolled.outcome = ReviewOutcome::Ready {
             basis: ApprovalBasis::LocalConsent,
         };
@@ -554,7 +579,19 @@ mod tests {
 
     #[test]
     fn recovery_restores_a_partial_write_that_may_have_started() {
-        let j = journal();
+        let mut j = journal();
+        let enabled = post(FirewallProfile::Public, Some(true), Some(true));
+        assert_eq!(
+            plan_recovery(&j, &enabled),
+            RecoveryAction::PreserveExternal
+        );
+        j.state = TrialState::Restoring;
+        let pending = post(FirewallProfile::Public, Some(true), Some(false));
+        assert!(matches!(
+            plan_recovery(&j, &pending),
+            RecoveryAction::ManualRequired(_)
+        ));
+        j.state = TrialState::Writing;
         let mixed = post(FirewallProfile::Public, Some(true), Some(false));
         assert_eq!(plan_recovery(&j, &mixed), RecoveryAction::PreserveExternal);
         let wrote_persistent = post(FirewallProfile::Public, Some(false), Some(true));

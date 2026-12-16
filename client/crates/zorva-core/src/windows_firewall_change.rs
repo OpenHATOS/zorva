@@ -590,6 +590,7 @@ Add-Type -Namespace Zorva -Name FileCommit -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling=true, CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
 public static extern bool MoveFileExW(string source, string destination, uint flags);
 '@
+if ($env:ZORVA_TRIAL_END -and [DateTimeOffset]::UtcNow -ge [DateTimeOffset]::Parse($env:ZORVA_TRIAL_END)) { exit 1 }
 # MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
 if (-not [Zorva.FileCommit]::MoveFileExW($env:ZORVA_TEMP_PATH, $env:ZORVA_FINAL_PATH, 9)) { exit 1 }
 'committed'

@@ -51,7 +51,7 @@ pub(crate) const DEADLINE_TASK: &str = "ZorvaFirewallTrialDeadline";
 pub(crate) const RECOVER_ARGS: [&str; 2] = ["firewall-trial", "recover-due"];
 
 const JOURNAL_FILE: &str = "journal.json";
-const LEDGER_FILE: &str = "ledger.json";
+
 const LOCK_FILE: &str = "trial.lock";
 const LOG_FILE: &str = "trial.log";
 /// How long a command waits for the lock before it gives up. The scheduled run then retries.
@@ -259,8 +259,7 @@ pub(crate) fn schedule_script() -> String {
 #[must_use]
 pub(crate) fn unschedule_script() -> String {
     format!(
-        "Unregister-ScheduledTask -TaskName '{BOOT_TASK}' -Confirm:$false -ErrorAction SilentlyContinue; \
-         Unregister-ScheduledTask -TaskName '{DEADLINE_TASK}' -Confirm:$false -ErrorAction SilentlyContinue"
+        "$ErrorActionPreference = 'Stop'; Get-ScheduledTask -TaskPath '\\' | Where-Object {{ $_.TaskName -in @('{BOOT_TASK}', '{DEADLINE_TASK}') }} | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop"
     )
 }
 
@@ -362,14 +361,7 @@ impl TrialDir {
     /// Returns a fixed message when a trial path is a link or a reparse point.
     pub(crate) fn check_plain(&self) -> Result<(), String> {
         refuse_reparse(&self.root)?;
-        for name in [
-            JOURNAL_FILE,
-            LEDGER_FILE,
-            LOCK_FILE,
-            LOG_FILE,
-            "journal.tmp",
-            "ledger.tmp",
-        ] {
+        for name in [JOURNAL_FILE, LOCK_FILE, LOG_FILE, "journal.tmp"] {
             refuse_reparse(&self.file(name))?;
         }
         Ok(())
@@ -400,20 +392,17 @@ impl TrialDir {
 
     fn save_journal(&self, journal: &TrialJournal) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(journal).map_err(|err| err.to_string())?;
-        write_atomically(&self.file(JOURNAL_FILE), &bytes)
+        write_atomically(
+            &self.file(JOURNAL_FILE),
+            &bytes,
+            (journal.state == TrialState::Confirmed).then_some(journal.deadline),
+        )
     }
 
     fn load_ledger(&self) -> Result<SuspensionLedger, String> {
-        let Some(bytes) = read_optional(&self.file(LEDGER_FILE))? else {
-            return Ok(SuspensionLedger::default());
-        };
-        serde_json::from_slice(&bytes)
-            .map_err(|_| "The firewall trial ledger is damaged.".to_owned())
-    }
-
-    fn save_ledger(&self, ledger: &SuspensionLedger) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(ledger).map_err(|err| err.to_string())?;
-        write_atomically(&self.file(LEDGER_FILE), &bytes)
+        Ok(self
+            .load_journal()?
+            .map_or_else(SuspensionLedger::default, |journal| journal.ledger))
     }
 
     /// Appends one event line. It never holds a typed code or a secret.
@@ -472,7 +461,11 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Writes a file through a temporary file, so a crash never leaves a half-written file.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    _deadline: Option<DateTime<Utc>>,
+) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     refuse_reparse(&tmp)?;
     let mut file = std::fs::File::create(&tmp)
@@ -485,9 +478,14 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.parent() == Some(Path::new(TRIAL_DIR)) {
         let src = tmp.to_string_lossy();
         let dst = path.to_string_lossy();
+        let deadline = _deadline.map(|end| end.to_rfc3339()).unwrap_or_default();
         let result = powershell(
             zorva_core::windows_firewall_change::REPLACE_DURABLE,
-            &[("ZORVA_TEMP_PATH", &src), ("ZORVA_FINAL_PATH", &dst)],
+            &[
+                ("ZORVA_TEMP_PATH", &src),
+                ("ZORVA_FINAL_PATH", &dst),
+                ("ZORVA_TRIAL_END", &deadline),
+            ],
         )?;
         if result != "committed" {
             return Err("Windows did not confirm the journal write.".into());
@@ -541,10 +539,12 @@ pub(crate) fn preflight(
     now: DateTime<Utc>,
 ) -> Result<(), String> {
     dir.check_plain()?;
-    if dir
-        .load_journal()?
-        .is_some_and(|existing| matches!(existing.state, TrialState::Armed | TrialState::Applied))
-    {
+    if dir.load_journal()?.is_some_and(|existing| {
+        matches!(
+            existing.state,
+            TrialState::Armed | TrialState::Writing | TrialState::Restoring | TrialState::Applied
+        )
+    }) {
         return Err(
             "A firewall trial is pending. Run `zorva-cli firewall-trial recover` first.".to_owned(),
         );
@@ -564,10 +564,12 @@ fn arm(
     now: DateTime<Utc>,
 ) -> Result<TrialJournal, String> {
     dir.check_plain()?;
-    if dir
-        .load_journal()?
-        .is_some_and(|existing| matches!(existing.state, TrialState::Armed | TrialState::Applied))
-    {
+    if dir.load_journal()?.is_some_and(|existing| {
+        matches!(
+            existing.state,
+            TrialState::Armed | TrialState::Writing | TrialState::Restoring | TrialState::Applied
+        )
+    }) {
         return Err(
             "A firewall trial is pending. Run `zorva-cli firewall-trial recover` first.".to_owned(),
         );
@@ -589,7 +591,7 @@ fn arm(
         .log("armed")
         .and_then(|()| host.schedule_recovery(journal.deadline));
     if let Err(reason) = armed {
-        let _ = host.unschedule_recovery();
+        host.unschedule_recovery()?;
         journal.state = TrialState::Recovered;
         dir.save_journal(&journal)?;
         return Err(format!(
@@ -656,7 +658,7 @@ pub(crate) fn execute_with_manager(
     dir.prepare(host)?;
     // One lock covers arming, the write and the applied save. A timer cannot recover in between.
     let journal = dir.with_lock(|| {
-        let armed = arm(review, host, dir, clock())?;
+        let mut armed = arm(review, host, dir, clock())?;
         if host.read_facts(armed.profile).as_ref() != Ok(&review.facts)
             || clock() >= armed.deadline
             || clock() >= review.expires_at
@@ -664,8 +666,16 @@ pub(crate) fn execute_with_manager(
             let mut cancelled = armed;
             cancelled.state = TrialState::Recovered;
             dir.save_journal(&cancelled)?;
-            let _ = host.unschedule_recovery();
+            host.unschedule_recovery()?;
             return Err("Approval expired or evidence changed. No write was attempted.".to_owned());
+        }
+        armed.state = TrialState::Writing;
+        dir.save_journal(&armed)?;
+        if clock() >= armed.deadline || clock() >= review.expires_at {
+            armed.state = TrialState::Recovered;
+            dir.save_journal(&armed)?;
+            host.unschedule_recovery()?;
+            return Err("Approval expired. No write was attempted.".into());
         }
         if let Err(reason) = write_and_verify(host, armed.profile) {
             let note = recover_report(host, dir, clock());
@@ -701,7 +711,7 @@ pub(crate) fn execute_with_manager(
         }
         match acknowledgement.and_then(|()| finish_with_code(host, dir, typed.as_deref(), clock)) {
             Ok(message) => {
-                let _ = host.unschedule_recovery();
+                host.unschedule_recovery()?;
                 Ok(message)
             }
             Err(reason) => {
@@ -728,9 +738,7 @@ fn finish_with_code(
     let post = facts_of(journal.profile, host.read_values(journal.profile).ok());
     confirm_local(&journal, &post, code, clock())
         .map_err(|refusal| confirm_refusal_text(&refusal))?;
-    let mut ledger = dir.load_ledger()?;
-    ledger.record(TrialOutcome::Confirmed);
-    dir.save_ledger(&ledger)?;
+    journal.ledger.record(TrialOutcome::Confirmed);
     journal.state = TrialState::Confirmed;
     dir.save_journal(&journal)?;
     let _ = dir.log("confirmed");
@@ -777,7 +785,7 @@ pub(crate) fn recover(
 ) -> Result<String, String> {
     dir.check_plain()?;
     if !dir.root.exists() {
-        // No trial folder means no trial was ever armed.
+        // Never remove tasks outside the trial lock.
         return Ok(NO_PENDING.to_owned());
     }
     dir.prepare(host)?;
@@ -794,9 +802,14 @@ fn recover_locked(
     // An unreadable boot time counts as a new boot. Recovery then runs.
     let boot = host.boot_id().unwrap_or_default();
     let Some(mut journal) = dir.load_journal()? else {
+        host.unschedule_recovery()?;
         return Ok(NO_PENDING.to_owned());
     };
-    if !matches!(journal.state, TrialState::Armed | TrialState::Applied) {
+    if !matches!(
+        journal.state,
+        TrialState::Armed | TrialState::Writing | TrialState::Restoring | TrialState::Applied
+    ) {
+        host.unschedule_recovery()?;
         return Ok(NO_PENDING.to_owned());
     }
     if !force && !recovery_due(&journal, now, &boot) {
@@ -817,6 +830,8 @@ fn recover_locked(
             )
         }
         RecoveryAction::RestorePrevious => {
+            journal.state = TrialState::Restoring;
+            dir.save_journal(&journal)?;
             let restored = host
                 .write_persistent(profile, journal.previous.persistent)
                 .and_then(|()| host.read_values(profile));
@@ -857,19 +872,15 @@ fn recover_locked(
             format!("Zorva could not verify the profile: {reason}. Check it by hand."),
         ),
     };
-    // The ledger is written first. A crash after this line counts the failure twice, which suspends
-    // trials sooner. It never misses a failure.
     if state == TrialState::NeedsAdmin {
         let _ = dir.log("recovery needs administrator attention, retry pending");
         return Err(message);
     }
-    let mut ledger = dir.load_ledger()?;
-    ledger.record(TrialOutcome::Failed);
-    dir.save_ledger(&ledger)?;
+    journal.ledger.record(TrialOutcome::Failed);
     journal.state = state;
     dir.save_journal(&journal)?;
     let _ = dir.log("recovered");
-    let _ = host.unschedule_recovery();
+    host.unschedule_recovery()?;
     Ok(message)
 }
 
@@ -885,9 +896,10 @@ pub(crate) fn clear_suspension(dir: &TrialDir) -> Result<String, String> {
         return Ok("The firewall trial suspension was cleared.".to_owned());
     }
     dir.with_lock(|| {
-        let mut ledger = dir.load_ledger()?;
-        ledger.clear();
-        dir.save_ledger(&ledger)?;
+        if let Some(mut journal) = dir.load_journal()? {
+            journal.ledger.clear();
+            dir.save_journal(&journal)?;
+        }
         let _ = dir.log("suspension cleared");
         Ok("The firewall trial suspension was cleared.".to_owned())
     })
@@ -930,6 +942,32 @@ impl ManagedAcknowledgement for Manager<'_> {
 pub(crate) struct WindowsHost;
 
 #[cfg(windows)]
+fn bounded_output(command: &mut std::process::Command) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    // These fixed scripts return only a small status or one profile. Discard diagnostics.
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|err| err.to_string()),
+            Ok(None) if start.elapsed() < Duration::from_secs(45) => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Windows command timed out or stopped responding.".into());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn powershell(script: &str, env: &[(&str, &str)]) -> Result<String, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let encoded = STANDARD.encode(
@@ -938,27 +976,27 @@ fn powershell(script: &str, env: &[(&str, &str)]) -> Result<String, String> {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    let output = std::process::Command::new(POWERSHELL)
-        .env_clear()
-        .env("SystemRoot", SYSTEM_ROOT)
-        .env("WINDIR", SYSTEM_ROOT)
-        .env("ProgramFiles", r"C:\Program Files")
-        .env("TEMP", r"C:\Windows\Temp")
-        .env("TMP", r"C:\Windows\Temp")
-        .env("Path", r"C:\Windows\System32;C:\Windows")
-        .env(
-            "PSModulePath",
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
-        )
-        .envs(env.iter().copied())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            encoded.as_str(),
-        ])
-        .output()
-        .map_err(|err| format!("PowerShell did not start: {err}"))?;
+    let output = bounded_output(
+        std::process::Command::new(POWERSHELL)
+            .env_clear()
+            .env("SystemRoot", SYSTEM_ROOT)
+            .env("WINDIR", SYSTEM_ROOT)
+            .env("ProgramFiles", r"C:\Program Files")
+            .env("TEMP", r"C:\Windows\Temp")
+            .env("TMP", r"C:\Windows\Temp")
+            .env("Path", r"C:\Windows\System32;C:\Windows")
+            .env(
+                "PSModulePath",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+            )
+            .envs(env.iter().copied())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand",
+                encoded.as_str(),
+            ]),
+    )?;
     if !output.status.success() {
         return Err("A Windows command failed.".to_owned());
     }
@@ -967,21 +1005,21 @@ fn powershell(script: &str, env: &[(&str, &str)]) -> Result<String, String> {
 
 #[cfg(windows)]
 fn icacls(args: &[&str]) -> Result<(), String> {
-    let output = std::process::Command::new(ICACLS)
-        .env_clear()
-        .env("SystemRoot", SYSTEM_ROOT)
-        .env("WINDIR", SYSTEM_ROOT)
-        .env("ProgramFiles", r"C:\Program Files")
-        .env("TEMP", r"C:\Windows\Temp")
-        .env("TMP", r"C:\Windows\Temp")
-        .env("Path", r"C:\Windows\System32;C:\Windows")
-        .env(
-            "PSModulePath",
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
-        )
-        .args(args)
-        .output()
-        .map_err(|err| format!("icacls did not start: {err}"))?;
+    let output = bounded_output(
+        std::process::Command::new(ICACLS)
+            .env_clear()
+            .env("SystemRoot", SYSTEM_ROOT)
+            .env("WINDIR", SYSTEM_ROOT)
+            .env("ProgramFiles", r"C:\Program Files")
+            .env("TEMP", r"C:\Windows\Temp")
+            .env("TMP", r"C:\Windows\Temp")
+            .env("Path", r"C:\Windows\System32;C:\Windows")
+            .env(
+                "PSModulePath",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+            )
+            .args(args),
+    )?;
     if output.status.success() {
         Ok(())
     } else {
@@ -1383,7 +1421,24 @@ mod tests {
         assert!(message.contains("previous value"), "{message}");
         assert!(!host.state.borrow().active);
         assert!(!host.state.borrow().persistent);
+        host.state.borrow_mut().scheduled = true;
+        recover(&host, &dir, journal.deadline, false).expect("cleanup retry");
+        assert!(!host.state.borrow().scheduled);
         assert_eq!(dir.load_ledger().expect("ledger").consecutive_failures, 1);
+    }
+
+    #[test]
+    fn armed_only_never_undoes_an_external_change() {
+        let host = FakeHost::off();
+        let (_guard, dir) = scratch("before-write");
+        let r = off_review(FirewallProfile::Public, start_time());
+        let j = dir
+            .with_lock(|| arm(&r, &host, &dir, start_time()))
+            .expect("armed");
+        host.set(true, true);
+        recover(&host, &dir, j.deadline, false).expect("recover");
+        assert_eq!(host.writes(), 0);
+        assert!(host.state.borrow().persistent);
     }
 
     #[test]
@@ -1797,7 +1852,7 @@ mod tests {
         let text = unschedule_script();
         assert!(text.contains(BOOT_TASK) && text.contains(DEADLINE_TASK));
         assert!(
-            text.contains("SilentlyContinue"),
+            text.contains("Get-ScheduledTask") && text.contains("-ErrorAction Stop"),
             "a missing task is not an error"
         );
     }

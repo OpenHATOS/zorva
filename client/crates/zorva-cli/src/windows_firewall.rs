@@ -360,7 +360,11 @@ pub(crate) async fn confirm_trial(
     let Ok(id) = write_request(dir, &request) else {
         return false;
     };
-    matches!(wait_for_answer(dir, &id, remaining.min(Duration::from_secs(110))).await,
+    let answer = wait_for_answer(dir, &id, remaining.min(Duration::from_secs(110))).await;
+    if answer.is_err() {
+        let _ = std::fs::remove_file(zorva_ipc::windows_firewall::request_path(dir, &id));
+    }
+    matches!(answer,
         Ok(FirewallResponse::Approved { approval: issued, profile, basis: ApprovalBasis::LocalConsentAndManagedAuthorization })
             if issued == approval && profile == review.facts.profile)
 }
