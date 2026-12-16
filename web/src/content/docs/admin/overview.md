@@ -1337,7 +1337,10 @@ catalog. If the RPM inventory query fails or returns a malformed row, the agent
 retains its previous RPM inventory and marks package update and advisory queries
 unavailable. If the DNF update query fails or returns malformed data, the agent
 marks package updates unavailable. This includes DNF versions that do not support
-structured `check-upgrade --json` output. Security advisories are collected
+structured `check-upgrade --json` output. The agent uses a 60-second limit
+per RPM or DNF query, a 64 MiB standard output limit,
+and a 1 MiB standard error limit. Exceeding a limit reports the query unavailable.
+Security advisories are collected
 separately; a missing or invalid advisory response, including malformed CVE references or
 package lists, is reported as unavailable. Flatpak and firmware inventory still refresh independently. Firmware device enumeration,
 update lookup, and HSI lookup report their collection status. An unavailable
