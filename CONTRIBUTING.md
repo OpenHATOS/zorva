@@ -116,8 +116,19 @@ Use `server` in the first three commands for the server workspace. The
 minimum-version check installs and tests with the highest declared
 minimum Rust version among the workspace members. Each workspace has a
 lockfile, `deny.toml` and `supply-chain/config.toml`. The dependency check
-rejects server crates in the client dependency graph. Use Node.js 24
-to build the server console:
+rejects server crates in the client dependency graph.
+
+The PostgreSQL integration suite needs `psql` and a disposable database whose
+user can create and drop schemas. From the repository root, run:
+
+```bash
+ZORVA_TEST_DATABASE_URL=postgres://USER:PASSWORD@127.0.0.1:5432/TEST_DATABASE scripts/test-server-postgres.sh
+```
+
+The runner executes tests sequentially in separate temporary schemas and
+removes each schema after its test. Do not use a production database.
+
+Use Node.js 24 to build the server console:
 
 ```bash
 npm --prefix server/console ci
