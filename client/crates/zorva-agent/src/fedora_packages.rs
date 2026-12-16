@@ -1148,6 +1148,66 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires Fedora with cached DNF5 security advisory metadata"]
+    fn cached_security_updates_correlate_with_fedora_advisories() {
+        let installed = query_installed_rpms().expect("query installed RPM inventory");
+        let installed_map: HashMap<(&str, &str), String> = installed
+            .iter()
+            .map(|package| {
+                (
+                    (package.name.as_str(), package.arch.as_str()),
+                    package.evr(),
+                )
+            })
+            .collect();
+        let mut security = Command::new("dnf5");
+        security.args([
+            "--cacheonly",
+            "--setopt=logdir=/tmp",
+            "check-upgrade",
+            "-q",
+            "--json",
+            "--security",
+        ]);
+        let output = bounded_query(security, QUERY_TIMEOUT, MAX_QUERY_STDOUT, MAX_QUERY_STDERR)
+            .expect("run cached DNF5 security update query");
+        assert!(matches!(output.status.code(), Some(0 | 100)));
+        let json: Value = serde_json::from_slice(&output.stdout).expect("security update JSON");
+        let mut updates =
+            parse_dnf5_upgrades_json(&json, &installed_map).expect("parse security updates");
+        assert!(
+            !updates.is_empty(),
+            "no cached security updates to validate"
+        );
+        let mut advisories = Command::new("dnf5");
+        advisories.args([
+            "--cacheonly",
+            "--setopt=logdir=/tmp",
+            "advisory",
+            "info",
+            "--security",
+            "--available",
+            "--json",
+        ]);
+        let output = bounded_query(
+            advisories,
+            QUERY_TIMEOUT,
+            MAX_QUERY_STDOUT,
+            MAX_QUERY_STDERR,
+        )
+        .expect("run cached DNF5 advisory query");
+        assert!(output.status.success());
+        let advisories = parse_dnf5_advisories_bytes(&output.stdout).expect("parse advisories");
+        correlate_updates_with_advisories(&mut updates, &advisories);
+        let missing = updates
+            .iter()
+            .filter(|update| update.advisory_id.is_none())
+            .count();
+        assert_eq!(missing, 0, "security updates without a matched advisory");
+    }
+
+    #[test]
     fn parses_os_release_pretty_name() {
         let sample =
             "NAME=\"Fedora Linux\"\nPRETTY_NAME=\"Fedora Linux 45 (Workstation Edition)\"\n";
