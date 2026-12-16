@@ -6,7 +6,7 @@ sidebar:
 ---
 
 The Zorva Device Agent MSI installs the agent as a Windows service on one computer.
-Use an elevated prompt or an administrator account for every step on this page.
+Run the commands in a 64-bit Command Prompt (cmd.exe). Open it as administrator for install, repair, upgrade and removal.
 
 :::caution[No release is published yet]
 The commands on this page apply to the first Windows release. Until that release is
@@ -15,8 +15,8 @@ published, build the MSI from the source code. The build script is `client/deplo
 
 ## What the installer does
 
-- Copies `zorvad.exe` and `zorva-cli.exe` to `C:\Program Files\Zorva`.
-- Creates `C:\ProgramData\Zorva` before the service starts. Only SYSTEM, Administrators
+- Copies `zorvad.exe` and `zorva-cli.exe` to `%ProgramFiles%\Zorva`.
+- Creates `%ProgramData%\Zorva` before the service starts. Only SYSTEM, Administrators
   and the `LocalService` account can access this folder.
 - Registers the `ZorvaAgent` service. The service starts at boot and runs as `LocalService`.
 - Adds a per-machine sign-in entry, `ZorvaDeviceStatus`, that shows the device status
@@ -68,7 +68,7 @@ msiexec /famus zorva-device-agent-<version>-x64.msi /qn /norestart
 
 Run the newer MSI in the same way as a new install. The installer stops the old service,
 replaces the files and starts the new service. The identity, policy and queued reports stay in
-`C:\ProgramData\Zorva`.
+`%ProgramData%\Zorva`.
 
 If an upgrade fails, Windows Installer restores the previous version. The data folder is not changed.
 Installing an older version than the one on the computer is refused. Remove the newer version first
@@ -86,17 +86,17 @@ Removal does the following:
 
 - Stops and deletes the `ZorvaAgent` service.
 - Removes the sign-in entry.
-- Deletes `C:\Program Files\Zorva`.
+- Deletes `%ProgramFiles%\Zorva`.
 
-Removal keeps `C:\ProgramData\Zorva`. This folder holds the device identity, the last
+Removal keeps `%ProgramData%\Zorva`. This folder holds the device identity, the last
 policy and any reports that have not been sent. A new install reads the same folder.
 
 :::caution
-Delete `C:\ProgramData\Zorva` only when you no longer need the device identity or the queued reports.
+Delete `%ProgramData%\Zorva` only when you no longer need the device identity or the queued reports.
 Deleting it removes the identity. The device then needs enrolment again. Do this after removal, as an administrator.
 :::
 
 ## Check the result
 
-Run `.\zorva-cli.exe status` from `C:\Program Files\Zorva` to see the management status and the applied policy.
+Run `.\zorva-cli.exe status` from `%ProgramFiles%\Zorva` to see the management status and the applied policy.
 Run `sc.exe query ZorvaAgent` to see the service state.

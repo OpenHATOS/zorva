@@ -13,7 +13,16 @@ $ErrorActionPreference = 'Stop'
 
 if ($SemVer -notmatch '^\d+\.\d+\.\d+$') { throw "SemVer must be x.y.z: $SemVer" }
 foreach ($exe in 'zorvad.exe', 'zorva-cli.exe') {
-    if (-not (Test-Path (Join-Path $BinDir $exe))) { throw "missing $exe in $BinDir" }
+    $binary = Join-Path $BinDir $exe
+    if (-not (Test-Path $binary)) { throw "missing $exe in $BinDir" }
+    # Offline PCs may have no Visual C++ Redistributable.
+    $imports = & llvm-readobj --coff-imports $binary
+    if ($LASTEXITCODE -ne 0 -or -not ($imports -match 'Name: .*\.dll')) {
+        throw "Cannot check runtime imports of $exe"
+    }
+    if ($imports -match 'Name: (VCRUNTIME|MSVCP|CONCRT)\d+.*\.dll') {
+        throw "$exe requires an external Visual C++ runtime"
+    }
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 

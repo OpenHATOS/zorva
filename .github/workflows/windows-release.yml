@@ -34,6 +34,8 @@ jobs:
           echo "failing=$major.$minor.$((patch + 1))" >> "$GITHUB_OUTPUT"
 
       - name: Build the executables
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --locked --target x86_64-pc-windows-msvc -p zorva-agent -p zorva-cli
 
       - name: Install the pinned WiX Toolset

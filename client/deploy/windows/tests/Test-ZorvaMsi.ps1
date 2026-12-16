@@ -34,8 +34,18 @@ function Assert-True([bool]$Condition, [string]$Message) {
 
 function Invoke-Msiexec([string[]]$Arguments, [string]$Label) {
     $log = Join-Path $LogDir "$Label.log"
-    $Arguments = $Arguments | ForEach-Object { '"{0}"' -f $_ }
-    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList ($Arguments + @('/qn', '/norestart', '/l*v', ('"{0}"' -f $log))) -Wait -PassThru
+    Write-Host "Starting MSI step $Label"
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $env:SystemRoot 'System32/msiexec.exe'
+    $start.UseShellExecute = $false
+    foreach ($argument in ($Arguments + @('/qn', '/norestart', '/l*v!', $log))) {
+        $start.ArgumentList.Add($argument)
+    }
+    $process = [Diagnostics.Process]::Start($start)
+    if (-not $process.WaitForExit(180000)) {
+        throw "MSI step $Label did not finish within three minutes. See $log"
+    }
+    Write-Host "MSI step $Label returned $($process.ExitCode)"
     return $process.ExitCode
 }
 

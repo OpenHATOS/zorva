@@ -19,7 +19,7 @@ An empty list of checks does not mean that your computer complies with policy.
 ## Remove Zorva from a Windows computer
 
 Removing the agent does not delete its data. The device identity, the last policy
-and any reports that have not been sent stay in `C:\ProgramData\Zorva`. An
+and any reports that have not been sent stay in `%ProgramData%\Zorva`. An
 administrator decides when to delete that folder. Ask your administrator before you
 remove the agent. The administrator guide explains the steps:
 [Install, repair and remove the Windows agent](/zorva/admin/windows-installer/).

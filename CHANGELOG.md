@@ -39,7 +39,7 @@ release.
 
 ### Changed
 
-- Removing the Windows agent keeps `C:\ProgramData\Zorva`, which holds the
+- Removing the Windows agent keeps `%ProgramData%\Zorva`, which holds the
   device identity, the last policy and unsent reports. The installer never
   removes that folder, and a downgrade is refused.
 
