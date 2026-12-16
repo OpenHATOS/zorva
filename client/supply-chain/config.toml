@@ -881,6 +881,11 @@ criteria = "safe-to-deploy"
 version = "1.70.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.itertools]]
+version = "0.15.0"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
 [[exemptions.itoa]]
 version = "1.0.19"
 criteria = "safe-to-deploy"
@@ -1085,6 +1090,11 @@ criteria = "safe-to-deploy"
 version = "2.3.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.ntapi]]
+version = "0.4.3"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
 [[exemptions.num-bigint-dig]]
 version = "0.8.6"
 criteria = "safe-to-deploy"
@@ -1145,6 +1155,11 @@ criteria = "safe-to-deploy"
 version = "0.2.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.objc2-io-kit]]
+version = "0.3.2"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
 [[exemptions.objc2-link-presentation]]
 version = "0.2.2"
 criteria = "safe-to-deploy"
@@ -1188,6 +1203,21 @@ criteria = "safe-to-deploy"
 [[exemptions.openssl-probe]]
 version = "0.2.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.opentelemetry]]
+version = "0.33.1"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
+[[exemptions.opentelemetry-proto]]
+version = "0.33.1"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
+[[exemptions.opentelemetry_sdk]]
+version = "0.33.1"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
 
 [[exemptions.orbclient]]
 version = "0.3.55"
@@ -1312,6 +1342,16 @@ criteria = "safe-to-deploy"
 [[exemptions.profiling]]
 version = "1.0.18"
 criteria = "safe-to-deploy"
+
+[[exemptions.prost]]
+version = "0.14.6"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
+[[exemptions.prost-derive]]
+version = "0.14.6"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
 
 [[exemptions.quick-xml]]
 version = "0.41.0"
@@ -1697,6 +1737,11 @@ criteria = "safe-to-deploy"
 version = "0.3.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.sysinfo]]
+version = "0.38.4"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
 [[exemptions.tempfile]]
 version = "3.27.0"
 criteria = "safe-to-deploy"
@@ -2017,6 +2062,16 @@ criteria = "safe-to-deploy"
 version = "0.52.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.windows]]
+version = "0.62.2"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
+[[exemptions.windows-collections]]
+version = "0.3.2"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
+
 [[exemptions.windows-core]]
 version = "0.62.2"
 criteria = "safe-to-deploy"
@@ -2025,6 +2080,11 @@ criteria = "safe-to-deploy"
 version = "0.2.0"
 criteria = "safe-to-deploy"
 notes = "Windows service dependency for #52. MIT OR Apache-2.0. Pending independent audit."
+
+[[exemptions.windows-future]]
+version = "0.3.2"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
 
 [[exemptions.windows-implement]]
 version = "0.60.2"
@@ -2041,6 +2101,11 @@ criteria = "safe-to-deploy"
 [[exemptions.windows-link]]
 version = "0.101.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.windows-numerics]]
+version = "0.3.1"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
 
 [[exemptions.windows-result]]
 version = "0.4.1"
@@ -2082,6 +2147,11 @@ criteria = "safe-to-deploy"
 [[exemptions.windows-targets]]
 version = "0.52.6"
 criteria = "safe-to-deploy"
+
+[[exemptions.windows-threading]]
+version = "0.2.1"
+criteria = "safe-to-deploy"
+notes = "Interim exemption for #82, pending independent audit. Approved by maintainer."
 
 [[exemptions.windows_aarch64_gnullvm]]
 version = "0.48.5"
