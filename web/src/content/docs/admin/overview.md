@@ -1723,7 +1723,9 @@ An authenticated administrator can list dead deliveries with
 `POST /api/v1/protection/webhook-dead-letters/{id}/retry`. The POST requires
 an administrator role that can change settings and the session's
 `X-CSRF-Token` header. The server records successful retries in the admin audit
-log. Dead deliveries remain in the database until retried successfully or
+log in the same PostgreSQL transaction as the retry. If the audit record cannot
+be stored, the delivery stays dead and the retry returns an error.
+Dead deliveries remain in the database until retried successfully or
 their device is deleted.
 The list returns 100 entries per page, newest first. Add `?offset=100` for
 the next page. Pages can shift when deliveries are retried or added.

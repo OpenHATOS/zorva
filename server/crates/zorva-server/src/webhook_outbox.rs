@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use uuid::Uuid;
-use zorva_core::{DeviceId, ProtectionEvent};
+use zorva_core::{AdminAuditEvent, DeviceId, ProtectionEvent};
 
 use crate::{ApiError, AppState, DeviceStore, webhooks};
 
@@ -259,15 +259,7 @@ pub(crate) async fn retry_dead(
     Extension(session): Extension<zorva_core::AdminSessionInfo>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    if requeue(&state.store, id).await? {
-        crate::admin_auth::record_admin_audit(
-            &state.store,
-            Some(&session.user.email),
-            "webhook_retry",
-            "success",
-            &id.to_string(),
-        )
-        .await;
+    if requeue(&state.store, id, &session.user.email).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound(
@@ -276,16 +268,40 @@ pub(crate) async fn retry_dead(
     }
 }
 
-async fn requeue(store: &DeviceStore, id: Uuid) -> Result<bool, ApiError> {
+async fn requeue(store: &DeviceStore, id: Uuid, actor: &str) -> Result<bool, ApiError> {
+    let audit = AdminAuditEvent {
+        event_id: Uuid::new_v4().to_string(),
+        actor: Some(actor.to_owned()),
+        action: "webhook_retry".to_owned(),
+        outcome: "success".to_owned(),
+        detail: id.to_string(),
+        occurred_at: Utc::now(),
+    };
     let updated = match store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
             if let Some(item) = guard.webhook_outbox.get_mut(&id).filter(|item| item.dead) {
-                item.dead = false; item.attempts = 0; item.next_attempt_at = Utc::now(); true
-            } else { false }
+                item.dead = false;
+                item.attempts = 0;
+                item.next_attempt_at = Utc::now();
+                guard.admin_auth.audit_events.push(audit);
+                true
+            } else {
+                false
+            }
         }
-        DeviceStore::Postgres(pool) => sqlx::query("UPDATE webhook_outbox SET state = 'pending', attempts = 0, next_attempt_at = now(), lease_id = NULL, lease_until = NULL WHERE id = $1 AND state = 'dead'")
-            .bind(id).execute(pool).await.map_err(|error| database_error(&error))?.rows_affected() == 1,
+        DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|error| database_error(&error))?;
+            let updated = sqlx::query("UPDATE webhook_outbox SET state = 'pending', attempts = 0, next_attempt_at = now(), lease_id = NULL, lease_until = NULL WHERE id = $1 AND state = 'dead'")
+                .bind(id).execute(&mut *tx).await.map_err(|error| database_error(&error))?.rows_affected() == 1;
+            if updated {
+                sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
+                    .bind(&audit.event_id).bind(&audit.actor).bind(&audit.action).bind(&audit.outcome)
+                    .bind(&audit.detail).bind(audit.occurred_at).execute(&mut *tx).await.map_err(|error| database_error(&error))?;
+            }
+            tx.commit().await.map_err(|error| database_error(&error))?;
+            updated
+        }
     };
     Ok(updated)
 }
@@ -348,7 +364,11 @@ mod tests {
                 .len(),
             1
         );
-        assert!(requeue(&state.store, delivery_id).await.unwrap());
+        assert!(
+            requeue(&state.store, delivery_id, "fixture@example.test")
+                .await
+                .unwrap()
+        );
         let item = claim(&store).await.unwrap().unwrap();
         assert_eq!(item.attempts, 1);
         finish(&store, &item, true).await.unwrap();
@@ -740,7 +760,37 @@ mod tests {
                 .len(),
             1
         );
-        assert!(requeue(&state.store, delivery_id).await.unwrap());
+        sqlx::query("CREATE FUNCTION reject_webhook_retry_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action = 'webhook_retry' THEN RAISE EXCEPTION 'fixture'; END IF; RETURN NEW; END $$").execute(pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_webhook_retry_audit BEFORE INSERT ON admin_audit_events FOR EACH ROW EXECUTE FUNCTION reject_webhook_retry_audit()")
+            .execute(pool).await.unwrap();
+        assert!(
+            requeue(&state.store, delivery_id, "fixture@example.test")
+                .await
+                .is_err()
+        );
+        let status: (String, i32) =
+            sqlx::query_as("SELECT state, attempts FROM webhook_outbox WHERE id = $1")
+                .bind(delivery_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(status, ("dead".to_owned(), 3));
+        sqlx::query("DROP TRIGGER reject_webhook_retry_audit ON admin_audit_events")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION reject_webhook_retry_audit()")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(
+            requeue(&state.store, delivery_id, "fixture@example.test")
+                .await
+                .unwrap()
+        );
+        let audit_count: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_audit_events WHERE action = 'webhook_retry' AND detail = $1")
+            .bind(delivery_id.to_string()).fetch_one(pool).await.unwrap();
+        assert_eq!(audit_count, 1);
         let item = claim(&reconnected.store).await.unwrap().unwrap();
         assert_eq!(item.attempts, 1);
         finish(&reconnected.store, &item, true).await.unwrap();
