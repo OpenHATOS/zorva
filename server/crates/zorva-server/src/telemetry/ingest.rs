@@ -63,6 +63,30 @@ impl Default for IngestState {
     }
 }
 
+pub(super) async fn last_data_at(
+    state: &crate::AppState,
+    id: zorva_core::DeviceId,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, crate::ApiError> {
+    match &state.store {
+        crate::DeviceStore::Memory(_) => state
+            .telemetry_ingest
+            .last_data
+            .lock()
+            .map(|last| last.get(&id).copied())
+            .map_err(|_| crate::ApiError::Internal),
+        crate::DeviceStore::Postgres(pool) => {
+            let value: Option<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
+                "SELECT last_data_at FROM device_telemetry_ingest_state WHERE device_id = $1",
+            )
+            .bind(id.as_uuid())
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| crate::ApiError::Internal)?;
+            Ok(value.flatten())
+        }
+    }
+}
+
 impl Default for RateLimiter {
     fn default() -> Self {
         Self {
