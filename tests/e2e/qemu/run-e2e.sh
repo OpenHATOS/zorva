@@ -7,7 +7,7 @@
 # - Server VM (PostgreSQL + mdm-api + synthetic DNF repo + Nuxt static UI) and
 #   Client VM (Fedora 45 + zorvad + zorva-cli) talk over a private QEMU socket LAN.
 set -euo pipefail
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 trap 'printf "error: Fedora VM harness failed at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -15,7 +15,6 @@ CACHE_DIR="${QEMU_CACHE_DIR:-$ROOT_DIR/target/qemu-cache}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 mkdir -p "$ROOT_DIR/target"
 python3 "$ROOT_DIR/tests/e2e/qemu/check-host-capacity.py" "$ROOT_DIR/target" 8
-RUN_DIR="$(mktemp -d "$ROOT_DIR/target/qemu-e2e-XXXXXX")"
 
 SERVER_SSH_PORT="${E2E_SERVER_SSH_PORT:-22221}"
 CLIENT_SSH_PORT="${E2E_CLIENT_SSH_PORT:-22222}"
@@ -37,6 +36,16 @@ if [[ "$SELINUX_ENFORCING" == 1 ]]; then
     SELINUX_AUDIT=1
 fi
 DIAGNOSTIC_TIMEOUT="${E2E_DIAGNOSTIC_TIMEOUT:-60s}"
+VM_MEMORY_MIB="${E2E_VM_MEMORY_MIB:-2048}"
+VM_CPUS="${E2E_VM_CPUS:-2}"
+if [[ ! "$VM_MEMORY_MIB" =~ ^[0-9]{1,4}$ || ! "$VM_CPUS" =~ ^[0-9]{1,2}$ ]] ||
+   (( 10#$VM_MEMORY_MIB < 1024 || 10#$VM_MEMORY_MIB > 4096 || 10#$VM_CPUS < 1 || 10#$VM_CPUS > 4 )); then
+    echo "error: E2E_VM_MEMORY_MIB must be 1024–4096 and E2E_VM_CPUS must be 1–4" >&2
+    exit 2
+fi
+VM_MEMORY_MIB=$((10#$VM_MEMORY_MIB))
+VM_CPUS=$((10#$VM_CPUS))
+RUN_DIR="$(mktemp -d "$ROOT_DIR/target/qemu-e2e-XXXXXX")"
 
 RELEASE_STAGE=""
 SERVER_PID=""
@@ -335,11 +344,11 @@ else
     KVM_FLAGS=(-cpu max)
 fi
 
-echo "==> [3/6] Booting Server VM and Fedora 45 Client VM in QEMU"
+echo "==> [3/6] Booting two VMs (${VM_MEMORY_MIB} MiB and ${VM_CPUS} vCPU each)"
 python3 "$ROOT_DIR/tests/e2e/qemu/check-host-capacity.py" "$ROOT_DIR/target" 8
 qemu-system-x86_64 \
     "${KVM_FLAGS[@]}" \
-    -m 2048 -smp 2 \
+    -m "$VM_MEMORY_MIB" -smp "$VM_CPUS" \
     -nographic -serial "file:$RUN_DIR/server-console.log" -monitor none \
     -drive "file=$RUN_DIR/server.qcow2,if=virtio,format=qcow2" \
     -drive "file=$RUN_DIR/server-seed.iso,media=cdrom,readonly=on" \
@@ -355,7 +364,7 @@ sleep 2
 
 qemu-system-x86_64 \
     "${KVM_FLAGS[@]}" \
-    -m 2048 -smp 2 \
+    -m "$VM_MEMORY_MIB" -smp "$VM_CPUS" \
     -nographic -serial "file:$RUN_DIR/client-console.log" -monitor none \
     -qmp "unix:$RUN_DIR/client-qmp,server,nowait" \
     -device "qemu-xhci,id=xhci" \
@@ -432,7 +441,7 @@ ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "$ENROLL_TOK
 set -euo pipefail
 ENROLL_TOKEN="$1"
 
-sudo dnf5 install -y "/tmp/$2" postgresql-server rpm-build createrepo_c python3 dnsmasq
+sudo dnf5 --setopt=max_parallel_downloads=1 install -y "/tmp/$2" postgresql-server rpm-build createrepo_c python3 dnsmasq
 rpm -q zorva-server
 sudo install -m 0600 /tmp/https-server.pem /etc/zorva/tls-cert.pem
 sudo install -m 0600 /tmp/https-server.key /etc/zorva/tls-key.pem
@@ -534,18 +543,18 @@ desktop_test_packages=()
 if [[ "$6" == 1 ]]; then
     desktop_test_packages=(ImageMagick tesseract tesseract-langpack-eng)
 fi
-sudo dnf5 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld \
+sudo dnf5 --setopt=max_parallel_downloads=1 -y install "/tmp/$2" nftables dnsmasq bind-utils wireguard-tools btrfs-progs firewalld \
     desktop-file-utils xorg-x11-server-Xvfb xdotool glib2 dbus-daemon dejavu-sans-fonts "${desktop_test_packages[@]}"
 rpm -q zorva-agent
 if [[ "$3" == 1 ]]; then
     [[ "$(getenforce)" == Enforcing ]]
-    sudo dnf5 -y install policycoreutils-python-utils audit
+    sudo dnf5 --setopt=max_parallel_downloads=1 -y install policycoreutils-python-utils audit
     sudo systemctl start auditd
     if [[ -f /tmp/zorva-policy-install.rpm ]]; then
-        sudo dnf5 -y install /tmp/zorva-policy-install.rpm
+        sudo dnf5 --setopt=max_parallel_downloads=1 -y install /tmp/zorva-policy-install.rpm
         sudo semodule --list-modules=full | awk '$2 == "mdm_serviced" && $1 == 200 { found=1 } END { exit !found }'
     else
-        sudo dnf5 -y install make selinux-policy-devel
+        sudo dnf5 --setopt=max_parallel_downloads=1 -y install make selinux-policy-devel
         make -C /tmp -f /usr/share/selinux/devel/Makefile mdm_serviced.pp
         sudo semodule -i /tmp/mdm_serviced.pp
         if [[ "$5" != 1 ]]; then
@@ -706,7 +715,7 @@ sudo zorva-cli --json inventory vulns --osv /var/lib/zorva/osv.json |
 echo "  Packaged agent and CLI matched an installed package against the private offline OSV cache."
 if [[ -f /tmp/zorva-policy-upgrade.rpm ]]; then
     old_pid="$(systemctl show --property=MainPID --value zorvad)"
-    sudo dnf5 -y upgrade /tmp/zorva-policy-upgrade.rpm
+    sudo dnf5 --setopt=max_parallel_downloads=1 -y upgrade /tmp/zorva-policy-upgrade.rpm
     [[ "$(rpm -q zorva-agent-selinux)" == "$(rpm -qp /tmp/zorva-policy-upgrade.rpm)" ]]
     pid="$(systemctl show --property=MainPID --value zorvad)"
     [[ "$pid" != "$old_pid" && "$pid" != 0 ]]
@@ -1579,7 +1588,7 @@ ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
     "${PEER_INITIAL_RPM##*/}" "$PEER_UNIT" "$TRUSTED_POLICY_KEYS" \
     "${E2E_PEER_READY_ATTEMPTS:-60}" <<'REMOTE_MESH_PEER'
 set -euo pipefail
-sudo dnf5 -y install "/tmp/$1" wireguard-tools nftables \
+sudo dnf5 --setopt=max_parallel_downloads=1 -y install "/tmp/$1" wireguard-tools nftables \
     xorg-x11-server-Xvfb xdotool xclip glib2 dejavu-sans-fonts
 sudo install -m 0644 /tmp/https-ca.pem /etc/mdm-e2e-ca.pem
 echo '10.42.0.10 management.zorva.test' | sudo tee -a /etc/hosts >/dev/null

@@ -32,6 +32,31 @@ pub async fn fetch_vulnerability_reports(target: &str) -> VulnerabilityReports {
     }
 }
 
+fn append_ecosystem_warnings(lines: &mut Vec<String>, report: &LocalVulnerabilities) {
+    if report.unscoped_advisories > 0 {
+        lines.push(format!(
+            "{} advisories lack ecosystem information; matches are uncertain.",
+            report.unscoped_advisories
+        ));
+    }
+    match &report.sources_without_scoped_advisories {
+        Some(sources) if !sources.is_empty() => lines.push(format!(
+            "The feed has no scoped advisory records for {sources:?}; coverage is unknown."
+        )),
+        None => {
+            lines
+                .push("The agent did not report whether the feed covers available sources.".into());
+        }
+        _ => {}
+    }
+    if !report.ignored_ecosystems.is_empty() {
+        lines.push(format!(
+            "{} feed ecosystem(s) did not match the inventory.",
+            report.ignored_ecosystems.len()
+        ));
+    }
+}
+
 impl VulnerabilityReports {
     /// Formats findings and coverage limitations for an administrator.
     #[must_use]
@@ -105,18 +130,7 @@ impl VulnerabilityReports {
                 {
                     lines.push(warning);
                 }
-                if report.unscoped_advisories > 0 {
-                    lines.push(format!(
-                        "{} advisories lack ecosystem information; matches are uncertain.",
-                        report.unscoped_advisories
-                    ));
-                }
-                if !report.ignored_ecosystems.is_empty() {
-                    lines.push(format!(
-                        "{} feed ecosystem(s) did not match the inventory.",
-                        report.ignored_ecosystems.len()
-                    ));
-                }
+                append_ecosystem_warnings(&mut lines, report);
                 for finding in &report.findings {
                     lines.push(format!(
                         "{} {}: {}{} — {}",
@@ -228,6 +242,16 @@ mod tests {
             osv: Ok(report),
             fedora: Err("unavailable".into()),
         };
+        assert!(
+            results(report.clone())
+                .lines()
+                .join("\n")
+                .contains("The agent did not report whether the feed covers available sources.")
+        );
+        report.sources_without_scoped_advisories = Some(vec!["Fedora 45".into()]);
+        assert!(results(report.clone()).lines().join("\n").contains(
+            "The feed has no scoped advisory records for [\"Fedora 45\"]; coverage is unknown."
+        ));
         assert!(
             results(report.clone())
                 .lines()

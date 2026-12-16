@@ -853,6 +853,84 @@ mod tests {
         assert!(advisories[0].issued_at.is_some());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Fedora with cached DNF5 security advisory metadata"]
+    fn cached_fedora_advisories_parse_without_losing_references_or_packages() {
+        let output = std::process::Command::new("dnf5")
+            .args([
+                "--cacheonly",
+                "--setopt=logdir=/tmp",
+                "advisory",
+                "info",
+                "--security",
+                "--available",
+                "--json",
+            ])
+            .output()
+            .expect("run cached DNF5 query");
+        assert!(output.status.success(), "cached DNF5 query failed");
+        let raw: serde_json::Value = serde_json::from_slice(&output.stdout).expect("DNF5 JSON");
+        let rows = raw.as_array().expect("DNF5 advisory array");
+        assert!(!rows.is_empty(), "no cached advisory data to validate");
+        let expected_ids: std::collections::BTreeSet<_> = rows
+            .iter()
+            .map(|row| row["Name"].as_str().expect("advisory name"))
+            .collect();
+        let expected_cves: std::collections::BTreeSet<_> = rows
+            .iter()
+            .flat_map(|row| row["references"].as_array().expect("references"))
+            .filter(|reference| {
+                reference["Type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("cve"))
+            })
+            .map(|reference| reference["Id"].as_str().expect("CVE ID"))
+            .collect();
+        let expected_packages: std::collections::BTreeSet<_> = rows
+            .iter()
+            .flat_map(|row| row["collections"]["packages"].as_array().expect("packages"))
+            .map(|package| package.as_str().expect("package label"))
+            .collect();
+        let parsed = parse_dnf5_advisories_bytes(&output.stdout).expect("parse cached advisories");
+        let ids: std::collections::BTreeSet<_> = parsed.iter().map(|row| row.id.as_str()).collect();
+        let cves: std::collections::BTreeSet<_> = parsed
+            .iter()
+            .flat_map(|row| row.cves.iter().map(String::as_str))
+            .collect();
+        let packages: std::collections::BTreeSet<_> = parsed
+            .iter()
+            .flat_map(|row| row.packages.iter().map(String::as_str))
+            .collect();
+        assert!(ids == expected_ids, "advisory identifiers differ");
+        assert!(cves == expected_cves, "CVE references differ");
+        assert!(packages == expected_packages, "package labels differ");
+        for row in rows {
+            let id = row["Name"].as_str().unwrap();
+            let advisory = parsed.iter().find(|advisory| advisory.id == id).unwrap();
+            for reference in row["references"].as_array().unwrap() {
+                if reference["Type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("cve"))
+                {
+                    let cve = reference["Id"].as_str().unwrap();
+                    assert!(
+                        advisory.cves.iter().any(|value| value == cve),
+                        "CVE attached to wrong advisory"
+                    );
+                }
+            }
+            for package in row["collections"]["packages"].as_array().unwrap() {
+                let label = package.as_str().unwrap();
+                assert!(
+                    advisory.packages.iter().any(|value| value == label),
+                    "package attached to wrong advisory"
+                );
+            }
+        }
+        println!("Validated {} cached Fedora advisories", parsed.len());
+    }
+
     #[test]
     fn parses_os_release_pretty_name() {
         let sample =

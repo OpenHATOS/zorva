@@ -844,7 +844,8 @@ agent to scan `/sys/bus/usb/devices`. The agent also polls that directory every
 `ZORVA_PROTECTION_USB_INTERVAL_SECS` seconds (default 5), including when the
 hotplug subscription is unavailable. It writes a
 `usb_device_attached` event for each new device with its serial, device class
-and decision (`observe`, `allow`, `block`, `read_only` or `unknown`). Events identify the
+and decision (`observe`, `allow`, `block`, `read_only` or `unknown`). Event text
+escapes special and non-ASCII characters in device serials. Events identify the
 USB port and report interface classes. Devices with the same `VID:PID` on
 different ports are reported separately. The agent reports a reconnection when
 it observes the device absent during an earlier scan; a disconnect and reconnect
@@ -1291,6 +1292,11 @@ disabled until an administrator enables it. It writes the validated cache to
 The refresh rejects the whole export if an active advisory record or affected
 package is malformed or cannot be represented. It does not silently omit that
 record; correct the source feed and retry the refresh.
+The report warns when the export has no explicitly scoped records for an
+available package source. A scoped record does not prove that the export covers
+all packages or advisories. The [OSV data-source list](https://google.github.io/osv.dev/data/)
+does not list Fedora or Flatpak; use a suitable export and the Fedora package
+manager's own advisory results for those packages.
 To include known-exploited flags, add a `ZORVA_KEV_URL` line with the HTTPS
 URL of a CISA KEV JSON catalog or CVE list to the same environment file. The
 refresh stores it as `/var/lib/zorva/kev.json`. The refresh rejects invalid CVE
