@@ -726,6 +726,37 @@ fn disable_trace_instance(instance_dir: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn initialize_trace_instance(instance_dir: &Path) -> Result<File, String> {
+    let mut setup = TraceSetup(Some(instance_dir));
+    for tp in [
+        "events/sched/sched_process_exec/enable",
+        "events/sched/sched_process_fork/enable",
+        "events/sched/sched_process_exit/enable",
+    ] {
+        std::fs::write(instance_dir.join(tp), "1")
+            .map_err(|error| format!("failed to enable tracepoint {tp}: {error}"))?;
+    }
+    std::fs::write(instance_dir.join("tracing_on"), "1")
+        .map_err(|error| format!("failed to enable tracing_on: {error}"))?;
+    let pipe = File::open(instance_dir.join("trace_pipe"))
+        .map_err(|error| format!("failed to open trace_pipe: {error}"))?;
+    setup.0 = None;
+    Ok(pipe)
+}
+
+#[cfg(target_os = "linux")]
+struct TraceSetup<'a>(Option<&'a Path>);
+
+#[cfg(target_os = "linux")]
+impl Drop for TraceSetup<'_> {
+    fn drop(&mut self) {
+        if let Some(instance_dir) = self.0 {
+            disable_trace_instance(instance_dir);
+        }
+    }
+}
+
 /// Starts the kernel `sched_process_*` tracepoint monitor on Linux.
 ///
 /// # Errors
@@ -769,19 +800,8 @@ pub(crate) async fn spawn_process_monitor_with_activity(
             )
         })?;
 
-        for tp in [
-            "events/sched/sched_process_exec/enable",
-            "events/sched/sched_process_fork/enable",
-            "events/sched/sched_process_exit/enable",
-        ] {
-            std::fs::write(instance_dir.join(tp), "1")
-                .map_err(|e| format!("failed to enable tracepoint {tp}: {e}"))?;
-        }
-        std::fs::write(instance_dir.join("tracing_on"), "1")
-            .map_err(|e| format!("failed to enable tracing_on: {e}"))?;
-
-        let pipe_file = File::open(instance_dir.join("trace_pipe"))
-            .map_err(|e| format!("failed to open trace_pipe: {e}"))?;
+        let pipe_file = initialize_trace_instance(&instance_dir)?;
+        let mut setup = TraceSetup(Some(&instance_dir));
 
         {
             let mut guard = cache.write().await;
@@ -792,12 +812,13 @@ pub(crate) async fn spawn_process_monitor_with_activity(
         let stop_bg = Arc::clone(&stop);
         let rt_handle = tokio::runtime::Handle::current();
         let active_bg = Arc::clone(&active);
+        let instance_bg = instance_dir.clone();
         active.store(true, Ordering::Relaxed);
 
         if let Err(error) = std::thread::Builder::new()
             .name("eep-proc-monitor".to_owned())
             .spawn(move || {
-                let _activity = MonitorActivity(active_bg);
+                let _activity = MonitorActivity(active_bg, instance_bg);
                 run_trace_loop(pipe_file, &store, &cache, &stop_bg, &rt_handle);
             })
         {
@@ -805,6 +826,8 @@ pub(crate) async fn spawn_process_monitor_with_activity(
             disable_trace_instance(&instance_dir);
             return Err(format!("failed to spawn process monitor thread: {error}"));
         }
+        setup.0 = None;
+        drop(setup);
 
         info!(instance = %instance_dir.display(), "process execution & lineage monitor active");
         Ok(ProcessMonitorHandle {
@@ -816,12 +839,13 @@ pub(crate) async fn spawn_process_monitor_with_activity(
 }
 
 #[cfg(target_os = "linux")]
-struct MonitorActivity(Arc<AtomicBool>);
+struct MonitorActivity(Arc<AtomicBool>, std::path::PathBuf);
 
 #[cfg(target_os = "linux")]
 impl Drop for MonitorActivity {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
+        disable_trace_instance(&self.1);
     }
 }
 
@@ -916,6 +940,8 @@ mod tests {
     #[tokio::test]
     async fn trace_reader_exit_clears_active_status() {
         let file = tempfile::tempfile().unwrap();
+        let instance = tempfile::tempdir().unwrap();
+        let instance_path = instance.path().to_owned();
         let store = Store::open_in_memory().unwrap();
         let cache = Arc::new(RwLock::new(ProcessLineageCache::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -923,12 +949,42 @@ mod tests {
         let active_bg = Arc::clone(&active);
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            let _activity = MonitorActivity(active_bg);
+            let _activity = MonitorActivity(active_bg, instance_path);
             run_trace_loop(file, &store, &cache, &stop, &runtime);
         })
         .await
         .unwrap();
         assert!(!active.load(Ordering::Relaxed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_trace_setup_disables_previously_enabled_events() {
+        let instance = tempfile::tempdir().unwrap();
+        for name in ["sched_process_exec", "sched_process_fork"] {
+            let directory = instance.path().join("events/sched").join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("enable"), "0").unwrap();
+        }
+        std::fs::write(instance.path().join("tracing_on"), "0").unwrap();
+        assert!(initialize_trace_instance(instance.path()).is_err());
+        for name in ["sched_process_exec", "sched_process_fork"] {
+            assert_eq!(
+                std::fs::read_to_string(
+                    instance
+                        .path()
+                        .join("events/sched")
+                        .join(name)
+                        .join("enable")
+                )
+                .unwrap(),
+                "0"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(instance.path().join("tracing_on")).unwrap(),
+            "0"
+        );
     }
 
     fn node(
