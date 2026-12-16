@@ -5272,7 +5272,10 @@
             "description": "Missing administrator session"
           },
           "403": {
-            "description": "Insufficient role or invalid CSRF token"
+            "description": "Invalid CSRF token"
+          },
+          "500": {
+            "description": "Session storage failure"
           }
         },
         "security": [

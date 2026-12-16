@@ -915,7 +915,8 @@ pub(crate) async fn get_me(
     params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
     responses((status = 204, description = "Session ended; session cookie cleared"),
               (status = 401, description = "Missing administrator session"),
-              (status = 403, description = "Insufficient role or invalid CSRF token")))]
+              (status = 403, description = "Invalid CSRF token"),
+              (status = 500, description = "Session storage failure")))]
 pub(crate) async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -928,10 +929,11 @@ pub(crate) async fn logout(
                 mem.write().await.admin_auth.sessions.remove(&token_hash);
             }
             DeviceStore::Postgres(pool) => {
-                let _ = sqlx::query("DELETE FROM admin_sessions WHERE session_token_hash = $1")
+                sqlx::query("DELETE FROM admin_sessions WHERE session_token_hash = $1")
                     .bind(&token_hash)
                     .execute(pool)
-                    .await;
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
             }
         }
     }
@@ -1205,7 +1207,8 @@ pub(crate) async fn require_admin_session(
 
     let is_mutation = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if is_mutation {
-        if !session.user.role.can_mutate() {
+        let self_logout = req.method() == Method::POST && req.uri().path() == "/api/v1/auth/logout";
+        if !self_logout && !session.user.role.can_mutate() {
             return Err(ApiError::Forbidden(
                 "viewer role cannot perform state-changing actions".to_owned(),
             ));

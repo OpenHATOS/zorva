@@ -3775,6 +3775,9 @@ mod tests {
                 if spec["paths"][*path].get(method).is_none() {
                     continue;
                 }
+                if *path == "/api/v1/auth/logout" && method == "post" {
+                    continue;
+                }
                 let response = app
                     .clone()
                     .oneshot(
@@ -3796,6 +3799,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn viewer_can_log_out_only_with_valid_csrf() {
+        let state = AppState::default();
+        let (cookie, csrf) = create_test_admin_session(&state, zorva_core::AdminRole::Viewer).await;
+        let app = build_router(state, &[]);
+        for token in [None, Some("wrong-token")] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/logout")
+                .header(header::COOKIE, &cookie);
+            if let Some(token) = token {
+                request = request.header("x-csrf-token", token);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/logout")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
