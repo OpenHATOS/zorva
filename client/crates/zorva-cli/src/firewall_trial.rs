@@ -490,8 +490,12 @@ fn write_atomically(
                 ("ZORVA_FINAL_PATH", &dst),
                 ("ZORVA_TRIAL_END", &deadline),
             ],
-        )?;
-        if result != "committed" {
+        );
+        // Windows can finish the move and lose the response. Verify the entire
+        // intended record under the trial lock before deciding to recover.
+        if !matches!(result.as_deref(), Ok("committed"))
+            && read_optional(path)?.as_deref() != Some(bytes)
+        {
             return Err("Windows did not confirm the journal write.".into());
         }
         return Ok(());
@@ -786,10 +790,20 @@ fn facts_of(profile: FirewallProfile, values: Option<StoreValues>) -> ProfileFac
 
 /// Runs forced recovery while the caller holds the lock. It returns text for the administrator.
 fn recover_report(host: &dyn TrialHost, dir: &TrialDir, now: DateTime<Utc>) -> String {
-    match recover_locked(host, dir, now, true) {
+    match recover_locked(host, dir, &|| now, true) {
         Ok(message) => message,
         Err(err) => format!("Recovery did not finish: {err}."),
     }
+}
+
+#[cfg(test)]
+fn recover(
+    host: &dyn TrialHost,
+    dir: &TrialDir,
+    now: DateTime<Utc>,
+    force: bool,
+) -> Result<String, String> {
+    recover_at(host, dir, &|| now, force)
 }
 
 /// Reverts an unconfirmed trial when it is due. The scheduled tasks call this, and so does an
@@ -799,10 +813,10 @@ fn recover_report(host: &dyn TrialHost, dir: &TrialDir, now: DateTime<Utc>) -> S
 /// # Errors
 ///
 /// Returns a fixed message when a path is unsafe, the lock stays busy, or a file cannot be written.
-pub(crate) fn recover(
+pub(crate) fn recover_at(
     host: &dyn TrialHost,
     dir: &TrialDir,
-    now: DateTime<Utc>,
+    clock: &dyn Fn() -> DateTime<Utc>,
     force: bool,
 ) -> Result<String, String> {
     dir.check_plain()?;
@@ -811,14 +825,14 @@ pub(crate) fn recover(
         return Ok(NO_PENDING.to_owned());
     }
     dir.prepare(host)?;
-    dir.with_lock(|| recover_locked(host, dir, now, force))
+    dir.with_lock(|| recover_locked(host, dir, clock, force))
 }
 
 /// Recovery body. The caller holds the lock.
 fn recover_locked(
     host: &dyn TrialHost,
     dir: &TrialDir,
-    now: DateTime<Utc>,
+    clock: &dyn Fn() -> DateTime<Utc>,
     force: bool,
 ) -> Result<String, String> {
     // An unreadable boot time counts as a new boot. Recovery then runs.
@@ -834,7 +848,7 @@ fn recover_locked(
         host.unschedule_recovery()?;
         return Ok(NO_PENDING.to_owned());
     }
-    if !force && !recovery_due(&journal, now, &boot) {
+    if !force && !recovery_due(&journal, clock(), &boot) {
         return Ok(INSIDE_DEADLINE.to_owned());
     }
     let profile = journal.profile;
@@ -1156,14 +1170,22 @@ impl TrialHost for WindowsHost {
             std::fs::create_dir(dir)
                 .map_err(|err| format!("The firewall trial folder could not be created: {err}"))?;
             let path = dir.to_string_lossy().into_owned();
-            icacls(&[path.as_str(), "/setowner", "*S-1-5-32-544"])?;
-            icacls(&[
-                path.as_str(),
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-32-544:(OI)(CI)F",
-                "*S-1-5-18:(OI)(CI)F",
-            ])?;
+            let setup = icacls(&[path.as_str(), "/setowner", "*S-1-5-32-544"]).and_then(|()| {
+                icacls(&[
+                    path.as_str(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-32-544:(OI)(CI)F",
+                    "*S-1-5-18:(OI)(CI)F",
+                ])
+            });
+            if let Err(reason) = setup {
+                // Remove only the empty directory created by this invocation.
+                std::fs::remove_dir(dir).map_err(|err| {
+                    format!("{reason} Check the trial folder permissions. Cleanup failed ({err}).")
+                })?;
+                return Err(reason);
+            }
         }
         // An existing folder is only verified. Its owner and access are never changed here.
         let text = powershell(verify_dir_script(), &[("ZORVA_TRIAL_DIR", TRIAL_DIR)])?;

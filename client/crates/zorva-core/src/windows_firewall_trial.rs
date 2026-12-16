@@ -261,7 +261,9 @@ pub fn plan_recovery(journal: &TrialJournal, current: &ProfileFacts) -> Recovery
     } else if journal.state == TrialState::Armed {
         RecoveryAction::PreserveExternal
     } else if let TrialState::Restoring(before) = journal.state {
-        if now == before {
+        // Windows can apply a partial persistent write to the active
+        // store on reboot. The reverse transition is an external change.
+        if now == before || now == ZORVA_VALUE {
             RecoveryAction::RestorePrevious
         } else if now.persistent == journal.previous.persistent {
             RecoveryAction::ManualRequired("the active store has not confirmed the restore")
@@ -595,10 +597,7 @@ mod tests {
         });
         let partial = post(FirewallProfile::Public, Some(false), Some(true));
         assert_eq!(plan_recovery(&j, &partial), RecoveryAction::RestorePrevious);
-        assert_eq!(
-            plan_recovery(&j, &enabled),
-            RecoveryAction::PreserveExternal
-        );
+        assert_eq!(plan_recovery(&j, &enabled), RecoveryAction::RestorePrevious);
         let pending = post(FirewallProfile::Public, Some(true), Some(false));
         assert!(matches!(
             plan_recovery(&j, &pending),

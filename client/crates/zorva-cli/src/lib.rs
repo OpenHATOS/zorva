@@ -1406,13 +1406,15 @@ fn run_windows_firewall_trial(action: FirewallTrialAction, json: bool) -> Result
     let trial_dir = firewall_trial::TrialDir::new(PathBuf::from(firewall_trial::TRIAL_DIR));
     let host = firewall_trial::WindowsHost;
     let message = match action {
-        FirewallTrialAction::Recover | FirewallTrialAction::RecoverDue => firewall_trial::recover(
-            &host,
-            &trial_dir,
-            zorva_core::windows_firewall_trial::Utc::now(),
-            matches!(action, FirewallTrialAction::Recover),
-        )
-        .map_err(CliError::Firewall)?,
+        FirewallTrialAction::Recover | FirewallTrialAction::RecoverDue => {
+            firewall_trial::recover_at(
+                &host,
+                &trial_dir,
+                &zorva_core::windows_firewall_trial::Utc::now,
+                matches!(action, FirewallTrialAction::Recover),
+            )
+            .map_err(CliError::Firewall)?
+        }
         FirewallTrialAction::ClearSuspension => {
             trial_dir.prepare(&host).map_err(CliError::Firewall)?;
             firewall_trial::clear_suspension(&trial_dir).map_err(CliError::Firewall)?
