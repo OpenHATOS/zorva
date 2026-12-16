@@ -1,0 +1,25 @@
+[Unit]
+Description=Zorva private telemetry store
+
+[Container]
+Image=localhost/zorva-openobserve:v1.2.0
+Network=zorva.network
+NetworkAlias=openobserve
+EnvironmentFile=%h/.config/zorva/telemetry.env
+Environment=ZO_ROOT_USER_EMAIL=zorva-server@example.com
+Environment=ZO_DATA_DIR=/data
+Environment=ZO_TELEMETRY=false
+Environment=ZO_COMPACT_DATA_RETENTION_DAYS=14
+Volume=zorva-openobserve.volume:/data:Z
+HealthCmd=["CMD", "/openobserve-health"]
+HealthInterval=10s
+HealthTimeout=3s
+HealthStartPeriod=30s
+HealthRetries=3
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

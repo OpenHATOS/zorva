@@ -1,12 +1,16 @@
 [Unit]
 Description=Zorva management server and console
 Requires=zorva-postgres.service
-After=zorva-postgres.service
+Wants=zorva-openobserve.service
+After=zorva-postgres.service zorva-openobserve.service
 
 [Container]
 Image=localhost/zorva-server:local
 Network=zorva.network
 EnvironmentFile=%h/.config/zorva/server.env
+EnvironmentFile=%h/.config/zorva/telemetry.env
+Environment=ZORVA_O2_URL=http://openobserve:5080
+Environment=ZORVA_O2_USER=zorva-server@example.com
 Environment=ZORVA_TLS_CERT_PATH=/run/zorva-tls/tls-cert.pem
 Environment=ZORVA_TLS_KEY_PATH=/run/zorva-tls/tls-key.pem
 Volume=%h/.config/zorva/tls:/run/zorva-tls:ro,Z
