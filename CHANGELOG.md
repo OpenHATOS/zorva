@@ -140,6 +140,8 @@ release.
 
 ### Fixed
 
+- Windows status now tells users to check the certificate and enrolment when the manager
+  denies a sync. An expired certificate could appear as a revoked enrolment (issue #65).
 - Windows Update restart check shows the last update check in the right UTC time (issue #65).
   Windows already reports that time in UTC, but the agent converted it again with the local
   offset. A clear restart state now passes only when the check time is not in the future. A
