@@ -45,6 +45,36 @@ class WatchdogTests(unittest.TestCase):
                     child.kill()
                     child.wait()
 
+    def test_shared_stop_marker_stops_the_other_guest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "stopped"
+            marker.touch()
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                with patch.object(watchdog.capacity, "readings", return_value=(100 * watchdog.capacity.GIB, 20 * watchdog.capacity.GIB, 8 * watchdog.capacity.GIB, 0.1, 0.1)):
+                    self.assertEqual(watchdog.watch(child.pid, directory, marker, interval_ms=10), 1)
+                self.assertEqual(child.wait(timeout=3), -signal.SIGTERM)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    def test_harness_exit_stops_guest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "stopped"
+            owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.05)"])
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                with patch.object(watchdog.capacity, "readings", return_value=(100 * watchdog.capacity.GIB, 20 * watchdog.capacity.GIB, 8 * watchdog.capacity.GIB, 0.1, 0.1)):
+                    self.assertEqual(watchdog.watch(child.pid, directory, marker, interval_ms=10, owner_pid=owner.pid), 1)
+                self.assertEqual(child.wait(timeout=3), -signal.SIGTERM)
+                self.assertTrue(marker.exists())
+            finally:
+                for process in (owner, child):
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+
     def test_already_exited_child_is_not_a_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             child = subprocess.Popen([sys.executable, "-c", "pass"])

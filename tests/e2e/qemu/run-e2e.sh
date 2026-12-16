@@ -7,12 +7,14 @@
 # - Server VM (PostgreSQL + mdm-api + synthetic DNF repo + Nuxt static UI) and
 #   Client VM (Fedora 45 + zorvad + zorva-cli) talk over a private QEMU socket LAN.
 set -euo pipefail
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 trap 'printf "error: Fedora VM harness failed at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 CACHE_DIR="${QEMU_CACHE_DIR:-$ROOT_DIR/target/qemu-cache}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 mkdir -p "$ROOT_DIR/target"
+python3 "$ROOT_DIR/tests/e2e/qemu/check-host-capacity.py" "$ROOT_DIR/target" 8
 RUN_DIR="$(mktemp -d "$ROOT_DIR/target/qemu-e2e-XXXXXX")"
 
 SERVER_SSH_PORT="${E2E_SERVER_SSH_PORT:-22221}"
@@ -39,11 +41,14 @@ DIAGNOSTIC_TIMEOUT="${E2E_DIAGNOSTIC_TIMEOUT:-60s}"
 RELEASE_STAGE=""
 SERVER_PID=""
 CLIENT_PID=""
+SERVER_WATCHDOG_PID=""
+CLIENT_WATCHDOG_PID=""
 
 cleanup() {
     local result=$?
     set +e
-    if [[ "$result" != 0 && -n "$CLIENT_PID" && -v SSH_OPTS ]]; then
+    if [[ -e "$RUN_DIR/resource-stop" ]]; then result=1; fi
+    if [[ "$result" != 0 && ! -e "$RUN_DIR/resource-stop" && -n "$CLIENT_PID" && -v SSH_OPTS ]]; then
         timeout --verbose "$DIAGNOSTIC_TIMEOUT" ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
             > "$RUN_DIR/client-failure.log" 2>&1 <<'REMOTE_FAILURE'
 echo "==> Agent service state"
@@ -55,7 +60,7 @@ echo "==> Agent journal"
 sudo journalctl -u zorvad.service -b --no-pager -n 160
 REMOTE_FAILURE
     fi
-    if [[ "$result" != 0 && -n "$SERVER_PID" && -v SSH_OPTS ]]; then
+    if [[ "$result" != 0 && ! -e "$RUN_DIR/resource-stop" && -n "$SERVER_PID" && -v SSH_OPTS ]]; then
         timeout --verbose "$DIAGNOSTIC_TIMEOUT" ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s \
             > "$RUN_DIR/server-failure.log" 2>&1 <<'REMOTE_SERVER_FAILURE'
 echo "==> Server service state"
@@ -68,27 +73,45 @@ echo "==> Kernel stalls"
 sudo journalctl -k -b --no-pager -n 30 --grep 'watchdog|blocked for|audit_lost|Out of memory'
 REMOTE_SERVER_FAILURE
     fi
-    if [[ "$SELINUX_AUDIT" == 1 && -n "$CLIENT_PID" ]]; then
+    if [[ "$SELINUX_AUDIT" == 1 && ! -e "$RUN_DIR/resource-stop" && -n "$CLIENT_PID" ]]; then
         timeout --verbose "$DIAGNOSTIC_TIMEOUT" ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 bash -s \
             > "$RUN_DIR/selinux-avc.log" 2> "$RUN_DIR/selinux-audit-errors.log" <<'REMOTE_AUDIT'
 sudo ausearch --input-logs -m AVC,USER_AVC |
     awk 'BEGIN { RS = "----\n" } /:mdm_serviced_t:/ { printf "----\n%s", $0 }'
 REMOTE_AUDIT
     fi
+    if [[ -n "$CLIENT_WATCHDOG_PID" ]]; then kill "$CLIENT_WATCHDOG_PID" 2>/dev/null || true; fi
+    if [[ -n "$SERVER_WATCHDOG_PID" ]]; then kill "$SERVER_WATCHDOG_PID" 2>/dev/null || true; fi
     if [[ -n "$CLIENT_PID" ]]; then kill "$CLIENT_PID" 2>/dev/null || true; fi
     if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; fi
     wait "$CLIENT_PID" "$SERVER_PID" 2>/dev/null || true
+    wait "$CLIENT_WATCHDOG_PID" "$SERVER_WATCHDOG_PID" 2>/dev/null || true
     if [[ -n "$RELEASE_STAGE" ]]; then rm -rf -- "$RELEASE_STAGE"; fi
     if [[ "${KEEP_E2E_ARTIFACTS:-0}" != "1" ]]; then
         rm -rf "$RUN_DIR"
     else
         echo "Keeping E2E artifacts in $RUN_DIR"
     fi
+    trap - EXIT INT TERM
+    exit "$result"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 require_bin() {
     command -v "$1" >/dev/null 2>&1 || { echo "error: required tool '$1' not found" >&2; exit 1; }
+}
+
+watch_guest() {
+    local pid="$1"
+    if ! python3 "$ROOT_DIR/tests/e2e/qemu/watch-host-capacity.py" "$pid" "$ROOT_DIR/target" "$RUN_DIR/resource-stop" "$$"; then
+        touch "$RUN_DIR/resource-stop" || true
+        # If pidfds are unavailable, only signal a process that is still our child.
+        if [[ "$(ps -o ppid= -p "$pid" | tr -d ' ')" == "$$" ]]; then
+            kill "$pid" 2>/dev/null || true
+        fi
+    fi
 }
 
 require_bin qemu-system-x86_64
@@ -313,6 +336,7 @@ else
 fi
 
 echo "==> [3/6] Booting Server VM and Fedora 45 Client VM in QEMU"
+python3 "$ROOT_DIR/tests/e2e/qemu/check-host-capacity.py" "$ROOT_DIR/target" 8
 qemu-system-x86_64 \
     "${KVM_FLAGS[@]}" \
     -m 2048 -smp 2 \
@@ -324,6 +348,8 @@ qemu-system-x86_64 \
     -netdev "socket,id=lan0,listen=127.0.0.1:${VLAN_PORT}" \
     -device "virtio-net-pci,netdev=lan0,mac=52:54:00:42:00:10" &
 SERVER_PID=$!
+watch_guest "$SERVER_PID" &
+SERVER_WATCHDOG_PID=$!
 
 sleep 2
 
@@ -340,6 +366,8 @@ qemu-system-x86_64 \
     -netdev "socket,id=lan0,connect=127.0.0.1:${VLAN_PORT}" \
     -device "virtio-net-pci,netdev=lan0,mac=52:54:00:42:00:20" &
 CLIENT_PID=$!
+watch_guest "$CLIENT_PID" &
+CLIENT_WATCHDOG_PID=$!
 
 SSH_OPTS=(
     -i "$RUN_DIR/id_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes
@@ -1998,7 +2026,7 @@ dig +tries=1 +time=3 @127.0.0.55 policy-offline.zorva.test | grep -F 'status: NX
 sudo zorva-cli protect events --json | jq -e 'any(.[]; .target == "policy-offline.zorva.test")' >/dev/null
 REMOTE_CACHED_PROTECTION
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 'sudo systemctl start mdm-api'
-for attempt in $(seq 1 30); do
+for _ in $(seq 1 30); do
     if api_curl -fsS "$API_URL/readyz" >/dev/null 2>&1; then break; fi
     sleep 1
 done
