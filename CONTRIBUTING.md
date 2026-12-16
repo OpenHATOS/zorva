@@ -237,6 +237,13 @@ local unified-crate dependency on it. Run
 The check prevents a package from allowing an older published dependency when
 the source may use APIs added in the new version. It does not replace package
 verification or a trusted-publishing test.
+Before publishing a new crate version, add a `CHANGELOG.md` in that crate's
+directory with a section for the new version and its changes. Release-plz
+uses the crate's changelog for its GitHub release body; the repository root
+changelog is not used for this. The current crate directories do not yet have
+these changelogs, so the dry run reports that their release bodies would be
+empty. Review the release notes and dry-run output before pushing a version
+change to `main`.
 Publication is enabled on `main`. A push to `main` can publish eligible
 packages and create releases after CI passes for that
 commit. The workflow stops if `main` moves, CI fails, or CI has not passed
