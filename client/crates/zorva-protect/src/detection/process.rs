@@ -137,6 +137,9 @@ impl ProcessLineageCache {
     /// Inserts or updates a [`ProcessNode`] in the active map.
     pub fn upsert(&mut self, node: ProcessNode) {
         let pid = node.pid;
+        if self.exited.remove(&pid).is_some() {
+            self.exited_order.retain(|old| *old != pid);
+        }
         if !self.active.contains_key(&pid) {
             if self.active_order.len() >= MAX_ACTIVE_PROCESSES
                 && let Some(evicted) = self.active_order.pop_front()
@@ -195,7 +198,7 @@ impl ProcessLineageCache {
         filename: Option<&str>,
         comm: Option<&str>,
     ) -> ProcessContext {
-        let existing = self.lookup_any(pid).cloned();
+        let existing = self.active.get(&pid).cloned();
         let fallback_comm = comm
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -268,6 +271,7 @@ impl ProcessLineageCache {
     /// queries still resolve.
     pub fn on_exit(&mut self, pid: u32) {
         if let Some(node) = self.active.remove(&pid) {
+            self.active_order.retain(|active_pid| *active_pid != pid);
             if !self.exited.contains_key(&pid) {
                 if self.exited_order.len() >= MAX_EXITED_PROCESSES
                     && let Some(evicted) = self.exited_order.pop_front()
@@ -976,6 +980,27 @@ mod tests {
         assert_eq!(
             ctx.lineage,
             format!("systemd (1) -> firefox (1000) -> bash ({child_pid})")
+        );
+    }
+
+    #[test]
+    fn reused_pid_does_not_leave_stale_cache_entries() {
+        let mut cache = ProcessLineageCache::new();
+        cache.upsert(node(123, 1, "old", None, None));
+        cache.on_exit(123);
+        cache.on_fork(1, 123, "new".to_owned());
+
+        assert_eq!(cache.snapshot(10).len(), 1);
+        assert_eq!(cache.snapshot(10)[0].comm, "new");
+        assert!(!cache.exited.contains_key(&123));
+        assert!(!cache.exited_order.contains(&123));
+
+        cache.on_exit(123);
+        assert!(cache.snapshot(10).is_empty());
+        assert_eq!(cache.lookup_any(123).unwrap().comm, "new");
+        assert_eq!(
+            cache.exited_order.iter().filter(|pid| **pid == 123).count(),
+            1
         );
     }
 
