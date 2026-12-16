@@ -26,6 +26,9 @@ with the attestations described below.
 
 ## Verify the files before you install
 
+Download the MSI, `zorvad.exe` and `zorva-cli.exe` from the same Windows release into one folder.
+Open Command Prompt in that folder for verification and all MSI commands.
+
 Each release file has a build attestation from the release workflow. Install
 [GitHub CLI](https://cli.github.com/) and run these commands on a computer you trust.
 Run `gh auth status` first. If you have no active account on GitHub.com, run `gh auth login --hostname github.com` as a standard user.
