@@ -142,6 +142,8 @@ fn policy_source(state: &ServiceState, guard: &InnerState) -> PolicySource {
 /// Builds the snapshot from the live agent state. It contains no secrets, paths or identifiers.
 pub async fn snapshot(state: &ServiceState) -> WindowsStatusSnapshot {
     let now = Utc::now();
+    // Read the queue before the state lock, so no lock is held across the file read.
+    let report_queue = crate::report_queue::status_for(state.state_path.as_deref()).await;
     let guard = state.inner.read().await;
 
     let checks = local_checks_from_state(state, &guard);
@@ -239,6 +241,7 @@ pub async fn snapshot(state: &ServiceState) -> WindowsStatusSnapshot {
             checks: check_lines,
         },
         data_shared,
+        report_queue,
     }
 }
 

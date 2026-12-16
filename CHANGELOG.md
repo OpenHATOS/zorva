@@ -11,6 +11,15 @@ release.
 
 ### Added
 
+- The service saves each signed policy and revision together before activation. It rejects
+  older cached policies and keeps the previous policy if a save fails. Administrators can read
+  queued report history at `GET /api/v1/devices/{id}/reports`.
+- Windows device report queue. When a sync cannot reach the manager, the agent keeps a compact
+  copy of the device state and check results in `report-queue.json`, beside the service state file.
+  The queue belongs to one device and one manager, and it never sends a report to another manager.
+  It keeps at most 96 reports and 512 KiB, drops reports older than 7 days, and retries with
+  backoff up to one hour. Dropped reports are counted, and `zorva-cli status` shows the count.
+  Reports carry no inventories, diagnostic details or raw logs. Other platforms do not queue reports.
 - Windows baseline assignments. The pack `windows-baseline` can be assigned to a device or a
   group. The server signs only the checks that apply to each device: Windows Home, Pro or
   Enterprise on build 19045 or 22000 and later, with a device that reports it can evaluate checks.

@@ -35,6 +35,7 @@ pub mod posture_provider;
 pub mod providers;
 pub mod reconciler;
 pub mod repo_audit;
+mod report_queue;
 pub mod secrets;
 mod selinux_audit_provider;
 pub mod ssh_provider;
@@ -240,6 +241,10 @@ struct PersistedState {
     #[serde(default)]
     last_policy_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sync: Option<DateTime<Utc>>,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_management_peer: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     code_policy_keys: Vec<TrustedPolicyKey>,
@@ -264,6 +269,8 @@ impl PersistedState {
             api_url,
             active_bundle: None,
             last_policy_sequence: 0,
+            last_sync: None,
+            revoked: false,
             last_management_peer: None,
             code_policy_keys: Vec::new(),
             pending_bootstrap: None,
@@ -310,6 +317,29 @@ struct InnerState {
 }
 
 impl InnerState {
+    fn snapshot(&self, include_checks: bool) -> PersistedState {
+        PersistedState {
+            device_id: self.device.id,
+            api_url: self.api_url.clone(),
+            active_bundle: self.active_bundle.clone(),
+            last_policy_sequence: self.last_policy_sequence,
+            last_sync: self.last_sync,
+            revoked: self.device.enrollment == EnrollmentState::Revoked,
+            last_management_peer: self.last_management_peer,
+            code_policy_keys: self.code_policy_keys.clone(),
+            pending_bootstrap: self.pending_bootstrap.clone(),
+            management_bootstrap: self.management_bootstrap.clone(),
+            check_snapshot: self
+                .evaluated_checks
+                .as_ref()
+                .filter(|checks| include_checks && **checks == self.device.spec.checks)
+                .map(|checks| CheckSnapshot {
+                    configuration: checks.clone(),
+                    results: self.device.status.check_results.clone(),
+                }),
+        }
+    }
+
     /// Applies a signed policy. Windows checks it against this computer and keeps local checks.
     fn apply_signed_policy(
         &mut self,
@@ -476,6 +506,20 @@ impl ServiceState {
             device_id,
             persisted,
         );
+        let last_sync = persisted
+            .filter(|saved| {
+                api_url.is_some() && saved.api_url == api_url && active_bundle.is_some()
+            })
+            .and_then(|saved| saved.last_sync);
+        let revoked = persisted
+            .is_some_and(|saved| saved.revoked && api_url.is_some() && saved.api_url == api_url);
+        let enrollment = if revoked {
+            EnrollmentState::Revoked
+        } else if config.platform == Platform::Windows && last_sync.is_some() {
+            EnrollmentState::Enrolled
+        } else {
+            enrollment
+        };
         if api_url.is_none() && active_bundle.is_none() {
             // A local policy file is authoritative. Without one, Windows starts with the baseline.
             initial_spec =
@@ -612,7 +656,7 @@ impl ServiceState {
                 check_results_fresh: false,
                 api_url,
                 enrollment_token: enrollment_token.clone(),
-                last_sync: None,
+                last_sync,
                 packages: None,
                 rpm_inventory_last_refresh_ok: None,
                 flatpak: None,
@@ -1009,6 +1053,20 @@ impl ServiceState {
         }
     }
 
+    fn write_snapshot(&self, path: &Path, snapshot: &PersistedState) -> std::io::Result<()> {
+        if let Some(store) = &self.state_db {
+            serde_json::to_string(snapshot)
+                .map_err(std::io::Error::other)
+                .and_then(|snapshot| {
+                    store
+                        .save_agent_snapshot(&snapshot)
+                        .map_err(std::io::Error::other)
+                })
+        } else {
+            save_persisted_state(path, snapshot)
+        }
+    }
+
     async fn persist_state_checked(&self, write_token: bool) -> std::io::Result<()> {
         let Some(path) = &self.state_path else {
             return Err(std::io::Error::other("agent state path is not configured"));
@@ -1017,43 +1075,13 @@ impl ServiceState {
         let (snapshot, token) = {
             let guard = self.inner.read().await;
             (
-                PersistedState {
-                    device_id: guard.device.id,
-                    api_url: guard.api_url.clone(),
-                    active_bundle: guard.active_bundle.clone(),
-                    last_policy_sequence: guard.last_policy_sequence,
-                    last_management_peer: guard.last_management_peer,
-                    code_policy_keys: guard.code_policy_keys.clone(),
-                    pending_bootstrap: guard.pending_bootstrap.clone(),
-                    management_bootstrap: guard.management_bootstrap.clone(),
-                    check_snapshot: guard
-                        .evaluated_checks
-                        .as_ref()
-                        .filter(|checks| {
-                            self.state_db.is_some() && **checks == guard.device.spec.checks
-                        })
-                        .map(|checks| CheckSnapshot {
-                            configuration: checks.clone(),
-                            results: guard.device.status.check_results.clone(),
-                        }),
-                },
+                guard.snapshot(self.state_db.is_some()),
                 write_token
                     .then(|| guard.enrollment_token.clone())
                     .flatten(),
             )
         };
-        let result = if let Some(store) = &self.state_db {
-            serde_json::to_string(&snapshot)
-                .map_err(std::io::Error::other)
-                .and_then(|snapshot| {
-                    store
-                        .save_agent_snapshot(&snapshot)
-                        .map_err(std::io::Error::other)
-                })
-        } else {
-            save_persisted_state(path, &snapshot)
-        };
-        result?;
+        self.write_snapshot(path, &snapshot)?;
         if write_token && let Some(store) = &self.secret_store {
             store.store_enrollment_token(token.as_deref())?;
         }
@@ -1119,8 +1147,11 @@ fn restore_cached_bundle(
     let mut last_policy_sequence = persisted.map_or(0, |p| p.last_policy_sequence);
     if let Some(bundle) = persisted.and_then(|p| p.active_bundle.clone()) {
         match policy_keyring.verify(&bundle, device_id, 0, Utc::now()) {
+            Ok(payload) if payload.sequence < last_policy_sequence => {
+                tracing::warn!("ignoring cached policy older than the last accepted revision");
+            }
             Ok(payload) => {
-                last_policy_sequence = last_policy_sequence.max(payload.sequence);
+                last_policy_sequence = payload.sequence;
                 return (payload.spec, Some(bundle), last_policy_sequence);
             }
             Err(err) => {
@@ -2455,6 +2486,7 @@ async fn enroll(
             guard.pending_bootstrap = None;
             guard.management_bootstrap = None;
             guard.last_management_peer = None;
+            guard.last_sync = None;
         }
         guard.api_url = Some(trimmed.to_owned());
         if req.enrollment_token.is_some() {
@@ -2602,6 +2634,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.pending_bootstrap = None;
         guard.management_bootstrap = None;
         guard.active_bundle = None;
+        guard.last_sync = None;
         guard.client_cert = None;
         let platform = guard.device.platform;
         guard.apply_local_spec(windows_baseline::standalone_spec(
@@ -2799,6 +2832,64 @@ async fn prepare_sync_certificate(
     }
 }
 
+async fn parse_sync_response(
+    state: &ServiceState,
+    api_url: &str,
+    payload: &SyncRequest,
+    last_seq: u64,
+    cert: &ClientCertBundle,
+    resp: reqwest::Response,
+) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
+    let verified_peer = resp
+        .remote_addr()
+        .filter(|peer| resp.url().port_or_known_default() == Some(peer.port()));
+    match resp.json::<SyncResponse>().await {
+        Ok(sync_resp) => {
+            apply_successful_sync(
+                state,
+                api_url,
+                payload,
+                last_seq,
+                sync_resp,
+                verified_peer,
+                cert,
+            )
+            .await
+        }
+        Err(err) => {
+            tracing::error!(%err, "failed to parse sync response from remote API");
+            Err((
+                StatusCode::BAD_GATEWAY,
+                ProblemDetails::new(
+                    "https://openhatos.org/problems/upstream-invalid-response",
+                    "Bad Gateway",
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    "Remote MDM API returned an unreadable sync response.",
+                ),
+            ))
+        }
+    }
+}
+
+async fn revoke_current_connection(state: &ServiceState, manager: &str, serial: Option<&str>) {
+    let _enrollment = state.enrollment_lock.lock().await;
+    {
+        let mut guard = state.inner.write().await;
+        if guard.api_url.as_deref() != Some(manager)
+            || guard
+                .client_cert
+                .as_ref()
+                .map(|cert| cert.serial_hex.as_str())
+                != serial
+        {
+            return;
+        }
+        guard.device.enrollment = EnrollmentState::Revoked;
+    }
+    state.persist_state(false).await;
+    mesh_runtime::clear(state, false).await;
+}
+
 async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     state.refresh_packages().await;
 
@@ -2837,6 +2928,14 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
             management_unavailable(state, "No enrolled device certificate is available.").await,
         );
     };
+    report_queue::deliver_pending_reports(
+        state,
+        &api_url,
+        payload.device_id,
+        payload.platform,
+        &cert,
+    )
+    .await;
     payload.protection_events = pending_protection_events(state, &api_url).await;
 
     let endpoint = format!("{api_url}/api/v1/sync");
@@ -2844,41 +2943,22 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
 
     match request.send().await {
         Ok(resp) if resp.status().is_success() => {
-            let verified_peer = resp
-                .remote_addr()
-                .filter(|peer| resp.url().port_or_known_default() == Some(peer.port()));
-            match resp.json::<SyncResponse>().await {
-                Ok(sync_resp) => {
-                    apply_successful_sync(
-                        state,
-                        &api_url,
-                        &payload,
-                        last_seq,
-                        sync_resp,
-                        verified_peer,
-                        &cert,
-                    )
-                    .await
-                }
-                Err(err) => {
-                    tracing::error!(%err, "failed to parse sync response from remote API");
-                    Err((
-                        StatusCode::BAD_GATEWAY,
-                        ProblemDetails::new(
-                            "https://openhatos.org/problems/upstream-invalid-response",
-                            "Bad Gateway",
-                            StatusCode::BAD_GATEWAY.as_u16(),
-                            "Remote MDM API returned an unreadable sync response.",
-                        ),
-                    ))
-                }
-            }
+            parse_sync_response(state, &api_url, &payload, last_seq, &cert, resp).await
         }
         Ok(resp) => {
             let status = resp.status().as_u16();
             if status == StatusCode::FORBIDDEN.as_u16() {
-                state.inner.write().await.device.enrollment = EnrollmentState::Revoked;
-                mesh_runtime::clear(state, false).await;
+                revoke_current_connection(state, &api_url, Some(&cert.serial_hex)).await;
+            }
+            if status >= 500 || status == 408 || status == 429 {
+                report_queue::record_undelivered(
+                    state.state_path.as_deref(),
+                    payload.platform,
+                    &api_url,
+                    payload.device_id,
+                    &payload.status,
+                )
+                .await;
             }
             tracing::warn!(status, %endpoint, "remote MDM API rejected sync");
             Err((
@@ -2892,6 +2972,14 @@ async fn perform_sync(state: &ServiceState) -> Result<SyncOutcome, (StatusCode, 
             ))
         }
         Err(err) => {
+            report_queue::record_undelivered(
+                state.state_path.as_deref(),
+                payload.platform,
+                &api_url,
+                payload.device_id,
+                &payload.status,
+            )
+            .await;
             tracing::warn!(%err, %endpoint, "failed to reach remote MDM API");
             Err(management_unavailable(state, "Remote MDM API is unreachable.").await)
         }
@@ -3103,6 +3191,49 @@ async fn save_client_cert_state(
     guard.client_cert = Some(cert);
 }
 
+fn persist_verified_policy(
+    state: &ServiceState,
+    guard: &InnerState,
+    api_url: &str,
+    bundle: &SignedPolicyBundle,
+    sequence: u64,
+    synced_at: DateTime<Utc>,
+    verified_peer: Option<SocketAddr>,
+) -> Result<(), (StatusCode, ProblemDetails)> {
+    if sequence <= guard.last_policy_sequence || guard.api_url.as_deref() != Some(api_url) {
+        return Err((
+            StatusCode::CONFLICT,
+            ProblemDetails::new(
+                "https://openhatos.org/problems/stale-policy-response",
+                "Conflict",
+                StatusCode::CONFLICT.as_u16(),
+                "A newer policy or a different management connection is active.",
+            ),
+        ));
+    }
+    if let Some(path) = &state.state_path {
+        let mut snapshot = guard.snapshot(false);
+        snapshot.active_bundle = Some(bundle.clone());
+        snapshot.last_policy_sequence = sequence;
+        snapshot.last_sync = Some(synced_at);
+        snapshot.revoked = false;
+        snapshot.last_management_peer = verified_peer.or(guard.last_management_peer);
+        state.write_snapshot(path, &snapshot).map_err(|error| {
+            tracing::warn!(%error, "could not save the verified policy");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ProblemDetails::new(
+                    "https://openhatos.org/problems/policy-storage",
+                    "Policy storage error",
+                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                    "Could not save the verified policy. The previous policy remains active.",
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
 async fn apply_signed_sync_response(
     state: &ServiceState,
     api_url: &str,
@@ -3167,7 +3298,19 @@ async fn apply_signed_sync_response(
         None
     };
     {
+        // Serialize with all snapshot writers. Do not expose the new policy until the
+        // signed bytes and their sequence have been committed together.
+        let _persist = state.persistence_lock.lock().await;
         let mut guard = state.inner.write().await;
+        persist_verified_policy(
+            state,
+            &guard,
+            api_url,
+            &bundle,
+            verified.sequence,
+            sync_resp.synced_at,
+            verified_peer,
+        )?;
         guard.device.enrollment = sync_resp.enrollment;
         guard.apply_signed_policy(verified.spec, local_details.as_ref());
         guard.device.status.applied_policy_sequence = Some(verified.sequence);
@@ -3179,7 +3322,6 @@ async fn apply_signed_sync_response(
             guard.last_management_peer = verified_peer;
         }
     }
-    state.persist_current().await;
     let _ = state.reconcile_now().await;
 
     Ok(SyncOutcome {
@@ -4800,6 +4942,79 @@ mod tests {
                 spec,
             })
             .expect("sign test bundle")
+    }
+
+    #[test]
+    fn cached_policy_below_saved_revision_is_not_restored() {
+        let key = zorva_core::PolicySigningKey::generate("revision").unwrap();
+        let ring = PolicyKeyRing::from_keys(&[key.public_key()]).unwrap();
+        let device = DeviceId::new();
+        let mut saved = PersistedState::initial(device, None);
+        saved.last_policy_sequence = 9;
+        saved.active_bundle = Some(sign_test_bundle(&key, device, 8, DeviceSpec::default()));
+        let (_, bundle, sequence) = restore_cached_bundle(&ring, device, Some(&saved));
+        assert!(bundle.is_none());
+        assert_eq!(sequence, 9);
+    }
+
+    #[tokio::test]
+    async fn windows_policy_storage_failure_and_late_response_keep_previous_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let key = zorva_core::PolicySigningKey::generate("atomic").unwrap();
+        let url = "https://manager.example";
+        let config = ServiceConfig {
+            platform: Platform::Windows,
+            state_path: Some(path.clone()),
+            trusted_policy_keys: vec![key.public_key()],
+            api_url: Some(url.to_owned()),
+            ..ServiceConfig::default()
+        };
+        let mut state = test_state(&config);
+        let device = state.inner.read().await.device.id;
+        let response = |sequence| {
+            let mut spec = DeviceSpec::default();
+            spec.policies
+                .insert("revision".to_owned(), format!("{sequence}"));
+            SyncResponse {
+                enrollment: EnrollmentState::Enrolled,
+                signed_bundle: Some(sign_test_bundle(&key, device, sequence, spec.clone())),
+                spec,
+                synced_at: Utc::now(),
+                pending_commands: Vec::new(),
+                protection_events_ack: None,
+            }
+        };
+        apply_signed_sync_response(&state, url, device, 0, response(3), None)
+            .await
+            .unwrap();
+        let last_sync = state.inner.read().await.last_sync.unwrap();
+        // Both requests started before revision 3 committed.
+        let late = apply_signed_sync_response(&state, url, device, 0, response(2), None).await;
+        assert_eq!(late.unwrap_err().0, StatusCode::CONFLICT);
+        // A regular file cannot serve as the parent of a new snapshot.
+        state.state_path = Some(path.join("invalid"));
+        let failed = apply_signed_sync_response(&state, url, device, 3, response(4), None).await;
+        assert_eq!(failed.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+        for current in [&state, &test_state(&config)] {
+            let guard = current.inner.read().await;
+            assert_eq!(guard.last_policy_sequence, 3);
+            assert_eq!(guard.last_sync, Some(last_sync));
+            assert_eq!(guard.device.enrollment, EnrollmentState::Enrolled);
+            assert_eq!(guard.device.spec.policies["revision"], "3");
+        }
+        state.state_path = Some(path);
+        revoke_current_connection(&state, "https://previous.example", None).await;
+        revoke_current_connection(&state, url, Some("previous-certificate")).await;
+        assert_eq!(
+            state.inner.read().await.device.enrollment,
+            EnrollmentState::Enrolled
+        );
+        revoke_current_connection(&state, url, None).await;
+        assert_eq!(
+            test_state(&config).inner.read().await.device.enrollment,
+            EnrollmentState::Revoked
+        );
     }
 
     #[tokio::test]

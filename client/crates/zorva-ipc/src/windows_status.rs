@@ -50,6 +50,23 @@ pub struct WindowsStatusSnapshot {
     pub results: ResultsStatus,
     /// Categories of data sent to the manager. Empty unless the device is enrolled.
     pub data_shared: Vec<String>,
+    /// Device reports waiting for the manager, and losses from the queue (`#61`).
+    /// Older snapshots omit this field, which means nothing is queued.
+    #[serde(default)]
+    pub report_queue: ReportQueueStatus,
+}
+
+/// Device reports that wait for the manager after failed syncs (`#61`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportQueueStatus {
+    /// Reports waiting to be delivered.
+    pub queued: u64,
+    /// Reports lost since the queue was created: too old, over the size limit, or rejected.
+    pub dropped_total: u64,
+    /// Observation time of the oldest waiting report, if any.
+    pub oldest_observed_at: Option<DateTime<Utc>>,
+    /// Next delivery attempt while the manager cannot be reached, if any.
+    pub next_attempt_at: Option<DateTime<Utc>>,
 }
 
 /// Management relationship of the device.
@@ -376,7 +393,26 @@ pub fn render_text(snapshot: &WindowsStatusSnapshot) -> String {
             snapshot.data_shared.join(", ")
         );
     }
+    write_queue(&mut out, &snapshot.report_queue);
     out
+}
+
+fn write_queue(out: &mut String, queue: &ReportQueueStatus) {
+    let _ = writeln!(
+        out,
+        "Reports waiting for the manager: {}; lost: {}",
+        queue.queued, queue.dropped_total
+    );
+    if let Some(oldest) = queue.oldest_observed_at {
+        let _ = writeln!(
+            out,
+            "  Oldest waiting report observed: {}",
+            oldest.to_rfc3339()
+        );
+    }
+    if let Some(retry) = queue.next_attempt_at {
+        let _ = writeln!(out, "  Next retry after {}", retry.to_rfc3339());
+    }
 }
 
 fn list_heading<T>(label: &str, list: &ListView<T>) -> String {
@@ -502,6 +538,7 @@ mod tests {
                 },
             },
             data_shared: vec![],
+            report_queue: ReportQueueStatus::default(),
         }
     }
 
@@ -527,6 +564,7 @@ mod tests {
                 "generated_at",
                 "manager",
                 "policy",
+                "report_queue",
                 "results",
                 "schema_version",
                 "settings",
@@ -608,5 +646,83 @@ mod tests {
         let text = render_unavailable(&WindowsStatusError::Unavailable);
         assert!(text.contains("the Zorva agent is not running"));
         assert!(!text.contains("pipe"));
+    }
+}
+
+#[cfg(test)]
+mod report_queue_status_tests {
+    use super::*;
+    use chrono::TimeZone as _;
+
+    fn base() -> WindowsStatusSnapshot {
+        WindowsStatusSnapshot {
+            schema_version: WINDOWS_STATUS_SCHEMA_VERSION,
+            generated_at: Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap(),
+            agent_version: "0.2.0".to_owned(),
+            manager: ManagerStatus {
+                enrollment: EnrollmentState::Standalone,
+                host: None,
+                last_sync: None,
+                sync: SyncStatus::NotApplicable,
+            },
+            policy: PolicyStatus {
+                source: PolicySource::LocalFile,
+                applied_sequence: None,
+            },
+            settings: ListView {
+                items: Vec::new(),
+                total: 0,
+                truncated: false,
+            },
+            results: ResultsStatus {
+                evaluated: false,
+                state: DeviceState::Stale,
+                score: 0,
+                pass: 0,
+                fail: 0,
+                error: 0,
+                not_applicable: 0,
+                failing_checks: ListView {
+                    items: Vec::new(),
+                    total: 0,
+                    truncated: false,
+                },
+                checks: ListView {
+                    items: Vec::new(),
+                    total: 0,
+                    truncated: false,
+                },
+            },
+            data_shared: Vec::new(),
+            report_queue: ReportQueueStatus::default(),
+        }
+    }
+
+    #[test]
+    fn an_older_snapshot_without_the_queue_field_decodes_with_nothing_queued() {
+        let mut value = serde_json::to_value(base()).unwrap();
+        value.as_object_mut().unwrap().remove("report_queue");
+        let decoded = decode_snapshot(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(decoded.report_queue, ReportQueueStatus::default());
+    }
+
+    #[test]
+    fn the_text_view_shows_reports_waiting_and_lost() {
+        let mut snapshot = base();
+        snapshot.report_queue = ReportQueueStatus {
+            queued: 3,
+            dropped_total: 2,
+            oldest_observed_at: Some(Utc.with_ymd_and_hms(2026, 12, 15, 8, 0, 0).unwrap()),
+            next_attempt_at: None,
+        };
+        let text = render_text(&snapshot);
+        assert!(
+            text.contains("Reports waiting for the manager: 3; lost: 2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Oldest waiting report observed: 2026-12-15T08:00:00+00:00"),
+            "{text}"
+        );
     }
 }

@@ -168,11 +168,23 @@ fn assert_sanitized(snapshot: &WindowsStatusSnapshot, folder: &std::path::Path) 
             "generated_at",
             "manager",
             "policy",
+            "report_queue",
             "results",
             "schema_version",
             "settings",
         ],
         "unexpected top-level fields"
+    );
+    let queue = &snapshot.report_queue;
+    assert_eq!(
+        value["report_queue"],
+        serde_json::json!({
+            "queued": queue.queued,
+            "dropped_total": queue.dropped_total,
+            "oldest_observed_at": queue.oldest_observed_at,
+            "next_attempt_at": queue.next_attempt_at,
+        }),
+        "only queue counts and times are public"
     );
     let folder_text = folder.display().to_string();
     for private in [

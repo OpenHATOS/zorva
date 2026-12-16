@@ -117,98 +117,118 @@ fn unavailable(status: CheckStatus, mode: CheckMode) -> bool {
 }
 
 /// Persists `results` for `device_id`, appending to `check_result_changes` only on status change.
-#[expect(
-    clippy::too_many_lines,
-    reason = "persists check results and transitions in both storage backends"
-)]
 pub(crate) async fn persist_check_results(
     store: &DeviceStore,
     device_id: DeviceId,
     results: &[CheckResult],
     now: DateTime<Utc>,
 ) -> Result<Vec<CheckTransition>, ApiError> {
-    let mut transitions = Vec::with_capacity(results.len());
     match store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
-            for result in results {
-                let key = (device_id, result.check_id.clone());
-                let previous = guard.checks.latest.get(&key);
-                let prev_status = previous.map(|prev| prev.status);
-                let previous_enforcement = previous.map(|prev| prev.enforcement.clone());
-                transitions.push(CheckTransition {
-                    result: result.clone(),
-                    previous_status: prev_status,
-                    previous_enforcement,
-                });
-                let since = guard
-                    .checks
-                    .status_since
-                    .get(&key)
-                    .filter(|(status, mode, _)| {
-                        unavailable(*status, *mode) && unavailable(result.status, result.mode)
-                    })
-                    .map_or(now, |(_, _, since)| *since);
-                guard
-                    .checks
-                    .status_since
-                    .insert(key.clone(), (result.status, result.mode, since));
-                if prev_status != Some(result.status) {
-                    guard
-                        .checks
-                        .history
-                        .entry(key.clone())
-                        .or_default()
-                        .push(CheckHistoryEntry {
-                            check_id: result.check_id.clone(),
-                            previous_status: prev_status,
-                            new_status: result.status,
-                            summary: result.summary.clone(),
-                            changed_at: now,
-                        });
-                }
-                guard.checks.latest.insert(key, result.clone());
-            }
-            // Prune history older than retention threshold
-            let cutoff = now - ChronoDuration::days(DEFAULT_CHECK_HISTORY_RETENTION_DAYS);
-            for entries in guard.checks.history.values_mut() {
-                entries.retain(|e| e.changed_at >= cutoff);
-            }
-            Ok(transitions)
+            Ok(record_memory_checks(&mut guard, device_id, results, now))
         }
         DeviceStore::Postgres(pool) => {
-            for result in results {
-                let prev_row = sqlx::query(
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            let changes = record_postgres_checks(&mut tx, device_id, results, now).await?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
+            Ok(changes)
+        }
+    }
+}
+
+pub(crate) fn record_memory_checks(
+    guard: &mut crate::MemoryStore,
+    device_id: DeviceId,
+    results: &[CheckResult],
+    now: DateTime<Utc>,
+) -> Vec<CheckTransition> {
+    let mut transitions = Vec::with_capacity(results.len());
+    for result in results {
+        let key = (device_id, result.check_id.clone());
+        let previous = guard.checks.latest.get(&key);
+        let prev_status = previous.map(|prev| prev.status);
+        let previous_enforcement = previous.map(|prev| prev.enforcement.clone());
+        transitions.push(CheckTransition {
+            result: result.clone(),
+            previous_status: prev_status,
+            previous_enforcement,
+        });
+        let since = guard
+            .checks
+            .status_since
+            .get(&key)
+            .filter(|(status, mode, _)| {
+                unavailable(*status, *mode) && unavailable(result.status, result.mode)
+            })
+            .map_or(now, |(_, _, since)| *since);
+        guard
+            .checks
+            .status_since
+            .insert(key.clone(), (result.status, result.mode, since));
+        if prev_status != Some(result.status) {
+            guard
+                .checks
+                .history
+                .entry(key.clone())
+                .or_default()
+                .push(CheckHistoryEntry {
+                    check_id: result.check_id.clone(),
+                    previous_status: prev_status,
+                    new_status: result.status,
+                    summary: result.summary.clone(),
+                    changed_at: now,
+                });
+        }
+        guard.checks.latest.insert(key, result.clone());
+    }
+    // Prune history older than retention threshold
+    let cutoff = now - ChronoDuration::days(DEFAULT_CHECK_HISTORY_RETENTION_DAYS);
+    for entries in guard.checks.history.values_mut() {
+        entries.retain(|e| e.changed_at >= cutoff);
+    }
+    transitions
+}
+
+pub(crate) async fn record_postgres_checks(
+    connection: &mut sqlx::PgConnection,
+    device_id: DeviceId,
+    results: &[CheckResult],
+    now: DateTime<Utc>,
+) -> Result<Vec<CheckTransition>, ApiError> {
+    let mut transitions = Vec::with_capacity(results.len());
+    for result in results {
+        let prev_row = sqlx::query(
                     "SELECT status, enforcement_json FROM check_results WHERE device_id = $1 AND check_id = $2",
                 )
                 .bind(device_id.as_uuid())
                 .bind(result.check_id.as_str())
-                .fetch_optional(pool)
+                .fetch_optional(&mut *connection)
                 .await
                 .map_err(|_| ApiError::Internal)?;
 
-                let prev_status_str: Option<String> = prev_row
-                    .as_ref()
-                    .and_then(|r| r.try_get::<String, _>("status").ok());
-                let previous_status = prev_status_str.as_ref().and_then(|status| {
-                    serde_json::from_value(serde_json::Value::String(status.clone())).ok()
-                });
-                let previous_enforcement = prev_row
-                    .as_ref()
-                    .and_then(|row| row.try_get::<serde_json::Value, _>("enforcement_json").ok())
-                    .and_then(|value| serde_json::from_value(value).ok());
-                transitions.push(CheckTransition {
-                    result: result.clone(),
-                    previous_status,
-                    previous_enforcement,
-                });
-                let new_status_str = serde_json::to_value(result.status)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "unknown".to_owned());
+        let prev_status_str: Option<String> = prev_row
+            .as_ref()
+            .and_then(|r| r.try_get::<String, _>("status").ok());
+        let previous_status = prev_status_str.as_ref().and_then(|status| {
+            serde_json::from_value(serde_json::Value::String(status.clone())).ok()
+        });
+        let previous_enforcement = prev_row
+            .as_ref()
+            .and_then(|row| row.try_get::<serde_json::Value, _>("enforcement_json").ok())
+            .and_then(|value| serde_json::from_value(value).ok());
+        transitions.push(CheckTransition {
+            result: result.clone(),
+            previous_status,
+            previous_enforcement,
+        });
+        let new_status_str = serde_json::to_value(result.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
 
-                if prev_status_str.as_deref() != Some(new_status_str.as_str()) {
-                    sqlx::query(
+        if prev_status_str.as_deref() != Some(new_status_str.as_str()) {
+            sqlx::query(
                         "INSERT INTO check_result_changes (device_id, check_id, previous_status, new_status, summary, changed_at) VALUES ($1, $2, $3, $4, $5, $6)",
                     )
                     .bind(device_id.as_uuid())
@@ -217,20 +237,20 @@ pub(crate) async fn persist_check_results(
                     .bind(&new_status_str)
                     .bind(&result.summary)
                     .bind(now)
-                    .execute(pool)
+                    .execute(&mut *connection)
                     .await
                     .map_err(|_| ApiError::Internal)?;
-                }
+        }
 
-                let mode_str = serde_json::to_value(result.mode)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "report".to_owned());
-                let enforcement_json =
-                    serde_json::to_value(&result.enforcement).map_err(|_| ApiError::Internal)?;
-                let duration_i64 = i64::try_from(result.duration_ms).unwrap_or(i64::MAX);
+        let mode_str = serde_json::to_value(result.mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "report".to_owned());
+        let enforcement_json =
+            serde_json::to_value(&result.enforcement).map_err(|_| ApiError::Internal)?;
+        let duration_i64 = i64::try_from(result.duration_ms).unwrap_or(i64::MAX);
 
-                sqlx::query(
+        sqlx::query(
                     "INSERT INTO check_results (device_id, check_id, status, mode, enforcement_json, summary, details, remediation_hint, evaluated_at, duration_ms, status_since)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                      ON CONFLICT (device_id, check_id) DO UPDATE SET
@@ -258,13 +278,11 @@ pub(crate) async fn persist_check_results(
                 .bind(result.evaluated_at)
                 .bind(duration_i64)
                 .bind(now)
-                .execute(pool)
+                .execute(&mut *connection)
                 .await
                 .map_err(|_| ApiError::Internal)?;
-            }
-            Ok(transitions)
-        }
     }
+    Ok(transitions)
 }
 
 /// Removes current results omitted from a complete device snapshot while retaining history.

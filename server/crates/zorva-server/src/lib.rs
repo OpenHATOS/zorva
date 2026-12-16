@@ -14,6 +14,7 @@ mod audit_syslog;
 pub mod backup;
 mod checks_store;
 mod commands;
+mod device_reports;
 mod enrollment;
 mod exceptions;
 mod fleet;
@@ -180,6 +181,7 @@ struct MemoryStore {
     alerts: alerts::MemoryAlertsState,
     enrollment: enrollment::MemoryEnrollmentState,
     mesh: mesh::MemoryMeshState,
+    device_reports: HashMap<DeviceId, Vec<device_reports::MemoryDeviceReport>>,
 }
 
 #[derive(Debug, Clone)]
@@ -768,7 +770,8 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             "/api/v1/devices/{id}/commands/{cmd_id}/result",
             post(commands::report_command_result),
         )
-        .route("/api/v1/sync", post(sync_device));
+        .route("/api/v1/sync", post(sync_device))
+        .route("/api/v1/reports", post(device_reports::ingest_reports));
 
     let auth_router = Router::new()
         .route(
@@ -881,6 +884,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         )
         .route("/api/v1/devices/{id}/revoke", post(revoke_device))
         .route("/api/v1/devices/{id}/tamper-events", get(get_tamper_events))
+        .route(
+            "/api/v1/devices/{id}/reports",
+            get(device_reports::list_history),
+        )
         .route(
             "/api/v1/devices/{id}/isolate",
             post(isolation::isolate_device),
@@ -1302,6 +1309,8 @@ async fn healthz() -> &'static str {
     issue_unenroll_token,
     verify_unenroll,
     get_tamper_events,
+    device_reports::ingest_reports,
+    device_reports::list_history,
     revoke_device,
     readyz,
     get_ca_pem,

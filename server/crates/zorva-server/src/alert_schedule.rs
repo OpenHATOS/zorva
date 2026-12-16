@@ -67,7 +67,11 @@ pub(crate) async fn enqueue_noncompliant_postgres(
     now: DateTime<Utc>,
 ) -> Result<(), crate::ApiError> {
     let item = noncompliant_alert(device, sequence, now);
-    sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
+    sqlx::query("INSERT INTO scheduled_alerts (event_key, source_id, source_expires_at, payload, next_attempt_at) VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (event_key) DO UPDATE SET source_expires_at = EXCLUDED.source_expires_at,
+          payload = EXCLUDED.payload, next_attempt_at = EXCLUDED.next_attempt_at,
+          completed_at = NULL, lease_id = NULL, lease_until = NULL
+        WHERE scheduled_alerts.completed_at IS NOT NULL")
         .bind(&item.event_key).bind(&item.source_id).bind(item.source_expires_at).bind(sqlx::types::Json(&item.payload)).bind(now)
         .execute(connection).await.map_err(|_| crate::ApiError::Internal)?;
     Ok(())
@@ -703,7 +707,7 @@ pub(crate) fn start(store: DeviceStore, master_key: [u8; 32]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{AppState, alerts::StoredAlertChannel};
     use axum::{Router, http::StatusCode, routing::post};
@@ -727,7 +731,10 @@ mod tests {
         }
     }
 
-    async fn pending_noncompliance_count(store: &DeviceStore, device: zorva_core::DeviceId) -> i64 {
+    pub(crate) async fn pending_noncompliance_count(
+        store: &DeviceStore,
+        device: zorva_core::DeviceId,
+    ) -> i64 {
         let prefix = format!("non_compliant:{device}:");
         match store {
             DeviceStore::Memory(mem) => i64::try_from(mem.read().await.alerts.scheduled.values()

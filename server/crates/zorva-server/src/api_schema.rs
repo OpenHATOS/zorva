@@ -1631,3 +1631,62 @@ pub(crate) struct ConfirmEnforcementResponseSchema {
     confirmed: bool,
     opt_in_fix: bool,
 }
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes a batch of queued device reports")]
+pub(crate) struct DeviceReportBatchSchema {
+    #[schema(format = "uuid")]
+    device_id: String,
+    /// Oldest report first. At most 32 reports.
+    reports: Vec<DeviceReportSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes one queued device report")]
+pub(crate) struct DeviceReportSchema {
+    #[schema(format = "uuid")]
+    report_id: String,
+    /// Device clock time of the observation.
+    #[schema(format = DateTime)]
+    observed_at: String,
+    state: DeviceStateSchema,
+    compliant: bool,
+    applied_policy_sequence: Option<u64>,
+    check_results_complete: Option<bool>,
+    check_policy_fingerprint: Option<String>,
+    /// Check results without diagnostic details. At most 512 results.
+    check_results: Vec<CheckResultSchema>,
+    /// Reports the device dropped from its queue before this one was queued.
+    dropped_before: Option<u64>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(
+    dead_code,
+    reason = "describes the acknowledgement of a device report batch"
+)]
+pub(crate) struct DeviceReportAckSchema {
+    acks: Vec<ReportAckSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes the outcome for one device report")]
+pub(crate) struct ReportAckSchema {
+    #[schema(format = "uuid")]
+    report_id: String,
+    /// `applied` changed the current state. `recorded` was kept in history only. `duplicate` was already stored.
+    outcome: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes one entry in the device report history")]
+pub(crate) struct DeviceReportHistorySchema {
+    #[schema(format = "uuid")]
+    report_id: String,
+    #[schema(format = DateTime)]
+    observed_at: String,
+    #[schema(format = DateTime)]
+    received_at: String,
+    applied: bool,
+    report: DeviceReportSchema,
+}
