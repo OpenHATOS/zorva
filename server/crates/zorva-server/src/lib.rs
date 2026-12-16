@@ -1587,7 +1587,15 @@ pub(crate) async fn project_check_freshness(
         record.status.state = zorva_core::DeviceState::Stale;
         record.status.compliant = false;
     }
+    project_device_last_seen(&mut record.status, Utc::now());
     Ok(())
+}
+
+fn project_device_last_seen(status: &mut DeviceStatus, now: chrono::DateTime<Utc>) {
+    if now - status.last_seen > chrono::Duration::days(checks_store::DEFAULT_STALE_DEVICE_DAYS) {
+        status.state = zorva_core::DeviceState::Stale;
+        status.compliant = false;
+    }
 }
 
 /// Checks ungrouped devices in one batch and resolves group policy only where needed.
@@ -1629,6 +1637,7 @@ pub(crate) async fn project_check_freshness_for_many(
             record.status.state = zorva_core::DeviceState::Stale;
             record.status.compliant = false;
         }
+        project_device_last_seen(&mut record.status, Utc::now());
     }
     Ok(())
 }
@@ -3336,6 +3345,37 @@ mod tests {
     use zorva_core::{
         AdvisorySeverity, AvailableUpdate, InstalledPackage, PackageSummary, SecurityAdvisory,
     };
+
+    #[tokio::test]
+    async fn device_projections_mark_old_complete_snapshots_stale() {
+        let store = AppState::default().store;
+        let id = DeviceId::new();
+        let mut status = build_test_sync_req(id, "test-device").status;
+        status.last_seen = Utc::now() - chrono::Duration::days(8);
+        status.state = zorva_core::DeviceState::Compliant;
+        status.compliant = true;
+        status.check_results_complete = Some(true);
+        let record = DeviceRecord {
+            id,
+            hostname: "test-device".to_owned(),
+            platform: Platform::Fedora,
+            form_factor: FormFactor::Desktop,
+            enrollment: EnrollmentState::Enrolled,
+            spec: zorva_core::DeviceSpec::default(),
+            status,
+        };
+        let mut single = record.clone();
+        project_check_freshness(&store, &mut single).await.unwrap();
+        let mut batch = vec![record];
+        project_check_freshness_for_many(&store, &mut batch)
+            .await
+            .unwrap();
+        for status in [&single.status, &batch[0].status] {
+            assert_eq!(status.state, zorva_core::DeviceState::Stale);
+            assert!(!status.compliant);
+            assert_eq!(status.check_results_complete, Some(true));
+        }
+    }
 
     #[tokio::test]
     #[cfg(unix)]

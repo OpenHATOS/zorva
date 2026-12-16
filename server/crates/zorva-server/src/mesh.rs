@@ -466,6 +466,7 @@ fn memory_posture(
         dev_status.state = zorva_core::DeviceState::Stale;
         dev_status.compliant = false;
     }
+    crate::project_device_last_seen(&mut dev_status, now);
     let all_exceptions: Vec<zorva_core::CheckException> =
         guard.exceptions.exceptions.values().cloned().collect();
     let group_ids: Vec<String> = guard
