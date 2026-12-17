@@ -10,6 +10,8 @@ Run the commands in a 64-bit Command Prompt (cmd.exe). Open it as administrator 
 
 Use the [GitHub releases](https://github.com/OpenHATOS/zorva/releases) page to find a tag that starts with `windows-v`.
 If there is no such tag, there is no published Windows installer.
+The pilot build is a prerelease and is not marked as the latest release.
+Read [Windows pilot rollout, stop rules and rollback](/zorva/admin/windows-rollout/) before you install it.
 Developers can build a test MSI from source with `client/deploy/windows/build-msi.ps1`.
 
 Before you install, read [Windows support status and limits](/zorva/reference/windows-support-matrix/).

@@ -1,7 +1,9 @@
 name: Windows release
 
-# Runs only for tags such as windows-v0.1.0. Other tags, including the release-plz
+# Runs only for tags such as windows-v0.2.0. Other tags, including the release-plz
 # tags, do not start this workflow. Pushing a tag is the only way to start a release.
+# While general availability is on hold, the tag publishes a prerelease that is not
+# marked as the latest release. See web/src/content/docs/admin/windows-rollout.md.
 on:
   push:
     tags:
@@ -192,13 +194,16 @@ jobs:
           name: release-files
           path: dist
 
-      - name: Create the release from the same files that were tested
+      - name: Create the pilot prerelease from the same files that were tested
         shell: bash
         run: |
           set -euo pipefail
+          # The release is a prerelease and is never the latest release. General availability is on hold.
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
-            --notes "Verify all three downloads before installation. See https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/web/src/content/docs/admin/windows-installer.md for instructions. These files use GitHub keyless attestations and do not have Authenticode signatures." \
-            --title "Zorva Device Agent ${GITHUB_REF_NAME#windows-v}" \
+            --prerelease \
+            --latest=false \
+            --notes "This is a pilot prerelease. General availability is on hold. Verify all three downloads before installation. See https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/web/src/content/docs/admin/windows-installer.md for instructions, and https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/web/src/content/docs/admin/windows-rollout.md for the stop rules and rollback steps. These files use GitHub keyless attestations and do not have Authenticode signatures." \
+            --title "Zorva Device Agent ${GITHUB_REF_NAME#windows-v} (pilot prerelease)" \
             dist/zorva-device-agent-*-x64.msi dist/zorvad.exe dist/zorva-cli.exe

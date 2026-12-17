@@ -32,7 +32,10 @@ The offline tests preserved the device ID, identity and local policy.
 
 In the downgrade test, the older MSI returned `1603`. The newer version stayed installed.
 
-Verify the earlier MSI and check data compatibility before you remove the current version.
+No earlier attested Windows client is published. The downgrade test used CI test MSIs, not release files.
+Do not install a test MSI on a managed computer. See [the pilot rollout page](/zorva/admin/windows-rollout/#no-earlier-attested-client).
+
+If you have an earlier release file from a published tag, verify it and check data compatibility before you remove the current version.
 If the versions are compatible, remove the newer version. Then install the older MSI.
 
 :::caution
@@ -115,6 +118,9 @@ Two trials that end in recovery suspend new trials. Clear the suspension only af
 ## Remove the agent
 
 Removal keeps the data folder.
+Before removal, recover any unconfirmed firewall trial using the command in [Interrupted firewall trial](#interrupted-firewall-trial).
+Check the saved values against both firewall stores. If recovery fails, reconcile the values by hand before removal.
+Removal deletes the CLI that the scheduled recovery tasks use.
 
 1. Run this command in an administrator Command Prompt:
 
