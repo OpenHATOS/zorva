@@ -5,10 +5,10 @@
 //! Drift detection reports additions, removals and modifications.
 
 use std::collections::BTreeMap;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::fs;
 use std::io;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Read as _;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
@@ -16,11 +16,13 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 #[cfg(all(test, target_os = "linux"))]
 use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use sha2::{Digest as _, Sha256};
 
 /// Maximum directory depth captured below a configured root.
@@ -93,7 +95,7 @@ fn same_snapshot(left: &fs::Metadata, right: &fs::Metadata) -> bool {
         && left.ctime_nsec() == right.ctime_nsec()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn changed_during_capture() -> io::Error {
     io::Error::new(
         io::ErrorKind::Interrupted,
@@ -101,7 +103,7 @@ fn changed_during_capture() -> io::Error {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn hash_bounded(reader: &mut impl io::Read) -> io::Result<String> {
     let mut reader = reader.take(MAX_HASH_BYTES + 1);
     let mut hasher = Sha256::new();
@@ -275,20 +277,97 @@ pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
     linux::capture(roots)
 }
 
-/// Captures the baseline for the configured roots.
-///
-/// The baseline records Unix owner, group and permission bits, and inode
-/// identity. Hosts without these facts get an explicit error, so no drift
-/// check can pass with placeholder metadata.
+/// Captures a Windows FIM baseline using bounded SHA-256 digests and Windows file attributes.
 ///
 /// # Errors
 ///
-/// Always returns [`io::ErrorKind::Unsupported`] on non-Unix hosts.
-#[cfg(not(unix))]
+/// Returns an error if a configured root is invalid, has a symlinked parent, or cannot be read.
+#[cfg(windows)]
+pub fn capture(roots: &[PathBuf]) -> io::Result<FimBaseline> {
+    let mut baseline = FimBaseline::new();
+    for root in roots {
+        validate_root(root)?;
+        match record_windows(root, &mut baseline, 0) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && matches!(fs::symlink_metadata(root), Err(ref root_error) if root_error.kind() == io::ErrorKind::NotFound) =>
+                {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(baseline)
+}
+
+#[cfg(windows)]
+fn record_windows(path: &Path, out: &mut FimBaseline, depth: usize) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let key = path.to_string_lossy().into_owned();
+    let attrs = metadata.file_attributes();
+    if metadata.is_dir() {
+        if depth >= MAX_DEPTH {
+            return Ok(());
+        }
+        out.insert(
+            key,
+            FimMetadata {
+                sha256: String::new(),
+                is_directory: true,
+                unhashed_fingerprint: None,
+                mode: attrs,
+                uid: 0,
+                gid: 0,
+            },
+        );
+        for entry in fs::read_dir(path)? {
+            record_windows(&entry?.path(), out, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let (sha256, unhashed_fingerprint) = if metadata.len() > MAX_HASH_BYTES {
+        (
+            String::new(),
+            Some(format!(
+                "{}:{}:{}",
+                metadata.len(),
+                metadata.last_write_time(),
+                metadata.creation_time()
+            )),
+        )
+    } else {
+        let mut file = fs::File::open(path)?;
+        (hash_bounded(&mut file)?, None)
+    };
+    out.insert(
+        key,
+        FimMetadata {
+            sha256,
+            is_directory: false,
+            unhashed_fingerprint,
+            mode: attrs,
+            uid: 0,
+            gid: 0,
+        },
+    );
+    Ok(())
+}
+
+/// Captures the baseline for the configured roots.
+///
+/// # Errors
+///
+/// Always returns [`io::ErrorKind::Unsupported`] on unsupported platforms.
+#[cfg(not(any(unix, windows)))]
 pub fn capture(_roots: &[PathBuf]) -> io::Result<FimBaseline> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "file integrity baselines need Unix ownership and permission data",
+        "file integrity baselines are not supported on this platform",
     ))
 }
 
@@ -568,7 +647,40 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(unix)))]
+#[cfg(all(test, windows))]
+mod windows_fim_tests {
+    use super::*;
+
+    #[test]
+    fn windows_fim_captures_modifications_additions_and_removals() {
+        let dir = std::env::temp_dir().join(format!("zorva-win-fim-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.txt");
+        fs::write(&file, b"v1").unwrap();
+
+        let before = capture(std::slice::from_ref(&dir)).unwrap();
+        assert!(before.contains_key(&file.to_string_lossy().into_owned()));
+
+        fs::write(&file, b"v2").unwrap();
+        let added = dir.join("extra.txt");
+        fs::write(&added, b"new").unwrap();
+        let after = capture(std::slice::from_ref(&dir)).unwrap();
+        let changes = diff(&before, &after);
+        assert!(changes.iter().any(|c| c.kind == FimChangeKind::Modified));
+        assert!(changes.iter().any(|c| c.kind == FimChangeKind::Added));
+
+        fs::remove_file(&added).unwrap();
+        let removed = capture(std::slice::from_ref(&dir)).unwrap();
+        assert!(
+            diff(&after, &removed)
+                .iter()
+                .any(|c| c.kind == FimChangeKind::Removed)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, not(any(unix, windows))))]
 mod non_unix_tests {
     use super::*;
 

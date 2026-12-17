@@ -565,6 +565,44 @@ fn truncate_summary(raw: &str) -> String {
     }
 }
 
+/// Parses JSON emitted by the Windows Run/RunOnce registry persistence probe into [`PersistenceEntry`] items.
+#[must_use]
+pub fn parse_windows_run_keys_json(raw: &str, now: Timestamp) -> Vec<PersistenceEntry> {
+    #[derive(serde::Deserialize)]
+    struct RunEntry {
+        key: String,
+        name: String,
+        value: String,
+    }
+    let Ok(items) = serde_json::from_str::<Vec<RunEntry>>(raw.trim()) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let key = item.key.trim();
+        let name = item.name.trim();
+        let value = item.value.trim();
+        if key.is_empty() || name.is_empty() {
+            continue;
+        }
+        let path = format!("{key}\\{name}");
+        let mut hasher = Sha256::new();
+        hasher.update(path.as_bytes());
+        hasher.update(b"=");
+        hasher.update(value.as_bytes());
+        let sha256 = hex::encode(hasher.finalize());
+        entries.push(PersistenceEntry {
+            vector: PersistenceVector::UserAutostart,
+            path,
+            sha256,
+            summary: value.chars().take(240).collect(),
+            detected_at: now,
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +688,17 @@ mod tests {
         fs::write(&bashrc, b"export PATH=$PATH:/usr/local/bin\n").expect("shrink .bashrc");
         assert_eq!(audit_once(&store, &roots), 1);
         assert_eq!(audit_once(&store, &roots), 0);
+    }
+
+    #[test]
+    fn parses_windows_run_key_persistence_entries() {
+        let raw = r#"[
+            {"key": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "name": "Updater", "value": "C:\\Program Files\\App\\up.exe"}
+        ]"#;
+        let entries = parse_windows_run_keys_json(raw, Timestamp::now());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].vector, PersistenceVector::UserAutostart);
+        assert!(entries[0].path.contains("Updater"));
+        assert_eq!(entries[0].sha256.len(), 64);
     }
 }
