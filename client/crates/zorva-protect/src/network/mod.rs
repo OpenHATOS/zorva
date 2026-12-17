@@ -2,3 +2,4 @@
 
 pub mod dns;
 pub mod nftables;
+pub mod windows_firewall;
