@@ -38,9 +38,13 @@ impl Default for MemoryPacksState {
 #[must_use]
 pub(crate) fn builtin_packs() -> Vec<StoredCheckPack> {
     let mut packs = zorva_core::builtin_check_packs();
-    // The Windows baseline is a server pack. Each device receives only the checks it qualifies for.
+    // Windows packs are server packs. Each device receives only the checks it qualifies for.
     packs.push(StoredCheckPack {
         pack: zorva_core::windows_baseline::report_pack(),
+        builtin: true,
+    });
+    packs.push(StoredCheckPack {
+        pack: zorva_core::windows_baseline::hardening_pack(),
         builtin: true,
     });
     packs
@@ -167,7 +171,7 @@ fn validate_check_params(
 ) -> Result<(), ApiError> {
     // Windows baseline checks are defined by this server, so a Linux device catalog cannot
     // reject them. They take no parameters.
-    if zorva_core::windows_baseline::is_baseline_check(check_id) {
+    if zorva_core::windows_baseline::is_known_windows_check(check_id) {
         return if params.is_empty() {
             Ok(())
         } else {

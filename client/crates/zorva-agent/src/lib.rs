@@ -66,6 +66,7 @@ use identity::DeviceIdentityStore;
 #[cfg(windows)]
 pub mod windows_acl;
 pub mod windows_baseline;
+pub mod windows_hardening;
 #[cfg(windows)]
 pub mod windows_host;
 pub mod windows_native;
@@ -679,6 +680,9 @@ impl ServiceState {
         if host::runs_windows_baseline(config.platform) {
             check_engine.register(Arc::new(windows_baseline::WindowsBaselineProvider::new(
                 Arc::new(windows_baseline::NativeEvidence),
+            )));
+            check_engine.register(Arc::new(windows_hardening::WindowsHardeningProvider::new(
+                Arc::new(windows_hardening::NativeHardeningEvidence),
             )));
         }
 
@@ -6744,8 +6748,8 @@ mod platform_gate_tests {
         assert!(open_protection_store(&config).unwrap().is_none());
         let state = ServiceState::new(&config);
 
-        // Windows registers only the built-in baseline (on a Windows host) and never a Linux check.
-        let expected = if cfg!(windows) { 4 } else { 0 };
+        // Windows registers the built-in baseline (4) + hardening (10) checks and never a Linux check.
+        let expected = if cfg!(windows) { 14 } else { 0 };
         assert_eq!(state.check_engine.catalog().len(), expected);
         assert!(
             state
