@@ -38,7 +38,7 @@ pub(crate) struct ServiceSummary {
 
 /// An active service that can decrypt samples.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Recipient {
+pub(crate) struct ServiceRecipient {
     /// Service identifier.
     pub service_id: Uuid,
     /// Name chosen at enrolment.
@@ -343,7 +343,9 @@ pub(crate) async fn revoke_service(
 /// # Errors
 ///
 /// Returns [`ApiError::Internal`] when the store fails.
-pub(crate) async fn active_recipients(store: &DeviceStore) -> Result<Vec<Recipient>, ApiError> {
+pub(crate) async fn active_recipients(
+    store: &DeviceStore,
+) -> Result<Vec<ServiceRecipient>, ApiError> {
     match store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
@@ -354,7 +356,7 @@ pub(crate) async fn active_recipients(store: &DeviceStore) -> Result<Vec<Recipie
             .map_err(|e| db(&e))?;
             rows.iter()
                 .map(|row| {
-                    Ok(Recipient {
+                    Ok(ServiceRecipient {
                         service_id: row.try_get("service_id").map_err(|e| db(&e))?,
                         name: row.try_get("name").map_err(|e| db(&e))?,
                         age_recipient: row.try_get("age_recipient").map_err(|e| db(&e))?,
@@ -370,7 +372,7 @@ pub(crate) async fn active_recipients(store: &DeviceStore) -> Result<Vec<Recipie
             .services
             .iter()
             .filter(|service| service.revoked_at.is_none())
-            .map(|service| Recipient {
+            .map(|service| ServiceRecipient {
                 service_id: service.record.service_id,
                 name: service.record.name.clone(),
                 age_recipient: service.record.age_recipient.clone(),

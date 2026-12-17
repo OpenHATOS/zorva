@@ -846,6 +846,36 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/analysis/enroll",
             post(deep_scan::services::enroll_analysis_service).layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/analysis/jobs/lease",
+            post(deep_scan::jobs::lease_analysis_job),
+        )
+        .route(
+            "/api/v1/analysis/jobs/{id}/extend",
+            post(deep_scan::jobs::extend_analysis_job_lease),
+        )
+        .route(
+            "/api/v1/analysis/jobs/{id}/sample-url",
+            post(deep_scan::jobs::analysis_job_sample_url),
+        )
+        .route(
+            "/api/v1/analysis/jobs/{id}/artifact-urls",
+            post(deep_scan::jobs::analysis_job_artifact_urls).layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/analysis/jobs/{id}/report",
+            post(deep_scan::jobs::report_analysis_job).layer(axum::extract::DefaultBodyLimit::max(
+                deep_scan::jobs::REPORT_BODY_LIMIT_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/analysis/jobs/{id}/fail",
+            post(deep_scan::jobs::fail_analysis_job).layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/analysis/status",
+            post(deep_scan::jobs::report_analysis_service_status).layer(deep_scan_body_limit()),
         );
 
     let auth_router = Router::new()
@@ -905,6 +935,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/admin/deep-scan/services",
             get(deep_scan::services::list_analysis_services),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/jobs",
+            get(deep_scan::admin::list_jobs),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/jobs/{id}",
+            get(deep_scan::admin::get_job),
         )
         .route(
             "/api/v1/admin/deep-scan/services/codes",
@@ -1481,6 +1519,15 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     deep_scan::services::revoke_analysis_service,
     deep_scan::services::recipients_for_device,
     deep_scan::services::recipients_for_admin,
+    deep_scan::jobs::lease_analysis_job,
+    deep_scan::jobs::extend_analysis_job_lease,
+    deep_scan::jobs::analysis_job_sample_url,
+    deep_scan::jobs::analysis_job_artifact_urls,
+    deep_scan::jobs::report_analysis_job,
+    deep_scan::jobs::fail_analysis_job,
+    deep_scan::jobs::report_analysis_service_status,
+    deep_scan::admin::list_jobs,
+    deep_scan::admin::get_job,
     revoke_device,
     readyz,
     get_ca_pem,
@@ -1569,6 +1616,20 @@ impl utoipa::Modify for AdminSessionSecurity {
                 SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(
                     admin_auth::SESSION_COOKIE_NAME,
                 ))),
+            );
+        document
+            .components
+            .as_mut()
+            .expect("components were initialized")
+            .add_security_scheme(
+                "analysis_service_certificate",
+                SecurityScheme::MutualTls {
+                    description: Some(
+                        "The client certificate that the server issued to an enrolled sample analysis service"
+                            .to_owned(),
+                    ),
+                    extensions: None,
+                },
             );
         document
             .components

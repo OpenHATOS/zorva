@@ -288,6 +288,111 @@
         ],
         "type": "object"
       },
+      "AnalysisJobSchema": {
+        "properties": {
+          "attempt": {
+            "description": "Attempt number, starting at 1.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "encrypted_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "encrypted_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "file_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interpreter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lease_expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "network_profile": {
+            "$ref": "#/components/schemas/NetworkProfileSchema"
+          },
+          "sample_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "sample_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SubmissionSourceSchema"
+          },
+          "source_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "job_id",
+          "sample_sha256",
+          "sample_size",
+          "encrypted_sha256",
+          "encrypted_size",
+          "source",
+          "network_profile",
+          "attempt",
+          "lease_expires_at"
+        ],
+        "type": "object"
+      },
+      "AnalysisReportSchema": {
+        "properties": {
+          "ai_verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerdictSchema"
+              }
+            ]
+          },
+          "details": {
+            "description": "Structured details of any JSON shape."
+          },
+          "rule_verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          }
+        },
+        "required": [
+          "verdict",
+          "rule_verdict",
+          "summary",
+          "details"
+        ],
+        "type": "object"
+      },
       "AnalysisServiceStatusSchema": {
         "properties": {
           "backend": {
@@ -393,6 +498,21 @@
         },
         "required": [
           "subnets"
+        ],
+        "type": "object"
+      },
+      "ArtifactUrlsRequestSchema": {
+        "properties": {
+          "names": {
+            "description": "At most 20 names. Each name matches `[A-Za-z0-9._-]{1,64}` and is not only dots.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "names"
         ],
         "type": "object"
       },
@@ -1947,6 +2067,29 @@
         ],
         "type": "string"
       },
+      "ExtendResponseSchema": {
+        "properties": {
+          "lease_expires_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lease_expires_at"
+        ],
+        "type": "object"
+      },
+      "FailResponseSchema": {
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/JobStateSchema"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "FailingCheckSchema": {
         "properties": {
           "check_id": {
@@ -2307,6 +2450,156 @@
         ],
         "type": "object"
       },
+      "JobDetailSchema": {
+        "properties": {
+          "attempts": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "job_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network_profile": {
+            "$ref": "#/components/schemas/NetworkProfileSchema"
+          },
+          "report": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoredReportSchema"
+              }
+            ]
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SubmissionSourceSchema"
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobStateSchema"
+          },
+          "submissions": {
+            "items": {
+              "$ref": "#/components/schemas/SubmissionInfoSchema"
+            },
+            "type": "array"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerdictSchema"
+              }
+            ]
+          }
+        },
+        "required": [
+          "job_id",
+          "sha256",
+          "state",
+          "source",
+          "attempts",
+          "created_at",
+          "updated_at",
+          "network_profile",
+          "submissions"
+        ],
+        "type": "object"
+      },
+      "JobFailureSchema": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "JobStateSchema": {
+        "enum": [
+          "queued",
+          "leased",
+          "done",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "JobSummarySchema": {
+        "properties": {
+          "attempts": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "job_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SubmissionSourceSchema"
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobStateSchema"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerdictSchema",
+                "description": "Verdict of the report. Empty while the job has no report."
+              }
+            ]
+          }
+        },
+        "required": [
+          "job_id",
+          "sha256",
+          "state",
+          "source",
+          "attempts",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "MeshCertRequestSchema": {
         "properties": {
           "device_id": {
@@ -2609,6 +2902,14 @@
           "compiled_at"
         ],
         "type": "object"
+      },
+      "NetworkProfileSchema": {
+        "enum": [
+          "none",
+          "simulated",
+          "proxied"
+        ],
+        "type": "string"
       },
       "OidcLoginStartSchema": {
         "properties": {
@@ -3167,6 +3468,18 @@
         ],
         "type": "object"
       },
+      "ReportResponseSchema": {
+        "properties": {
+          "report_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "report_id"
+        ],
+        "type": "object"
+      },
       "ReportedFirmwareInventorySchema": {
         "allOf": [
           {
@@ -3636,6 +3949,93 @@
           "version",
           "entries",
           "builtin"
+        ],
+        "type": "object"
+      },
+      "StoredReportSchema": {
+        "properties": {
+          "ai_verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerdictSchema"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "details": {},
+          "report_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "rule_verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          }
+        },
+        "required": [
+          "report_id",
+          "created_at",
+          "verdict",
+          "rule_verdict",
+          "summary",
+          "details"
+        ],
+        "type": "object"
+      },
+      "SubmissionInfoSchema": {
+        "properties": {
+          "admin_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/SubmissionSourceSchema"
+          },
+          "source_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "submission_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "submission_id",
+          "source",
+          "created_at"
         ],
         "type": "object"
       },
@@ -5854,6 +6254,10 @@
         "name": "mdm_session",
         "type": "apiKey"
       },
+      "analysis_service_certificate": {
+        "description": "The client certificate that the server issued to an enrolled sample analysis service",
+        "type": "mutualTLS"
+      },
       "device_certificate": {
         "description": "The device's current, active client certificate",
         "type": "mutualTLS"
@@ -5905,6 +6309,108 @@
         ],
         "tags": [
           "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/jobs": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the query is invalid or the store fails.",
+        "operationId": "list_jobs",
+        "parameters": [
+          {
+            "description": "Number of jobs. Default 50, maximum 200.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/JobSummarySchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Jobs, newest first"
+          },
+          "400": {
+            "description": "Invalid limit"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists deep scan jobs, newest first (any administrator role).",
+        "tags": [
+          "deep_scan::admin"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/jobs/{id}": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the job id is invalid, the job does not exist, or the store fails.",
+        "operationId": "get_job",
+        "parameters": [
+          {
+            "description": "Job UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobDetailSchema"
+                }
+              }
+            },
+            "description": "Job detail"
+          },
+          "400": {
+            "description": "Invalid job UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "404": {
+            "description": "Job not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns the detail of one job with its submissions and report (any administrator role).",
+        "tags": [
+          "deep_scan::admin"
         ]
       }
     },
@@ -6602,6 +7108,406 @@
         "summary": "Enrols an analysis service with a one-time code and issues its client certificate.",
         "tags": [
           "deep_scan::services"
+        ]
+      }
+    },
+    "/api/v1/analysis/jobs/lease": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the service identity is not accepted or the store fails.",
+        "operationId": "lease_analysis_job",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalysisJobSchema"
+                }
+              }
+            },
+            "description": "A leased job"
+          },
+          "204": {
+            "description": "No job became available while waiting"
+          },
+          "401": {
+            "description": "No client certificate"
+          },
+          "403": {
+            "description": "The certificate is not an active analysis service"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "analysis_service_certificate": []
+          }
+        ],
+        "summary": "Leases the oldest queued job, or waits up to 25 seconds for one.",
+        "tags": [
+          "deep_scan::jobs"
+        ]
+      }
+    },
+    "/api/v1/analysis/jobs/{id}/artifact-urls": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError::BadRequest`] for an invalid name list and\n[`ApiError::Conflict`] when the service does not hold a live lease.",
+        "operationId": "analysis_job_artifact_urls",
+        "parameters": [
+          {
+            "description": "Job UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArtifactUrlsRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/PresignedRequestSchema"
+                  },
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Presigned PUT request for each name"
+          },
+          "400": {
+            "description": "Invalid job UUID or artifact names"
+          },
+          "401": {
+            "description": "No client certificate"
+          },
+          "403": {
+            "description": "The certificate is not an active analysis service"
+          },
+          "409": {
+            "description": "The service holds no live lease for this job"
+          },
+          "413": {
+            "description": "Request body is larger than 64 KiB"
+          },
+          "422": {
+            "description": "Deep scan is not configured on this server"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "analysis_service_certificate": []
+          }
+        ],
+        "summary": "Returns presigned `PUT` URLs for artifacts of a leased job.",
+        "tags": [
+          "deep_scan::jobs"
+        ]
+      }
+    },
+    "/api/v1/analysis/jobs/{id}/extend": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError::Conflict`] when the service does not hold a live lease.",
+        "operationId": "extend_analysis_job_lease",
+        "parameters": [
+          {
+            "description": "Job UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtendResponseSchema"
+                }
+              }
+            },
+            "description": "New lease end"
+          },
+          "400": {
+            "description": "Invalid job UUID"
+          },
+          "401": {
+            "description": "No client certificate"
+          },
+          "403": {
+            "description": "The certificate is not an active analysis service"
+          },
+          "409": {
+            "description": "The service holds no live lease for this job"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "analysis_service_certificate": []
+          }
+        ],
+        "summary": "Extends the lease of a job.",
+        "tags": [
+          "deep_scan::jobs"
+        ]
+      }
+    },
+    "/api/v1/analysis/jobs/{id}/fail": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError::Conflict`] when the service does not hold a live lease.",
+        "operationId": "fail_analysis_job",
+        "parameters": [
+          {
+            "description": "Job UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobFailureSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailResponseSchema"
+                }
+              }
+            },
+            "description": "Job state after the failure"
+          },
+          "400": {
+            "description": "Invalid job UUID or failure"
+          },
+          "401": {
+            "description": "No client certificate"
+          },
+          "403": {
+            "description": "The certificate is not an active analysis service"
+          },
+          "409": {
+            "description": "The service holds no live lease for this job"
+          },
+          "413": {
+            "description": "Request body is larger than 64 KiB"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "analysis_service_certificate": []
+          }
+        ],
+        "summary": "Records a failed attempt. The job is queued again until it runs out of attempts.",
+        "tags": [
+          "deep_scan::jobs"
+        ]
+      }
+    },
+    "/api/v1/analysis/jobs/{id}/report": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError::Conflict`] when the service does not hold a live lease.",
+        "operationId": "report_analysis_job",
+        "parameters": [
+          {
+            "description": "Job UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnalysisReportSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportResponseSchema"
+                }
+              }
+            },
+            "description": "Report stored"
+          },
+          "400": {
+            "description": "Invalid job UUID or report"
+          },
+          "401": {
+            "description": "No client certificate"
+          },
+          "403": {
+            "description": "The certificate is not an active analysis service"
+          },
+          "409": {
+            "description": "The service holds no live lease for this job"
+          },
+          "413": {
+            "description": "Request body is larger than 1 MiB"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "analysis_service_certificate": []
+          }
+        ],
+        "summary": "Stores the report of a leased job and finishes it.",
+        "tags": [
+          "deep_scan::jobs"
+        ]
+      }
+    },
+    "/api/v1/analysis/jobs/{id}/sample-url": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError::Conflict`] when the service does not hold a live lease.",
+        "operationId": "analysis_job_sample_url",
+        "parameters": [
+          {
+            "description": "Job UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresignedRequestSchema"
+                }
+              }
+            },
+            "description": "Presigned GET request, valid for 15 minutes"
+          },
+          "400": {
+            "description": "Invalid job UUID"
+          },
+          "401": {
+            "description": "No client certificate"
+          },
+          "403": {
+            "description": "The certificate is not an active analysis service"
+          },
+          "409": {
+            "description": "The service holds no live lease for this job"
+          },
+          "422": {
+            "description": "Deep scan is not configured on this server"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "analysis_service_certificate": []
+          }
+        ],
+        "summary": "Returns a presigned `GET` URL for the encrypted sample of a leased job.",
+        "tags": [
+          "deep_scan::jobs"
+        ]
+      }
+    },
+    "/api/v1/analysis/status": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the service identity is not accepted or the store fails.",
+        "operationId": "report_analysis_service_status",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnalysisServiceStatusSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Status stored"
+          },
+          "400": {
+            "description": "Invalid status"
+          },
+          "401": {
+            "description": "No client certificate"
+          },
+          "403": {
+            "description": "The certificate is not an active analysis service"
+          },
+          "413": {
+            "description": "Request body is larger than 64 KiB"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "analysis_service_certificate": []
+          }
+        ],
+        "summary": "Updates the status of the analysis service and marks it as seen.",
+        "tags": [
+          "deep_scan::jobs"
         ]
       }
     },

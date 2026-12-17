@@ -21,7 +21,7 @@ use zorva_core::{AdminSessionInfo, DeviceId};
 
 use super::presign::{presign_put, sha256_hex_to_b64};
 use super::store::{self, BeginOutcome, DEFAULT_TENANT, Submitter};
-use crate::{ApiError, AppState, admin_auth, parse_device_id, require_device_tls_identity, tls};
+use crate::{ApiError, AppState, admin_auth, require_device_tls_identity, tls};
 
 /// Largest accepted request body of a deep scan route.
 pub(crate) const BODY_LIMIT_BYTES: usize = 64 * 1024;
@@ -31,7 +31,7 @@ const NOT_CONFIGURED: &str = "deep scan is not configured on this server";
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes the submission source")]
 #[serde(rename_all = "snake_case")]
-enum SubmissionSourceSchema {
+pub(crate) enum SubmissionSourceSchema {
     Quarantine,
     UnknownExecutable,
     Script,
@@ -41,7 +41,7 @@ enum SubmissionSourceSchema {
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes a deep scan verdict")]
 #[serde(rename_all = "snake_case")]
-enum VerdictSchema {
+pub(crate) enum VerdictSchema {
     Clean,
     Suspicious,
     Malicious,
@@ -87,7 +87,7 @@ struct DeviceUploadedSchema {
 
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes a presigned object store request")]
-struct PresignedRequestSchema {
+pub(crate) struct PresignedRequestSchema {
     method: String,
     url: String,
     /// Headers the client must send unchanged.
@@ -152,12 +152,12 @@ pub(crate) fn sample_key(sha256: &Sha256Hex) -> String {
 }
 
 /// Parses a JSON body and reports every failure as `400`, not `422`.
-fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
+pub(super) fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
     serde_json::from_slice(body)
         .map_err(|error| ApiError::BadRequest(format!("invalid request body: {error}")))
 }
 
-fn parse_id(value: &str, what: &str) -> Result<Uuid, ApiError> {
+pub(super) fn parse_id(value: &str, what: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(value).map_err(|_| ApiError::BadRequest(format!("invalid {what}")))
 }
 

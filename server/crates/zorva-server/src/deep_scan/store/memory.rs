@@ -57,7 +57,7 @@ struct Job {
 }
 
 #[derive(Debug, Clone)]
-struct Report {
+struct ReportRecord {
     id: Uuid,
     job_id: Uuid,
     sha256: String,
@@ -72,7 +72,7 @@ pub(crate) struct DeepScanMemory {
     samples: HashMap<String, Sample>,
     submissions: Vec<Submission>,
     jobs: Vec<Job>,
-    reports: Vec<Report>,
+    reports: Vec<ReportRecord>,
 }
 
 fn lease_end(now: DateTime<Utc>) -> DateTime<Utc> {
@@ -80,6 +80,16 @@ fn lease_end(now: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 impl DeepScanMemory {
+    /// Ends every live lease before `now`, to test lease expiry without waiting.
+    #[cfg(test)]
+    pub(crate) fn expire_leases(&mut self, now: DateTime<Utc>) {
+        for job in &mut self.jobs {
+            if job.state == JobState::Leased {
+                job.lease_expires_at = Some(now - Duration::seconds(1));
+            }
+        }
+    }
+
     pub(crate) fn latest_verdict(
         &self,
         sha256: &Sha256Hex,
@@ -228,7 +238,7 @@ impl DeepScanMemory {
         job.last_error = Some(failure.reason.clone());
         job.updated_at = now;
         let sha256 = job.sha256.clone();
-        self.reports.push(Report {
+        self.reports.push(ReportRecord {
             id: Uuid::new_v4(),
             job_id,
             sha256,
@@ -333,7 +343,7 @@ impl DeepScanMemory {
     ) -> Result<Uuid, ApiError> {
         let sha256 = self.live_lease(job_id, service_id, now)?.sha256.clone();
         let report_id = Uuid::new_v4();
-        self.reports.push(Report {
+        self.reports.push(ReportRecord {
             id: report_id,
             job_id,
             sha256,
@@ -671,7 +681,7 @@ mod tests {
             .collect();
         assert_eq!(listed, vec![newer, older]);
         assert_eq!(store.list_jobs(TENANT, 1).len(), 1);
-        assert!(store.list_jobs("other-tenant", 10).is_empty());
+        assert_eq!(store.list_jobs("other-tenant", 10).len(), 0);
         assert!(store.get_job("other-tenant", older).is_none());
     }
 }

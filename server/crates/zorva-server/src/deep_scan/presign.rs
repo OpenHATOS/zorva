@@ -129,10 +129,32 @@ fn target_url(target: &S3Target, key: &str) -> TargetUrl {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "all signing inputs are explicit to keep the SigV4 canonical request visible"
-)]
+/// Builds the canonical header block and the signed header list.
+///
+/// `SigV4` needs both sorted by lowercase header name. The block ends with a newline.
+fn canonical_headers(host: &str, extra_headers: &[(&str, String)]) -> (String, String) {
+    let mut headers: Vec<(String, &str)> = vec![("host".to_owned(), host)];
+    headers.extend(
+        extra_headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str())),
+    );
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    let block = headers
+        .iter()
+        .fold(String::new(), |mut block, (name, value)| {
+            use std::fmt::Write as _;
+            let _ = writeln!(block, "{name}:{}", value.trim());
+            block
+        });
+    let names = headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    (block, names)
+}
+
 fn presign(
     target: &S3Target,
     method: &str,
@@ -150,15 +172,7 @@ fn presign(
     let date = now.format("%Y%m%d").to_string();
     let credential_scope = format!("{date}/{}/s3/aws4_request", target.region);
 
-    let mut canonical_headers = format!("host:{host}\n");
-    let mut signed_header_names = vec!["host".to_owned()];
-    for (name, value) in extra_headers {
-        let lower = name.to_ascii_lowercase();
-        canonical_headers.push_str(&format!("{lower}:{value}\n"));
-        signed_header_names.push(lower);
-    }
-    signed_header_names.sort();
-    let signed_headers = signed_header_names.join(";");
+    let (canonical_headers, signed_headers) = canonical_headers(&host, extra_headers);
 
     let mut query: Vec<(String, String)> = vec![
         ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
@@ -263,17 +277,41 @@ pub fn presign_put(
     )
 }
 
+/// Presigns a `PUT` request for an analysis artifact.
+///
+/// The analysis service creates the artifact, so the URL signs the content type only.
+#[must_use]
+pub fn presign_put_artifact(
+    target: &S3Target,
+    key: &str,
+    now: DateTime<Utc>,
+    ttl_secs: u64,
+) -> PresignedRequest {
+    presign(
+        target,
+        "PUT",
+        key,
+        &[("content-type", "application/octet-stream".to_owned())],
+        now,
+        ttl_secs.min(PRESIGN_TTL_SECS),
+    )
+}
+
+/// Value of one lowercase hexadecimal digit. [`Sha256Hex`] holds only such digits.
+fn hex_digit(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        _ => byte.wrapping_sub(b'a').wrapping_add(10),
+    }
+}
+
 /// Encodes a hexadecimal SHA-256 digest as standard Base64.
 #[must_use]
 pub fn sha256_hex_to_b64(hash: &Sha256Hex) -> String {
-    let bytes: Vec<u8> = hash
-        .as_str()
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let text = std::str::from_utf8(pair).expect("hex is ASCII");
-            u8::from_str_radix(text, 16).expect("validated lowercase hex")
-        })
+    let (pairs, _) = hash.as_str().as_bytes().as_chunks::<2>();
+    let bytes: Vec<u8> = pairs
+        .iter()
+        .map(|[high, low]| (hex_digit(*high) << 4) | hex_digit(*low))
         .collect();
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -345,6 +383,36 @@ mod tests {
         assert!(
             r.url
                 .starts_with("http://127.0.0.1:39000/spike/samples/a%20b.age?")
+        );
+    }
+
+    #[test]
+    fn canonical_headers_are_sorted_by_name_and_trimmed() {
+        let (block, names) = canonical_headers(
+            "h:1",
+            &[
+                ("x-amz-checksum-sha256", "abc=".to_owned()),
+                ("Content-Type", " application/octet-stream ".to_owned()),
+                ("content-length", "12".to_owned()),
+            ],
+        );
+        assert_eq!(
+            block,
+            "content-length:12\ncontent-type:application/octet-stream\nhost:h:1\nx-amz-checksum-sha256:abc=\n"
+        );
+        assert_eq!(
+            names,
+            "content-length;content-type;host;x-amz-checksum-sha256"
+        );
+    }
+
+    #[test]
+    fn checksum_header_is_the_base64_of_the_digest_bytes() {
+        let hash: Sha256Hex = format!("00ff10{}", "ab".repeat(29)).parse().unwrap();
+        assert_eq!(
+            sha256_hex_to_b64(&hash),
+            base64::engine::general_purpose::STANDARD
+                .encode([&[0x00, 0xff, 0x10][..], &[0xab; 29][..]].concat())
         );
     }
 

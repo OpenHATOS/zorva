@@ -20,7 +20,7 @@ use uuid::Uuid;
 use zorva_core::deep_scan::{AnalyzerEnrollRequest, AnalyzerEnrollResponse};
 use zorva_core::{AdminRole, AdminSessionInfo, DeviceId};
 
-use super::store::{self, Recipient, ServiceRecord, ServiceSummary};
+use super::store::{self, ServiceRecipient, ServiceRecord, ServiceSummary};
 use crate::{ApiError, AppState, DeviceStore, admin_auth, require_device_tls_identity, tls};
 
 /// Lifetime of an enrolment code.
@@ -162,6 +162,7 @@ fn valid_name(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 64 && !value.chars().any(char::is_control)
 }
 
+#[cfg(test)]
 fn fingerprint_of_pem(pem: &str) -> Result<String, ApiError> {
     use std::fmt::Write as _;
     let body: String = pem
@@ -398,7 +399,7 @@ pub(crate) async fn recipients_for_device(
     State(state): State<AppState>,
     Query(query): Query<RecipientsQuery>,
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
-) -> Result<Json<Vec<Recipient>>, ApiError> {
+) -> Result<Json<Vec<ServiceRecipient>>, ApiError> {
     require_device_tls_identity(&state.store, query.device_id, peer).await?;
     Ok(Json(store::active_recipients(&state.store).await?))
 }
@@ -414,7 +415,7 @@ pub(crate) async fn recipients_for_device(
               (status = 500, description = "Store failure")))]
 pub(crate) async fn recipients_for_admin(
     State(state): State<AppState>,
-) -> Result<Json<Vec<Recipient>>, ApiError> {
+) -> Result<Json<Vec<ServiceRecipient>>, ApiError> {
     Ok(Json(store::active_recipients(&state.store).await?))
 }
 
@@ -650,7 +651,7 @@ mod tests {
             services[1].service_id
         );
 
-        let recipients: Vec<Recipient> = body_json(
+        let recipients: Vec<ServiceRecipient> = body_json(
             admin_request(&app, "GET", "/api/v1/admin/deep-scan/recipients", &owner).await,
         )
         .await;
@@ -667,7 +668,7 @@ mod tests {
         request.extensions_mut().insert(peer);
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let for_device: Vec<Recipient> = body_json(response).await;
+        let for_device: Vec<ServiceRecipient> = body_json(response).await;
         assert_eq!(for_device, recipients);
 
         let listed: Vec<ServiceSummary> =

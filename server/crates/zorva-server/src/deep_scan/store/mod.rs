@@ -21,7 +21,7 @@ use crate::{ApiError, DeviceStore};
 
 pub(crate) use memory::DeepScanMemory;
 pub(crate) use services::{
-    Recipient, ServiceRecord, ServiceSummary, active_recipients, add_service, consume_code,
+    ServiceRecipient, ServiceRecord, ServiceSummary, active_recipients, add_service, consume_code,
     create_code, list_services, revoke_service, service_by_fingerprint, update_status,
 };
 

@@ -23,10 +23,6 @@ impl DeepScanConfig {
     /// # Errors
     ///
     /// Returns a message naming the missing or invalid variable.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "each environment variable gets an explicit error message"
-    )]
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
         let Some(endpoint) =
             get("ZORVA_DEEP_SCAN_S3_ENDPOINT").filter(|value| !value.trim().is_empty())

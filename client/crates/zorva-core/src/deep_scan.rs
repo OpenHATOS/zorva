@@ -140,10 +140,6 @@ impl SubmissionRequest {
     /// # Errors
     ///
     /// Returns a [`DeepScanError`] when a field is invalid or exceeds its limit.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validation reports each field error with its own variant"
-    )]
     pub fn validate(&self, max_upload_bytes: u64) -> Result<(), DeepScanError> {
         if self.size == 0 {
             return Err(DeepScanError::EmptySample);
