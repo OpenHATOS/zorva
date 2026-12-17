@@ -2,5 +2,6 @@
 
 pub mod config;
 pub mod presign;
+pub(crate) mod services;
 pub(crate) mod store;
 pub(crate) mod submissions;

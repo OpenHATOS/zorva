@@ -838,6 +838,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/deep-scan/verdicts/{sha256}",
             get(deep_scan::submissions::verdict_for_device),
+        )
+        .route(
+            "/api/v1/deep-scan/recipients",
+            get(deep_scan::services::recipients_for_device),
+        )
+        .route(
+            "/api/v1/analysis/enroll",
+            post(deep_scan::services::enroll_analysis_service).layer(deep_scan_body_limit()),
         );
 
     let auth_router = Router::new()
@@ -889,6 +897,22 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/admin/deep-scan/submissions/{id}/uploaded",
             post(deep_scan::submissions::uploaded_from_admin),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/recipients",
+            get(deep_scan::services::recipients_for_admin),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/services",
+            get(deep_scan::services::list_analysis_services),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/services/codes",
+            post(deep_scan::services::create_service_enrollment_code),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/services/{id}/revoke",
+            post(deep_scan::services::revoke_analysis_service),
         )
         .route("/api/v1/checks", get(checks_store::list_check_catalog))
         .route(
@@ -1451,6 +1475,12 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     deep_scan::submissions::verdict_for_device,
     deep_scan::submissions::submit_from_admin,
     deep_scan::submissions::uploaded_from_admin,
+    deep_scan::services::create_service_enrollment_code,
+    deep_scan::services::enroll_analysis_service,
+    deep_scan::services::list_analysis_services,
+    deep_scan::services::revoke_analysis_service,
+    deep_scan::services::recipients_for_device,
+    deep_scan::services::recipients_for_admin,
     revoke_device,
     readyz,
     get_ca_pem,

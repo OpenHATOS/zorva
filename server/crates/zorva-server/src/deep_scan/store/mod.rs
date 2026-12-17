@@ -6,6 +6,7 @@
 
 mod memory;
 mod postgres;
+mod services;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,10 @@ use zorva_core::deep_scan::{
 use crate::{ApiError, DeviceStore};
 
 pub(crate) use memory::DeepScanMemory;
+pub(crate) use services::{
+    Recipient, ServiceRecord, ServiceSummary, active_recipients, add_service, consume_code,
+    create_code, list_services, revoke_service, service_by_fingerprint, update_status,
+};
 
 /// The tenant of every record in version 1 (RFC-0008 adds more tenants).
 pub(crate) const DEFAULT_TENANT: &str = "default";

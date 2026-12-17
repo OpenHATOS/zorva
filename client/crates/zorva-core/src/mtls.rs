@@ -12,6 +12,10 @@ use std::fmt;
 use crate::{DeviceId, EnrollmentState, FormFactor, Platform};
 
 const ED25519_SEED_LEN: usize = 32;
+/// Longest validity of a device client certificate (30 days).
+const MAX_DEVICE_CERT_SECS: u64 = 86_400 * 30;
+/// Longest validity of an analysis service client certificate (366 days).
+const MAX_SERVICE_CERT_SECS: u64 = 86_400 * 366;
 const CSR_DOMAIN_SEPARATOR: &[u8] = b"openhatos-mdm-device-csr-v1\0";
 const WIREGUARD_BINDING_DOMAIN: &[u8] = b"zorva-wireguard-bootstrap-v1\0";
 
@@ -455,6 +459,43 @@ impl DeviceCa {
         public_key_bytes: &[u8],
         validity_secs: u64,
     ) -> Result<ClientCertBundle, MtlsError> {
+        self.issue_capped_client_cert(
+            device_id,
+            public_key_bytes,
+            validity_secs,
+            MAX_DEVICE_CERT_SECS,
+        )
+    }
+
+    /// Issues a client authentication certificate for a sample analysis service.
+    ///
+    /// The subject is `service_id`. A service certificate may live up to 366 days,
+    /// because the analysis service has no unattended renewal in version 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MtlsError`] if `public_key_bytes` is not 32 bytes or serial generation fails.
+    pub fn issue_service_cert(
+        &self,
+        service_id: uuid::Uuid,
+        public_key_bytes: &[u8],
+        validity_secs: u64,
+    ) -> Result<ClientCertBundle, MtlsError> {
+        self.issue_capped_client_cert(
+            DeviceId::from_uuid(service_id),
+            public_key_bytes,
+            validity_secs,
+            MAX_SERVICE_CERT_SECS,
+        )
+    }
+
+    fn issue_capped_client_cert(
+        &self,
+        device_id: DeviceId,
+        public_key_bytes: &[u8],
+        validity_secs: u64,
+        max_secs: u64,
+    ) -> Result<ClientCertBundle, MtlsError> {
         if public_key_bytes.len() != ED25519_SEED_LEN {
             return Err(MtlsError::InvalidKey(
                 "client public key must be 32 bytes".to_owned(),
@@ -462,7 +503,7 @@ impl DeviceCa {
         }
 
         let not_before = Utc::now() - ChronoDuration::seconds(30);
-        let clamped_secs = i64::try_from(validity_secs.clamp(60, 86_400 * 30)).unwrap_or(86_400);
+        let clamped_secs = i64::try_from(validity_secs.clamp(60, max_secs)).unwrap_or(86_400);
         let not_after = Utc::now() + ChronoDuration::seconds(clamped_secs);
 
         let serial = random_serial_bytes()?;
@@ -983,5 +1024,28 @@ mod tests {
         assert!(!bundle.needs_renewal(now));
         assert!(bundle.needs_renewal(bundle.not_after - ChronoDuration::seconds(60)));
         assert!(bundle.needs_renewal(bundle.not_after + ChronoDuration::seconds(1)));
+    }
+
+    #[test]
+    fn service_certificates_may_live_a_year_and_device_certificates_only_thirty_days() {
+        let ca = DeviceCa::generate().expect("generate CA");
+        let key = DeviceIdentityKey::generate(false).expect("generate key");
+        let id = DeviceId::new();
+        let pubkey = verify_device_csr(&key.sign_csr(id)).expect("verify CSR");
+        let year = 365 * 86_400;
+
+        let service = ca
+            .issue_service_cert(id.as_uuid(), &pubkey, year)
+            .expect("issue service cert");
+        let device = ca
+            .issue_client_cert(id, &pubkey, year)
+            .expect("issue device cert");
+        let days = |bundle: &ClientCertBundle| (bundle.not_after - Utc::now()).num_days();
+        assert!(days(&service) >= 364, "{}", days(&service));
+        assert!(days(&device) <= 30, "{}", days(&device));
+        let capped = ca
+            .issue_service_cert(id.as_uuid(), &pubkey, 10 * year)
+            .expect("issue capped cert");
+        assert!(days(&capped) <= 366);
     }
 }

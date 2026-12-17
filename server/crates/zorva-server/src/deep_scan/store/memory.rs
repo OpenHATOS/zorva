@@ -68,6 +68,7 @@ struct Report {
 /// Deep scan records held in memory. Vectors keep creation order.
 #[derive(Debug, Default)]
 pub(crate) struct DeepScanMemory {
+    pub(super) services: super::services::ServicesMemory,
     samples: HashMap<String, Sample>,
     submissions: Vec<Submission>,
     jobs: Vec<Job>,

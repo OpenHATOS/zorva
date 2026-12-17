@@ -288,6 +288,99 @@
         ],
         "type": "object"
       },
+      "AnalysisServiceStatusSchema": {
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "backend_version": {
+            "type": "string"
+          },
+          "capacity": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cpu_set": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cpu_set_isolated": {
+            "type": "boolean"
+          },
+          "dynamic_runs_enabled": {
+            "type": "boolean"
+          },
+          "running": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "smt_exposure": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "backend",
+          "backend_version",
+          "cpu_set_isolated",
+          "smt_exposure",
+          "dynamic_runs_enabled",
+          "capacity",
+          "running"
+        ],
+        "type": "object"
+      },
+      "AnalyzerEnrollRequestSchema": {
+        "properties": {
+          "age_recipient": {
+            "description": "age public key that encrypts samples for this service.",
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "public_key_b64": {
+            "description": "Ed25519 public key of the service certificate, 32 bytes in Base64.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "name",
+          "public_key_b64",
+          "age_recipient"
+        ],
+        "type": "object"
+      },
+      "AnalyzerEnrollResponseSchema": {
+        "properties": {
+          "ca_pem": {
+            "type": "string"
+          },
+          "client_cert_pem": {
+            "type": "string"
+          },
+          "service_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "client_cert_pem",
+          "ca_pem"
+        ],
+        "type": "object"
+      },
       "ApproveSubnetsRequestSchema": {
         "properties": {
           "subnets": {
@@ -2979,6 +3072,26 @@
         ],
         "type": "object"
       },
+      "RecipientSchema": {
+        "properties": {
+          "age_recipient": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "service_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "name",
+          "age_recipient"
+        ],
+        "type": "object"
+      },
       "RecoveryKeyAuditEventSchema": {
         "properties": {
           "actor": {
@@ -3385,6 +3498,51 @@
           "unit",
           "step_secs",
           "series"
+        ],
+        "type": "object"
+      },
+      "ServiceSummarySchema": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AnalysisServiceStatusSchema"
+              }
+            ]
+          }
+        },
+        "required": [
+          "service_id",
+          "name",
+          "created_at"
         ],
         "type": "object"
       },
@@ -5750,6 +5908,180 @@
         ]
       }
     },
+    "/api/v1/admin/deep-scan/recipients": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError::Internal`] when the store fails.",
+        "operationId": "recipients_for_admin",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RecipientSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "age public keys of active analysis services"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists the age recipients for sample encryption, for an administrator.",
+        "tags": [
+          "deep_scan::services"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/services": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError::Internal`] when the store fails.",
+        "operationId": "list_analysis_services",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ServiceSummarySchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Analysis services, newest first"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists analysis services (any administrator role).",
+        "tags": [
+          "deep_scan::services"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/services/codes": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the role is not Owner or the store fails.",
+        "operationId": "create_service_enrollment_code",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentCodeSchema"
+                }
+              }
+            },
+            "description": "One-time code, valid for one hour"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Owner role required, or invalid CSRF token"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Creates a one-time enrolment code for an analysis service (Owner only).",
+        "tags": [
+          "deep_scan::services"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/services/{id}/revoke": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the role is not Owner, the service is unknown, or the store fails.",
+        "operationId": "revoke_analysis_service",
+        "parameters": [
+          {
+            "description": "Service UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Service revoked"
+          },
+          "400": {
+            "description": "Invalid service UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Owner role required, or invalid CSRF token"
+          },
+          "404": {
+            "description": "Service not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Revokes an analysis service (Owner only). Its certificate stops working at once.",
+        "tags": [
+          "deep_scan::services"
+        ]
+      }
+    },
     "/api/v1/admin/deep-scan/submissions": {
       "post": {
         "description": "# Errors\n\nReturns [`ApiError`] when the body is invalid or the store fails.",
@@ -6226,6 +6558,50 @@
         "summary": "Lists recent alert delivery attempts (admin-only).",
         "tags": [
           "alerts"
+        ]
+      }
+    },
+    "/api/v1/analysis/enroll": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the request is invalid, the code is not valid, or the store fails.",
+        "operationId": "enroll_analysis_service",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnalyzerEnrollRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnalyzerEnrollResponseSchema"
+                }
+              }
+            },
+            "description": "Service certificate, valid for 365 days"
+          },
+          "400": {
+            "description": "Invalid name, public key or age recipient"
+          },
+          "401": {
+            "description": "The enrolment code is invalid, expired or used"
+          },
+          "413": {
+            "description": "Request body is larger than 64 KiB"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "summary": "Enrols an analysis service with a one-time code and issues its client certificate.",
+        "tags": [
+          "deep_scan::services"
         ]
       }
     },
@@ -6802,6 +7178,59 @@
         "summary": "`GET /api/v1/checks` — returns the catalog of known check definitions.",
         "tags": [
           "checks_store"
+        ]
+      }
+    },
+    "/api/v1/deep-scan/recipients": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the device identity is not accepted or the store fails.",
+        "operationId": "recipients_for_device",
+        "parameters": [
+          {
+            "description": "Requesting device UUID",
+            "in": "query",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RecipientSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "age public keys of active analysis services"
+          },
+          "400": {
+            "description": "Invalid device UUID"
+          },
+          "401": {
+            "description": "Device identity not accepted"
+          },
+          "403": {
+            "description": "Certificate belongs to another device or is revoked"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Lists the age recipients for sample encryption, for an enrolled device.",
+        "tags": [
+          "deep_scan::services"
         ]
       }
     },

@@ -1976,6 +1976,15 @@ const ROUTES: &[(&str, RouteZone)] = &[
         RouteZone::Device,
     ),
     ("/api/v1/deep-scan/verdicts/{sha256}", RouteZone::Device),
+    ("/api/v1/deep-scan/recipients", RouteZone::Device),
+    ("/api/v1/analysis/enroll", RouteZone::Device),
+    ("/api/v1/admin/deep-scan/recipients", RouteZone::Admin),
+    ("/api/v1/admin/deep-scan/services", RouteZone::Admin),
+    ("/api/v1/admin/deep-scan/services/codes", RouteZone::Admin),
+    (
+        "/api/v1/admin/deep-scan/services/{id}/revoke",
+        RouteZone::Admin,
+    ),
     ("/api/v1/admin/deep-scan/submissions", RouteZone::Admin),
     (
         "/api/v1/admin/deep-scan/submissions/{id}/uploaded",
