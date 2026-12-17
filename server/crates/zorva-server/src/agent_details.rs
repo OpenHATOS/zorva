@@ -574,17 +574,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn windows_device_claiming_enforcement_is_still_refused() {
+    async fn windows_device_claiming_linux_only_enforcement_is_still_refused() {
         let state = AppState::default();
         let app = build_router(state.clone(), &[]);
         let (cookie, csrf) = create_test_admin_session(&state, AdminRole::Owner).await;
         let device = DeviceId::new();
         let peer = enroll_test_peer(&app, device, "placeholder").await;
-        let req = windows_sync(device, "win-claims", Some(details(&["session.lock"])));
+        let req = windows_sync(
+            device,
+            "win-claims",
+            Some(details(&["session.lock", "console.lockdown"])),
+        );
         assert_eq!(sync(&app, &peer, &req).await, StatusCode::OK);
 
         assert_eq!(
             enqueue(&app, &cookie, &csrf, device, RemoteCommandKind::Lock).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            enqueue(&app, &cookie, &csrf, device, RemoteCommandKind::VtLockdown).await,
             StatusCode::UNPROCESSABLE_ENTITY
         );
     }
