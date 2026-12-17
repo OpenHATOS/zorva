@@ -11,8 +11,20 @@ use std::path::PathBuf;
 fn workflow() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../.github/workflows/windows-release.yml");
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("missing release workflow {}: {error}", path.display()))
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("missing release workflow {}: {error}", path.display()));
+    normalize_line_endings(&source)
+}
+
+fn normalize_line_endings(source: &str) -> String {
+    source.replace("\r\n", "\n")
+}
+
+#[test]
+fn workflow_checks_accept_windows_line_endings() {
+    let source = workflow();
+    let windows_source = source.replace('\n', "\r\n");
+    assert_eq!(normalize_line_endings(&windows_source), source);
 }
 
 /// Returns the text of one job, from its key to the key of the next job.
