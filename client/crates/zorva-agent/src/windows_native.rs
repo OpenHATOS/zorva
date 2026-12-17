@@ -30,7 +30,9 @@ use chrono::{DateTime, Datelike, Utc};
 use serde::Deserialize;
 use zorva_core::windows_baseline::{WindowsEdition, WindowsHost};
 use zorva_core::windows_firewall_change::{LocalPolicyModify, ProfileFacts};
-use zorva_core::{AGENT_PROTOCOL_VERSION, AgentDetails, CAPABILITY_CHECKS_EVALUATE, Platform};
+use zorva_core::{
+    AGENT_PROTOCOL_VERSION, AgentDetails, CAPABILITY_CHECKS_EVALUATE, Platform, WINDOWS_ENFORCEMENT,
+};
 
 use crate::windows_baseline::{
     DefenderMode, DefenderState, DiskProtection, DiskState, EncryptionProgress, EvidenceGap,
@@ -734,7 +736,10 @@ pub fn agent_details(
         revision: identity.revision,
         architecture: identity.architecture.clone(),
         report_capabilities: BTreeSet::from([CAPABILITY_CHECKS_EVALUATE.to_owned()]),
-        enforcement_capabilities: BTreeSet::new(),
+        enforcement_capabilities: WINDOWS_ENFORCEMENT
+            .iter()
+            .map(|token| (*token).to_owned())
+            .collect(),
     };
     if details.validate().is_err() {
         details.edition = None;
@@ -1529,7 +1534,13 @@ mod tests {
         assert_eq!(details.build, Some(expected_build));
         assert!(details.edition.is_some() && details.revision.is_some());
         assert_eq!(details.architecture.as_deref(), Some("x64"));
-        assert!(details.enforcement_capabilities.is_empty());
+        assert_eq!(
+            details.enforcement_capabilities,
+            zorva_core::WINDOWS_ENFORCEMENT
+                .iter()
+                .map(|t| (*t).to_owned())
+                .collect()
+        );
         // The disk and restart probes must read the runner or give a stated gap. Never NotImplemented.
         assert_ne!(
             snapshot.disk,
@@ -1648,7 +1659,7 @@ mod agent_identity_tests {
     }
 
     #[test]
-    fn windows_snapshot_becomes_report_only_agent_details_with_the_read_time() {
+    fn windows_snapshot_becomes_agent_details_with_windows_capabilities_and_read_time() {
         let snapshot = snapshot_at(LTSC);
 
         let details = agent_details(Platform::Windows, Some(&snapshot))
@@ -1664,9 +1675,18 @@ mod agent_identity_tests {
             details.report_capabilities,
             BTreeSet::from([CAPABILITY_CHECKS_EVALUATE.to_owned()])
         );
+        assert_eq!(
+            details.enforcement_capabilities,
+            WINDOWS_ENFORCEMENT
+                .iter()
+                .map(|token| (*token).to_owned())
+                .collect(),
+            "the Windows agent advertises only Windows-supported enforcement capabilities"
+        );
         assert!(
-            details.enforcement_capabilities.is_empty(),
-            "the Windows agent advertises no enforcement"
+            !details
+                .enforcement_capabilities
+                .contains(zorva_core::CAPABILITY_CONSOLE_LOCKDOWN)
         );
         assert_eq!(details.validate(), Ok(()));
     }

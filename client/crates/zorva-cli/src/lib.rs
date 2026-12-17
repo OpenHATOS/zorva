@@ -1108,17 +1108,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 ))
             }
         }
-        Command::Unenroll { token } => {
-            let outcome = client.unenroll(&UnenrollRequest { token }).await?;
-            if cli.json {
-                Ok(serde_json::to_string_pretty(&outcome)?)
-            } else {
-                Ok(format!(
-                    "Unenrolled: {} ({:?}) - {}",
-                    outcome.unenrolled, outcome.enrollment, outcome.message
-                ))
-            }
-        }
+        Command::Unenroll { token } => run_unenroll(&client, token, cli.json).await,
         Command::Checks { action } => match action.unwrap_or(ChecksAction::List) {
             ChecksAction::List => {
                 let checks = client.checks_results().await?;
@@ -1351,6 +1341,70 @@ fn format_protection_events(events: &[zorva_core::protection::SecurityEvent]) ->
         }
     }
     output
+}
+
+#[cfg(not(windows))]
+async fn run_unenroll(
+    client: &LocalServiceClient,
+    token: String,
+    json: bool,
+) -> Result<String, CliError> {
+    let outcome = client.unenroll(&UnenrollRequest { token }).await?;
+    if json {
+        Ok(serde_json::to_string_pretty(&outcome)?)
+    } else {
+        Ok(format!(
+            "Unenrolled: {} ({:?}) - {}",
+            outcome.unenrolled, outcome.enrollment, outcome.message
+        ))
+    }
+}
+
+/// Unenrols this Windows computer through the service's ACL-protected enrollment mailbox.
+///
+/// The token is read from standard input (`zorva-cli unenroll -`) so it never appears
+/// in process arguments visible to other local users.
+#[cfg(windows)]
+async fn run_unenroll(
+    _client: &LocalServiceClient,
+    token: String,
+    json: bool,
+) -> Result<String, CliError> {
+    if token.trim() != "-" {
+        return Err(CliError::InvalidArgs(
+            "On Windows, do not give the unenrollment token as an argument, because other users \
+             can see arguments. Run `zorva-cli unenroll -` and paste the token on standard input."
+                .to_owned(),
+        ));
+    }
+    let mut raw = String::new();
+    std::io::stdin().read_line(&mut raw).map_err(|err| {
+        CliError::InvalidArgs(format!("could not read unenrollment token: {err}"))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidArgs(
+            "Unenrollment token must not be empty.".to_owned(),
+        ));
+    }
+    let program_data = std::env::var_os("ProgramData")
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+    let dir = zorva_ipc::windows_enrollment::mailbox_dir_in(&program_data);
+    if !dir.is_dir() {
+        return Err(CliError::Enrollment(
+            "The Zorva service has no enrollment folder. Start the ZorvaAgent service and try again."
+                .to_owned(),
+        ));
+    }
+    let message = windows_enroll::unenroll_through_mailbox(&dir, trimmed).await?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "unenrolled": true,
+            "enrollment": "revoked",
+            "message": message,
+        }))?);
+    }
+    Ok(message)
 }
 
 /// Enrols this Windows computer through the service's enrollment mailbox.

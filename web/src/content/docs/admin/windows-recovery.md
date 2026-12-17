@@ -139,10 +139,20 @@ The folder holds the device identity and any reports that have not been sent. If
 Do this only when the device must get a new record, or when the device is retired.
 :::
 
+## Unenrol a Windows device locally
+
+To leave the current manager cleanly while the manager is reachable:
+
+1. Issue a single-use unenrollment token for the device on the manager.
+2. Open Command Prompt or PowerShell as administrator.
+3. Run `"%ProgramFiles%\Zorva\zorva-cli.exe" unenroll -` and paste the token on standard input. Do not pass the token as a command-line argument.
+4. Confirm that `zorva-cli status` shows the device as revoked/standalone and reverts to local policy.
+
 ## Move a device to another manager
 
-Windows has no local command to leave a manager. A device enrolled with one manager cannot enrol with another.
-To change managers, first confirm that you can discard the identity and all unsent reports.
+A device enrolled with one manager cannot enrol with another until it leaves the first manager.
+If the first manager is reachable, unenrol locally with `zorva-cli unenroll -` above.
+If the first manager is gone and you can discard the identity and all unsent reports:
 
 1. Remove the agent.
 2. Delete `%ProgramData%\Zorva` only after you confirm removal.

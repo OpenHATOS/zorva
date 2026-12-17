@@ -180,6 +180,11 @@ pub(crate) async fn enroll_through_mailbox(
                 "The service enrolled before the review. Check the device status.".to_owned(),
             ));
         }
+        EnrollmentResponse::Unenrolled { .. } => {
+            return Err(CliError::Enrollment(
+                "The service returned an unexpected unenrolment result.".to_owned(),
+            ));
+        }
     };
 
     let mut stderr = std::io::stderr();
@@ -219,6 +224,51 @@ pub(crate) async fn enroll_through_mailbox(
         EnrollmentResponse::Preview { .. } => Err(CliError::Enrollment(
             "The service returned a review instead of a result. Nothing was enrolled.".to_owned(),
         )),
+        EnrollmentResponse::Unenrolled { .. } => Err(CliError::Enrollment(
+            "The service returned an unexpected unenrolment result.".to_owned(),
+        )),
+    }
+}
+
+/// Unenrols this computer through the ACL-protected enrollment mailbox.
+///
+/// The unenrollment token is written to the request file and deleted immediately by the
+/// service on read. It is never printed in output or errors.
+///
+/// # Errors
+///
+/// Returns [`CliError::Enrollment`] when the service refuses, does not answer, or the
+/// mailbox cannot be written.
+#[cfg(any(windows, test))]
+pub(crate) async fn unenroll_through_mailbox(dir: &Path, token: &str) -> Result<String, CliError> {
+    let request_id = write_request(
+        dir,
+        &EnrollmentRequest::Unenroll {
+            token: token.to_owned(),
+        },
+    )
+    .map_err(|err| {
+        CliError::Enrollment(format!("could not send the unenrollment request: {err}"))
+    })?;
+    let outcome = match wait_for_response(dir, &request_id, ACCEPT_TIMEOUT).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = std::fs::remove_file(zorva_ipc::windows_enrollment::request_path(
+                dir,
+                &request_id,
+            ));
+            return Err(err);
+        }
+    };
+    match outcome {
+        EnrollmentResponse::Unenrolled { message } => Ok(message),
+        EnrollmentResponse::Failed { detail } => Err(CliError::Enrollment(detail)),
+        EnrollmentResponse::Preview { .. } | EnrollmentResponse::Enrolled { .. } => {
+            Err(CliError::Enrollment(
+                "The service returned an unexpected response to the unenrollment request."
+                    .to_owned(),
+            ))
+        }
     }
 }
 
@@ -238,6 +288,55 @@ mod tests {
         .await
         .unwrap_err();
         assert!(!result.to_string().contains("test-code"));
+    }
+
+    #[tokio::test]
+    async fn missing_mailbox_refuses_unenroll_without_disclosing_token() {
+        let root = tempfile::tempdir().unwrap();
+        let result = unenroll_through_mailbox(&root.path().join("absent"), "secret-unenroll-tok")
+            .await
+            .unwrap_err();
+        assert!(!result.to_string().contains("secret-unenroll-tok"));
+    }
+
+    #[tokio::test]
+    async fn unenroll_through_mailbox_returns_service_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let responder_dir = dir.clone();
+        let responder = tokio::spawn(async move {
+            for _ in 0..50 {
+                if let Ok(entries) = std::fs::read_dir(&responder_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if let Some(id) = name
+                            .to_str()
+                            .and_then(|s| s.strip_prefix("request-"))
+                            .and_then(|s| s.strip_suffix(".json"))
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                            write_response(
+                                &responder_dir,
+                                id,
+                                &EnrollmentResponse::Unenrolled {
+                                    message: "Device unenrolled with server authorization."
+                                        .to_owned(),
+                                },
+                            )
+                            .unwrap();
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        let msg = unenroll_through_mailbox(&dir, "valid-token")
+            .await
+            .expect("unenroll succeeds");
+        responder.await.unwrap();
+        assert!(msg.contains("Device unenrolled"));
     }
 
     fn preview(with_pack: bool) -> EnrollmentPreview {

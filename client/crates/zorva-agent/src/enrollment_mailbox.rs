@@ -94,6 +94,7 @@ pub(crate) async fn process_pending(
                 )
                 .await
             }
+            Ok(EnrollmentRequest::Unenroll { token }) => finish_unenroll(state, &token).await,
         };
         if let Err(error) = write_response(dir, &id, &response) {
             tracing::warn!(%error, "could not write the enrollment response");
@@ -208,6 +209,20 @@ async fn finish(
     }
     EnrollmentResponse::Failed {
         detail: problem_detail(response).await,
+    }
+}
+
+async fn finish_unenroll(state: &ServiceState, token: &str) -> EnrollmentResponse {
+    match crate::perform_unenroll(state, token).await {
+        Ok(outcome) => {
+            tracing::info!("device unenrolled through the enrollment mailbox");
+            EnrollmentResponse::Unenrolled {
+                message: outcome.message,
+            }
+        }
+        Err((_, problem)) => EnrollmentResponse::Failed {
+            detail: problem.detail,
+        },
     }
 }
 
@@ -915,6 +930,79 @@ mod tests {
             before_key,
             "the identity key is unchanged"
         );
+        assert_eq!(guard.device.enrollment, EnrollmentState::Revoked);
+    }
+
+    #[tokio::test]
+    async fn mailbox_unenroll_verifies_token_with_manager_and_clears_enrollment() {
+        let ca = DeviceCa::generate().expect("ca");
+        let app = Router::new().route(
+            "/api/v1/devices/{id}/unenroll",
+            post(
+                |Json(body): Json<zorva_core::UnenrollVerifyRequest>| async move {
+                    if body.token == "valid-win-token" {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({ "unenrolled_at": chrono::Utc::now() })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "detail": "invalid token" })),
+                        )
+                    }
+                },
+            ),
+        );
+        let (url, ca_cert, _task) = spawn_https_mock(app, &ca).await;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(ENROLLMENT_MAILBOX_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = root.path().join("state.json");
+        let config = ServiceConfig {
+            platform: zorva_core::Platform::Windows,
+            api_url: Some(url),
+            state_path: Some(state_path),
+            management_ca: Some(ca_cert),
+            ..Default::default()
+        };
+        let state = ServiceState::new(&config);
+        let mut sessions = Sessions::default();
+
+        // Invalid token is rejected, never echoed, and keeps enrollment intact.
+        let bad = send(
+            &dir,
+            &state,
+            &mut sessions,
+            EnrollmentRequest::Unenroll {
+                token: "wrong-secret-token".to_owned(),
+            },
+        )
+        .await;
+        match bad {
+            EnrollmentResponse::Failed { detail } => {
+                assert!(!detail.contains("wrong-secret-token"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(state.inner.read().await.api_url.is_some());
+
+        // Valid token unenrols the device locally and transitions to Revoked.
+        let ok = send(
+            &dir,
+            &state,
+            &mut sessions,
+            EnrollmentRequest::Unenroll {
+                token: "valid-win-token".to_owned(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(ok, EnrollmentResponse::Unenrolled { .. }),
+            "expected Unenrolled, got {ok:?}"
+        );
+        let guard = state.inner.read().await;
+        assert_eq!(guard.api_url, None);
         assert_eq!(guard.device.enrollment, EnrollmentState::Revoked);
     }
 }

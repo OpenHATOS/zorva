@@ -46,6 +46,11 @@ pub enum EnrollmentRequest {
         /// First characters of the digest, typed by the administrator to confirm the policy.
         confirm_policy: String,
     },
+    /// Unenrols the device using a server-issued, single-use unenrollment token.
+    Unenroll {
+        /// Single-use unenrollment token issued by the manager. Never printed or logged.
+        token: String,
+    },
 }
 
 /// A response from the service to the CLI.
@@ -66,7 +71,12 @@ pub enum EnrollmentResponse {
         /// Manager host that the device now trusts.
         manager_host: String,
     },
-    /// The request failed. The detail never contains the code.
+    /// The device unenrolled with manager authorization.
+    Unenrolled {
+        /// Short confirmation message for the administrator.
+        message: String,
+    },
+    /// The request failed. The detail never contains the code or token.
     Failed {
         /// Short reason for the administrator.
         detail: String,

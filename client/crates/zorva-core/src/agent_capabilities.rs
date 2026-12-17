@@ -44,6 +44,16 @@ const LEGACY_ENFORCEMENT: [&str; 5] = [
     CAPABILITY_HOST_ISOLATION,
 ];
 
+/// Enforcement capabilities that a Windows agent may declare and receive (`#86`).
+///
+/// Linux-only console VT lockdown (`console.lockdown`) is intentionally excluded.
+pub const WINDOWS_ENFORCEMENT: [&str; 4] = [
+    CAPABILITY_SESSION_LOCK,
+    CAPABILITY_REBOOT,
+    CAPABILITY_DISK_WIPE,
+    CAPABILITY_HOST_ISOLATION,
+];
+
 /// Operating system build identity and capability declarations reported by an agent.
 ///
 /// The server stores the latest object from each authenticated sync. A peer that omits the
@@ -188,8 +198,9 @@ impl EffectiveCapabilities {
     ///
     /// - A protocol revision that this build does not know grants nothing, even when the
     ///   details claim write tokens. The check fails closed.
-    /// - A Windows device never receives enforcement. Every current enforcement action is a
-    ///   Linux-only action, so a claim from a Windows device does not grant it.
+    /// - A Windows device only receives enforcement capabilities listed in
+    ///   [`WINDOWS_ENFORCEMENT`]. Linux-only actions such as `console.lockdown` are never
+    ///   granted to Windows even when claimed.
     ///
     /// Without details, the device is a legacy peer. A legacy Windows peer is report-only.
     /// Other legacy platforms keep the enforcement that earlier releases allowed, so that
@@ -215,7 +226,12 @@ impl EffectiveCapabilities {
         Self {
             report: details.report_capabilities.clone(),
             enforcement: if platform == Platform::Windows {
-                BTreeSet::new()
+                details
+                    .enforcement_capabilities
+                    .iter()
+                    .filter(|token| WINDOWS_ENFORCEMENT.contains(&token.as_str()))
+                    .cloned()
+                    .collect()
             } else {
                 details.enforcement_capabilities.clone()
             },
@@ -480,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_never_receives_linux_only_enforcement_even_when_claimed() {
+    fn windows_receives_declared_windows_enforcement_but_never_linux_only_vt_lockdown() {
         let details = AgentDetails {
             enforcement_capabilities: [
                 CAPABILITY_SESSION_LOCK,
@@ -498,15 +514,19 @@ mod tests {
         for command in [
             RemoteCommandKind::Lock,
             RemoteCommandKind::Reboot,
-            RemoteCommandKind::VtLockdown,
             RemoteCommandKind::CryptographicWipe,
             RemoteCommandKind::IsolateHost,
+            RemoteCommandKind::ReleaseIsolation,
         ] {
             assert!(
-                !effective.allows(command.required_capability()),
-                "{command:?} must be denied to a Windows device"
+                effective.allows(command.required_capability()),
+                "{command:?} must be allowed when declared by a Windows device"
             );
         }
+        assert!(
+            !effective.allows(RemoteCommandKind::VtLockdown.required_capability()),
+            "VtLockdown is Linux-only and must be denied to a Windows device even when claimed"
+        );
         assert!(effective.allows(RequiredCapability::Report(CAPABILITY_CHECKS_EVALUATE)));
     }
 
