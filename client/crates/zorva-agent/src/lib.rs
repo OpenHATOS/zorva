@@ -69,6 +69,7 @@ pub mod windows_baseline;
 #[cfg(windows)]
 pub mod windows_host;
 pub mod windows_native;
+pub mod windows_packages;
 #[cfg(windows)]
 pub mod windows_sign_in;
 pub mod windows_status;
@@ -737,10 +738,12 @@ impl ServiceState {
             identity_store,
             identity_key,
             collect_packages: config.collect_packages
-                && host::runs_linux_providers(config.platform),
+                && (host::runs_linux_providers(config.platform)
+                    || host::runs_windows_baseline(config.platform)),
             advisory_cache_path: config.advisory_cache_path.clone(),
             apply_package_remediation: config.apply_package_remediation
-                && host::runs_linux_providers(config.platform),
+                && (host::runs_linux_providers(config.platform)
+                    || host::runs_windows_baseline(config.platform)),
             policy_keyring,
             local_policy: config.local_policy.clone(),
             reconciler: Arc::new(ReconciliationEngine::with_defaults()),
@@ -863,17 +866,30 @@ impl ServiceState {
         self.retry_windows_identity().await;
         self.apply_protection_policy().await;
         if self.apply_package_remediation {
-            let (spec, packages) = {
+            let (platform, spec, packages) = {
                 let guard = self.inner.read().await;
-                (guard.device.spec.clone(), guard.packages.clone())
+                (
+                    guard.device.platform,
+                    guard.device.spec.clone(),
+                    guard.packages.clone(),
+                )
             };
             let report = tokio::task::spawn_blocking(move || {
-                package_remediation::reconcile_packages_and_patches(
-                    &spec,
-                    packages.as_ref(),
-                    &package_remediation::SystemDnf5Executor,
-                    Utc::now(),
-                )
+                if platform == Platform::Windows {
+                    package_remediation::reconcile_packages_and_patches(
+                        &spec,
+                        packages.as_ref(),
+                        &windows_packages::SystemWindowsPackageExecutor,
+                        Utc::now(),
+                    )
+                } else {
+                    package_remediation::reconcile_packages_and_patches(
+                        &spec,
+                        packages.as_ref(),
+                        &package_remediation::SystemDnf5Executor,
+                        Utc::now(),
+                    )
+                }
             })
             .await;
             if let Ok(pkg_report) = report {
@@ -961,9 +977,27 @@ impl ServiceState {
         });
     }
 
-    /// Refreshes local Fedora package inventory when `collect_packages` is enabled.
+    /// Refreshes local package inventory when `collect_packages` is enabled.
     pub async fn refresh_packages(&self) {
         if !self.collect_packages {
+            return;
+        }
+        let platform = self.inner.read().await.device.platform;
+        if platform == Platform::Windows {
+            let collected = tokio::task::spawn_blocking(|| {
+                let inv = windows_packages::collect_windows_inventory();
+                let reboot = package_remediation::PackageExecutor::detect_reboot_required(
+                    &windows_packages::SystemWindowsPackageExecutor,
+                );
+                (inv, reboot)
+            })
+            .await;
+            if let Ok((inv, reboot)) = collected {
+                let mut guard = self.inner.write().await;
+                guard.device.status.package_summary = inv.summary.clone();
+                guard.device.status.reboot_required = reboot;
+                guard.packages = Some(inv);
+            }
             return;
         }
         let (require_disk_encryption, fact_categories) = {
@@ -6755,13 +6789,15 @@ mod platform_gate_tests {
                 .all(|d| d.area == "windows")
         );
         assert!(state.mesh.is_none());
-        assert!(!state.collect_packages);
-        assert!(!state.apply_package_remediation);
+        assert_eq!(state.collect_packages, cfg!(windows));
+        assert_eq!(state.apply_package_remediation, cfg!(windows));
         // Windows seals the enrollment token with DPAPI. Other hosts store none here.
         assert_eq!(state.secret_store.is_some(), cfg!(windows));
 
-        state.refresh_packages().await;
-        assert!(state.inner.read().await.packages.is_none());
+        if !cfg!(windows) {
+            state.refresh_packages().await;
+            assert!(state.inner.read().await.packages.is_none());
+        }
 
         if let Some(dir) = state_path.parent() {
             std::fs::remove_dir_all(dir).ok();
