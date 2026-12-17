@@ -3,6 +3,7 @@
 mod command;
 pub mod magicdns;
 pub mod relay;
+pub mod windows;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -403,22 +404,40 @@ pub fn wireguard_existing_public_key(path: &Path) -> Result<String, String> {
         .map_err(|err| err.to_string())
 }
 
-/// Returns an error when the platform cannot manage WireGuard.
+/// Loads or creates the Windows `WireGuard` key and returns its public key.
 ///
 /// # Errors
-/// Returns an error on platforms without Unix key storage.
-#[cfg(not(unix))]
-pub fn wireguard_public_key(_path: &Path) -> Result<String, String> {
-    Err("the mesh requires Linux".to_owned())
+/// Returns an error if `wg.exe` or key storage fails.
+#[cfg(windows)]
+pub fn wireguard_public_key(path: &Path) -> Result<String, String> {
+    windows::wireguard_public_key_windows(path)
 }
 
-/// Returns an error on platforms without Unix key storage.
+/// Reads the existing Windows `WireGuard` public key without replacing the private key.
 ///
 /// # Errors
-/// Returns an error on platforms without Unix key storage.
-#[cfg(not(unix))]
+/// Returns an error if the key cannot be read or `wg.exe` fails.
+#[cfg(windows)]
+pub fn wireguard_existing_public_key(path: &Path) -> Result<String, String> {
+    windows::wireguard_existing_public_key_windows(path)
+}
+
+/// Returns an error when the platform cannot manage `WireGuard`.
+///
+/// # Errors
+/// Returns an error on unsupported platforms.
+#[cfg(not(any(unix, windows)))]
+pub fn wireguard_public_key(_path: &Path) -> Result<String, String> {
+    Err("the mesh requires Linux or Windows".to_owned())
+}
+
+/// Returns an error on unsupported platforms.
+///
+/// # Errors
+/// Returns an error on unsupported platforms.
+#[cfg(not(any(unix, windows)))]
 pub fn wireguard_existing_public_key(_path: &Path) -> Result<String, String> {
-    Err("the mesh requires Linux".to_owned())
+    Err("the mesh requires Linux or Windows".to_owned())
 }
 
 fn interface_alias() -> std::io::Result<String> {

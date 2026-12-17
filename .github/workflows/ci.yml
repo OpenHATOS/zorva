@@ -263,10 +263,10 @@ jobs:
           tool: cargo-nextest
 
       - name: Build the Windows client crates
-        run: cargo build --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli -p zorva
+        run: cargo build --locked -p zorva-core -p zorva-ipc -p zorva-mesh -p zorva-agent -p zorva-cli -p zorva
 
       - name: Run the Windows client unit tests
-        run: cargo nextest run --no-fail-fast --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli -p zorva
+        run: cargo nextest run --no-fail-fast --locked -p zorva-core -p zorva-ipc -p zorva-mesh -p zorva-agent -p zorva-cli -p zorva
 
       - name: Run Windows endpoint protection unit tests
         # Exclude the 6 Linux fake-sysfs USB tests whose filenames contain ':' (invalid on NTFS).

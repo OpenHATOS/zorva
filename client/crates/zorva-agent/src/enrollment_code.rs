@@ -607,7 +607,7 @@ fn private_ready_url(origin: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) async fn probe_private_with_client(
     client: &reqwest::Client,
     origin: &str,
@@ -648,13 +648,35 @@ async fn probe_private_endpoint(
     probe_private_with_client(&client, origin).await
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+async fn probe_private_endpoint(
+    state: &ServiceState,
+    certificate: &ClientCertBundle,
+    origin: &str,
+) -> Result<(), String> {
+    let pem = format!(
+        "{}\n{}",
+        certificate.cert_pem,
+        state.identity_key.pkcs8_pem()
+    );
+    let identity = reqwest::Identity::from_pem(pem.as_bytes())
+        .map_err(|_| "invalid device TLS identity".to_owned())?;
+    let client = crate::management_http_builder(state.management_ca.as_ref())
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .identity(identity)
+        .build()
+        .map_err(|_| "could not initialize private management TLS".to_owned())?;
+    probe_private_with_client(&client, origin).await
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 async fn probe_private_endpoint(
     _state: &ServiceState,
     _certificate: &ClientCertBundle,
-    origin: &str,
+    _origin: &str,
 ) -> Result<(), String> {
-    Err("WireGuard bootstrap probing is only supported on Linux".to_owned())
+    Err("WireGuard bootstrap probing is only supported on Linux and Windows".to_owned())
 }
 
 /// Verifies the signed bootstrap, applies the peer, and returns the private origin.
