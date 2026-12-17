@@ -2232,4 +2232,59 @@ mod windows_assignment_tests {
             .any(|event| event.action == "remote_command_denied" && event.outcome == "denied");
         assert!(denied, "the refused command is audited");
     }
+
+    #[tokio::test]
+    async fn windows_device_declaring_enforcement_allows_lock_and_refuses_vt_lockdown() {
+        let state = AppState::default();
+        let app = crate::build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        let peer = enroll_test_peer(&app, device, "windows-enforcement").await;
+        let mut req = build_test_sync_req(device, "windows-enforcement");
+        req.platform = Platform::Windows;
+        let mut details = windows_details("Professional", 26300);
+        details.enforcement_capabilities = zorva_core::WINDOWS_ENFORCEMENT
+            .iter()
+            .map(|token| (*token).to_owned())
+            .collect();
+        req.status.agent = Some(details);
+        req.check_catalog = windows_baseline::definitions();
+        let sync_res = test_sync(&app, peer, &req).await;
+        assert_eq!(sync_res.status(), StatusCode::OK);
+
+        let lock_res = crate::commands::enqueue_device_command(
+            State(state.clone()),
+            Extension(owner_session()),
+            Path(device.to_string()),
+            Json(EnqueueCommandRequest {
+                kind: RemoteCommandKind::Lock,
+                expires_in_secs: None,
+                wipe_confirm_hostname: None,
+                wipe_target_device: None,
+                wipe_passkey_assertion: None,
+            }),
+        )
+        .await;
+        assert!(
+            lock_res.is_ok(),
+            "declared Lock must be accepted on Windows"
+        );
+
+        let vt_res = crate::commands::enqueue_device_command(
+            State(state.clone()),
+            Extension(owner_session()),
+            Path(device.to_string()),
+            Json(EnqueueCommandRequest {
+                kind: RemoteCommandKind::VtLockdown,
+                expires_in_secs: None,
+                wipe_confirm_hostname: None,
+                wipe_target_device: None,
+                wipe_passkey_assertion: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(vt_res, Err(ApiError::Unprocessable(_))),
+            "Linux-only VtLockdown must still be refused on Windows"
+        );
+    }
 }

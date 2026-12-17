@@ -2766,7 +2766,17 @@ async fn unenroll(
         return err_resp.into_response();
     }
 
-    let token = req.token.trim().to_owned();
+    match perform_unenroll(&state, &req.token).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err((status, problem)) => (status, Json(problem)).into_response(),
+    }
+}
+
+pub(crate) async fn perform_unenroll(
+    state: &ServiceState,
+    raw_token: &str,
+) -> Result<UnenrollOutcome, (StatusCode, ProblemDetails)> {
+    let token = raw_token.trim().to_owned();
     if token.is_empty() {
         state
             .record_tamper_event(
@@ -2780,15 +2790,25 @@ async fn unenroll(
             StatusCode::FORBIDDEN.as_u16(),
             "A valid server-issued unenrollment token is required.",
         );
-        return (StatusCode::FORBIDDEN, Json(problem)).into_response();
+        return Err((StatusCode::FORBIDDEN, problem));
     }
 
-    let (device_id, api_url) = {
+    let (device_id, api_url, cert) = {
         let guard = state.inner.read().await;
         if guard.isolation_active {
-            return isolation_configuration_conflict();
+            let problem = ProblemDetails::new(
+                "https://openhatos.org/problems/host-isolated",
+                "Conflict",
+                StatusCode::CONFLICT.as_u16(),
+                "Host is isolated; release isolation before changing management configuration.",
+            );
+            return Err((StatusCode::CONFLICT, problem));
         }
-        (guard.device.id, guard.api_url.clone())
+        (
+            guard.device.id,
+            guard.api_url.clone(),
+            guard.client_cert.clone(),
+        )
     };
     let Some(api_url) = api_url else {
         let problem = ProblemDetails::new(
@@ -2797,19 +2817,21 @@ async fn unenroll(
             StatusCode::BAD_REQUEST.as_u16(),
             "Device is not enrolled with a remote MDM API.",
         );
-        return (StatusCode::BAD_REQUEST, Json(problem)).into_response();
+        return Err((StatusCode::BAD_REQUEST, problem));
     };
 
     let endpoint = format!("{api_url}/api/v1/devices/{device_id}/unenroll");
-    let resp = state
-        .http
+    let client = device_http_client(state, cert.as_ref())
+        .await
+        .unwrap_or_else(|_| state.http.clone());
+    let resp = client
         .post(&endpoint)
         .json(&UnenrollVerifyRequest { token })
         .send()
         .await;
 
     match resp {
-        Ok(r) if r.status().is_success() => complete_local_unenroll(&state).await.into_response(),
+        Ok(r) if r.status().is_success() => Ok(complete_local_unenroll(state).await.1.0),
         Ok(r) => {
             let status = r.status();
             state
@@ -2824,7 +2846,7 @@ async fn unenroll(
                 StatusCode::FORBIDDEN.as_u16(),
                 "Remote MDM API rejected the unenrollment token.",
             );
-            (StatusCode::FORBIDDEN, Json(problem)).into_response()
+            Err((StatusCode::FORBIDDEN, problem))
         }
         Err(err) => {
             state
@@ -2839,7 +2861,7 @@ async fn unenroll(
                 StatusCode::SERVICE_UNAVAILABLE.as_u16(),
                 "Remote MDM API is unreachable to verify the unenrollment token.",
             );
-            (StatusCode::SERVICE_UNAVAILABLE, Json(problem)).into_response()
+            Err((StatusCode::SERVICE_UNAVAILABLE, problem))
         }
     }
 }

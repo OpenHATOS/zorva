@@ -129,8 +129,8 @@ The device identity and device key stay in protected storage that only SYSTEM, A
 - Mixed-version tests are not recorded.
 - Certificate renewal is not recorded as a separate test.
 - See the release verification record in [issue 67](https://github.com/OpenHATOS/zorva/issues/67).
-- The server refuses remote lock, reboot, console lockdown, disk wipe and host isolation for Windows computers.
-- Windows has no local command to leave a manager. See [Recover, roll back and remove the Windows agent](/zorva/admin/windows-recovery/).
+- Remote console VT lockdown (`console.lockdown`) is Linux-only and is always refused for Windows computers. Windows agents that declare enforcement capabilities support signed remote lock, reboot, host isolation/release and BitLocker cryptographic wipe; older report-only Windows agents continue to refuse enforcement commands.
+- Local unenrolment on Windows requires an elevated administrator console running `zorva-cli unenroll -` with a server-issued single-use token on standard input. See [Recover, roll back and remove the Windows agent](/zorva/admin/windows-recovery/).
 
 ## Test matrix
 

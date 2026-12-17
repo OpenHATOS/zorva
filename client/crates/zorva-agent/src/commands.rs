@@ -58,10 +58,35 @@ pub trait RemoteCommandExecutor: Send + Sync {
     fn rerun_checks(&self) -> Result<String, String>;
 }
 
-/// Real Fedora 45 remote command executor (used strictly on managed target hosts, never in unit tests).
+/// Real platform remote command executor (used strictly on managed target hosts, never in unit tests).
 #[derive(Debug, Default)]
 pub struct SystemRemoteCommandExecutor;
 
+/// Validates and normalizes a Windows drive letter for `BitLocker` cryptographic wipe.
+///
+/// Accepts `C:` or `C:\` (case-insensitive) and returns uppercase `C:`.
+/// Rejects paths, UNC shares, arguments, and non-ASCII input so no untrusted text
+/// ever reaches a system command.
+///
+/// # Errors
+///
+/// Returns an error string when `target_device` is not a valid Windows drive letter.
+pub fn validate_windows_wipe_drive(target_device: &str) -> Result<String, String> {
+    let trimmed = target_device.trim();
+    let bytes = trimmed.as_bytes();
+    let valid = match bytes {
+        [letter, b':'] | [letter, b':', b'\\'] => letter.is_ascii_alphabetic(),
+        _ => false,
+    };
+    if !valid {
+        return Err(
+            "Windows cryptographic wipe requires a drive letter such as C: or C:\\".to_owned(),
+        );
+    }
+    Ok(format!("{}:", bytes[0].to_ascii_uppercase() as char))
+}
+
+#[cfg(target_os = "linux")]
 impl RemoteCommandExecutor for SystemRemoteCommandExecutor {
     fn lock_sessions(&self) -> Result<String, String> {
         run_cmd("loginctl", &["lock-sessions"])
@@ -97,8 +122,129 @@ impl RemoteCommandExecutor for SystemRemoteCommandExecutor {
     }
 }
 
+#[cfg(windows)]
+impl RemoteCommandExecutor for SystemRemoteCommandExecutor {
+    fn lock_sessions(&self) -> Result<String, String> {
+        // The Zorva agent runs as a Windows service in Session 0. Disconnecting active
+        // interactive sessions via `tsdiscon` locks the workstation screen across sessions;
+        // if no active session ID is parsed (e.g., interactive dev run), fall back to LockWorkStation.
+        let script = r"
+$ErrorActionPreference = 'Stop'
+$locked = $false
+$quser = & (Join-Path $env:SystemRoot 'System32\query.exe') session 2>$null
+foreach ($line in $quser) {
+    if ($line -match '^\s*>?\S+\s+\S+\s+(\d+)\s+Active\b') {
+        & (Join-Path $env:SystemRoot 'System32\tsdiscon.exe') $Matches[1] | Out-Null
+        $locked = $true
+    }
+}
+if (-not $locked) {
+    & (Join-Path $env:SystemRoot 'System32\rundll32.exe') 'user32.dll,LockWorkStation' | Out-Null
+}
+";
+        run_windows_powershell(script, &[]).map(|()| "locked active Windows sessions".to_owned())
+    }
+
+    fn schedule_reboot(&self) -> Result<String, String> {
+        run_windows_system32(
+            "shutdown.exe",
+            &[
+                "/r",
+                "/t",
+                "15",
+                "/f",
+                "/c",
+                "Zorva management requested a restart.",
+            ],
+        )
+    }
+
+    fn lockdown_vt(&self) -> Result<String, String> {
+        Err("console VT lockdown is a Linux-only action and is not supported on Windows".to_owned())
+    }
+
+    fn cryptographic_wipe(&self, target_device: &str) -> Result<String, String> {
+        let drive = validate_windows_wipe_drive(target_device)?;
+        let script = r"
+$ErrorActionPreference = 'Stop'
+$drive = $env:ZORVA_WIPE_DRIVE
+if ($drive -notmatch '^[A-Z]:$') {
+    throw 'invalid wipe drive'
+}
+& (Join-Path $env:SystemRoot 'System32\manage-bde.exe') -protectors -delete $drive | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw ('manage-bde failed with exit code ' + $LASTEXITCODE)
+}
+";
+        run_windows_powershell(script, &[("ZORVA_WIPE_DRIVE", &drive)])?;
+        let _ = run_windows_system32("shutdown.exe", &["/s", "/t", "0", "/f"]);
+        Ok(format!("cryptographic wipe executed for {drive}"))
+    }
+
+    fn isolate_host(&self) -> Result<String, String> {
+        run_windows_system32(
+            "netsh.exe",
+            &[
+                "advfirewall",
+                "set",
+                "allprofiles",
+                "firewallpolicy",
+                "blockinbound,blockoutbound",
+            ],
+        )
+    }
+
+    fn release_isolation(&self) -> Result<String, String> {
+        run_windows_system32(
+            "netsh.exe",
+            &[
+                "advfirewall",
+                "set",
+                "allprofiles",
+                "firewallpolicy",
+                "blockinbound,allowoutbound",
+            ],
+        )
+    }
+
+    fn rerun_checks(&self) -> Result<String, String> {
+        Ok("scheduled immediate check re-evaluation".to_owned())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+impl RemoteCommandExecutor for SystemRemoteCommandExecutor {
+    fn lock_sessions(&self) -> Result<String, String> {
+        Err("remote session lock is not supported on this platform".to_owned())
+    }
+
+    fn schedule_reboot(&self) -> Result<String, String> {
+        Err("remote reboot is not supported on this platform".to_owned())
+    }
+
+    fn lockdown_vt(&self) -> Result<String, String> {
+        Err("console VT lockdown is not supported on this platform".to_owned())
+    }
+
+    fn cryptographic_wipe(&self, _target_device: &str) -> Result<String, String> {
+        Err("cryptographic wipe is not supported on this platform".to_owned())
+    }
+
+    fn isolate_host(&self) -> Result<String, String> {
+        Err("host isolation is not supported on this platform".to_owned())
+    }
+
+    fn release_isolation(&self) -> Result<String, String> {
+        Err("host isolation release is not supported on this platform".to_owned())
+    }
+
+    fn rerun_checks(&self) -> Result<String, String> {
+        Ok("scheduled immediate check re-evaluation".to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_cmd(bin: &str, args: &[&str]) -> Result<String, String> {
-    // Remote commands name Linux tools. Other hosts must not start any process.
     if !crate::host::linux_commands_available() {
         return Err(format!(
             "{bin} is a Linux tool and cannot run on this platform"
@@ -114,6 +260,66 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<String, String> {
         Err(format!(
             "{bin} {:?} failed: {}",
             args,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn system32_binary(name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        );
+    root.join("System32").join(name)
+}
+
+#[cfg(windows)]
+fn run_windows_system32(bin: &str, args: &[&str]) -> Result<String, String> {
+    let path = system32_binary(bin);
+    let output = Command::new(&path)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to invoke {bin}: {err}"))?;
+    if output.status.success() {
+        Ok(format!("{bin} succeeded"))
+    } else {
+        Err(format!(
+            "{bin} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_powershell(script: &str, env_vars: &[(&str, &str)]) -> Result<(), String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = STANDARD.encode(utf16);
+    let ps_path = system32_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = Command::new(ps_path);
+    command.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        &encoded,
+    ]);
+    for (key, value) in env_vars {
+        command.env(key, value);
+    }
+    let output = command
+        .output()
+        .map_err(|err| format!("failed to invoke Windows PowerShell: {err}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Windows PowerShell command failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
@@ -193,9 +399,36 @@ impl CommandQueueProcessor {
 mod tests {
     use super::*;
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn remote_commands_never_start_linux_tools_off_linux() {
+    fn windows_wipe_drive_validation_accepts_drive_letters_and_rejects_paths() {
+        assert_eq!(validate_windows_wipe_drive("c:").unwrap(), "C:");
+        assert_eq!(validate_windows_wipe_drive(" D:\\ ").unwrap(), "D:");
+        for bad in [
+            "",
+            "/dev/sda",
+            "C:\\Windows",
+            "C:; shutdown /s",
+            "\\\\server\\share",
+            "1:",
+        ] {
+            assert!(
+                validate_windows_wipe_drive(bad).is_err(),
+                "{bad:?} must be rejected as a Windows wipe drive"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_executor_rejects_linux_vt_lockdown_and_unix_wipe_device() {
+        let exec = SystemRemoteCommandExecutor;
+        assert!(exec.lockdown_vt().is_err());
+        assert!(exec.cryptographic_wipe("/dev/sda").is_err());
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    #[test]
+    fn remote_commands_never_start_linux_tools_off_supported_platforms() {
         let exec = SystemRemoteCommandExecutor;
         assert!(exec.lock_sessions().is_err());
         assert!(exec.schedule_reboot().is_err());
