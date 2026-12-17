@@ -7,6 +7,8 @@ use zorva::{App, resolve_service_url};
 mod notifier;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(any(windows, test))]
+mod windows_notify;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
@@ -15,6 +17,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .is_some_and(|arg| arg == "--notifier")
     {
         return notifier::run();
+    }
+
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--notifier")
+    {
+        return windows_notify::run();
     }
 
     let args: Vec<_> = std::env::args_os().collect();
