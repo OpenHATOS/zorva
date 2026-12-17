@@ -14,6 +14,7 @@ mod audit_syslog;
 pub mod backup;
 mod checks_store;
 mod commands;
+pub mod deep_scan;
 mod device_reports;
 mod enrollment;
 mod exceptions;
@@ -98,6 +99,8 @@ pub struct ApiConfig {
     pub relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
     /// Optional enrollment-only public listener settings.
     pub public_enroll: Option<PublicEnrollConfig>,
+    /// Optional deep scan object store settings; deep scan is off when `None`.
+    pub deep_scan: Option<deep_scan::config::DeepScanConfig>,
 }
 
 impl Default for ApiConfig {
@@ -113,6 +116,7 @@ impl Default for ApiConfig {
             console_dir: None,
             relay_signer: None,
             public_enroll: None,
+            deep_scan: None,
         }
     }
 }
@@ -174,6 +178,7 @@ struct MemoryStore {
     recovery_key_escrows: HashMap<String, StoredRecoveryEscrow>,
     recovery_key_audit: HashMap<DeviceId, Vec<RecoveryKeyAuditEvent>>,
     admin_auth: admin_auth::AdminAuthMemory,
+    deep_scan: deep_scan::store::DeepScanMemory,
     checks: checks_store::MemoryChecksState,
     packs: packs::MemoryPacksState,
     isolation: isolation::MemoryIsolationState,
@@ -205,6 +210,7 @@ pub struct AppState {
     public_enroll: Option<Arc<PublicEnrollConfig>>,
     telemetry: Option<Arc<telemetry::o2::O2Client>>,
     telemetry_ingest: Arc<telemetry::ingest::IngestState>,
+    deep_scan: Option<Arc<deep_scan::config::DeepScanConfig>>,
 }
 
 /// Settings for the enrollment-only public listener and `WireGuard` bootstrap.
@@ -462,7 +468,15 @@ impl AppState {
             public_enroll: None,
             telemetry: None,
             telemetry_ingest: Arc::default(),
+            deep_scan: None,
         }
+    }
+
+    /// Returns this state with deep scan enabled for the given object store.
+    #[must_use]
+    pub fn with_deep_scan(mut self, config: deep_scan::config::DeepScanConfig) -> Self {
+        self.deep_scan = Some(Arc::new(config));
+        self
     }
 
     /// Creates an in-memory [`AppState`] with an explicit [`OidcConfig`] for integration tests.
@@ -509,6 +523,7 @@ impl AppState {
             public_enroll: None,
             telemetry: None,
             telemetry_ingest: Arc::default(),
+            deep_scan: None,
         })
     }
 
@@ -676,6 +691,10 @@ pub enum ApiError {
     #[error("unprocessable entity: {0}")]
     Unprocessable(String),
 
+    /// The request conflicts with the current state of the resource (`409`).
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     /// Internal database or serialization error (never leaked verbatim to clients).
     #[error("internal server error")]
     Internal,
@@ -715,6 +734,12 @@ impl IntoResponse for ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "https://openhatos.org/problems/unprocessable-entity",
                 "Unprocessable Entity",
+                msg,
+            ),
+            Self::Conflict(msg) => (
+                StatusCode::CONFLICT,
+                "https://openhatos.org/problems/conflict",
+                "Conflict",
                 msg,
             ),
             Self::Internal => (
@@ -1247,6 +1272,7 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
     };
 
     state.relay_signer = config.relay_signer.clone();
+    state.deep_scan = config.deep_scan.clone().map(Arc::new);
     state.telemetry = telemetry::o2::O2Config::from_env()
         .map_err(std::io::Error::other)?
         .map(telemetry::o2::O2Client::new)

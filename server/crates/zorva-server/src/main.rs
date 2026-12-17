@@ -125,6 +125,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         config.device_ca = Some(Arc::new(DeviceCa::from_seed_base64(&raw_ca)?));
     }
+    config.deep_scan =
+        zorva_server::deep_scan::config::DeepScanConfig::from_env(|name| std::env::var(name).ok())?;
     if let Ok(key) = std::env::var("ZORVA_RELAY_TICKET_KEY") {
         config.relay_signer = Some(
             zorva_core::relay::RelayTicketSigner::from_base64(&key)

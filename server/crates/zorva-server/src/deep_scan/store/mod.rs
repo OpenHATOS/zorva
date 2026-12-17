@@ -1,0 +1,489 @@
+//! Deep scan job queue and report store.
+//!
+//! The store holds submissions, the analysis job queue, reports and analysis
+//! service records. It never holds sample bytes. Both backends (PostgreSQL and
+//! memory) follow the rules in [`decide_submission`] and the job lifecycle.
+
+mod memory;
+mod postgres;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zorva_core::DeviceId;
+use zorva_core::deep_scan::{
+    AnalysisJob, AnalysisReport, JobFailure, NetworkProfile, PRESIGN_TTL_SECS, Sha256Hex,
+    SubmissionRequest, SubmissionSource, Verdict,
+};
+
+use crate::{ApiError, DeviceStore};
+
+pub(crate) use memory::DeepScanMemory;
+
+/// The tenant of every record in version 1 (RFC-0008 adds more tenants).
+pub(crate) const DEFAULT_TENANT: &str = "default";
+
+/// Identity that made a submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Submitter {
+    /// An enrolled device, identified by its client certificate.
+    Device(DeviceId),
+    /// An administrator, identified by the email of the session.
+    Admin(String),
+}
+
+/// Result of recording a submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BeginOutcome {
+    /// A report already exists for the hash.
+    Known {
+        /// New submission identifier.
+        submission_id: Uuid,
+        /// Verdict of the latest report.
+        verdict: Verdict,
+        /// Identifier of the latest report.
+        report_id: Uuid,
+    },
+    /// The submitter must upload the encrypted sample.
+    NeedsUpload {
+        /// New submission identifier.
+        submission_id: Uuid,
+    },
+    /// An upload or an analysis for the hash is already in progress.
+    Pending {
+        /// New submission identifier.
+        submission_id: Uuid,
+    },
+}
+
+/// State of an analysis job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JobState {
+    /// Waiting for an analysis service.
+    Queued,
+    /// Leased by an analysis service.
+    Leased,
+    /// Finished with a report.
+    Done,
+    /// Failed too many times.
+    Failed,
+}
+
+/// State of the uploaded sample object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UploadState {
+    /// The presigned upload URL was issued and the upload is not confirmed.
+    AwaitingUpload,
+    /// The submitter confirmed the upload.
+    Uploaded,
+    /// The sample object was deleted.
+    Deleted,
+}
+
+/// Row in the administrator job list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct JobSummary {
+    /// Job identifier.
+    pub job_id: Uuid,
+    /// SHA-256 of the plaintext sample.
+    pub sha256: Sha256Hex,
+    /// Job state.
+    pub state: JobState,
+    /// Reason for the first submission.
+    pub source: SubmissionSource,
+    /// Verdict of the report, when the job has one.
+    pub verdict: Option<Verdict>,
+    /// Number of lease attempts.
+    pub attempts: u32,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+    /// Time of the last change.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One submission shown in the job detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SubmissionInfo {
+    /// Submission identifier.
+    pub submission_id: Uuid,
+    /// Device that submitted the sample.
+    pub device_id: Option<Uuid>,
+    /// Administrator that submitted the sample.
+    pub admin_email: Option<String>,
+    /// Reason for the submission.
+    pub source: SubmissionSource,
+    /// Source URL of a script.
+    pub source_url: Option<String>,
+    /// Original path on the device.
+    pub path: Option<String>,
+    /// Time of the submission.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Stored report with identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct StoredReport {
+    /// Report identifier.
+    pub report_id: Uuid,
+    /// Time the report was stored.
+    pub created_at: DateTime<Utc>,
+    /// Report content.
+    #[serde(flatten)]
+    pub report: AnalysisReport,
+}
+
+/// Job detail for administrators. It never holds a presigned URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct JobDetail {
+    /// Summary row.
+    #[serde(flatten)]
+    pub summary: JobSummary,
+    /// Network profile of the run.
+    pub network_profile: NetworkProfile,
+    /// Last failure reason.
+    pub last_error: Option<String>,
+    /// Submissions of the sample.
+    pub submissions: Vec<SubmissionInfo>,
+    /// Report, when the job is finished.
+    pub report: Option<StoredReport>,
+}
+
+/// What to do with a new submission of a hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// Return the existing report.
+    Known {
+        /// Latest report identifier.
+        report_id: Uuid,
+        /// Latest verdict.
+        verdict: Verdict,
+    },
+    /// Ask the submitter to upload. `reset` is true when a sample row exists already.
+    NeedsUpload {
+        /// Whether to refresh an existing sample row.
+        reset: bool,
+    },
+    /// Another upload or analysis is in progress.
+    Pending,
+}
+
+/// Decides the outcome of a submission from the stored state of its hash.
+///
+/// A report always wins (RFC-0010-R4). An open upload gives `Pending`
+/// (RFC-0010-R38). An expired upload URL gives a new upload.
+// RFC-0010-R37: after RFC-0008, filter the report lookup by tenant here.
+pub(crate) fn decide_submission(
+    latest_report: Option<(Uuid, Verdict)>,
+    sample: Option<(UploadState, Option<DateTime<Utc>>)>,
+    now: DateTime<Utc>,
+) -> Decision {
+    if let Some((report_id, verdict)) = latest_report {
+        return Decision::Known { report_id, verdict };
+    }
+    match sample {
+        None => Decision::NeedsUpload { reset: false },
+        Some((UploadState::AwaitingUpload, Some(expires))) if expires > now => Decision::Pending,
+        Some((UploadState::Uploaded, _)) => Decision::Pending,
+        Some((UploadState::AwaitingUpload | UploadState::Deleted, _)) => {
+            Decision::NeedsUpload { reset: true }
+        }
+    }
+}
+
+/// Upload expiry for a new presigned URL issued at `now`.
+pub(crate) fn upload_expiry(now: DateTime<Utc>) -> DateTime<Utc> {
+    now + Duration::seconds(i64::try_from(PRESIGN_TTL_SECS).unwrap_or(900))
+}
+
+/// Network profile that a submission source gets (RFC-0010-R17).
+pub(crate) fn profile_for(source: SubmissionSource) -> NetworkProfile {
+    match source {
+        SubmissionSource::Script => NetworkProfile::Proxied,
+        SubmissionSource::Quarantine
+        | SubmissionSource::UnknownExecutable
+        | SubmissionSource::Manual => NetworkProfile::Simulated,
+    }
+}
+
+pub(crate) fn conflict_not_leased() -> ApiError {
+    ApiError::Conflict("the job is not leased by this service, or the lease expired".to_owned())
+}
+
+pub(crate) fn unknown_report(failure: &JobFailure) -> AnalysisReport {
+    AnalysisReport {
+        verdict: Verdict::Unknown,
+        rule_verdict: Verdict::Unknown,
+        ai_verdict: None,
+        summary: format!("analysis failed: {}", failure.reason),
+        details: serde_json::json!({ "failure": failure.reason }),
+    }
+}
+
+/// Records a submission and decides whether an upload is needed.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn begin_submission(
+    store: &DeviceStore,
+    tenant: &str,
+    submitter: &Submitter,
+    req: &SubmissionRequest,
+    now: DateTime<Utc>,
+) -> Result<BeginOutcome, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            postgres::begin_submission(pool, tenant, submitter, req, now).await
+        }
+        DeviceStore::Memory(mem) => Ok(mem
+            .write()
+            .await
+            .deep_scan
+            .begin_submission(tenant, submitter, req, now)),
+    }
+}
+
+/// Confirms an upload and creates the analysis job.
+///
+/// # Errors
+///
+/// Returns [`ApiError::NotFound`] for an unknown submission and
+/// [`ApiError::Forbidden`] when another identity made the submission.
+pub(crate) async fn mark_uploaded(
+    store: &DeviceStore,
+    submission_id: Uuid,
+    submitter: &Submitter,
+    network_profile: Option<NetworkProfile>,
+    now: DateTime<Utc>,
+) -> Result<Uuid, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            postgres::mark_uploaded(pool, submission_id, submitter, network_profile, now).await
+        }
+        DeviceStore::Memory(mem) => mem.write().await.deep_scan.mark_uploaded(
+            submission_id,
+            submitter,
+            network_profile,
+            now,
+        ),
+    }
+}
+
+/// Leases the oldest queued job, or a job whose lease expired.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn lease_job(
+    store: &DeviceStore,
+    service_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Option<AnalysisJob>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => postgres::lease_job(pool, service_id, now).await,
+        DeviceStore::Memory(mem) => Ok(mem.write().await.deep_scan.lease_job(service_id, now)),
+    }
+}
+
+/// Extends the lease of a job.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Conflict`] when the service does not hold a live lease.
+pub(crate) async fn extend_lease(
+    store: &DeviceStore,
+    job_id: Uuid,
+    service_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => postgres::extend_lease(pool, job_id, service_id, now).await,
+        DeviceStore::Memory(mem) => mem
+            .write()
+            .await
+            .deep_scan
+            .extend_lease(job_id, service_id, now),
+    }
+}
+
+/// Stores the report of a job and finishes it.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Conflict`] when the service does not hold a live lease.
+pub(crate) async fn complete_job(
+    store: &DeviceStore,
+    job_id: Uuid,
+    service_id: Uuid,
+    report: &AnalysisReport,
+    now: DateTime<Utc>,
+) -> Result<Uuid, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            postgres::complete_job(pool, job_id, service_id, report, now).await
+        }
+        DeviceStore::Memory(mem) => mem
+            .write()
+            .await
+            .deep_scan
+            .complete_job(job_id, service_id, report, now),
+    }
+}
+
+/// Records a failed attempt. The job is queued again until it runs out of attempts.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Conflict`] when the service does not hold a live lease.
+pub(crate) async fn fail_job(
+    store: &DeviceStore,
+    job_id: Uuid,
+    service_id: Uuid,
+    failure: &JobFailure,
+    now: DateTime<Utc>,
+) -> Result<JobState, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            postgres::fail_job(pool, job_id, service_id, failure, now).await
+        }
+        DeviceStore::Memory(mem) => mem
+            .write()
+            .await
+            .deep_scan
+            .fail_job(job_id, service_id, failure, now),
+    }
+}
+
+/// Returns the sample hash of a job after a lease check.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Conflict`] when the service does not hold a live lease.
+pub(crate) async fn job_sample(
+    store: &DeviceStore,
+    job_id: Uuid,
+    service_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Sha256Hex, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => postgres::job_sample(pool, job_id, service_id, now).await,
+        DeviceStore::Memory(mem) => mem
+            .read()
+            .await
+            .deep_scan
+            .job_sample(job_id, service_id, now),
+    }
+}
+
+/// Returns the latest report for a sample hash.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn latest_verdict(
+    store: &DeviceStore,
+    sha256: &Sha256Hex,
+) -> Result<Option<(Uuid, Verdict)>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => postgres::latest_verdict(pool, sha256).await,
+        DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.latest_verdict(sha256)),
+    }
+}
+
+/// Lists jobs, newest first.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn list_jobs(
+    store: &DeviceStore,
+    tenant: &str,
+    limit: u32,
+) -> Result<Vec<JobSummary>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => postgres::list_jobs(pool, tenant, limit).await,
+        DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.list_jobs(tenant, limit)),
+    }
+}
+
+/// Returns the detail of one job.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn get_job(
+    store: &DeviceStore,
+    tenant: &str,
+    job_id: Uuid,
+) -> Result<Option<JobDetail>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => postgres::get_job(pool, tenant, job_id).await,
+        DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.get_job(tenant, job_id)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone as _;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap()
+    }
+
+    #[test]
+    fn report_wins_over_any_sample_state() {
+        let report = (Uuid::from_u128(1), Verdict::Malicious);
+        assert_eq!(
+            decide_submission(Some(report), Some((UploadState::Deleted, None)), now()),
+            Decision::Known {
+                report_id: report.0,
+                verdict: report.1
+            }
+        );
+    }
+
+    #[test]
+    fn open_upload_is_pending_and_expired_upload_is_reset() {
+        let open = Some((
+            UploadState::AwaitingUpload,
+            Some(now() + Duration::seconds(1)),
+        ));
+        let expired = Some((UploadState::AwaitingUpload, Some(now())));
+        assert_eq!(decide_submission(None, open, now()), Decision::Pending);
+        assert_eq!(
+            decide_submission(None, expired, now()),
+            Decision::NeedsUpload { reset: true }
+        );
+        assert_eq!(
+            decide_submission(None, None, now()),
+            Decision::NeedsUpload { reset: false }
+        );
+        assert_eq!(
+            decide_submission(None, Some((UploadState::Uploaded, None)), now()),
+            Decision::Pending
+        );
+    }
+
+    #[test]
+    fn only_scripts_get_the_proxied_profile() {
+        assert_eq!(
+            profile_for(SubmissionSource::Script),
+            NetworkProfile::Proxied
+        );
+        assert_eq!(
+            profile_for(SubmissionSource::Quarantine),
+            NetworkProfile::Simulated
+        );
+        assert_eq!(
+            profile_for(SubmissionSource::UnknownExecutable),
+            NetworkProfile::Simulated
+        );
+        assert_eq!(
+            profile_for(SubmissionSource::Manual),
+            NetworkProfile::Simulated
+        );
+    }
+}
