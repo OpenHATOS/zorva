@@ -269,7 +269,8 @@ jobs:
         run: cargo nextest run --no-fail-fast --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli -p zorva
 
       - name: Run Windows endpoint protection unit tests
-        run: cargo nextest run --no-fail-fast --locked -p zorva-protect --lib
+        # Exclude the 6 Linux fake-sysfs USB tests whose filenames contain ':' (invalid on NTFS).
+        run: cargo nextest run --no-fail-fast --locked -p zorva-protect --lib -E 'not test(detection::usb::tests::) & not test(usb::tests::scans_a_fake_sysfs_tree) & not test(usb::tests::incomplete_)'
 
       - name: Read the runner edition and build from the registry
         # Reads the edition and build of this runner with a separate PowerShell process.
