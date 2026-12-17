@@ -6,7 +6,6 @@ use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use zorva_core::{ClientCertBundle, DeviceIdentityKey, MtlsError};
 
@@ -19,7 +18,11 @@ const TPM_CRED_NAME: &str = "mdm-device-identity";
 #[cfg(windows)]
 const WINDOWS_KEY_PREFIX: &str = "mdm-dpapi-v1:";
 #[cfg(windows)]
+const WINDOWS_TPM_KEY_PREFIX: &str = "mdm-tpm-cng-v1:";
+#[cfg(windows)]
 const WINDOWS_KEY_ENTROPY: &[u8] = b"zorva-device-identity-key-v1";
+#[cfg(windows)]
+const WINDOWS_TPM_CNG_KEY_NAME: &str = "zorva-device-identity-tpm-v1";
 
 /// Manages the device's [`DeviceIdentityKey`] and [`ClientCertBundle`] outside `state.json`.
 #[derive(Debug, Clone)]
@@ -39,17 +42,29 @@ impl DeviceIdentityStore {
         }
     }
 
-    /// Detects whether a TPM 2.0 resource manager device (`/dev/tpmrm0`) is present.
+    /// Detects whether a ready TPM 2.0 device is available on this host.
+    ///
+    /// On Linux this checks `/dev/tpmrm0`. On Windows this queries `Get-Tpm` and
+    /// `Win32_Tpm` for a present, ready TPM 2.0 device.
     #[must_use]
     pub fn has_tpm2_device() -> bool {
-        // `systemd-creds` and `/dev/tpmrm0` exist only on Linux hosts.
-        crate::host::linux_commands_available() && Path::new("/dev/tpmrm0").exists()
+        #[cfg(windows)]
+        {
+            probe_windows_tpm2_ready()
+        }
+        #[cfg(not(windows))]
+        {
+            // `systemd-creds` and `/dev/tpmrm0` exist only on Linux hosts.
+            crate::host::linux_commands_available() && Path::new("/dev/tpmrm0").exists()
+        }
     }
 
     /// Loads an existing [`DeviceIdentityKey`] or generates and seals a new one.
     ///
-    /// Uses `systemd-creds encrypt --with-key=tpm2` when `/dev/tpmrm0` and `systemd-creds`
-    /// are available, falling back to a `0600` software-sealed key file on VMs without vTPM.
+    /// On Linux, uses `systemd-creds encrypt --with-key=tpm2` when `/dev/tpmrm0` and
+    /// `systemd-creds` are available, falling back to a `0600` software-sealed key file.
+    /// On Windows, seals with a TPM 2.0 CNG key (`Microsoft Platform Crypto Provider`)
+    /// when a ready TPM 2.0 is available, falling back to user-scope DPAPI.
     ///
     /// # Errors
     ///
@@ -75,9 +90,12 @@ impl DeviceIdentityStore {
         let tpm_available = Self::has_tpm2_device();
         let key = DeviceIdentityKey::generate(tpm_available)?;
         if cfg!(windows) {
-            self.save_key(&key).map_err(|error| {
+            let sealed_with_tpm = self.save_key(&key).map_err(|error| {
                 MtlsError::InvalidKey(format!("cannot store device identity key: {error}"))
             })?;
+            if sealed_with_tpm != key.is_tpm_backed() {
+                return DeviceIdentityKey::from_seed_base64(&key.seed_base64(), sealed_with_tpm);
+            }
         } else {
             let _ = self.save_key(&key);
         }
@@ -133,6 +151,9 @@ impl DeviceIdentityStore {
     #[cfg(windows)]
     fn key_from_file(&self, raw: &[u8]) -> Option<DeviceIdentityKey> {
         // Reject unsealed data without replacing the identity.
+        if let Some(seed_b64) = open_windows_tpm_key(raw) {
+            return DeviceIdentityKey::from_seed_base64(&seed_b64, true).ok();
+        }
         let seed_b64 = open_windows_sealed_key(raw)?;
         DeviceIdentityKey::from_seed_base64(&seed_b64, false).ok()
     }
@@ -148,7 +169,7 @@ impl DeviceIdentityStore {
         DeviceIdentityKey::from_seed_base64(&seed_b64, true).ok()
     }
 
-    fn save_key(&self, key: &DeviceIdentityKey) -> std::io::Result<()> {
+    fn save_key(&self, key: &DeviceIdentityKey) -> std::io::Result<bool> {
         if let Some(parent) = self.key_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -157,22 +178,28 @@ impl DeviceIdentityStore {
     }
 
     #[cfg(windows)]
-    fn write_key_file(&self, seed_b64: &str, _tpm_backed: bool) -> std::io::Result<()> {
-        // Windows has no software fallback. The seed is sealed with DPAPI or not written.
+    fn write_key_file(&self, seed_b64: &str, tpm_backed: bool) -> std::io::Result<bool> {
+        // Prefer TPM 2.0 CNG sealing when a ready TPM is available, falling back to DPAPI.
+        // Windows never writes an unsealed software seed.
+        if tpm_backed && let Some(sealed) = try_seal_windows_tpm_key(seed_b64) {
+            crate::secrets::write_atomically(&self.key_path, sealed.as_bytes())?;
+            return Ok(true);
+        }
         let sealed = seal_windows_key(seed_b64)?;
-        crate::secrets::write_atomically(&self.key_path, sealed.as_bytes())
+        crate::secrets::write_atomically(&self.key_path, sealed.as_bytes())?;
+        Ok(false)
     }
 
     #[cfg(not(windows))]
-    fn write_key_file(&self, seed_b64: &str, tpm_backed: bool) -> std::io::Result<()> {
+    fn write_key_file(&self, seed_b64: &str, tpm_backed: bool) -> std::io::Result<bool> {
         if tpm_backed && try_tpm2_encrypt(seed_b64, &self.key_path)? {
             set_mode_600(&self.key_path)?;
-            return Ok(());
+            return Ok(true);
         }
         let encoded = encode_sw_key_envelope(seed_b64);
         std::fs::write(&self.key_path, encoded)?;
         set_mode_600(&self.key_path)?;
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -221,6 +248,157 @@ fn set_mode_600(path: &Path) -> std::io::Result<()> {
         let _ = path;
     }
     Ok(())
+}
+
+/// Parses JSON output from the Windows TPM 2.0 readiness probe.
+#[cfg(any(windows, test))]
+fn parse_windows_tpm_ready(raw: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct TpmProbe {
+        present: bool,
+        ready: bool,
+        #[serde(default)]
+        spec_version: Option<String>,
+    }
+    let Ok(parsed) = serde_json::from_str::<TpmProbe>(raw.trim()) else {
+        return false;
+    };
+    if !parsed.present || !parsed.ready {
+        return false;
+    }
+    parsed
+        .spec_version
+        .as_deref()
+        .is_some_and(|version| version.trim().starts_with("2.0"))
+}
+
+#[cfg(windows)]
+fn run_windows_identity_powershell(script: &str, stdin_data: Option<&str>) -> Option<String> {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = STANDARD.encode(utf16);
+    let root = std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let ps_path = root
+        .join("System32")
+        .join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(ps_path);
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        &encoded,
+    ])
+    .env("ZORVA_TPM_KEY_NAME", WINDOWS_TPM_CNG_KEY_NAME)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().ok()?;
+    if let Some(input) = stdin_data
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(input.as_bytes()).ok()?;
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+#[cfg(windows)]
+fn probe_windows_tpm2_ready() -> bool {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+try {
+    $tpm = Get-Tpm
+    $wmi = Get-CimInstance -Namespace 'root\cimv2\security\microsofttpm' -ClassName Win32_Tpm -ErrorAction SilentlyContinue
+    @{
+        present = [bool]$tpm.TpmPresent
+        ready = [bool]$tpm.TpmReady
+        spec_version = if ($wmi) { [string]$wmi.SpecVersion } else { $null }
+    } | ConvertTo-Json -Compress
+} catch {
+    '{"present":false,"ready":false,"spec_version":null}'
+}
+"#;
+    run_windows_identity_powershell(script, None).is_some_and(|out| parse_windows_tpm_ready(&out))
+}
+
+/// Seals the seed with a TPM-resident RSA-2048 CNG key (`Microsoft Platform Crypto Provider`).
+#[cfg(windows)]
+fn try_seal_windows_tpm_key(seed_b64: &str) -> Option<String> {
+    let script = r"
+$ErrorActionPreference = 'Stop'
+$keyName = $env:ZORVA_TPM_KEY_NAME
+$seed = [Console]::In.ReadToEnd().Trim()
+if ([string]::IsNullOrEmpty($seed)) { exit 1 }
+$provider = [System.Security.Cryptography.CngProvider]::new('Microsoft Platform Crypto Provider')
+if ([System.Security.Cryptography.CngKey]::Exists($keyName, $provider)) {
+    $cngKey = [System.Security.Cryptography.CngKey]::Open($keyName, $provider)
+} else {
+    $params = [System.Security.Cryptography.CngKeyCreationParameters]::new()
+    $params.Provider = $provider
+    $params.KeyUsage = [System.Security.Cryptography.CngKeyUsages]::Decryption
+    $params.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::None
+    $cngKey = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, $keyName, $params)
+}
+$rsa = [System.Security.Cryptography.RSACng]::new($cngKey)
+try {
+    $plain = [System.Text.Encoding]::UTF8.GetBytes($seed)
+    $cipher = $rsa.Encrypt($plain, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+    [Convert]::ToBase64String($cipher)
+} finally {
+    $rsa.Dispose()
+    $cngKey.Dispose()
+}
+";
+    let ciphertext = run_windows_identity_powershell(script, Some(seed_b64))?;
+    let trimmed = ciphertext.trim();
+    if trimmed.is_empty() || STANDARD.decode(trimmed).is_err() {
+        return None;
+    }
+    Some(format!("{WINDOWS_TPM_KEY_PREFIX}{trimmed}"))
+}
+
+/// Unseals a TPM CNG-sealed seed. Returns `None` for any other content or if unsealing fails.
+#[cfg(windows)]
+fn open_windows_tpm_key(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    let encoded = text.strip_prefix(WINDOWS_TPM_KEY_PREFIX)?;
+    if STANDARD.decode(encoded).is_err() {
+        return None;
+    }
+    let script = r"
+$ErrorActionPreference = 'Stop'
+$keyName = $env:ZORVA_TPM_KEY_NAME
+$cipherB64 = [Console]::In.ReadToEnd().Trim()
+$provider = [System.Security.Cryptography.CngProvider]::new('Microsoft Platform Crypto Provider')
+$cngKey = [System.Security.Cryptography.CngKey]::Open($keyName, $provider)
+$rsa = [System.Security.Cryptography.RSACng]::new($cngKey)
+try {
+    $cipher = [Convert]::FromBase64String($cipherB64)
+    $plain = $rsa.Decrypt($cipher, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+    [System.Text.Encoding]::UTF8.GetString($plain)
+} finally {
+    $rsa.Dispose()
+    $cngKey.Dispose()
+}
+";
+    let seed = run_windows_identity_powershell(script, Some(encoded))?;
+    let trimmed = seed.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 /// Seals the seed with DPAPI at user scope (the `LocalService` account on Windows).
@@ -301,6 +479,23 @@ mod tests {
         let loaded = store.load_cert().expect("load cert");
         assert_eq!(loaded.serial_hex, cert.serial_hex);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_tpm_probe_requires_present_ready_tpm_2_0() {
+        assert!(parse_windows_tpm_ready(
+            r#"{"present":true,"ready":true,"spec_version":"2.0, 0, 1.38"}"#
+        ));
+        assert!(!parse_windows_tpm_ready(
+            r#"{"present":true,"ready":false,"spec_version":"2.0, 0, 1.38"}"#
+        ));
+        assert!(!parse_windows_tpm_ready(
+            r#"{"present":false,"ready":false,"spec_version":null}"#
+        ));
+        assert!(!parse_windows_tpm_ready(
+            r#"{"present":true,"ready":true,"spec_version":"1.2, 2, 3"}"#
+        ));
+        assert!(!parse_windows_tpm_ready("not json"));
     }
 }
 
