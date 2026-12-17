@@ -75,6 +75,8 @@ The baseline has four checks. Each check reads a setting and reports a result.
 The baseline does not read recovery keys or change these settings.
 Unknown is never a pass.
 
+For managed fleets or local policies that want broader workstation coverage, the built-in `windows-hardening` pack adds ten report-only checks: `windows.uac.enabled`, `windows.smbv1.disabled`, `windows.smb.signing_required`, `windows.rdp.nla_required`, `windows.lsass.protected`, `windows.updates.automatic`, `windows.audit.logging_enabled`, `windows.time.synced`, `windows.usb.storage_restricted` and `windows.screenlock.enabled`.
+
 ### Status checks are not malware scanning
 
 Zorva reads settings on Windows. Zorva does not scan files.

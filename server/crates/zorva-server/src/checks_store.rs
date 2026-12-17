@@ -398,8 +398,8 @@ pub(crate) fn score_device_results(
         .collect();
     let windows = platform == zorva_core::Platform::Windows;
     if windows {
-        // The baseline defines severity even if an agent omits or changes the catalog.
-        for def in zorva_core::windows_baseline::definitions() {
+        // Built-in Windows packs define severity even if an agent omits or changes the catalog.
+        for def in zorva_core::windows_baseline::all_definitions() {
             severities.insert(def.id, def.severity);
         }
     }
@@ -689,7 +689,7 @@ pub(crate) async fn get_fleet_compliance(
     State(state): State<AppState>,
 ) -> Result<Json<FleetComplianceReport>, ApiError> {
     let (input, mut catalog) = build_compliance_report_input(&state).await?;
-    for definition in zorva_core::windows_baseline::definitions() {
+    for definition in zorva_core::windows_baseline::all_definitions() {
         catalog.insert(definition.id.clone(), definition);
     }
     let mut counts = FleetStateCounts::default();
