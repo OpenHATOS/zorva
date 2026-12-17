@@ -140,7 +140,7 @@ pub fn wireguard_public_key_windows(path: &std::path::Path) -> Result<String, St
     use std::process::Command;
 
     if !path.exists() {
-        let key = crate::command::run(Command::new(wireguard_binary("wg.exe")).arg("genkey"))?;
+        let key = crate::run(Command::new(wireguard_binary("wg.exe")).arg("genkey"))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         }
@@ -164,7 +164,7 @@ pub fn wireguard_existing_public_key_windows(path: &std::path::Path) -> Result<S
     use std::process::{Command, Stdio};
 
     let key = std::fs::File::open(path).map_err(|err| err.to_string())?;
-    let output = crate::command::run_with_input(
+    let output = crate::run_with_input(
         Command::new(wireguard_binary("wg.exe"))
             .arg("pubkey")
             .stdin(Stdio::from(key)),
