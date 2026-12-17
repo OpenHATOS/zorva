@@ -6748,8 +6748,8 @@ mod platform_gate_tests {
         assert!(open_protection_store(&config).unwrap().is_none());
         let state = ServiceState::new(&config);
 
-        // Windows registers only the built-in baseline (on a Windows host) and never a Linux check.
-        let expected = if cfg!(windows) { 4 } else { 0 };
+        // Windows registers the built-in baseline (4) + hardening (10) checks and never a Linux check.
+        let expected = if cfg!(windows) { 14 } else { 0 };
         assert_eq!(state.check_engine.catalog().len(), expected);
         assert!(
             state
