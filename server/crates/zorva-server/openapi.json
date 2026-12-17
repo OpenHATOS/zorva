@@ -1433,6 +1433,37 @@
         ],
         "type": "string"
       },
+      "DeviceSubmissionSchema": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SubmissionRequestSchema"
+          },
+          {
+            "properties": {
+              "device_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "device_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "DeviceUploadedSchema": {
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id"
+        ],
+        "type": "object"
+      },
       "EnforcementOutcomeSchema": {
         "oneOf": [
           {
@@ -2717,6 +2748,37 @@
         },
         "type": "object"
       },
+      "PresignedRequestSchema": {
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Headers the client must send unchanged.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "method": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "url",
+          "headers",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "PrivateResourceKindSchema": {
         "enum": [
           "node",
@@ -3418,6 +3480,188 @@
           "builtin"
         ],
         "type": "object"
+      },
+      "SubmissionRequestSchema": {
+        "properties": {
+          "encrypted_sha256": {
+            "description": "SHA-256 of the encrypted object, 64 lowercase hexadecimal characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "encrypted_size": {
+            "description": "Encrypted object size in bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "file_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interpreter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha256": {
+            "description": "SHA-256 of the plaintext sample, 64 lowercase hexadecimal characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "size": {
+            "description": "Plaintext size in bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SubmissionSourceSchema"
+          },
+          "source_url": {
+            "description": "HTTPS source of a script. Only for the source `script`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "sha256",
+          "size",
+          "encrypted_sha256",
+          "encrypted_size",
+          "source"
+        ],
+        "type": "object"
+      },
+      "SubmissionResponseSchema": {
+        "oneOf": [
+          {
+            "properties": {
+              "report_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "known"
+                ],
+                "type": "string"
+              },
+              "submission_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "verdict": {
+                "$ref": "#/components/schemas/VerdictSchema"
+              }
+            },
+            "required": [
+              "submission_id",
+              "verdict",
+              "report_id",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "upload"
+                ],
+                "type": "string"
+              },
+              "submission_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "upload": {
+                "$ref": "#/components/schemas/PresignedRequestSchema"
+              }
+            },
+            "required": [
+              "submission_id",
+              "upload",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pending"
+                ],
+                "type": "string"
+              },
+              "submission_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "submission_id",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "status": {
+                "enum": [
+                  "pending_admin"
+                ],
+                "type": "string"
+              },
+              "submission_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "submission_id",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "rejected"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SubmissionSourceSchema": {
+        "enum": [
+          "quarantine",
+          "unknown_executable",
+          "script",
+          "manual"
+        ],
+        "type": "string"
       },
       "SummaryValue": {
         "properties": {
@@ -5336,6 +5580,18 @@
         ],
         "type": "object"
       },
+      "UploadedResponseSchema": {
+        "properties": {
+          "job_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "type": "object"
+      },
       "UpsertCheckPackSchema": {
         "properties": {
           "copy_from": {
@@ -5370,6 +5626,31 @@
           "version"
         ],
         "type": "object"
+      },
+      "VerdictResponseSchema": {
+        "properties": {
+          "report_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          }
+        },
+        "required": [
+          "verdict",
+          "report_id"
+        ],
+        "type": "object"
+      },
+      "VerdictSchema": {
+        "enum": [
+          "clean",
+          "suspicious",
+          "malicious",
+          "unknown"
+        ],
+        "type": "string"
       },
       "WireGuardBootstrapSchema": {
         "properties": {
@@ -5466,6 +5747,131 @@
         ],
         "tags": [
           "admin_auth"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/submissions": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the body is invalid or the store fails.",
+        "operationId": "submit_from_admin",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmissionRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionResponseSchema"
+                }
+              }
+            },
+            "description": "Upload URL, known verdict, pending state or rejection reason"
+          },
+          "400": {
+            "description": "Invalid request body"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "413": {
+            "description": "Request body is larger than 64 KiB"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Accepts a deep scan submission from an administrator (Admin or Owner).",
+        "tags": [
+          "deep_scan::submissions"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/submissions/{id}/uploaded": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the submission is unknown or belongs to another administrator,\nor the store fails.",
+        "operationId": "uploaded_from_admin",
+        "parameters": [
+          {
+            "description": "Submission UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadedResponseSchema"
+                }
+              }
+            },
+            "description": "Analysis job queued"
+          },
+          "400": {
+            "description": "Invalid submission UUID"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role, invalid CSRF token, or the submission belongs to another administrator"
+          },
+          "404": {
+            "description": "Submission not found"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Confirms that an administrator uploaded the encrypted sample, and queues the analysis.",
+        "tags": [
+          "deep_scan::submissions"
         ]
       }
     },
@@ -6396,6 +6802,186 @@
         "summary": "`GET /api/v1/checks` — returns the catalog of known check definitions.",
         "tags": [
           "checks_store"
+        ]
+      }
+    },
+    "/api/v1/deep-scan/submissions": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the device identity is not accepted, the body is invalid,\nor the store fails.",
+        "operationId": "submit_from_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceSubmissionSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionResponseSchema"
+                }
+              }
+            },
+            "description": "Upload URL, known verdict, pending state or rejection reason"
+          },
+          "400": {
+            "description": "Invalid request body"
+          },
+          "401": {
+            "description": "Device identity not accepted"
+          },
+          "403": {
+            "description": "Certificate belongs to another device or is revoked"
+          },
+          "413": {
+            "description": "Request body is larger than 64 KiB"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Accepts a deep scan submission from an enrolled device.",
+        "tags": [
+          "deep_scan::submissions"
+        ]
+      }
+    },
+    "/api/v1/deep-scan/submissions/{id}/uploaded": {
+      "post": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the device identity is not accepted, the submission is\nunknown or belongs to another device, or the store fails.",
+        "operationId": "uploaded_from_device",
+        "parameters": [
+          {
+            "description": "Submission UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceUploadedSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadedResponseSchema"
+                }
+              }
+            },
+            "description": "Analysis job queued"
+          },
+          "400": {
+            "description": "Invalid submission UUID or request body"
+          },
+          "401": {
+            "description": "Device identity not accepted"
+          },
+          "403": {
+            "description": "The submission belongs to another device"
+          },
+          "404": {
+            "description": "Submission not found"
+          },
+          "413": {
+            "description": "Request body is larger than 64 KiB"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Confirms that a device uploaded the encrypted sample, and queues the analysis.",
+        "tags": [
+          "deep_scan::submissions"
+        ]
+      }
+    },
+    "/api/v1/deep-scan/verdicts/{sha256}": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the device identity is not accepted, the hash is invalid,\nno verdict exists, or the store fails.",
+        "operationId": "verdict_for_device",
+        "parameters": [
+          {
+            "description": "SHA-256 of the plaintext sample",
+            "in": "path",
+            "name": "sha256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Requesting device UUID",
+            "in": "query",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerdictResponseSchema"
+                }
+              }
+            },
+            "description": "Latest verdict"
+          },
+          "400": {
+            "description": "Invalid hash or device UUID"
+          },
+          "401": {
+            "description": "Device identity not accepted"
+          },
+          "403": {
+            "description": "Certificate belongs to another device or is revoked"
+          },
+          "404": {
+            "description": "No verdict for this hash"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "device_certificate": []
+          }
+        ],
+        "summary": "Returns the stored verdict for a sample hash.",
+        "tags": [
+          "deep_scan::submissions"
         ]
       }
     },

@@ -12,6 +12,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
+use crate::DeviceId;
+
 /// Lifetime of a presigned object store URL in seconds (15 minutes or less).
 pub const PRESIGN_TTL_SECS: u64 = 900;
 /// Lifetime of an analysis job lease in seconds (10 minutes).
@@ -185,6 +187,40 @@ impl SubmissionRequest {
         }
         Ok(())
     }
+}
+
+/// Submission sent by an enrolled device. The device proves its identity with its
+/// client certificate and names itself in the body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSubmission {
+    /// Submitting device.
+    pub device_id: DeviceId,
+    /// The submission.
+    #[serde(flatten)]
+    pub request: SubmissionRequest,
+}
+
+/// Device confirmation that it uploaded the encrypted sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceUploaded {
+    /// Submitting device.
+    pub device_id: DeviceId,
+}
+
+/// Response to an upload confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedResponse {
+    /// Identifier of the queued analysis job.
+    pub job_id: Uuid,
+}
+
+/// Stored verdict for a sample hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictResponse {
+    /// Verdict of the latest report.
+    pub verdict: Verdict,
+    /// Identifier of the latest report.
+    pub report_id: Uuid,
 }
 
 /// Response to a submission request.

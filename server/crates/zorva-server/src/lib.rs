@@ -769,6 +769,11 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Limits the body of deep scan routes. Submissions hold hashes and metadata, never samples.
+fn deep_scan_body_limit() -> axum::extract::DefaultBodyLimit {
+    axum::extract::DefaultBodyLimit::max(deep_scan::submissions::BODY_LIMIT_BYTES)
+}
+
 /// Builds the Axum [`Router`] with production middleware layers.
 #[expect(
     clippy::too_many_lines,
@@ -821,7 +826,19 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             post(commands::report_command_result),
         )
         .route("/api/v1/sync", post(sync_device))
-        .route("/api/v1/reports", post(device_reports::ingest_reports));
+        .route("/api/v1/reports", post(device_reports::ingest_reports))
+        .route(
+            "/api/v1/deep-scan/submissions",
+            post(deep_scan::submissions::submit_from_device).layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/deep-scan/submissions/{id}/uploaded",
+            post(deep_scan::submissions::uploaded_from_device).layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/deep-scan/verdicts/{sha256}",
+            get(deep_scan::submissions::verdict_for_device),
+        );
 
     let auth_router = Router::new()
         .route(
@@ -865,6 +882,14 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             post(admin_auth::update_admin_role),
         )
         .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
+        .route(
+            "/api/v1/admin/deep-scan/submissions",
+            post(deep_scan::submissions::submit_from_admin).layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/submissions/{id}/uploaded",
+            post(deep_scan::submissions::uploaded_from_admin),
+        )
         .route("/api/v1/checks", get(checks_store::list_check_catalog))
         .route(
             "/api/v1/packs",
@@ -1421,6 +1446,11 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     get_tamper_events,
     device_reports::ingest_reports,
     device_reports::list_history,
+    deep_scan::submissions::submit_from_device,
+    deep_scan::submissions::uploaded_from_device,
+    deep_scan::submissions::verdict_for_device,
+    deep_scan::submissions::submit_from_admin,
+    deep_scan::submissions::uploaded_from_admin,
     revoke_device,
     readyz,
     get_ca_pem,
