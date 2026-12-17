@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory)][string]$SemVer,
     [Parameter(Mandatory)][string]$BinDir,
     [Parameter(Mandatory)][string]$OutDir,
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64',
     [switch]$TestFailure
 )
 $ErrorActionPreference = 'Stop'
@@ -32,11 +33,11 @@ $mit = Get-Content (Join-Path $PSScriptRoot '../../LICENSE-MIT') -Raw
 $rtf = '{\rtf1\ansi Zorva is available under MIT or Apache-2.0.\par ' + ($mit -replace '\r?\n', '\par ') + '}'
 Set-Content $license $rtf -Encoding ascii
 $suffix = if ($TestFailure) { '-test-failing' } else { '' }
-$output = Join-Path $OutDir "zorva-device-agent-$SemVer-x64$suffix.msi"
+$output = Join-Path $OutDir "zorva-device-agent-$SemVer-$Arch$suffix.msi"
 $source = Join-Path $PSScriptRoot 'zorva.wxs'
 
 $arguments = @(
-    'build', '-arch', 'x64',
+    'build', '-arch', $Arch,
     '-ext', 'WixToolset.UI.wixext/5.0.2',
     '-d', "ProductVersion=$productVersion",
     '-d', "BinDir=$BinDir",
