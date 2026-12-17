@@ -166,7 +166,7 @@ test('the rollout page documents the rollback and the missing earlier signed cli
 test('the rollout page keeps every open limit visible before general availability', () => {
 	const text = read('admin/windows-rollout.md');
 	assert.match(text, /^## Open limits before general availability$/m);
-	for (const limit of ['Windows 10 22H2 and Enterprise', 'Sleep and standby', 'Mixed-version tests', 'Certificate renewal', 'fixture coverage only']) {
+	for (const limit of ['Windows 10 22H2 and Enterprise', 'Sleep and standby', 'Mixed-version tests', 'Certificate renewal', 'Denied probe']) {
 		assert.ok(text.includes(limit), `open limit "${limit}" is listed`);
 	}
 });

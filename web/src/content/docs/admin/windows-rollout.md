@@ -45,7 +45,10 @@ The full matrix is in [Windows support status and limits](/zorva/reference/windo
 | Managed pilot: manager contact lost, assignment withdrawn, restart, queue replay with no loss and one copy of each report ID | Passed | [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Certificate expiry in the test database, then recovery with a fresh code | Passed | [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Managed firewall trials: loss of contact recovered, an external change refused, and a signed confirmation kept the change | Passed | [Issue 65](https://github.com/OpenHATOS/zorva/issues/65#issuecomment-7785831468), [Issue 49](https://github.com/OpenHATOS/zorva/issues/49#issuecomment-7785990455) |
-| Suspended protection, another antivirus product, a denied probe and a required restart | Status: fixture coverage only | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
+| Suspended protection | Passed live on Windows 11 Pro build 26300.9457 with the 0.2.0 test MSI | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
+| Another antivirus product | Passed live. Defender was in passive mode and the check stayed Unknown | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
+| Required restart | Passed live. The check failed and reported that a restart is pending to finish installed updates | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
+| Denied probe | Not passed live. The check returned Unknown, not Error | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 
 ## Before the pilot
 
@@ -121,7 +124,7 @@ The first pilot had no earlier attested Windows client. This affects the rollbac
 | Sleep and standby | Not tested. The test computer reports no supported standby state. |
 | Certificate renewal | Not recorded as a separate test. |
 | Mixed-version tests and rollback to an earlier attested client | Not tested. |
-| Suspended protection, another antivirus product, a denied probe and a required restart | Status: fixture coverage only. |
+| Denied probe | The live check returned Unknown instead of Error. The fixture expects Error. This limit stays open. |
 | Live tests on the release files | Not recorded for the tag. The live records use commit `9efabbd`. |
 
 General availability needs all of these:
