@@ -12,6 +12,8 @@ pub mod triage;
 mod windows_enroll;
 #[cfg(any(windows, test))]
 mod windows_firewall;
+#[cfg(any(windows, test))]
+pub mod windows_triage;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fmt::Write as _;
@@ -54,7 +56,7 @@ pub enum Command {
         action: Option<TelemetryAction>,
     },
     /// Collect a local incident triage archive.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Triage {
         /// Path for the new gzip-compressed archive.
         #[arg(long)]
@@ -524,6 +526,8 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
         )),
         #[cfg(target_os = "linux")]
         Command::Triage { output } => triage::collect(&client, output, cli.json).await,
+        #[cfg(windows)]
+        Command::Triage { output } => windows_triage::collect(output, cli.json).await,
         action @ (Command::Isolate | Command::Unisolate) => {
             run_isolation(&client, matches!(action, Command::Isolate), cli.json).await
         }

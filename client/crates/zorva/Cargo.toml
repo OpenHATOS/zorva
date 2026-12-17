@@ -25,4 +25,5 @@ zorva-ipc.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+iced = { workspace = true, features = ["wayland", "x11"] }
 zbus.workspace = true
