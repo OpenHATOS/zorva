@@ -39,35 +39,71 @@ pub fn is_partial_download(path: &Path) -> bool {
         .is_some_and(|ext| PARTIAL_DOWNLOAD_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// Discovers default user `Downloads` directories on Linux (e.g., `/home/*/Downloads`).
+/// Discovers default user `Downloads` directories on Linux (`/home/*/Downloads`)
+/// or Windows (`%SystemDrive%\Users\*\Downloads`).
 #[must_use]
 pub fn discover_download_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/home") {
-        for entry in entries.flatten() {
-            let home_path = entry.path();
-            let home_ok = std::fs::symlink_metadata(&home_path)
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
-            if !home_ok {
-                continue;
+    #[cfg(windows)]
+    {
+        let drive = std::env::var_os("SystemDrive")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from(r"C:\"), |d| PathBuf::from(d).join(r"\"));
+        let users_root = drive.join("Users");
+        if let Ok(entries) = std::fs::read_dir(&users_root) {
+            for entry in entries.flatten() {
+                let home_path = entry.path();
+                let home_ok = std::fs::symlink_metadata(&home_path)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+                if !home_ok {
+                    continue;
+                }
+                let candidate = home_path.join("Downloads");
+                let is_real_dir = std::fs::symlink_metadata(&candidate)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+                if is_real_dir && !dirs.contains(&candidate) {
+                    dirs.push(candidate);
+                }
             }
-            let candidate = home_path.join("Downloads");
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let candidate = PathBuf::from(profile).join("Downloads");
             let is_real_dir = std::fs::symlink_metadata(&candidate)
                 .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
-            if is_real_dir {
+            if is_real_dir && !dirs.contains(&candidate) {
                 dirs.push(candidate);
             }
         }
+        return dirs;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let candidate = PathBuf::from(home).join("Downloads");
-        let is_real_dir = std::fs::symlink_metadata(&candidate)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
-        if is_real_dir && !dirs.contains(&candidate) {
-            dirs.push(candidate);
+    #[cfg(not(windows))]
+    {
+        if let Ok(entries) = std::fs::read_dir("/home") {
+            for entry in entries.flatten() {
+                let home_path = entry.path();
+                let home_ok = std::fs::symlink_metadata(&home_path)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+                if !home_ok {
+                    continue;
+                }
+                let candidate = home_path.join("Downloads");
+                let is_real_dir = std::fs::symlink_metadata(&candidate)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+                if is_real_dir {
+                    dirs.push(candidate);
+                }
+            }
         }
+        if let Ok(home) = std::env::var("HOME") {
+            let candidate = PathBuf::from(home).join("Downloads");
+            let is_real_dir = std::fs::symlink_metadata(&candidate)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+            if is_real_dir && !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+        dirs
     }
-    dirs
 }
 
 /// Starts watching `watch_dirs` for completed file downloads and automatically scans & quarantines

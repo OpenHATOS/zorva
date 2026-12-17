@@ -50,16 +50,24 @@ jobs:
         env:
           SEMVER: ${{ steps.version.outputs.semver }}
           FAILING: ${{ steps.version.outputs.failing }}
+          TAG: ${{ github.ref_name }}
+          ZORVA_AUTHENTICODE_PFX_BASE64: ${{ secrets.ZORVA_AUTHENTICODE_PFX_BASE64 }}
+          ZORVA_AUTHENTICODE_PFX_PASSWORD: ${{ secrets.ZORVA_AUTHENTICODE_PFX_PASSWORD }}
         run: |
           $bin = Join-Path $PWD 'target\x86_64-pc-windows-msvc\release'
           $dist = Join-Path (Split-Path $PWD) 'dist'
           $tests = Join-Path (Split-Path $PWD) 'test-installers'
+          # Sign executables first when Authenticode secrets are configured.
+          ./deploy/windows/sign-artifacts.ps1 -Paths @((Join-Path $bin 'zorvad.exe'), (Join-Path $bin 'zorva-cli.exe'))
           # The release MSI is the one the test and the release both use.
-          ./deploy/windows/build-msi.ps1 -SemVer $env:SEMVER -BinDir $bin -OutDir $dist
+          $msi = ./deploy/windows/build-msi.ps1 -SemVer $env:SEMVER -BinDir $bin -OutDir $dist -Arch x64
+          ./deploy/windows/sign-artifacts.ps1 -Paths @($msi)
           # Test-only installers: an older version, and a newer version that fails on purpose.
-          ./deploy/windows/build-msi.ps1 -SemVer 0.0.1 -BinDir $bin -OutDir $tests
-          ./deploy/windows/build-msi.ps1 -SemVer $env:FAILING -BinDir $bin -OutDir $tests -TestFailure
+          ./deploy/windows/build-msi.ps1 -SemVer 0.0.1 -BinDir $bin -OutDir $tests -Arch x64
+          ./deploy/windows/build-msi.ps1 -SemVer $env:FAILING -BinDir $bin -OutDir $tests -Arch x64 -TestFailure
           Copy-Item (Join-Path $bin 'zorvad.exe'), (Join-Path $bin 'zorva-cli.exe') -Destination $dist
+          # Generate winget manifest alongside the release artifacts.
+          ./deploy/windows/generate-winget-manifest.ps1 -SemVer $env:SEMVER -Tag $env:TAG -X64MsiPath $msi -OutDir (Join-Path $dist 'winget')
 
       - name: Upload the release files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
