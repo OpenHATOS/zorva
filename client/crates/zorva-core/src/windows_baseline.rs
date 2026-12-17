@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const PACK_ID: &str = "windows-baseline";
 /// Version of the built-in pack.
 pub const PACK_VERSION: &str = "1.0.0";
+/// Built-in extended hardening pack identifier for Windows workstations (`#88`).
+pub const HARDENING_PACK_ID: &str = "windows-hardening";
+/// Version of the built-in Windows hardening pack.
+pub const HARDENING_PACK_VERSION: &str = "1.0.0";
 /// Firewall profiles must all be on.
 pub const FIREWALL_ENABLED: &str = "windows.firewall.enabled";
 /// Defender real-time protection must be on with current signatures.
@@ -19,6 +23,26 @@ pub const DEFENDER_REALTIME: &str = "windows.defender.realtime";
 pub const DISK_PROTECTED: &str = "windows.disk.protected";
 /// No restart may be pending for installed updates.
 pub const UPDATE_RESTART: &str = "windows.update.restart";
+/// User Account Control must be enabled with secure desktop prompts.
+pub const UAC_ENABLED: &str = "windows.uac.enabled";
+/// Legacy `SMBv1` protocol must be disabled.
+pub const SMBV1_DISABLED: &str = "windows.smbv1.disabled";
+/// SMB client and server packet signing must be required.
+pub const SMB_SIGNING_REQUIRED: &str = "windows.smb.signing_required";
+/// Remote Desktop must require Network Level Authentication (or be disabled).
+pub const RDP_NLA_REQUIRED: &str = "windows.rdp.nla_required";
+/// LSA Protection (`RunAsPPL`) must be enabled to protect credentials in memory.
+pub const LSASS_PROTECTED: &str = "windows.lsass.protected";
+/// Automatic Windows Updates must not be disabled by policy.
+pub const UPDATES_AUTOMATIC: &str = "windows.updates.automatic";
+/// Windows Security Event Log must be enabled with sufficient retention size.
+pub const AUDIT_LOGGING_ENABLED: &str = "windows.audit.logging_enabled";
+/// Windows Time service (`W32Time`) must be running for accurate audit timestamps.
+pub const TIME_SYNCED: &str = "windows.time.synced";
+/// USB mass storage (`USBSTOR`) must be restricted by policy.
+pub const USB_STORAGE_RESTRICTED: &str = "windows.usb.storage_restricted";
+/// Machine inactivity screen lock timeout must be configured (1–900 seconds).
+pub const SCREENLOCK_ENABLED: &str = "windows.screenlock.enabled";
 
 /// Largest signature age, in days, that still counts as current.
 pub const MAX_SIGNATURE_AGE_DAYS: u32 = 7;
@@ -211,16 +235,113 @@ pub const BASELINE_CHECKS: [BaselineCheck; 4] = [
     },
 ];
 
+/// Ten extended Windows workstation hardening checks (`#88`). Each one is report-only.
+pub const HARDENING_CHECKS: [BaselineCheck; 10] = [
+    BaselineCheck {
+        id: UAC_ENABLED,
+        title: "User Account Control is enabled",
+        description: "UAC is enabled and prompts administrators on the secure desktop.",
+        severity: Severity::High,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Enable User Account Control and secure desktop prompts in Windows Security or Local Security Policy.",
+    },
+    BaselineCheck {
+        id: SMBV1_DISABLED,
+        title: "SMBv1 protocol is disabled",
+        description: "The deprecated SMBv1 file-sharing protocol is disabled.",
+        severity: Severity::High,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Disable SMBv1 in Windows Features or via Set-SmbServerConfiguration -EnableSMB1Protocol $false.",
+    },
+    BaselineCheck {
+        id: SMB_SIGNING_REQUIRED,
+        title: "SMB signing is required",
+        description: "Both SMB client and SMB server require cryptographic packet signing.",
+        severity: Severity::Medium,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Require SMB security signatures for LanmanWorkstation and LanmanServer in Local Security Policy.",
+    },
+    BaselineCheck {
+        id: RDP_NLA_REQUIRED,
+        title: "Remote Desktop requires NLA or is disabled",
+        description: "Remote Desktop connections are either disabled or require Network Level Authentication.",
+        severity: Severity::High,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Disable Remote Desktop or require Network Level Authentication in System Properties.",
+    },
+    BaselineCheck {
+        id: LSASS_PROTECTED,
+        title: "LSA Protection is enabled",
+        description: "Local Security Authority runs as a protected process (RunAsPPL).",
+        severity: Severity::High,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Enable Local Security Authority protection in Windows Security under Core Isolation.",
+    },
+    BaselineCheck {
+        id: UPDATES_AUTOMATIC,
+        title: "Automatic Windows Updates are enabled",
+        description: "Windows Update policy does not disable automatic updates.",
+        severity: Severity::High,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Ensure Windows Update automatic updates are enabled and NoAutoUpdate is not set.",
+    },
+    BaselineCheck {
+        id: AUDIT_LOGGING_ENABLED,
+        title: "Security Event Log is enabled",
+        description: "The Windows Security Event Log is enabled with at least 32 MiB maximum size.",
+        severity: Severity::Medium,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Enable the Security Event Log and set its maximum size to at least 32 MiB.",
+    },
+    BaselineCheck {
+        id: TIME_SYNCED,
+        title: "Windows Time service is running",
+        description: "The Windows Time service (W32Time) is running to keep logs and certificates synchronized.",
+        severity: Severity::Low,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Start the Windows Time service (W32Time) and set its startup type to Automatic.",
+    },
+    BaselineCheck {
+        id: USB_STORAGE_RESTRICTED,
+        title: "USB mass storage is restricted",
+        description: "The USBSTOR driver is disabled to prevent unauthorized removable storage access.",
+        severity: Severity::Medium,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Set USBSTOR Start to 4 (Disabled) or restrict removable storage through policy.",
+    },
+    BaselineCheck {
+        id: SCREENLOCK_ENABLED,
+        title: "Inactivity screen lock is configured",
+        description: "Machine inactivity limit locks the workstation within 15 minutes (1 to 900 seconds).",
+        severity: Severity::Medium,
+        applicability: BASELINE_APPLICABILITY,
+        remediation: "Set Interactive logon: Machine inactivity limit to 900 seconds or less.",
+    },
+];
+
 /// Returns `true` when `id` names one of the four baseline checks.
 #[must_use]
 pub fn is_baseline_check(id: &CheckId) -> bool {
     BASELINE_CHECKS.iter().any(|check| check.id == id.as_str())
 }
 
-/// Returns the catalog definitions of the baseline checks.
+/// Returns the static definition of any built-in Windows check (baseline or hardening).
 #[must_use]
-pub fn definitions() -> Vec<CheckDefinition> {
+pub fn find_windows_check(id: &str) -> Option<&'static BaselineCheck> {
     BASELINE_CHECKS
+        .iter()
+        .chain(HARDENING_CHECKS.iter())
+        .find(|check| check.id == id)
+}
+
+/// Returns `true` when `id` names any built-in Windows check (baseline or hardening).
+#[must_use]
+pub fn is_known_windows_check(id: &CheckId) -> bool {
+    find_windows_check(id.as_str()).is_some()
+}
+
+fn build_definitions(checks: &[BaselineCheck]) -> Vec<CheckDefinition> {
+    checks
         .iter()
         .filter_map(|check| {
             Some(CheckDefinition {
@@ -241,6 +362,26 @@ pub fn definitions() -> Vec<CheckDefinition> {
         .collect()
 }
 
+/// Returns the catalog definitions of the four baseline checks.
+#[must_use]
+pub fn definitions() -> Vec<CheckDefinition> {
+    build_definitions(&BASELINE_CHECKS)
+}
+
+/// Returns the catalog definitions of the ten extended hardening checks.
+#[must_use]
+pub fn hardening_definitions() -> Vec<CheckDefinition> {
+    build_definitions(&HARDENING_CHECKS)
+}
+
+/// Returns the catalog definitions of all built-in Windows checks (baseline + hardening).
+#[must_use]
+pub fn all_definitions() -> Vec<CheckDefinition> {
+    let mut defs = definitions();
+    defs.extend(hardening_definitions());
+    defs
+}
+
 /// Windows assignments stay separate from the Linux pack list.
 #[must_use]
 pub fn report_pack() -> CheckPack {
@@ -250,6 +391,26 @@ pub fn report_pack() -> CheckPack {
         description: "Report firewall, antivirus, disk protection and pending restarts.".to_owned(),
         version: PACK_VERSION.to_owned(),
         entries: definitions()
+            .into_iter()
+            .map(|def| PackEntry {
+                check_id: def.id,
+                mode: def.default_mode,
+                params: BTreeMap::new(),
+            })
+            .collect(),
+    }
+}
+
+/// Built-in Windows hardening pack combining the four baseline checks with ten workstation hardening checks.
+#[must_use]
+pub fn hardening_pack() -> CheckPack {
+    CheckPack {
+        id: HARDENING_PACK_ID.to_owned(),
+        name: "Windows workstation hardening".to_owned(),
+        description: "Report the Windows baseline plus UAC, SMB, RDP, LSASS, updates, audit logging, time sync, USB storage and screen lock."
+            .to_owned(),
+        version: HARDENING_PACK_VERSION.to_owned(),
+        entries: all_definitions()
             .into_iter()
             .map(|def| PackEntry {
                 check_id: def.id,

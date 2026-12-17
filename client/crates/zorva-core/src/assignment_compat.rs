@@ -154,10 +154,7 @@ pub fn evaluate(facts: &DeviceFacts, check: &ResolvedCheck) -> Result<(), Exclus
             },
         );
     }
-    let Some(definition) = windows_baseline::BASELINE_CHECKS
-        .iter()
-        .find(|definition| definition.id == id)
-    else {
+    let Some(definition) = windows_baseline::find_windows_check(id) else {
         return Err(ExclusionReason::UnknownCheck);
     };
     if !facts.may_evaluate {

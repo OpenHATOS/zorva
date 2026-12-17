@@ -66,6 +66,7 @@ use identity::DeviceIdentityStore;
 #[cfg(windows)]
 pub mod windows_acl;
 pub mod windows_baseline;
+pub mod windows_hardening;
 #[cfg(windows)]
 pub mod windows_host;
 pub mod windows_native;
@@ -679,6 +680,9 @@ impl ServiceState {
         if host::runs_windows_baseline(config.platform) {
             check_engine.register(Arc::new(windows_baseline::WindowsBaselineProvider::new(
                 Arc::new(windows_baseline::NativeEvidence),
+            )));
+            check_engine.register(Arc::new(windows_hardening::WindowsHardeningProvider::new(
+                Arc::new(windows_hardening::NativeHardeningEvidence),
             )));
         }
 
