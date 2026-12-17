@@ -268,8 +268,8 @@ jobs:
       - name: Run the Windows client unit tests
         run: cargo nextest run --no-fail-fast --locked -p zorva-core -p zorva-ipc -p zorva-agent -p zorva-cli
 
-      - name: Verify that Windows reports unsupported Unix file metadata
-        run: cargo test --locked -p zorva-protect --lib capture_reports_unsupported_without_placeholder_metadata
+      - name: Run Windows endpoint protection unit tests
+        run: cargo nextest run --no-fail-fast --locked -p zorva-protect --lib
 
       - name: Read the runner edition and build from the registry
         # Reads the edition and build of this runner with a separate PowerShell process.

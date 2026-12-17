@@ -1010,6 +1010,45 @@ fn run_trace_loop(
     }
 }
 
+/// Parses JSON emitted by `Get-CimInstance Win32_Process` into [`ProcessNode`] entries.
+#[must_use]
+pub fn parse_windows_processes_json(raw: &str, now: Timestamp) -> Vec<ProcessNode> {
+    #[derive(serde::Deserialize)]
+    struct RawWinProc {
+        pid: u32,
+        ppid: u32,
+        name: String,
+        #[serde(default)]
+        exe: Option<String>,
+        #[serde(default)]
+        cmdline: Option<String>,
+    }
+    let Ok(items) = serde_json::from_str::<Vec<RawWinProc>>(raw.trim()) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter(|item| !item.name.trim().is_empty())
+        .map(|item| ProcessNode {
+            pid: item.pid,
+            ppid: item.ppid,
+            uid: None,
+            comm: item.name.trim().to_owned(),
+            exe: item
+                .exe
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            executable_unlinked: None,
+            cmdline: item
+                .cmdline
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            sha256: None,
+            started_at: now,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,5 +1549,23 @@ mod tests {
         );
         assert!(detect_suspicious_chain(&context("/opt/memfd:fixture", Some(false))).is_none());
         assert!(detect_suspicious_chain(&context("/memfd:fixture", Some(false))).is_none());
+    }
+
+    #[test]
+    fn parses_windows_process_snapshot_json() {
+        let raw = r#"[
+            {"pid": 4200, "ppid": 1000, "name": "powershell.exe", "exe": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "cmdline": "powershell.exe -NoProfile"}
+        ]"#;
+        let nodes = parse_windows_processes_json(raw, Timestamp::now());
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].pid, 4200);
+        assert_eq!(nodes[0].ppid, 1000);
+        assert_eq!(nodes[0].comm, "powershell.exe");
+        assert!(
+            nodes[0]
+                .exe
+                .as_deref()
+                .is_some_and(|e| e.ends_with("powershell.exe"))
+        );
     }
 }
