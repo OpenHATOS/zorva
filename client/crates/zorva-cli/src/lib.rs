@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use zorva_ipc::{DEFAULT_SERVICE_URL, LocalServiceClient, UnenrollRequest};
 #[cfg(not(windows))]
-use zorva_ipc::{EnrollRequest, Oo7SecretServiceStore, UserSecretStore as _};
+use zorva_ipc::{DefaultUserSecretStore, EnrollRequest, UserSecretStore as _};
 
 /// Command-line interface for managing a device via the local `OpenHATOS` MDM service.
 #[derive(Debug, Parser)]
@@ -1075,7 +1075,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 })?;
                 // Read optional enrollment token from env or oo7 Secret Service rather than CLI args.
                 let enrollment_token = std::env::var("MDM_ENROLLMENT_TOKEN").ok().or_else(|| {
-                    Oo7SecretServiceStore
+                    DefaultUserSecretStore::default()
                         .get_secret("enrollment_token")
                         .ok()
                         .flatten()

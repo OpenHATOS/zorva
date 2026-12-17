@@ -114,7 +114,7 @@ The queue holds at most 96 reports and 512 KiB. It drops reports older than 7 da
 The queue holds no inventories, diagnostic details or raw logs.
 The local limits do not delete reports from the manager.
 
-The device identity and device key stay in protected storage that only SYSTEM, Administrators and the `LocalService` account can use.
+The device identity and device key stay in protected storage that only SYSTEM, Administrators and the `LocalService` account can use. When a ready TPM 2.0 is available, new Windows device keys are sealed with the Windows TPM 2.0 CNG provider (`Microsoft Platform Crypto Provider`) and fall back to user-scope DPAPI on machines without a TPM; existing DPAPI-sealed identities continue to load without rotating the device ID.
 
 ## Limits in this release
 

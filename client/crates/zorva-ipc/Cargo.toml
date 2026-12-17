@@ -28,6 +28,7 @@ url = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 tokio.workspace = true
+windows-dpapi.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
