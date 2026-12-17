@@ -89,15 +89,21 @@ $notifier.Show($toast)
 /// Returns an error if the status toast cannot be displayed.
 #[cfg(windows)]
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let summary =
-        match zorva_ipc::windows_status::read_status(zorva_ipc::windows_status::STATUS_PIPE_NAME) {
-            Ok(snapshot) => format!(
-                "Policy: {} ({} checks)",
-                snapshot.policy_source.label(),
-                snapshot.checks.len()
-            ),
-            Err(_) => "ZorvaAgent status is currently unavailable.".to_owned(),
-        };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let summary = match runtime.block_on(zorva_ipc::windows_status::read_windows_status(
+        zorva_ipc::windows_status::WINDOWS_STATUS_PIPE_NAME,
+    )) {
+        Ok(snapshot) => format!(
+            "Zorva {} ({:?}) — {} pass, {} fail",
+            snapshot.agent_version,
+            snapshot.results.state,
+            snapshot.results.pass,
+            snapshot.results.fail
+        ),
+        Err(_) => "ZorvaAgent status is currently unavailable.".to_owned(),
+    };
     show_toast("Zorva Device Protection", &summary).map_err(std::io::Error::other)?;
     Ok(())
 }

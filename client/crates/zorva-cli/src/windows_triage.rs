@@ -37,8 +37,15 @@ pub const WINDOWS_ARTIFACTS: &[&str] = &[
 /// Returns [`CliError`] if `output` already exists or archive creation fails.
 #[cfg(windows)]
 pub(crate) async fn collect(output: PathBuf, json: bool) -> Result<String, CliError> {
+    let status_result = zorva_ipc::windows_status::read_windows_status(
+        zorva_ipc::windows_status::WINDOWS_STATUS_PIPE_NAME,
+    )
+    .await
+    .map_err(|err| err.to_string());
     let target = output.clone();
-    let warnings = tokio::task::spawn_blocking(move || create_windows_archive(&target)).await??;
+    let warnings =
+        tokio::task::spawn_blocking(move || create_windows_archive(&target, status_result))
+            .await??;
     if json {
         Ok(serde_json::json!({
             "output": output,
@@ -123,7 +130,10 @@ fn collect_windows_command(
 }
 
 #[cfg(windows)]
-fn create_windows_archive(output: &Path) -> io::Result<usize> {
+fn create_windows_archive(
+    output: &Path,
+    status_result: Result<zorva_ipc::windows_status::WindowsStatusSnapshot, String>,
+) -> io::Result<usize> {
     if output.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -134,7 +144,7 @@ fn create_windows_archive(output: &Path) -> io::Result<usize> {
     let mut errors = Vec::new();
 
     // Redacted local status snapshot over the named pipe (never contains secrets).
-    match zorva_ipc::windows_status::read_status(zorva_ipc::windows_status::STATUS_PIPE_NAME) {
+    match status_result {
         Ok(snapshot) => {
             let bytes = serde_json::to_vec_pretty(&snapshot).map_err(io::Error::other)?;
             fs::write(stage.path().join("status.json"), bytes)?;
