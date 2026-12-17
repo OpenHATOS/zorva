@@ -7,6 +7,7 @@ pub mod auth;
 pub mod builtin_packs;
 pub mod checks;
 pub mod commands;
+pub mod deep_scan;
 pub mod device_report;
 pub mod enrollment;
 pub mod exceptions;

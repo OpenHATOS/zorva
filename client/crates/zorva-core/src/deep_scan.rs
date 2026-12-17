@@ -1,0 +1,465 @@
+//! Shared wire types for deep scan sample analysis.
+//!
+//! These types are used by agents, the administrator console, the Zorva server
+//! and the analysis service. They contain no sample bytes: only hashes, sizes,
+//! metadata and reports.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::Uuid;
+
+/// Lifetime of a presigned object store URL in seconds (15 minutes or less).
+pub const PRESIGN_TTL_SECS: u64 = 900;
+/// Lifetime of an analysis job lease in seconds (10 minutes).
+pub const LEASE_SECS: u64 = 600;
+/// Duration of an empty job lease long poll in seconds.
+pub const LONG_POLL_SECS: u64 = 30;
+/// Maximum number of attempts for one analysis job.
+pub const MAX_ATTEMPTS: u32 = 3;
+/// Default maximum encrypted upload size in bytes (200 MiB).
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 200 * 1024 * 1024;
+
+/// A lowercase hexadecimal SHA-256 digest with exactly 64 characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Sha256Hex(String);
+
+impl Sha256Hex {
+    /// Returns the digest as a hexadecimal string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Sha256Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for Sha256Hex {
+    type Err = DeepScanError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(DeepScanError::InvalidSha256);
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl Serialize for Sha256Hex {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Sha256Hex {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::from_str(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Final verdict for an analysed sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// No malicious or suspicious finding.
+    Clean,
+    /// A suspicious finding that needs administrator review.
+    Suspicious,
+    /// A malicious finding.
+    Malicious,
+    /// The analysis failed or the file type has no analysis.
+    Unknown,
+}
+
+/// Reason the sample was submitted for analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionSource {
+    /// A file quarantined by the local engines.
+    Quarantine,
+    /// An executable file that is unknown to the local engines.
+    UnknownExecutable,
+    /// An install script checked before it runs.
+    Script,
+    /// A file submitted by an administrator in the console.
+    Manual,
+}
+
+/// Network profile of an analysis run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkProfile {
+    /// No network device.
+    None,
+    /// Simulated services on an isolated bridge.
+    Simulated,
+    /// Recording proxy with a per-run CA.
+    Proxied,
+}
+
+/// Request to submit a hash for analysis before uploading the sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionRequest {
+    /// SHA-256 of the plaintext sample.
+    pub sha256: Sha256Hex,
+    /// Plaintext sample size in bytes.
+    pub size: u64,
+    /// SHA-256 of the encrypted object.
+    pub encrypted_sha256: Sha256Hex,
+    /// Encrypted object size in bytes.
+    pub encrypted_size: u64,
+    /// Optional file type hint.
+    pub file_type: Option<String>,
+    /// Reason for the submission.
+    pub source: SubmissionSource,
+    /// Optional source URL for script submissions.
+    pub source_url: Option<String>,
+    /// Optional original path on the submitting device.
+    pub path: Option<String>,
+    /// Optional script interpreter for script submissions.
+    pub interpreter: Option<String>,
+}
+
+impl SubmissionRequest {
+    /// Validates the request against the maximum encrypted upload size.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DeepScanError`] when a field is invalid or exceeds its limit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validation reports each field error with its own variant"
+    )]
+    pub fn validate(&self, max_upload_bytes: u64) -> Result<(), DeepScanError> {
+        if self.size == 0 {
+            return Err(DeepScanError::EmptySample);
+        }
+        if self.encrypted_size > max_upload_bytes {
+            return Err(DeepScanError::TooLarge {
+                size: self.encrypted_size,
+                max: max_upload_bytes,
+            });
+        }
+        if self.encrypted_size < self.size {
+            return Err(DeepScanError::EncryptedSmallerThanPlain);
+        }
+        if self.source_url.is_some() && self.source != SubmissionSource::Script {
+            return Err(DeepScanError::SourceUrlNotAllowed);
+        }
+        if let Some(url) = &self.source_url {
+            if !url.starts_with("https://") {
+                return Err(DeepScanError::SourceUrlNotHttps);
+            }
+            if url.len() > 2048 {
+                return Err(DeepScanError::FieldTooLong("source_url"));
+            }
+        }
+        if self.path.as_ref().is_some_and(|path| path.len() > 4096) {
+            return Err(DeepScanError::FieldTooLong("path"));
+        }
+        if self
+            .file_type
+            .as_ref()
+            .is_some_and(|value| value.len() > 128)
+        {
+            return Err(DeepScanError::FieldTooLong("file_type"));
+        }
+        if self
+            .interpreter
+            .as_ref()
+            .is_some_and(|value| value.len() > 128)
+        {
+            return Err(DeepScanError::FieldTooLong("interpreter"));
+        }
+        Ok(())
+    }
+}
+
+/// Response to a submission request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SubmissionResponse {
+    /// A verdict already exists for the hash.
+    Known {
+        /// Submission identifier.
+        submission_id: Uuid,
+        /// Stored verdict.
+        verdict: Verdict,
+        /// Report identifier.
+        report_id: Uuid,
+    },
+    /// The submitter must upload the encrypted sample to the presigned URL.
+    Upload {
+        /// Submission identifier.
+        submission_id: Uuid,
+        /// Presigned upload request.
+        upload: PresignedRequest,
+    },
+    /// Another upload for this hash is in progress.
+    Pending {
+        /// Submission identifier.
+        submission_id: Uuid,
+    },
+    /// An administrator must request the sample from the device.
+    PendingAdmin {
+        /// Submission identifier.
+        submission_id: Uuid,
+    },
+    /// Deep scan rejected the submission.
+    Rejected {
+        /// Human-readable rejection reason.
+        reason: String,
+    },
+}
+
+/// A presigned HTTP request to the object store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresignedRequest {
+    /// HTTP method.
+    pub method: String,
+    /// Full request URL.
+    pub url: String,
+    /// Headers the client must send.
+    pub headers: BTreeMap<String, String>,
+    /// Time when the URL expires.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Job handed to an analysis service by a lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisJob {
+    /// Job identifier.
+    pub job_id: Uuid,
+    /// SHA-256 of the plaintext sample.
+    pub sample_sha256: Sha256Hex,
+    /// Plaintext sample size in bytes.
+    pub sample_size: u64,
+    /// SHA-256 of the encrypted object.
+    pub encrypted_sha256: Sha256Hex,
+    /// Encrypted object size in bytes.
+    pub encrypted_size: u64,
+    /// Optional file type hint.
+    pub file_type: Option<String>,
+    /// Reason for the submission.
+    pub source: SubmissionSource,
+    /// Network profile for the run.
+    pub network_profile: NetworkProfile,
+    /// Optional script interpreter.
+    pub interpreter: Option<String>,
+    /// Optional source URL for script submissions.
+    pub source_url: Option<String>,
+    /// Attempt number, starting at 1.
+    pub attempt: u32,
+    /// Time when the lease expires.
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+/// Report and verdict from the analysis service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisReport {
+    /// Final verdict.
+    pub verdict: Verdict,
+    /// Verdict from the rule engine.
+    pub rule_verdict: Verdict,
+    /// Optional verdict from the AI classifier.
+    pub ai_verdict: Option<Verdict>,
+    /// Short human-readable summary.
+    pub summary: String,
+    /// Structured report details.
+    pub details: serde_json::Value,
+}
+
+/// Failure reported by the analysis service for a job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobFailure {
+    /// Human-readable failure reason.
+    pub reason: String,
+}
+
+/// Status reported by an analysis service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisServiceStatus {
+    /// Selected sandbox backend.
+    pub backend: String,
+    /// Backend version string.
+    pub backend_version: String,
+    /// CPUs assigned to analysis VMs.
+    pub cpu_set: Option<String>,
+    /// Whether the VM CPU set is isolated.
+    pub cpu_set_isolated: bool,
+    /// Side-channel exposures reported for the host.
+    pub smt_exposure: Vec<String>,
+    /// Whether dynamic runs are permitted.
+    pub dynamic_runs_enabled: bool,
+    /// Maximum parallel runs.
+    pub capacity: u32,
+    /// Runs currently active.
+    pub running: u32,
+}
+
+/// Request from an analysis service to enrol with a one-time code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalyzerEnrollRequest {
+    /// One-time enrolment code.
+    pub code: String,
+    /// Service name.
+    pub name: String,
+    /// Base64-encoded Ed25519 public key for the service certificate.
+    pub public_key_b64: String,
+    /// age recipient public key for sample encryption.
+    pub age_recipient: String,
+}
+
+/// Response with the issued analysis service certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalyzerEnrollResponse {
+    /// Assigned service identifier.
+    pub service_id: Uuid,
+    /// PEM-encoded client certificate.
+    pub client_cert_pem: String,
+    /// PEM-encoded CA certificate.
+    pub ca_pem: String,
+}
+
+/// Validation error for deep scan wire types.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeepScanError {
+    /// The SHA-256 value is not 64 lowercase hexadecimal characters.
+    #[error("sha256 must be 64 lowercase hexadecimal characters")]
+    InvalidSha256,
+    /// The sample size is zero.
+    #[error("sample must not be empty")]
+    EmptySample,
+    /// The encrypted upload exceeds the configured maximum.
+    #[error("encrypted sample size {size} exceeds maximum {max}")]
+    TooLarge {
+        /// Requested encrypted size.
+        size: u64,
+        /// Configured maximum.
+        max: u64,
+    },
+    /// The encrypted size is smaller than the plaintext size.
+    #[error("encrypted sample size is smaller than the plaintext size")]
+    EncryptedSmallerThanPlain,
+    /// A source URL is only valid for script submissions.
+    #[error("source_url is only allowed for script submissions")]
+    SourceUrlNotAllowed,
+    /// The source URL must use HTTPS.
+    #[error("source_url must start with https://")]
+    SourceUrlNotHttps,
+    /// A text field exceeds its length limit.
+    #[error("field {0} is too long")]
+    FieldTooLong(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_request() -> SubmissionRequest {
+        SubmissionRequest {
+            sha256: Sha256Hex::from_str(&"a".repeat(64)).unwrap(),
+            size: 1000,
+            encrypted_sha256: Sha256Hex::from_str(&"b".repeat(64)).unwrap(),
+            encrypted_size: 1200,
+            file_type: Some("application/pdf".into()),
+            source: SubmissionSource::Manual,
+            source_url: None,
+            path: Some("/tmp/sample.pdf".into()),
+            interpreter: None,
+        }
+    }
+
+    #[test]
+    fn sha256_accepts_only_64_lowercase_hex() {
+        assert!(Sha256Hex::from_str(&"a".repeat(64)).is_ok());
+        assert!(Sha256Hex::from_str(&"A".repeat(64)).is_err());
+        assert!(Sha256Hex::from_str(&"a".repeat(63)).is_err());
+        assert!(Sha256Hex::from_str(&"g".repeat(64)).is_err());
+        assert!(serde_json::from_str::<Sha256Hex>("\"ABC\"").is_err());
+    }
+
+    #[test]
+    fn submission_response_uses_status_tag() {
+        let r = SubmissionResponse::Pending {
+            submission_id: Uuid::nil(),
+        };
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            serde_json::json!({"status": "pending", "submission_id": Uuid::nil()})
+        );
+    }
+
+    #[test]
+    fn validate_rejects_bad_requests() {
+        let ok = sample_request();
+        assert!(ok.validate(DEFAULT_MAX_UPLOAD_BYTES).is_ok());
+        assert_eq!(
+            SubmissionRequest {
+                size: 0,
+                ..ok.clone()
+            }
+            .validate(10_000),
+            Err(DeepScanError::EmptySample)
+        );
+        assert_eq!(
+            SubmissionRequest {
+                encrypted_size: 20_000,
+                ..ok.clone()
+            }
+            .validate(10_000),
+            Err(DeepScanError::TooLarge {
+                size: 20_000,
+                max: 10_000
+            })
+        );
+        assert_eq!(
+            SubmissionRequest {
+                encrypted_size: 999,
+                ..ok.clone()
+            }
+            .validate(10_000),
+            Err(DeepScanError::EncryptedSmallerThanPlain)
+        );
+        assert_eq!(
+            SubmissionRequest {
+                source_url: Some("https://x".into()),
+                ..ok.clone()
+            }
+            .validate(10_000),
+            Err(DeepScanError::SourceUrlNotAllowed)
+        );
+        let script = SubmissionRequest {
+            source: SubmissionSource::Script,
+            ..ok.clone()
+        };
+        assert_eq!(
+            SubmissionRequest {
+                source_url: Some("http://x/i.sh".into()),
+                ..script.clone()
+            }
+            .validate(10_000),
+            Err(DeepScanError::SourceUrlNotHttps)
+        );
+        assert_eq!(
+            SubmissionRequest {
+                path: Some("p".repeat(4097)),
+                ..ok
+            }
+            .validate(10_000),
+            Err(DeepScanError::FieldTooLong("path"))
+        );
+    }
+}
