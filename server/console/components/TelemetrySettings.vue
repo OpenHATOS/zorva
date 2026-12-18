@@ -71,7 +71,7 @@ function save() {
         </label>
         <label><input v-model="logs" type="checkbox"> Send system logs</label>
         <p>System logs can contain user names and file names. Zorva does not send logs from user sessions unless you turn on “Include user session logs”. The device user can see these settings.</p>
-        <p class="muted">System log collection is not yet available. The setting will apply when a supported agent is installed.</p>
+        <p class="muted">System log collection requires a supported Fedora or Hatos agent. Older agents may not collect logs.</p>
         <template v-if="logs">
           <label>Minimum log priority
             <select v-model="priority">

@@ -1620,8 +1620,9 @@ async fn initialize_telemetry(state: &mut ServiceState, config: &ServiceConfig) 
             return;
         }
         state.telemetry_init_error = None;
-        let runtime = Arc::new(telemetry::runtime::TelemetryRuntime::new(
+        let runtime = Arc::new(telemetry::runtime::TelemetryRuntime::new_with_cursor_dir(
             &path.join("telemetry").join("spool"),
+            &path.join("telemetry"),
             config.telemetry_spool_max_bytes.get(),
         ));
         if let Err(error) = runtime.refresh(state, false).await {

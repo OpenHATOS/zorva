@@ -24,6 +24,15 @@ pub enum Signal {
     Logs,
 }
 
+/// Whether a batch was durably queued or counted as too large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// The batch and manifest were committed.
+    Stored,
+    /// The batch did not fit and its records were counted as dropped.
+    Dropped,
+}
+
 /// Device and management trust boundary that owns a queue.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SpoolScope {
@@ -444,6 +453,19 @@ impl Spool {
     /// # Errors
     /// Returns an error for an empty batch, unavailable spool, or I/O failure.
     pub fn push(&self, signal: Signal, records: u64, body: &[u8]) -> io::Result<()> {
+        self.push_with_outcome(signal, records, body).map(|_| ())
+    }
+
+    /// Store a complete batch and report whether it was queued or dropped.
+    ///
+    /// # Errors
+    /// Returns an error for an empty batch, unavailable spool, or I/O failure.
+    pub fn push_with_outcome(
+        &self,
+        signal: Signal,
+        records: u64,
+        body: &[u8],
+    ) -> io::Result<PushOutcome> {
         self.check_usable()?;
         if body.is_empty() {
             return Err(io::Error::new(
@@ -462,7 +484,7 @@ impl Spool {
             next.dropped_records = next.dropped_records.saturating_add(records);
             self.fail_closed(save(&self.directory, &next))?;
             *guard = next;
-            return Ok(());
+            return Ok(PushOutcome::Dropped);
         }
         evict_until(&mut next, self.max_bytes - len, MAX_ENTRIES - 1);
         if next.entries.len() != guard.entries.len() {
@@ -501,7 +523,7 @@ impl Spool {
         #[cfg(test)]
         crash_at("batch-committed");
         self.fail_closed(cleanup(&self.directory, &guard))?;
-        Ok(())
+        Ok(PushOutcome::Stored)
     }
 
     /// Return the oldest batch without removing it.
@@ -542,6 +564,59 @@ impl Spool {
             records: entry.records,
             body: Bytes::from(body),
         }))
+    }
+
+    /// Check whether the committed queue contains a signal.
+    ///
+    /// # Errors
+    /// Returns an error if the spool is unavailable or its state is poisoned.
+    pub fn contains_signal(&self, signal: Signal) -> io::Result<bool> {
+        self.check_usable()?;
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("spool state poisoned"))?;
+        self.check_usable()?;
+        Ok(guard.entries.iter().any(|entry| entry.signal == signal))
+    }
+
+    /// Discard all queued batches for one signal while preserving other signals.
+    /// Removed records are counted as dropped. If the oldest batch is removed,
+    /// its retry deadline is cleared so it does not delay a different signal.
+    /// The caller must first stop and join collectors and the exporter.
+    ///
+    /// # Errors
+    /// Returns an error if the spool is unavailable or persistence fails.
+    pub fn discard_signal(&self, signal: Signal) -> io::Result<()> {
+        self.check_usable()?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("spool state poisoned"))?;
+        self.check_usable()?;
+        let mut next = guard.clone();
+        let removed_oldest = next
+            .entries
+            .first()
+            .is_some_and(|entry| entry.signal == signal);
+        let dropped = next
+            .entries
+            .iter()
+            .filter(|entry| entry.signal == signal)
+            .fold(0_u64, |total, entry| total.saturating_add(entry.records));
+        if !next.entries.iter().any(|entry| entry.signal == signal) {
+            return Ok(());
+        }
+        next.entries.retain(|entry| entry.signal != signal);
+        next.dropped_records = next.dropped_records.saturating_add(dropped);
+        if removed_oldest {
+            next.retry_deadline = None;
+        }
+        self.fail_closed(save(&self.directory, &next))?;
+        *guard = next;
+        #[cfg(test)]
+        crash_at("signal-discard-committed");
+        self.fail_closed(cleanup(&self.directory, &guard))
     }
 
     /// Remove the current oldest batch after a successful upload.
@@ -729,6 +804,49 @@ mod tests {
         spool.clear().unwrap();
         assert!(spool.oldest().unwrap().is_none());
         assert_eq!(spool.bytes(), 0);
+    }
+
+    #[test]
+    fn push_outcome_distinguishes_a_committed_batch_from_a_counted_drop() {
+        let dir = private_dir();
+        let spool = open(dir.path(), 4).unwrap();
+        assert!(!spool.contains_signal(Signal::Logs).unwrap());
+        assert_eq!(
+            spool.push_with_outcome(Signal::Logs, 1, b"fits").unwrap(),
+            PushOutcome::Stored
+        );
+        assert_eq!(
+            spool
+                .push_with_outcome(Signal::Logs, 3, b"too large")
+                .unwrap(),
+            PushOutcome::Dropped
+        );
+        assert_eq!(spool.dropped_records(), 3);
+        assert!(spool.contains_signal(Signal::Logs).unwrap());
+        assert!(!spool.contains_signal(Signal::Metrics).unwrap());
+        assert_eq!(spool.oldest().unwrap().unwrap().body.as_ref(), b"fits");
+    }
+
+    #[test]
+    fn discarding_logs_preserves_metrics_and_clears_the_removed_retry() {
+        let dir = private_dir();
+        let spool = open(dir.path(), 100).unwrap();
+        spool.push(Signal::Logs, 2, b"first-log").unwrap();
+        spool.push(Signal::Metrics, 1, b"metric").unwrap();
+        spool.push(Signal::Logs, 3, b"last-log").unwrap();
+        let oldest = spool.oldest().unwrap().unwrap();
+        spool
+            .set_retry_deadline(&oldest, RetryDeadline::Unrepresentable)
+            .unwrap();
+        spool.discard_signal(Signal::Logs).unwrap();
+        assert_eq!(spool.dropped_records(), 5);
+        assert_eq!(spool.oldest().unwrap().unwrap().body.as_ref(), b"metric");
+        assert!(spool.retry_deadline().unwrap().is_none());
+        drop(spool);
+        let reopened = open(dir.path(), 100).unwrap();
+        assert_eq!(reopened.dropped_records(), 5);
+        assert_eq!(reopened.oldest().unwrap().unwrap().body.as_ref(), b"metric");
+        assert!(!reopened.contains_signal(Signal::Logs).unwrap());
     }
 
     #[test]
@@ -971,6 +1089,40 @@ mod tests {
             );
             assert!(recovered.bytes() <= 5);
         }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for interrupted signal cleanup"]
+    fn signal_discard_crash_worker() {
+        let path = std::env::var_os("ZORVA_SPOOL_CRASH_DIR").expect("fixture directory");
+        let spool = open(Path::new(&path), 100).unwrap();
+        spool.discard_signal(Signal::Logs).unwrap();
+        panic!("the requested crash phase was not reached");
+    }
+
+    #[test]
+    fn interrupted_signal_discard_recovers_without_the_removed_logs() {
+        let dir = private_dir();
+        let spool = open(dir.path(), 100).unwrap();
+        spool.push(Signal::Logs, 2, b"private-log").unwrap();
+        spool.push(Signal::Metrics, 1, b"metric").unwrap();
+        drop(spool);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "telemetry::spool::tests::signal_discard_crash_worker",
+                "--ignored",
+            ])
+            .env("ZORVA_SPOOL_CRASH_WORKER", "1")
+            .env("ZORVA_SPOOL_CRASH_PHASE", "signal-discard-committed")
+            .env("ZORVA_SPOOL_CRASH_DIR", dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        let reopened = open(dir.path(), 100).unwrap();
+        assert_eq!(reopened.dropped_records(), 2);
+        assert_eq!(reopened.oldest().unwrap().unwrap().body.as_ref(), b"metric");
+        assert!(!dir.path().join("00000000000000000001-logs.pb.gz").exists());
     }
     #[test]
     fn rejects_public_directory_and_symlink_lock() {

@@ -111,12 +111,30 @@ fn signal_enabled(spec: &zorva_core::DeviceSpec, signal: Signal) -> bool {
 /// This does not remove or discard the entry; a runtime must act on the outcome
 /// and cancel in-flight work before disabling or changing the management policy.
 pub async fn upload(state: &ServiceState, entry: &SpoolEntry) -> UploadOutcome {
+    upload_for_policy(state, entry, None).await
+}
+
+pub(super) async fn upload_for_policy(
+    state: &ServiceState,
+    entry: &SpoolEntry,
+    expected_logs: Option<&zorva_core::LogsPolicy>,
+) -> UploadOutcome {
+    let policy_matches = |spec: &zorva_core::DeviceSpec| {
+        entry.signal != Signal::Logs
+            || expected_logs.is_some_and(|expected| {
+                spec.telemetry
+                    .as_ref()
+                    .and_then(|policy| policy.logs.as_ref())
+                    == Some(expected)
+            })
+    };
     let (origin, certificate) = {
         let guard = state.inner.read().await;
         if guard.device.enrollment != EnrollmentState::Enrolled
             || guard.active_bundle.is_none()
             || guard.last_sync.is_none()
             || !signal_enabled(&guard.device.spec, entry.signal)
+            || !policy_matches(&guard.device.spec)
         {
             return UploadOutcome::Stop;
         }
@@ -141,37 +159,37 @@ pub async fn upload(state: &ServiceState, entry: &SpoolEntry) -> UploadOutcome {
     let Ok(http) = crate::device_http_client(state, Some(&certificate)).await else {
         return UploadOutcome::RetryAfter(None);
     };
+    let guard = state.inner.read().await;
+    if guard.device.enrollment != EnrollmentState::Enrolled
+        || guard.active_bundle.is_none()
+        || guard.last_sync.is_none()
+        || !signal_enabled(&guard.device.spec, entry.signal)
+        || !policy_matches(&guard.device.spec)
+        || guard.api_url.as_deref() != Some(origin.as_str())
+        || guard
+            .client_cert
+            .as_ref()
+            .map(|cert| cert.fingerprint_sha256.as_str())
+            != Some(certificate.fingerprint_sha256.as_str())
+        || !SpoolScope::new(
+            guard.device.id,
+            &origin,
+            &certificate.ca_cert_pem,
+            &state.identity_key.public_key_b64(),
+        )
+        .is_ok_and(|scope| scope == entry.scope)
     {
-        let guard = state.inner.read().await;
-        if guard.device.enrollment != EnrollmentState::Enrolled
-            || guard.active_bundle.is_none()
-            || guard.last_sync.is_none()
-            || !signal_enabled(&guard.device.spec, entry.signal)
-            || guard.api_url.as_deref() != Some(origin.as_str())
-            || guard
-                .client_cert
-                .as_ref()
-                .map(|cert| cert.fingerprint_sha256.as_str())
-                != Some(certificate.fingerprint_sha256.as_str())
-            || !SpoolScope::new(
-                guard.device.id,
-                &origin,
-                &certificate.ca_cert_pem,
-                &state.identity_key.public_key_b64(),
-            )
-            .is_ok_and(|scope| scope == entry.scope)
-        {
-            return UploadOutcome::Stop;
-        }
+        return UploadOutcome::Stop;
     }
-    match http
+    let response = http
         .post(url)
         .header(header::CONTENT_TYPE, "application/x-protobuf")
         .header(header::CONTENT_ENCODING, "gzip")
         .body(entry.body.clone())
         .send()
-        .await
-    {
+        .await;
+    drop(guard);
+    match response {
         Ok(mut response) if response.status() == StatusCode::OK => {
             // Bound the response independently of the server's advertised length.
             let mut body = Vec::new();
@@ -518,6 +536,18 @@ mod tests {
             logs: Some(zorva_core::LogsPolicy::default()),
         });
         assert_eq!(upload(&state, &entry).await, UploadOutcome::Stop);
+        assert!(rx.try_recv().is_err());
+        let mut log_entry = entry.clone();
+        log_entry.signal = Signal::Logs;
+        let old_policy = zorva_core::LogsPolicy {
+            include_user_sessions: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            upload_for_policy(&state, &log_entry, Some(&old_policy)).await,
+            UploadOutcome::Stop
+        );
+        assert_eq!(upload(&state, &log_entry).await, UploadOutcome::Stop);
         assert!(rx.try_recv().is_err());
         state.inner.write().await.device.spec.telemetry = Some(zorva_core::TelemetryPolicy {
             metrics: Some(zorva_core::MetricsPolicy::default()),

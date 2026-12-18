@@ -1,4 +1,4 @@
-policy_module(mdm_serviced, 1.13.0)
+policy_module(mdm_serviced, 1.14.0)
 
 ########################################
 #
@@ -51,6 +51,15 @@ files_config_file(mdm_serviced_resolved_conf_t)
 
 type mdm_serviced_etc_t;
 files_config_file(mdm_serviced_etc_t)
+
+# Run the journal reader in Fedora's journalctl domain. The agent filters its
+# output by policy and must be able to stop the reader on a policy change.
+optional_policy(`
+    gen_require(`type journalctl_t;')
+    journalctl_domtrans(mdm_serviced_t)
+    allow mdm_serviced_t journalctl_t:process { signal sigkill };
+    allow mdm_serviced_t journalctl_t:process2 nnp_transition;
+')
 
 ########################################
 #

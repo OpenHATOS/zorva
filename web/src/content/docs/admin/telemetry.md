@@ -14,9 +14,8 @@ the store is unavailable. An authenticated administrator can check
 period and the result of the store's HTTP health check.
 
 The server accepts device metrics and logs over the management connection.
-Linux agents can collect metrics. Log collection and telemetry views are not
-complete. A log policy does not start collection until a supported agent is
-available.
+Supported Fedora and Hatos agents can collect metrics and system journal logs.
+Older agents possibly do not collect logs. Console log search is not complete.
 
 The ingest endpoints require a current device certificate and an effective
 policy that enables the signal. The server replaces device identity fields
@@ -31,9 +30,13 @@ server functions remain available.
 1. Open a device in the console.
 2. Open **Telemetry settings**.
 3. Select **Use device settings**.
-4. Select **Send health metrics** if you need metrics.
+4. Select **Send health metrics** if metrics are necessary.
 5. Set the metrics interval from 15 to 3600 seconds.
-6. Save the settings.
+6. Select **Send system logs** if logs are necessary.
+7. Set the minimum log priority.
+8. Select **Include user session logs** only if those logs are necessary.
+9. Type each system unit to exclude on a separate line.
+10. Save the settings.
 
 The device receives the signed policy at its next sync. To change multiple
 devices, select them on **Managed Fleet** and apply telemetry settings. The
@@ -47,6 +50,19 @@ can read them but cannot save changes.
 
 System logs can contain user names and file names. The policy can exclude
 system units and user session logs. Device users can inspect the settings.
+When user session logs are off, the agent also omits unattributed records
+unless they come from the kernel.
+The agent omits its own service logs. On first start, it reads new records only.
+It can continue from its saved journal cursor after a restart. A policy change
+can discard queued logs from the previous policy. The agent reports the number
+of dropped records in `zorva telemetry`.
+The agent truncates each log message to 8 KiB. It drops and counts a journal
+entry if its JSON representation is more than 1 MiB.
+
+The agent must have permission to read the system journal. On Fedora with
+SELinux, install the matching `zorva-agent-selinux` policy package. Check the
+collector status and errors with `zorva telemetry`. A log policy alone does not
+show that the collector is active.
 
 ### Read device metrics
 

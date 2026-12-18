@@ -15,9 +15,9 @@ Use `zorva status` to see if the applied policy enables metrics or
 logs, whether collection is running, and whether data is waiting to send.
 Metrics can include CPU, memory, swap, disk space, load, network byte counts,
 and uptime. A managed device can send these metrics to its administrator when
-signed policy enables them. Telemetry is off by default. Log collection is not
-yet implemented. The complete telemetry service is still under development.
-After a new enrolment, metrics collection waits for a successful verified sync.
+signed policy enables them. Telemetry is off by default. A supported agent can
+also send system journal logs if policy enables them. After a new enrolment,
+collection waits for a successful verified sync.
 For local metrics and more detail, see [What Zorva sends to your organization](/zorva/user/telemetry/).
 
 ## Check your Windows computer

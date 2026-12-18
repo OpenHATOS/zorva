@@ -176,6 +176,16 @@ impl DeliveryDriver {
         state: &ServiceState,
         cancel: &mut oneshot::Receiver<()>,
     ) -> io::Result<DeliveryStep> {
+        self.attempt_for_policy(spool, state, cancel, None).await
+    }
+
+    async fn attempt_for_policy(
+        &mut self,
+        spool: &Spool,
+        state: &ServiceState,
+        cancel: &mut oneshot::Receiver<()>,
+        expected_logs: Option<&zorva_core::LogsPolicy>,
+    ) -> io::Result<DeliveryStep> {
         if cancellation_requested(cancel) {
             return Ok(DeliveryStep::Cancelled);
         }
@@ -185,8 +195,13 @@ impl DeliveryDriver {
         let Some(entry) = spool.oldest()? else {
             return Ok(DeliveryStep::Empty);
         };
-        self.deliver_with(spool, &entry, cancel, exporter::upload(state, &entry))
-            .await
+        self.deliver_with(
+            spool,
+            &entry,
+            cancel,
+            exporter::upload_for_policy(state, &entry, expected_logs),
+        )
+        .await
     }
 
     async fn deliver_with<F: Future<Output = UploadOutcome>>(
@@ -235,9 +250,20 @@ pub async fn run_delivery(
 pub(super) async fn run_delivery_observed(
     spool: &Spool,
     state: &ServiceState,
+    cancel: oneshot::Receiver<()>,
+    syncs: watch::Receiver<u64>,
+    observations: &super::status::Observations,
+) -> io::Result<()> {
+    run_delivery_for_policy(spool, state, cancel, syncs, observations, None).await
+}
+
+pub(super) async fn run_delivery_for_policy(
+    spool: &Spool,
+    state: &ServiceState,
     mut cancel: oneshot::Receiver<()>,
     mut syncs: watch::Receiver<u64>,
     observations: &super::status::Observations,
+    expected_logs: Option<&zorva_core::LogsPolicy>,
 ) -> io::Result<()> {
     let mut driver = observations.driver.lock().await;
     if matches!(driver.deadline, Deadline::Ready) {
@@ -255,7 +281,9 @@ pub(super) async fn run_delivery_observed(
     let mut sync_open = true;
     syncs.borrow_and_update();
     loop {
-        let result = driver.attempt(spool, state, &mut cancel).await?;
+        let result = driver
+            .attempt_for_policy(spool, state, &mut cancel, expected_logs)
+            .await?;
         {
             let mut status = observations
                 .delivery

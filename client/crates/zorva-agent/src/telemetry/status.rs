@@ -6,8 +6,10 @@ use std::sync::{Mutex, atomic::AtomicBool};
 #[derive(Default)]
 pub(super) struct Observations {
     pub metrics_running: AtomicBool,
+    pub logs_running: AtomicBool,
     pub delivery: Mutex<Delivery>,
     pub runtime_error: Mutex<Option<String>>,
+    pub journal_error: Mutex<Option<String>>,
     pub driver: tokio::sync::Mutex<super::driver::DeliveryDriver>,
 }
 

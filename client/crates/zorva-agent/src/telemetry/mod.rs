@@ -9,6 +9,10 @@ pub mod driver;
 #[cfg(target_os = "linux")]
 pub mod exporter;
 #[cfg(target_os = "linux")]
+pub mod journal;
+#[cfg(target_os = "linux")]
+pub mod journal_stream;
+#[cfg(target_os = "linux")]
 pub mod lifecycle;
 #[cfg(target_os = "linux")]
 pub mod runtime;
