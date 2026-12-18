@@ -48,7 +48,7 @@ The full matrix is in [Windows support status and limits](/zorva/reference/windo
 | Suspended protection | Passed live on Windows 11 Pro build 26300.9457 with the 0.2.0 test MSI | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Another antivirus product | Passed live. Defender was in passive mode and the check stayed Unknown | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Required restart | Passed live. The check failed and reported that a restart is pending to finish installed updates | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
-| Denied probe | Not passed live. The check returned Unknown, not Error | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
+| Denied probe | Passed with the corrected native reader. The check returned Error and reported that Zorva lacks access to read the Windows edition and build | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 
 ## Before the pilot
 
@@ -124,7 +124,6 @@ The first pilot had no earlier attested Windows client. This affects the rollbac
 | Sleep and standby | Not tested. The test computer reports no supported standby state. |
 | Certificate renewal | Not recorded as a separate test. |
 | Mixed-version tests and rollback to an earlier attested client | Not tested. |
-| Denied probe | The live check returned Unknown instead of Error. The fixture expects Error. This limit stays open. |
 | Live tests on the release files | Not recorded for the tag. The live records use commit `9efabbd`. |
 
 General availability needs all of these:

@@ -64,19 +64,29 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(any(windows, test))]
 const SCRIPT: &str = r"
 $ErrorActionPreference = 'Stop'
+function Get-ErrorName([System.Management.Automation.ErrorRecord]$record) {
+    if ($record.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::PermissionDenied) {
+        return 'denied'
+    }
+    $current = $record.Exception
+    while ($null -ne $current) {
+        # E_ACCESSDENIED
+        if ($current -is [System.UnauthorizedAccessException] -or $current -is [System.Security.SecurityException] -or $current.HResult -eq -2147024891) {
+            return 'denied'
+        }
+        # REGDB_E_CLASSNOTREG: the COM class is not registered on this computer
+        if ($current.HResult -eq -2147221164) {
+            return 'missing'
+        }
+        $current = $current.InnerException
+    }
+    return 'failed'
+}
 function Get-Section([scriptblock]$read) {
     try {
         & $read
     } catch {
-        # E_ACCESSDENIED
-        if ($_.Exception.HResult -eq -2147024891) {
-            return @{ error = 'denied' }
-        }
-        # REGDB_E_CLASSNOTREG: the COM class is not registered on this computer
-        if ($_.Exception.HResult -eq -2147221164) {
-            return @{ error = 'missing' }
-        }
-        return @{ error = 'failed' }
+        return @{ error = (Get-ErrorName $_) }
     }
 }
 $hostInfo = Get-Section {
@@ -1444,6 +1454,14 @@ mod tests {
 
     #[test]
     fn the_script_maps_a_missing_com_class_to_missing_and_not_to_failed() {
+        assert!(
+            SCRIPT.contains("InnerException"),
+            "wrapped PowerShell exceptions must be inspected"
+        );
+        assert!(
+            SCRIPT.contains("PermissionDenied") && SCRIPT.contains("SecurityException"),
+            "PowerShell permission denied exceptions must map to denied"
+        );
         assert!(
             SCRIPT.contains("-2147221164"),
             "REGDB_E_CLASSNOTREG must map to missing"
