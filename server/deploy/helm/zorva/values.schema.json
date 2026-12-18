@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "telemetry": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "retentionDays": {
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 4294967295,
+          "description": "Retention in days, at least 3."
+        },
+        "storage": {
+          "type": "object",
+          "properties": {
+            "size": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  }
+}

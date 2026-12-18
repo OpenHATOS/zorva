@@ -271,6 +271,9 @@ database and create these Secrets in the release namespace.
   pods can reach. Keep the keys across upgrades.
 - **`zorva-tls`** is a Kubernetes TLS Secret with `tls.crt` and `tls.key`.
   Use a certificate for the management hostname that devices and browsers trust.
+- **`zorva-telemetry`** holds `ZORVA_O2_PASSWORD`, a strong password for the
+  private OpenObserve service. Use 8 to 128 characters with uppercase and
+  lowercase letters, a number and a special character. Keep it across upgrades.
 
 From the repository root, set `ZORVA_IMAGE` to your image reference and install
 the chart into an existing namespace.
@@ -280,8 +283,26 @@ helm upgrade --install zorva server/deploy/helm/zorva \
   --namespace zorva --wait \
   --set-string image="$ZORVA_IMAGE" \
   --set-string serverSecret=zorva-server-config \
-  --set-string tlsSecret=zorva-tls
+  --set-string tlsSecret=zorva-tls \
+  --set-string telemetry.existingSecret=zorva-telemetry
 ```
+
+The chart deploys OpenObserve with a private ClusterIP Service, a NetworkPolicy
+and a 10 GiB persistent volume claim. The cluster network plugin must enforce
+NetworkPolicy. Set `telemetry.enabled=false` to omit the telemetry store. Set
+`telemetry.storage.size` and `telemetry.retentionDays` to change its storage
+request and retention period. Retention must be at least 3 days. The PVC is
+kept when the chart is removed. To increase its size, the storage class must
+support volume expansion. Kubernetes does not support shrinking an existing
+volume. Deleting the namespace can also delete the PVC. Keep the release name,
+namespace and telemetry Secret for a reinstall, and back up OpenObserve data
+separately from the server backup.
+
+OpenObserve saves its root credentials on first startup. Changing the Secret
+alone does not change the saved password. To rotate it, follow the
+[OpenObserve password update procedure](https://openobserve.ai/docs/user-guide/account-administration/identity-and-access-management/update-password/),
+update `ZORVA_O2_PASSWORD` in the Secret to match, and restart the server
+Deployment. Check the telemetry status after the change.
 
 The default Service is private. To accept connections from devices outside
 the cluster, use TCP forwarding to the Service on port 443. On a cluster

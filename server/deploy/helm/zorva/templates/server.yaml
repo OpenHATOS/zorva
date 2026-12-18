@@ -48,6 +48,19 @@ spec:
               value: /run/zorva-tls/tls.crt
             - name: ZORVA_TLS_KEY_PATH
               value: /run/zorva-tls/tls.key
+          {{- if .Values.telemetry.enabled }}
+            - name: ZORVA_O2_URL
+              value: {{ printf "http://%s:5080" (include "zorva.openobserveName" .) | quote }}
+            - name: ZORVA_O2_USER
+              value: zorva-server@example.com
+            - name: ZORVA_O2_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "telemetry.existingSecret is required when telemetry is enabled" .Values.telemetry.existingSecret | quote }}
+                  key: ZORVA_O2_PASSWORD
+            - name: ZORVA_TELEMETRY_RETENTION_DAYS
+              value: {{ .Values.telemetry.retentionDays | quote }}
+          {{- end }}
           {{- if .Values.relay.enabled }}
             {{- include "zorva.relayTicketEnv" . | nindent 12 }}
           {{- end }}

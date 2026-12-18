@@ -1,0 +1,14 @@
+{{- if .Values.telemetry.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "zorva.openobserveName" . }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "zorva.selector" (dict "release" .Release.Name "component" "openobserve") | nindent 4 }}
+  ports:
+    - name: http
+      port: 5080
+      targetPort: http
+{{- end }}

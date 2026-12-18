@@ -1,0 +1,13 @@
+{{- if .Values.telemetry.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "zorva.openobserveName" . }}-data
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ .Values.telemetry.storage.size | quote }}
+{{- end }}

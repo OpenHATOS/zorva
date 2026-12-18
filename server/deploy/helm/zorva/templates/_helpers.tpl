@@ -2,6 +2,14 @@
 {{- .Release.Name | trunc 53 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "zorva.openobserveName" -}}
+{{- if gt (len .Release.Name) 49 -}}
+{{- printf "%s-%s-openobserve" (.Release.Name | trunc 40 | trimSuffix "-") (.Release.Name | sha256sum | trunc 8) -}}
+{{- else -}}
+{{- printf "%s-openobserve" .Release.Name -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "zorva.selector" -}}
 app.kubernetes.io/instance: {{ .release | quote }}
 app.kubernetes.io/component: {{ .component | quote }}

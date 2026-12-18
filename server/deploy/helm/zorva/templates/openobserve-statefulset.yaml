@@ -1,0 +1,62 @@
+{{- if .Values.telemetry.enabled }}
+{{- $name := include "zorva.openobserveName" . -}}
+{{- $selector := include "zorva.selector" (dict "release" .Release.Name "component" "openobserve") -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $selector | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "zorva.podSecurity" . | nindent 8 }}
+        fsGroup: 65532
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: openobserve
+          image: {{ required "telemetry.image is required when telemetry is enabled" .Values.telemetry.image | quote }}
+          securityContext:
+            {{- include "zorva.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 5080
+          env:
+            - name: ZO_ROOT_USER_EMAIL
+              value: zorva-server@example.com
+            - name: ZO_ROOT_USER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "telemetry.existingSecret is required when telemetry is enabled" .Values.telemetry.existingSecret | quote }}
+                  key: ZORVA_O2_PASSWORD
+            - name: ZO_DATA_DIR
+              value: /data
+            - name: ZO_COMPACT_DATA_RETENTION_DAYS
+              value: {{ .Values.telemetry.retentionDays | quote }}
+            - name: ZO_TELEMETRY
+              value: "false"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            {{- toYaml .Values.telemetry.resources | nindent 12 }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ $name }}-data
+{{- end }}
