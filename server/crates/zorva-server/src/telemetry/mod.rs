@@ -4,6 +4,8 @@ pub(crate) mod ingest;
 pub(crate) mod policy;
 pub(crate) mod query;
 
+pub(crate) mod log_search;
+
 #[expect(
     dead_code,
     reason = "ingest and search are used by the following telemetry issues"

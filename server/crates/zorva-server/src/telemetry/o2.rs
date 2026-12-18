@@ -114,6 +114,18 @@ pub(crate) struct SearchResponse {
     pub(crate) is_partial: bool,
 }
 
+#[derive(Deserialize)]
+struct StreamSchema {
+    name: String,
+    stream_type: String,
+    schema: Vec<StreamField>,
+}
+
+#[derive(Deserialize)]
+struct StreamField {
+    name: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct O2Client {
     config: O2Config,
@@ -223,6 +235,27 @@ impl O2Client {
         serde_json::from_slice(&self.response(response).await?)
             .map_err(|_| O2Error::InvalidResponse)
     }
+
+    pub(crate) async fn log_schema(&self) -> Result<Vec<String>, O2Error> {
+        let mut url = self.url(&["api", "default", "streams", "device_logs", "schema"])?;
+        url.query_pairs_mut().append_pair("type", "logs");
+        let response = self
+            .http
+            .get(url)
+            .basic_auth(&self.config.user, Some(&self.config.password))
+            .send()
+            .await
+            .map_err(|_| O2Error::Request)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(O2Error::StreamNotFound);
+        }
+        let schema: StreamSchema = serde_json::from_slice(&self.response(response).await?)
+            .map_err(|_| O2Error::InvalidResponse)?;
+        if schema.name != "device_logs" || schema.stream_type != "logs" {
+            return Err(O2Error::InvalidResponse);
+        }
+        Ok(schema.schema.into_iter().map(|field| field.name).collect())
+    }
     pub(crate) const fn retention_days(&self) -> u32 {
         self.config.retention_days
     }
@@ -266,32 +299,39 @@ mod tests {
         assert_eq!(config.retention_days, 14);
     }
 
+    type Captured = Arc<Mutex<Vec<(String, HeaderMap, serde_json::Value)>>>;
+    async fn capture(
+        State(seen): State<Captured>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        body: axum::body::Bytes,
+    ) -> (StatusCode, String) {
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        seen.lock().unwrap().push((uri.to_string(), headers, json));
+        if uri.path().ends_with("_search") {
+            let fixture = if uri.query() == Some("type=logs") {
+                include_str!("../../tests/fixtures/o2/search_logs.json")
+            } else {
+                include_str!("../../tests/fixtures/o2/search_metrics.json")
+            };
+            (StatusCode::OK, fixture.to_owned())
+        } else if uri.path().ends_with("/schema") {
+            (StatusCode::OK, r#"{"name":"device_logs","stream_type":"logs","schema":[{"name":"body"},{"name":"severity_number"}]}"#.to_owned())
+        } else {
+            (StatusCode::OK, String::new())
+        }
+    }
+
     #[tokio::test]
     async fn client_uses_basic_auth_and_captured_search_fixtures() {
-        type Captured = Arc<Mutex<Vec<(String, HeaderMap, serde_json::Value)>>>;
-        async fn capture(
-            State(seen): State<Captured>,
-            OriginalUri(uri): OriginalUri,
-            headers: HeaderMap,
-            body: axum::body::Bytes,
-        ) -> (StatusCode, String) {
-            let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-            seen.lock().unwrap().push((uri.to_string(), headers, json));
-            if uri.path().ends_with("_search") {
-                let fixture = if uri.query() == Some("type=logs") {
-                    include_str!("../../tests/fixtures/o2/search_logs.json")
-                } else {
-                    include_str!("../../tests/fixtures/o2/search_metrics.json")
-                };
-                (StatusCode::OK, fixture.to_owned())
-            } else {
-                (StatusCode::OK, String::new())
-            }
-        }
         let seen = Captured::default();
         let app = Router::new()
             .route("/prefix/healthz", get(|| async { "ok" }))
             .route("/prefix/api/default/_search", post(capture))
+            .route(
+                "/prefix/api/default/streams/device_logs/schema",
+                get(capture),
+            )
             .route("/prefix/api/default/v1/logs", post(capture))
             .route(
                 "/prefix/api/default/v1/metrics",
@@ -345,17 +385,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(logs.hits[0]["zorva_device_id"], "spike-device-001");
+        assert_eq!(
+            client.log_schema().await.unwrap(),
+            ["body", "severity_number"]
+        );
         let seen = seen.lock().unwrap();
         assert_eq!(
             seen.len(),
-            3,
+            4,
             "redirect target must not receive credentials"
         );
         assert_eq!(seen[0].1["stream-name"], "device_logs");
         assert_eq!(seen[0].1["authorization"], "Basic dXNlcjpwYXNz");
         assert_eq!(seen[1].0, "/prefix/api/default/_search?type=metrics");
         assert_eq!(seen[1].2["query"]["start_time"], 123);
+        assert_eq!(
+            seen[3].0,
+            "/prefix/api/default/streams/device_logs/schema?type=logs"
+        );
+        assert_eq!(seen[3].1["authorization"], "Basic dXNlcjpwYXNz");
         drop(seen);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn log_schema_rejects_missing_and_wrong_streams() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/api/default/streams/device_logs/schema",
+            get({
+                let count = Arc::clone(&count);
+                move || {
+                    let count = Arc::clone(&count);
+                    async move {
+                        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                            (StatusCode::NOT_FOUND, "{}")
+                        } else {
+                            (
+                                StatusCode::OK,
+                                r#"{"name":"other","stream_type":"logs","schema":[]}"#,
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = O2Config::from_values(
+            Some(&format!("http://{address}")),
+            Some("u"),
+            Some("p"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let client = O2Client::new(config).unwrap();
+        assert!(matches!(
+            client.log_schema().await,
+            Err(O2Error::StreamNotFound)
+        ));
+        assert!(matches!(
+            client.log_schema().await,
+            Err(O2Error::InvalidResponse)
+        ));
         server.abort();
     }
 }
