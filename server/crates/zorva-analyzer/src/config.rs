@@ -98,7 +98,7 @@ pub struct SandboxConfig {
 pub struct ImagesConfig {
     /// Directory with verified guest images.
     pub dir: PathBuf,
-    /// Optional Ed25519 public key file for image manifest signatures.
+    /// Ed25519 public key file for image manifest signatures. `ImageStore` requires this value.
     pub public_key_file: Option<PathBuf>,
     /// Optional release tag for guest image downloads.
     pub release_tag: Option<String>,

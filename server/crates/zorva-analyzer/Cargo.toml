@@ -28,6 +28,10 @@ toml.workspace = true
 uuid.workspace = true
 zorva-core.workspace = true
 
+base64 = "0.22"
+flate2.workspace = true
+ring = "0.17"
+tar = "0.4"
+
 [dev-dependencies]
 axum.workspace = true
-base64 = "0.22"

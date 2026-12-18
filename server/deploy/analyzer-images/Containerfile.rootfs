@@ -1,0 +1,41 @@
+# Minimal Fedora 45 root file system for the phase 2 static image. Build with
+# rootless podman or buildah from a context that build.sh prepares with the
+# verified external/ archives.
+FROM fedora:45 AS build
+
+RUN dnf -y install e2fsprogs tar gzip unzip python3 python3-pip && dnf clean all
+
+COPY versions.lock.json /tmp/versions.lock.json
+COPY external/ /tmp/external/
+COPY guest-agent/zorva-analyzer-guest /tmp/zorva-analyzer-guest
+
+RUN cd /tmp/external && sha256sum -c checksums.txt \
+    && mkdir -p /rootfs \
+    && dnf -y --installroot=/rootfs --releasever=45 --setopt=install_weak_deps=False install \
+        bash coreutils util-linux e2fsprogs file file-libs 7zip rpm rpm2cpio \
+        dpkg msitools clamav ShellCheck strace bpftrace python3 curl \
+        ca-certificates gnupg2 osslsigncode \
+    && dnf clean all --installroot=/rootfs \
+    && install -D -m 0755 /tmp/zorva-analyzer-guest /rootfs/usr/libexec/zorva-analyzer-guest \
+    && mkdir -p /rootfs/usr/local/bin /tmp/yara-x \
+    && unzip -q /tmp/external/capa-v10.0.0-linux.zip -d /tmp/capa \
+    && install -m 0755 /tmp/capa/capa /rootfs/usr/local/bin/capa \
+    && unzip -q /tmp/external/floss-v3.2.0-linux.zip -d /tmp/floss \
+    && install -m 0755 /tmp/floss/floss /rootfs/usr/local/bin/floss \
+    && tar -xzf /tmp/external/yara-x-v1.25.0-x86_64-unknown-linux-gnu.tar.gz -C /tmp/yara-x \
+    && install -m 0755 /tmp/yara-x/yr /rootfs/usr/local/bin/yr \
+    && ln -s yr /rootfs/usr/local/bin/yara-x \
+    && pip3 install --no-cache-dir --root /rootfs --prefix /usr \
+        /tmp/external/unblob-26.11.26-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl \
+    && mkdir -p /rootfs/sbin /rootfs/proc /rootfs/sys /rootfs/dev \
+        /rootfs/run /rootfs/tmp /rootfs/work /rootfs/signatures \
+    && printf '%s\n' '#!/bin/sh' 'exec /usr/libexec/zorva-analyzer-guest --init' > /rootfs/sbin/zorva-init \
+    && chmod 0755 /rootfs/sbin/zorva-init \
+    && rpm --root /rootfs -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n' > /tmp/rpm-tools.tsv \
+    && python3 -c 'import json,sys; t={}; [t.setdefault(k,v) for k,v in (l.rstrip("\n").split("\t",1) for l in open(sys.argv[1], encoding="utf-8") if "\t" in l)]; open(sys.argv[2], "w", encoding="utf-8").write(json.dumps(t, indent=2, sort_keys=True) + "\n")' /tmp/rpm-tools.tsv /tmp/rpm-tools.json \
+    && truncate -s 430M /tmp/static-rootfs.ext4 \
+    && mkfs.ext4 -q -F -L zorva-static -d /rootfs /tmp/static-rootfs.ext4
+
+FROM scratch
+COPY --from=build /tmp/static-rootfs.ext4 /static-rootfs.ext4
+COPY --from=build /tmp/rpm-tools.json /rpm-tools.json
