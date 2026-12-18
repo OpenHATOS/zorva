@@ -127,7 +127,7 @@ The device identity and device key stay in protected storage that only SYSTEM, A
 - The live MSI and managed pilot records use commit `9efabbd`. The release tag points to a later commit, so run the [offline install check](/zorva/admin/windows-rollout/#before-the-pilot) on the release MSI before you use it.
 - Sleep and standby are not tested. The test virtual machine reports no supported standby state.
 - The tests used US and German regional settings with English display. Other display languages are not tested.
-- The live exception checks used Windows 11 Pro build 26300.9457 and the 0.2.0 test MSI. Suspended protection, another antivirus product and a required restart passed. The first denied probe returned Unknown. The corrected native reader returns Error, as the fixture expects. See the [test matrix](#test-matrix).
+- The live exception checks used Windows 11 Pro build 26300.9457 and the 0.2.0 test MSI. Suspended protection, another antivirus product and a required restart passed. The first denied probe returned Unknown. The corrected native probe returned denied in the VM; unit tests map that gap to Error. See the [test matrix](#test-matrix).
 - Mixed-version tests are not recorded.
 - Certificate renewal is not recorded as a separate test.
 - See the release verification record in [issue 67](https://github.com/OpenHATOS/zorva/issues/67).
@@ -155,7 +155,7 @@ The results come from the issue records. They describe tests run on disposable W
 | Suspended protection | Passed. The check failed and reported that protection of the system volume is suspended. | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Another antivirus product | Passed. Defender was in passive mode and the check stayed Unknown. | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Required restart | Passed. The check failed and reported that a restart is pending to finish installed updates. | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
-| Denied probe | Passed with the corrected native reader. The check returned Error and reported that Zorva lacks access to read the Windows edition and build. | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
+| Denied probe | Verified probe mapping with the corrected native reader. The probe returned denied in the VM, and unit tests map that gap to Error with the message "Zorva lacks access to read the Windows edition and build." | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Windows 10 22H2 and Enterprise editions | Not verified | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 49](https://github.com/OpenHATOS/zorva/issues/49) |
 | Sleep and standby | Not tested | [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Mixed-version tests and rollback to an earlier attested client | Not tested | None |

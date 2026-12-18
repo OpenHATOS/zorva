@@ -986,6 +986,42 @@ mod tests {
     }
 
     #[test]
+    fn a_denied_host_section_is_an_access_gap_and_error_verdict() {
+        struct SnapshotEvidence(NativeSnapshot);
+        impl crate::windows_baseline::WindowsEvidence for SnapshotEvidence {
+            fn host(&self) -> Probe<WindowsHost> {
+                self.0.host
+            }
+            fn firewall(&self) -> Probe<Vec<FirewallProfileState>> {
+                self.0.firewall.clone()
+            }
+            fn defender(&self) -> Probe<DefenderState> {
+                self.0.defender
+            }
+            fn disk(&self) -> Probe<DiskState> {
+                self.0.disk
+            }
+            fn update(&self) -> Probe<UpdateState> {
+                self.0.update
+            }
+        }
+        let text = r#"{"host":{"error":"denied"},"firewall":{"error":"denied"},"defender":{"error":"denied"},"disk":{"error":"denied"},"update":{"error":"denied"}}"#;
+        let snapshot = parse_snapshot(text);
+        assert_eq!(snapshot.host, Probe::Gap(EvidenceGap::AccessDenied));
+        let evidence = SnapshotEvidence(snapshot);
+        let verdict = crate::windows_baseline::evaluate_check(
+            zorva_core::windows_baseline::FIREWALL_ENABLED,
+            &evidence,
+        )
+        .expect("baseline check");
+        assert_eq!(verdict.status, zorva_core::CheckStatus::Error);
+        assert_eq!(
+            verdict.summary,
+            "Zorva lacks access to read the Windows edition and build."
+        );
+    }
+
+    #[test]
     fn a_null_signature_age_is_not_reported_and_not_zero() {
         let text = r#"{"host":{"edition_id":"Professional","installation_type":"Client","build":"22631"},"firewall":{"domain":true,"private":true,"public":true},"defender":{"mode":"Normal","realtime":true,"antivirus":true,"signature_age_days":null},"disk":{"protection_status":1,"conversion_status":1},"update":{"reboot_required":false,"last_search_utc":"2026-12-14T09:00:00Z"}}"#;
         let snapshot = parse_snapshot(text);

@@ -48,7 +48,7 @@ The full matrix is in [Windows support status and limits](/zorva/reference/windo
 | Suspended protection | Passed live on Windows 11 Pro build 26300.9457 with the 0.2.0 test MSI | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Another antivirus product | Passed live. Defender was in passive mode and the check stayed Unknown | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 | Required restart | Passed live. The check failed and reported that a restart is pending to finish installed updates | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
-| Denied probe | Passed with the corrected native reader. The check returned Error and reported that Zorva lacks access to read the Windows edition and build | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
+| Denied probe | Verified probe mapping with the corrected native reader. The probe returned denied in the VM, and unit tests map that gap to Error with the message "Zorva lacks access to read the Windows edition and build" | [Issue 47](https://github.com/OpenHATOS/zorva/issues/47), [Issue 65](https://github.com/OpenHATOS/zorva/issues/65) |
 
 ## Before the pilot
 
