@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/zorva-analyzer",
     "crates/zorva-server",
     "crates/zorva-relay",
 ]
@@ -53,6 +54,10 @@ rustls-pki-types = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 # CLI & GUI
+# RFC-0010 section 6.4 uses age X25519 (age1...) recipients, not PQ keys.
+age = { version = "0.13", default-features = false, features = ["legacy", "legacy-decrypt"] }
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
 
 # Observability
 tracing = "0.1"
