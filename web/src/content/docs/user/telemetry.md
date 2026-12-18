@@ -24,8 +24,9 @@ If the administrator enables system logs, the agent reads new system journal
 records. System logs can contain user names and file names. By default, the
 agent excludes user session logs. The administrator can enable them and can
 exclude specified system units. The agent does not send its own service logs.
-When user session logs are off, the agent omits records without a user ID
-unless they come from the kernel.
+When user session logs are off, the agent omits records from user sessions,
+even if the process has a system user ID. It also omits records without a
+user ID unless they come from the kernel.
 The agent truncates each log message to 8 KiB. It drops entries whose JSON
 representation is more than 1 MiB.
 

@@ -50,7 +50,8 @@ can read them but cannot save changes.
 
 System logs can contain user names and file names. The policy can exclude
 system units and user session logs. Device users can inspect the settings.
-When user session logs are off, the agent also omits unattributed records
+When user session logs are off, the agent omits records from user sessions,
+even if the process has a system user ID. It also omits unattributed records
 unless they come from the kernel.
 The agent omits its own service logs. On first start, it reads new records only.
 It can continue from its saved journal cursor after a restart. A policy change
