@@ -1,0 +1,45 @@
+# Guest kernel for the phase 2 static image. Build with rootless podman or
+# buildah from the server/deploy/analyzer-images directory context.
+FROM fedora:45 AS build
+
+ARG KERNEL_VERSION=6.18.68
+ARG KERNEL_SHA256=9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b
+ARG FIRECRACKER_REF=v1.19.0
+ARG FIRECRACKER_CI_CONFIG_SHA256=ba22401a0c7292a4c024ebcd10a562d4a1f1bfd2faed671406d3b159c0cf5215
+ARG FIRECRACKER_FTRACE_CONFIG_SHA256=d2c74ad3ed6890e31b0bdde3f44525293b1c08f48edfec35cedc7c9f6522e2ef
+ARG JOBS=4
+
+RUN dnf -y install \
+        bc bison ca-certificates curl diffutils dwarves \
+        elfutils-libelf-devel file findutils flex gcc git \
+        make openssl-devel perl tar xz \
+    && dnf clean all
+
+WORKDIR /src
+
+RUN curl -fsSLO "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz" \
+    && echo "${KERNEL_SHA256}  linux-${KERNEL_VERSION}.tar.xz" | sha256sum -c - \
+    && tar -xf "linux-${KERNEL_VERSION}.tar.xz"
+
+RUN curl -fsSL "https://raw.githubusercontent.com/firecracker-microvm/firecracker/${FIRECRACKER_REF}/resources/guest_configs/microvm-kernel-ci-x86_64-6.18.config" \
+        -o /src/firecracker.config \
+    && echo "${FIRECRACKER_CI_CONFIG_SHA256}  /src/firecracker.config" | sha256sum -c - \
+    && curl -fsSL "https://raw.githubusercontent.com/firecracker-microvm/firecracker/${FIRECRACKER_REF}/resources/guest_configs/ftrace.config" \
+        -o /src/ftrace.config \
+    && echo "${FIRECRACKER_FTRACE_CONFIG_SHA256}  /src/ftrace.config" | sha256sum -c -
+
+COPY kernel-zorva.fragment /src/kernel-zorva.fragment
+
+WORKDIR /src/linux-${KERNEL_VERSION}
+
+RUN cp /src/firecracker.config .config \
+    && scripts/kconfig/merge_config.sh -m -O . .config /src/ftrace.config /src/kernel-zorva.fragment \
+    && make olddefconfig \
+    && make -j"${JOBS}" vmlinux \
+    && strip --strip-debug vmlinux \
+    && readelf -S vmlinux | grep -q '\.BTF' \
+    && mkdir -p /out \
+    && cp vmlinux /out/vmlinux
+
+FROM scratch
+COPY --from=build /out/vmlinux /vmlinux
