@@ -1518,6 +1518,7 @@ pub(crate) async fn require_admin_session(
                 "/api/v1/auth/logout"
                     | "/api/v1/auth/passkey/register/start"
                     | "/api/v1/auth/passkey/register/finish"
+                    | "/api/v1/telemetry/browser"
             );
         if !self_service && !session.user.role.can_mutate() {
             return Err(ApiError::Forbidden(
@@ -2009,6 +2010,9 @@ const ROUTES: &[(&str, RouteZone)] = &[
     ("/api/v1/auth/oidc/callback", RouteZone::Auth),
     ("/api/v1/auth/me", RouteZone::Admin),
     ("/api/v1/telemetry/status", RouteZone::Admin),
+    ("/api/v1/telemetry/browser", RouteZone::Admin),
+    ("/api/v1/telemetry/browser/settings", RouteZone::Admin),
+    ("/api/v1/telemetry/browser/events", RouteZone::Admin),
     ("/api/v1/auth/logout", RouteZone::Admin),
     ("/api/v1/auth/passkey/register/start", RouteZone::Admin),
     ("/api/v1/auth/passkey/register/finish", RouteZone::Admin),

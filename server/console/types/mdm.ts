@@ -67,6 +67,56 @@ export interface TelemetryStatus {
   last_error: string | null
 }
 
+export interface LogSearchQuery {
+  text?: string
+  from?: string
+  to?: string
+  min_priority?: JournalPriority
+  unit?: string
+  limit?: number
+  cursor?: string | null
+}
+
+export interface LogRecord {
+  time: string
+  priority: string | null
+  unit: string | null
+  identifier: string | null
+  pid: string | null
+  message: string
+}
+
+export interface LogPage {
+  records: LogRecord[]
+  next_cursor: string | null
+}
+
+export interface BrowserTelemetrySettings {
+  enabled: boolean
+  updated_at: string | null
+  updated_by: string | null
+}
+
+export interface BrowserTelemetryEventView {
+  time: string
+  kind: string
+  message: string | null
+  route: string | null
+  method: string | null
+  status: number | null
+  duration_ms: number | null
+  request_id: string | null
+  name: string | null
+  value: number | null
+  unit: string | null
+  stack: string | null
+  build: string | null
+}
+
+export interface BrowserTelemetryEventsResponse {
+  events: BrowserTelemetryEventView[]
+}
+
 export interface DeviceSpec {
   telemetry?: TelemetryPolicy | null
   target_os_version: string | null

@@ -666,7 +666,7 @@ impl App {
                 } else {
                     "Security patches: No pending advisories reported".to_owned()
                 };
-            column![
+            let mut summary = column![
                 text(format!("Hostname: {}", status.device.hostname)),
                 text(format!("Device ID: {}", status.device.id)),
                 text(format!("Platform: {}", status.device.platform)),
@@ -688,7 +688,15 @@ impl App {
                 ),
                 text(security_line),
             ]
-            .spacing(6)
+            .spacing(6);
+            for line in telemetry_summary_lines(
+                status.device.spec.telemetry.as_ref(),
+                status.device.status.telemetry.as_ref(),
+                status.telemetry_spool_limit_bytes,
+            ) {
+                summary = summary.push(text(line));
+            }
+            summary
         } else {
             column![text("No status loaded yet.")]
         }
@@ -897,6 +905,105 @@ fn protection_with_guard(status: &zorva_core::protection::ServiceStatus) -> Stri
         status.protection_status,
         status.engine_health.execution_guard_summary()
     )
+}
+
+fn telemetry_summary_lines(
+    policy: Option<&zorva_core::TelemetryPolicy>,
+    runtime: Option<&zorva_core::TelemetryStatus>,
+    spool_limit: Option<u64>,
+) -> Vec<String> {
+    let configured = policy.is_some_and(|value| value.metrics.is_some() || value.logs.is_some());
+    if !configured {
+        return vec![
+            "Telemetry: off".to_owned(),
+            "User session logs: not sent".to_owned(),
+        ];
+    }
+    let mut lines = vec!["Telemetry: configured".to_owned()];
+    if let Some(policy) = policy {
+        let metrics = policy.metrics.as_ref().map_or_else(
+            || "off".to_owned(),
+            |metrics| format!("configured every {} s", metrics.interval_secs),
+        );
+        let metrics_running =
+            runtime.map_or(
+                "unknown",
+                |value| {
+                    if value.metrics_on { "yes" } else { "no" }
+                },
+            );
+        let logs = if policy.logs.is_some() {
+            "configured"
+        } else {
+            "off"
+        };
+        let logs_running =
+            runtime.map_or("unknown", |value| if value.logs_on { "yes" } else { "no" });
+        lines.push(format!(
+            "Telemetry: metrics {metrics}; running {metrics_running}; logs {logs} (running {logs_running})"
+        ));
+        if policy.metrics.is_some() {
+            lines.push(
+                "Collected metrics: CPU, memory, swap, disk use, load, network bytes, uptime"
+                    .to_owned(),
+            );
+        }
+        if let Some(logs) = &policy.logs {
+            let priority = format!("{:?}", logs.min_priority).to_ascii_lowercase();
+            lines.push(format!("Configured log priority: {priority} and higher"));
+            if !logs.exclude_units.is_empty() {
+                lines.push(format!("Excluded units: {}", logs.exclude_units.join(", ")));
+            }
+            let privacy = if logs.include_user_sessions {
+                "configured to include user sessions"
+            } else {
+                "not sent"
+            };
+            lines.push(format!("User session logs: {privacy}"));
+        } else {
+            lines.push("User session logs: not sent".to_owned());
+        }
+    }
+    if let Some(runtime) = runtime {
+        let last_upload = runtime
+            .last_upload_at
+            .map_or_else(|| "none reported".to_owned(), |time| time.to_string());
+        lines.push(format!("Last upload: {last_upload}"));
+        let waiting = match spool_limit {
+            Some(limit) => format!(
+                "Waiting to send: {} (limit {})",
+                format_bytes(runtime.spool_bytes),
+                format_bytes(limit)
+            ),
+            None => format!("Waiting to send: {}", format_bytes(runtime.spool_bytes)),
+        };
+        lines.push(waiting);
+        lines.push(format!(
+            "Telemetry queue: {} bytes; {} dropped records",
+            runtime.spool_bytes, runtime.dropped_records
+        ));
+        if let Some(error) = &runtime.last_error {
+            lines.push(format!("Last telemetry error: {error}"));
+        }
+    } else {
+        lines.push("Telemetry state: unavailable or not enrolled".to_owned());
+    }
+    lines
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut divisor = 1_u64;
+    let mut unit = 0;
+    while bytes / divisor >= 1024 && unit + 1 < UNITS.len() {
+        divisor *= 1024;
+        unit += 1;
+    }
+    let tenths = (u128::from(bytes) * 10 + u128::from(divisor) / 2) / u128::from(divisor);
+    format!("{}.{:01} {}", tenths / 10, tenths % 10, UNITS[unit])
 }
 
 fn usb_policy_summary(
@@ -1108,6 +1215,46 @@ mod tests {
         let lines = package_advisory_lines(&inventory).join("\n");
         assert!(lines.contains("unknown"));
         assert!(!lines.contains("FEDORA-2026-test"));
+    }
+
+    #[test]
+    fn telemetry_summary_shows_settings_upload_and_queue() {
+        let policy = zorva_core::TelemetryPolicy {
+            metrics: Some(zorva_core::MetricsPolicy { interval_secs: 60 }),
+            logs: Some(zorva_core::LogsPolicy {
+                min_priority: zorva_core::JournalPriority::Warning,
+                include_user_sessions: false,
+                exclude_units: vec!["noisy.service".into()],
+            }),
+        };
+        let runtime = zorva_core::TelemetryStatus {
+            metrics_on: true,
+            logs_on: true,
+            last_upload_at: Some(std::time::SystemTime::now().into()),
+            spool_bytes: 5 * 1024 * 1024,
+            dropped_records: 2,
+            last_error: Some("store unavailable".into()),
+        };
+        let lines = telemetry_summary_lines(Some(&policy), Some(&runtime), Some(64 * 1024 * 1024))
+            .join("\n");
+        assert!(lines.contains("Telemetry: configured"));
+        assert!(lines.contains("configured every 60 s; running yes"));
+        assert!(lines.contains("logs configured (running yes)"));
+        assert!(lines.contains("Configured log priority: warning and higher"));
+        assert!(lines.contains("Excluded units: noisy.service"));
+        assert!(lines.contains("User session logs: not sent"));
+        assert!(lines.contains("Last upload:"));
+        assert!(!lines.contains("Last upload: none reported"));
+        assert!(lines.contains("Waiting to send: 5.0 MiB (limit 64.0 MiB)"));
+        assert!(lines.contains("Telemetry queue: 5242880 bytes; 2 dropped records"));
+        assert!(lines.contains("Last telemetry error: store unavailable"));
+    }
+
+    #[test]
+    fn telemetry_summary_reports_disabled_state() {
+        let lines = telemetry_summary_lines(None, None, None).join("\n");
+        assert!(lines.contains("Telemetry: off"));
+        assert!(lines.contains("User session logs: not sent"));
     }
 
     #[test]
