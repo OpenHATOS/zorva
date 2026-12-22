@@ -8,6 +8,9 @@ const { updateDeepScanPolicy } = useMdmApi()
 
 const quarantined = ref<UploadMode>('off')
 const unknownPrograms = ref(false)
+const scripts = ref(false)
+const unknownScript = ref<NonNullable<DeepScanPolicy['unknown_script']>>('ask_user')
+const scriptWait = ref(300)
 const maxUpload = ref(200)
 const busy = ref(false)
 const failed = ref(false)
@@ -16,10 +19,16 @@ const message = ref('')
 watch(() => props.policy, (policy) => {
   quarantined.value = policy?.upload_quarantined ?? 'off'
   unknownPrograms.value = policy?.upload_unknown_executables ?? false
+  scripts.value = policy?.upload_scripts ?? false
+  unknownScript.value = policy?.unknown_script ?? 'ask_user'
+  scriptWait.value = policy?.script_verdict_wait_secs ?? 300
   maxUpload.value = policy?.max_upload_mib ?? 200
 }, { immediate: true, deep: true })
 
-const valid = computed(() => Number.isInteger(maxUpload.value) && maxUpload.value >= 1 && maxUpload.value <= 4096)
+const inRange = (value: number, max: number) => Number.isInteger(value) && value >= 1 && value <= max
+const validUpload = computed(() => inRange(maxUpload.value, 4096))
+const validWait = computed(() => inRange(scriptWait.value, 3600))
+const valid = computed(() => validUpload.value && validWait.value)
 
 async function save() {
   if (!props.canEdit || busy.value || !valid.value) return
@@ -32,6 +41,9 @@ async function save() {
       ...props.policy,
       upload_quarantined: quarantined.value,
       upload_unknown_executables: unknownPrograms.value,
+      upload_scripts: scripts.value,
+      unknown_script: unknownScript.value,
+      script_verdict_wait_secs: scriptWait.value,
       max_upload_mib: maxUpload.value,
     })
     message.value = 'Deep scan settings saved. The device gets them at its next sync.'
@@ -59,10 +71,22 @@ async function save() {
         </select>
       </label>
       <label><input v-model="unknownPrograms" type="checkbox"> Send unknown programs that start in a watched folder</label>
+      <label><input v-model="scripts" type="checkbox"> Send scripts that a user starts with <code>zorva-cli run-script</code></label>
+      <label>Script without a verdict
+        <select v-model="unknownScript">
+          <option value="allow">Start it</option>
+          <option value="ask_user">Ask the user</option>
+          <option value="block">Do not start it</option>
+        </select>
+      </label>
+      <label>Longest wait for a script verdict (seconds)
+        <input v-model.number="scriptWait" type="number" min="1" max="3600" step="1">
+      </label>
+      <p v-if="!validWait" class="error" role="alert">Use a whole number from 1 to 3600.</p>
       <label>Largest file (MiB)
         <input v-model.number="maxUpload" type="number" min="1" max="4096" step="1">
       </label>
-      <p v-if="!valid" class="error" role="alert">Use a whole number from 1 to 4096.</p>
+      <p v-if="!validUpload" class="error" role="alert">Use a whole number from 1 to 4096.</p>
       <button type="submit" :disabled="!valid">{{ busy ? 'Saving…' : 'Save deep scan settings' }}</button>
     </fieldset>
     <p v-if="!canEdit">Only an Owner or Admin can change these settings.</p>

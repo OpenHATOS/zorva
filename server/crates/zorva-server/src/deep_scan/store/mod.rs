@@ -15,11 +15,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zorva_core::DeviceId;
 use zorva_core::deep_scan::{
-    AnalysisJob, AnalysisReport, JobFailure, NetworkProfile, PRESIGN_TTL_SECS, Sha256Hex,
-    SubmissionRequest, SubmissionSource, Verdict,
+    AnalysisJob, AnalysisReport, JobFailure, NetworkProfile, PRESIGN_TTL_SECS, ScriptDownload,
+    Sha256Hex, StaticReport, SubmissionRequest, SubmissionSource, Verdict,
 };
 
 use crate::{ApiError, DeviceStore};
+
+/// Largest number of downloads that a device gets with a verdict.
+const MAX_DOWNLOADS: usize = 20;
 
 pub(crate) use lists::{
     ListedEntry, VerdictChange, VerdictOverride, delete_entry, list_document, list_entries,
@@ -502,6 +505,56 @@ pub(crate) async fn latest_verdict(
         DeviceStore::Postgres(pool) => postgres::latest_verdict(pool, tenant, sha256).await,
         DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.latest_verdict(tenant, sha256)),
     }
+}
+
+/// Returns the files that the latest run of a sample downloaded from the internet.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn script_downloads(
+    store: &DeviceStore,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+) -> Result<Vec<ScriptDownload>, ApiError> {
+    let report = match store {
+        DeviceStore::Postgres(pool) => postgres::latest_report(pool, tenant, sha256).await?,
+        DeviceStore::Memory(mem) => mem
+            .read()
+            .await
+            .deep_scan
+            .latest_report(tenant, sha256)
+            .cloned(),
+    };
+    Ok(report.map_or_else(Vec::new, |report| downloads(&report)))
+}
+
+fn downloads(report: &AnalysisReport) -> Vec<ScriptDownload> {
+    // A report from a failed or older analysis can have no dynamic run.
+    let run = StaticReport::deserialize(&report.details)
+        .ok()
+        .and_then(|details| details.dynamic);
+    // The analysis service makes the content of a simulated network itself.
+    let Some(run) = run.filter(|run| run.network_profile == "proxied") else {
+        return Vec::new();
+    };
+    let mut found: Vec<ScriptDownload> = Vec::new();
+    for request in run.requests {
+        let Some(sha256) = request.sha256 else {
+            continue;
+        };
+        let download = ScriptDownload {
+            url: request.url,
+            sha256,
+        };
+        if !found.contains(&download) {
+            found.push(download);
+        }
+        if found.len() == MAX_DOWNLOADS {
+            break;
+        }
+    }
+    found
 }
 
 /// Lists jobs, newest first.

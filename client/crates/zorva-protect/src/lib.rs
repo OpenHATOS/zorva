@@ -1060,12 +1060,26 @@ impl ServiceState {
         Ok(())
     }
 
+    /// Returns the entry of the hash lists that applies to a hash.
+    pub async fn hash_list_entry(
+        &self,
+        sha256: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<HashListEntry> {
+        let threats = self.threats.read().await;
+        threats.hash_lists().entry(sha256, now).cloned()
+    }
+
     /// Reads the local list files again and uses their changes.
     async fn reload_local_hash_lists(&self) {
         let dir = self.hash_list_dir.clone();
-        let Ok(entries) = tokio::task::spawn_blocking(move || read_local_lists(&dir)).await else {
-            return;
-        };
+        if let Ok(entries) = tokio::task::spawn_blocking(move || read_local_lists(&dir)).await {
+            self.set_local_hash_entries(entries).await;
+        }
+    }
+
+    /// Replaces the entries of the local list files.
+    pub async fn set_local_hash_entries(&self, entries: Vec<HashListEntry>) {
         let mut local = self.local_hash_entries.lock().await;
         if *local == entries {
             return;

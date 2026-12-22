@@ -345,9 +345,46 @@ impl Store {
     /// Returns an error if the database cannot be read.
     pub fn automatic_submissions_since(&self, since: DateTime<Utc>) -> Result<u32, StoreError> {
         self.count_deep_scan(
-            "requested = 0 AND submitted_at > ?1",
+            "requested = 0 AND source <> 'script' AND submitted_at > ?1",
             params![since.timestamp()],
         )
+    }
+
+    /// Counts the scripts that the agent submitted since a time.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be read.
+    pub fn script_submissions_since(&self, since: DateTime<Utc>) -> Result<u32, StoreError> {
+        self.count_deep_scan(
+            "source = 'script' AND submitted_at > ?1",
+            params![since.timestamp()],
+        )
+    }
+
+    /// Records a script that the agent submitted. The queue has no more work for it.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be changed.
+    pub fn record_script(&self, sample: &QueuedSample) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO deep_scan_queue (sha256, source, path, file_size, state, created_at,
+                 submitted_at, event_recorded, uploaded_at)
+             VALUES (?1, 'script', ?2, ?3, 'done', ?4, ?4, ?5, ?6)
+             ON CONFLICT(sha256) DO UPDATE SET path = ?2, created_at = ?4, submitted_at = ?4,
+                 event_recorded = ?5, uploaded_at = coalesce(?6, uploaded_at),
+                 state = 'done', error = NULL
+             WHERE source = 'script'",
+            params![
+                sample.sha256,
+                sample.path,
+                size_to_sql(sample.file_size),
+                sample.submitted_at.map(|time| time.timestamp()),
+                sample.event_recorded,
+                sample.uploaded_at.map(|time| time.timestamp()),
+            ],
+        )?;
+        Ok(())
     }
 
     /// Counts the entries that are not complete.

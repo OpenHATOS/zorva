@@ -6,6 +6,7 @@ members = [
     "crates/zorva-agent",
     "crates/zorva-mesh",
     "crates/zorva-cli",
+    "crates/zorva-script",
     "crates/zorva",
     "crates/eep-client",
     "crates/zorva-protect",
@@ -38,6 +39,7 @@ undocumented_unsafe_blocks = "warn"
 [workspace.dependencies]
 # Internal workspace crates
 zorva-core = { version = "0.2.0", path = "crates/zorva-core" }
+zorva-script = { version = "0.2.0", path = "crates/zorva-script" }
 zorva-mesh = { version = "0.2.0", path = "crates/zorva-mesh" }
 zorva-ipc = { version = "0.2.0", path = "crates/zorva-ipc" }
 

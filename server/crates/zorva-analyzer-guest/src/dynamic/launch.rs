@@ -3,10 +3,10 @@
 use std::io::Read as _;
 use std::path::Path;
 
+use zorva_script::interpreter::{MAX_FIRST_LINE, program, select};
+
 use super::results::SampleKind;
 use crate::protocol::DynamicRequest;
-
-const MAX_SHEBANG_BYTES: u64 = 256;
 
 /// Command for a sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,56 +53,20 @@ pub fn command(request: &DynamicRequest, path: &Path) -> Result<SampleCommand, S
     Ok(SampleCommand { argv, root })
 }
 
-/// Finds the interpreter in the job, then in the shebang line. `sh` is the
-/// default, as in `zorva-cli run-script`.
+/// Finds the interpreter in the job, then in the first line, as `zorva-cli run-script`.
 fn interpreter(from_job: Option<&str>, path: &Path) -> Result<Vec<String>, String> {
-    let argv: Vec<String> = match from_job {
-        Some(name) => {
-            // The value comes from the submitter, so it must be one program.
-            let valid = !name.is_empty()
-                && !name.starts_with('-')
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._+-/".contains(c));
-            if !valid {
-                return Err(format!("`{name}` is not an interpreter name"));
-            }
-            vec![name.to_owned()]
-        }
-        None => shebang(path)?.unwrap_or_else(|| vec!["sh".to_owned()]),
-    };
-    // `env` starts the program that its first argument names.
-    let program = match argv.as_slice() {
-        [env, name, ..] if env.ends_with("/env") && !name.starts_with('-') => name,
-        [program, ..] => program,
-        [] => return Err("the shebang line has no interpreter".to_owned()),
-    };
+    let mut start = Vec::new();
+    // `select` counts the bytes after `#!`.
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_FIRST_LINE as u64 + 2).read_to_end(&mut start))
+        .map_err(|error| format!("cannot read the sample: {error}"))?;
+    let argv = select(from_job, &start)?;
+    let program = program(&argv);
     if is_installed(program) {
         Ok(argv)
     } else {
         Err(format!("the VM has no interpreter `{program}`"))
     }
-}
-
-fn shebang(path: &Path) -> Result<Option<Vec<String>>, String> {
-    let mut start = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_SHEBANG_BYTES).read_to_end(&mut start))
-        .map_err(|error| format!("cannot read the sample: {error}"))?;
-    let Some(line) = start.strip_prefix(b"#!") else {
-        return Ok(None);
-    };
-    let line = line.split(|byte| *byte == b'\n').next().unwrap_or_default();
-    let line = String::from_utf8_lossy(line);
-    // The kernel gives all text after the program as one argument.
-    let mut words = line.trim().splitn(2, char::is_whitespace);
-    Ok(Some(
-        words
-            .by_ref()
-            .map(|word| word.trim().to_owned())
-            .filter(|word| !word.is_empty())
-            .collect(),
-    ))
 }
 
 fn is_installed(program: &str) -> bool {
@@ -212,5 +176,16 @@ mod tests {
             argv(SampleKind::Script, None, &option.0).unwrap(),
             ["/bin/bash", "-e", &path]
         );
+    }
+
+    /// `zorva-cli run-script` has the complete script in memory. Both must use the same program.
+    #[test]
+    fn a_long_first_line_gives_the_same_interpreter_as_the_command_line() {
+        for length in 250..262 {
+            let line = format!("#!/bin/sh {}", "x".repeat(length - 10));
+            let script = Script::new(&format!("{line}\necho\n"));
+            let expected = select(None, line.as_bytes()).unwrap();
+            assert_eq!(interpreter(None, &script.0).unwrap(), expected, "{length}");
+        }
     }
 }

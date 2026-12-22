@@ -7,6 +7,8 @@ mod ocsf_log;
 #[cfg(target_os = "linux")]
 mod proc_snapshot;
 #[cfg(target_os = "linux")]
+mod run_script;
+#[cfg(target_os = "linux")]
 pub mod triage;
 #[cfg(any(windows, test))]
 mod windows_enroll;
@@ -62,6 +64,12 @@ pub enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Download an install script one time, check it, and start it.
+    ///
+    /// The command compares the script with the hash lists. If the policy of an enrolled
+    /// computer permits it, the command also waits for an analysis by the server.
+    #[cfg(target_os = "linux")]
+    RunScript(run_script::RunScriptArgs),
     /// Inspect local protection or scan a file.
     Protect {
         /// Protection action.
@@ -491,6 +499,10 @@ pub enum CliError {
     #[error("{0}")]
     Firewall(String),
 
+    /// The script of `run-script` ended, or it did not start. The value is the exit code.
+    #[error("the script ended with exit code {0}")]
+    ScriptExit(u8),
+
     /// Failed to serialize JSON output.
     #[error("failed to format JSON output: {0}")]
     Json(#[from] serde_json::Error),
@@ -543,6 +555,10 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
         Command::Triage { output } => triage::collect(&client, output, cli.json).await,
         #[cfg(windows)]
         Command::Triage { output } => windows_triage::collect(output, cli.json).await,
+        #[cfg(target_os = "linux")]
+        Command::RunScript(args) => {
+            Err(CliError::ScriptExit(run_script::run(&client, args).await?))
+        }
         action @ (Command::Isolate | Command::Unisolate) => {
             run_isolation(&client, matches!(action, Command::Isolate), cli.json).await
         }

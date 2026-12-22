@@ -47,6 +47,8 @@ scenarios!(
     a_request_sample_needs_the_tenant_and_a_waiting_submission,
     a_device_can_start_its_own_upload_again,
     another_tenant_does_not_get_the_verdict_or_the_job,
+    the_verdict_of_a_script_names_its_downloads,
+    downloads_from_a_simulated_network_are_not_shown,
     entry_50001_is_refused,
 );
 
@@ -121,6 +123,17 @@ impl Env {
 
     /// Submits a hash, runs the analysis and stores a report with the verdict.
     async fn analysed(&self, tenant: Uuid, sha256: &Sha256Hex, verdict: Verdict) -> Uuid {
+        self.analysed_with(tenant, sha256, verdict, serde_json::Value::Null)
+            .await
+    }
+
+    async fn analysed_with(
+        &self,
+        tenant: Uuid,
+        sha256: &Sha256Hex,
+        verdict: Verdict,
+        details: serde_json::Value,
+    ) -> Uuid {
         let device = DeviceId::new();
         let BeginOutcome::NeedsUpload { submission_id } =
             self.begin(tenant, device, &request(sha256)).await
@@ -138,7 +151,7 @@ impl Env {
             rule_verdict: verdict,
             ai_verdict: None,
             summary: "test".into(),
-            details: serde_json::Value::Null,
+            details,
         };
         complete_job(&self.store, job_id, self.service, &report, self.now)
             .await
@@ -613,6 +626,69 @@ async fn postgres_two_changes_at_the_same_time_cannot_exceed_the_limit() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     first.commit().await.unwrap();
     assert!(matches!(second.await.unwrap(), Err(ApiError::Conflict(_))));
+}
+
+fn network_details(profile: &str, count: usize) -> serde_json::Value {
+    let mut requests: Vec<_> = (0..count)
+        .map(|n| {
+            serde_json::json!({ "method": "GET", "url": format!("https://example.org/{n}"),
+                "status": 200, "size": 1, "sha256": hash(n as u128) })
+        })
+        .collect();
+    // A request without content and a repeated request are not downloads.
+    requests.insert(
+        0,
+        serde_json::json!({ "method": "HEAD", "url": "https://example.org/", "status": 200,
+            "size": 0, "sha256": null }),
+    );
+    requests.insert(1, requests[1].clone());
+    serde_json::json!({ "dynamic": { "network_profile": profile, "requests": requests } })
+}
+
+async fn the_verdict_of_a_script_names_its_downloads(env: Env) {
+    let (tenant, other) = (env.tenant().await, env.tenant().await);
+    let script = hash(900);
+    env.analysed_with(
+        tenant,
+        &script,
+        Verdict::Clean,
+        network_details("proxied", 30),
+    )
+    .await;
+    let found = script_downloads(&env.store, tenant, &script).await.unwrap();
+    assert_eq!(found.len(), 20);
+    assert_eq!(found[0].url, "https://example.org/0");
+    assert_eq!(found[0].sha256, hash(0).as_str());
+    assert_eq!(found[1].url, "https://example.org/1");
+    assert_eq!(
+        script_downloads(&env.store, other, &script).await.unwrap(),
+        []
+    );
+    let without_run = hash(901);
+    env.analysed(tenant, &without_run, Verdict::Clean).await;
+    assert_eq!(
+        script_downloads(&env.store, tenant, &without_run)
+            .await
+            .unwrap(),
+        []
+    );
+}
+
+/// The analysis service makes the content of a simulated network.
+async fn downloads_from_a_simulated_network_are_not_shown(env: Env) {
+    let tenant = env.tenant().await;
+    let script = hash(902);
+    env.analysed_with(
+        tenant,
+        &script,
+        Verdict::Clean,
+        network_details("simulated", 2),
+    )
+    .await;
+    assert_eq!(
+        script_downloads(&env.store, tenant, &script).await.unwrap(),
+        []
+    );
 }
 
 /// Samples from before the migration have a different object key, so their jobs cannot end.

@@ -1,7 +1,6 @@
 //! Encryption of a sample and its upload to the object store.
 
-use std::fs::File;
-use std::io::{self, BufWriter, Read as _, Seek as _, Write};
+use std::io::{self, BufWriter, Seek as _, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -64,14 +63,13 @@ impl<W: Write> Write for HashWriter<W> {
     }
 }
 
-/// Encrypts `source` for the analysis services into a private file in `dir`.
+/// Encrypts `input` for the analysis services into a private file in `dir`.
 pub(super) fn encrypt(
-    source: &Path,
+    mut input: impl io::Read,
     sha256: &str,
     recipients: &[Recipient],
     dir: &Path,
 ) -> Result<EncryptedSample, UploadError> {
-    let mut input = File::open(source)?;
     let encryptor = age::Encryptor::with_recipients(
         recipients
             .iter()

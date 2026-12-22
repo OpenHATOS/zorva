@@ -52,6 +52,8 @@ windows-service.workspace = true
 nix = { workspace = true, features = ["fs", "user"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+http-body = "1"
 rusqlite.workspace = true
 prost.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

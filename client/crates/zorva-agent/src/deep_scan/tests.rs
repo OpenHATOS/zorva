@@ -24,36 +24,38 @@ use crate::tests::{sign_test_bundle, spawn_https_mock};
 const CONTENT: &[u8] = b"a strange program";
 
 /// A policy that replaces the active one.
-struct NewPolicy(Option<DeepScanPolicy>);
+pub(super) struct NewPolicy(pub(super) Option<DeepScanPolicy>);
 
 /// What the two mock services saw and what they must answer.
 #[derive(Default)]
-struct Seen {
-    submissions: Vec<Value>,
-    objects: Vec<(HeaderMap, Vec<u8>)>,
+pub(super) struct Seen {
+    pub(super) submissions: Vec<Value>,
+    pub(super) objects: Vec<(HeaderMap, Vec<u8>)>,
     confirmed: u32,
-    events_at_upload: Vec<usize>,
-    recipients: Vec<String>,
+    pub(super) events_at_upload: Vec<usize>,
+    pub(super) recipients: Vec<String>,
     /// Answers for the next submissions. Without one, the mock acts like the server.
-    answers: VecDeque<(StatusCode, Value)>,
-    put_status: Option<StatusCode>,
+    pub(super) answers: VecDeque<(StatusCode, Value)>,
+    pub(super) put_status: Option<StatusCode>,
     /// The policy that becomes active while the server handles a submission.
-    policy_after_submission: Option<NewPolicy>,
+    pub(super) policy_after_submission: Option<NewPolicy>,
+    /// Answer for a verdict request. Without one, the server has no verdict.
+    pub(super) verdict: Option<Value>,
 }
 
 #[derive(Clone)]
-struct Mock {
+pub(super) struct Mock {
     seen: Arc<Mutex<Seen>>,
     bucket: String,
     store: Store,
     device: Arc<Mutex<Option<ServiceState>>>,
 }
 
-struct Fixture {
-    dir: tempfile::TempDir,
-    mock: Mock,
-    state: ServiceState,
-    identity: age::x25519::Identity,
+pub(super) struct Fixture {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) mock: Mock,
+    pub(super) state: ServiceState,
+    pub(super) identity: age::x25519::Identity,
     config: ServiceConfig,
     now: DateTime<Utc>,
 }
@@ -95,7 +97,7 @@ async fn store_object(State(mock): State<Mock>, headers: HeaderMap, body: Bytes)
     seen.put_status.unwrap_or(StatusCode::OK)
 }
 
-fn upload_events(store: &Store) -> usize {
+pub(super) fn upload_events(store: &Store) -> usize {
     store
         .list_events(1000)
         .unwrap_or_default()
@@ -113,7 +115,7 @@ fn policy(upload_quarantined: UploadMode, upload_unknown_executables: bool) -> D
 }
 
 #[expect(deprecated, reason = "analysis services use X25519 keys")]
-async fn fixture(policy: Option<DeepScanPolicy>) -> Fixture {
+pub(super) async fn fixture(policy: Option<DeepScanPolicy>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("agent.db")).unwrap();
     let identity = age::x25519::Identity::generate();
@@ -130,6 +132,7 @@ async fn fixture(policy: Option<DeepScanPolicy>) -> Fixture {
         };
         let bucket = Router::new()
             .route("/object", put(store_object))
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(mock.clone());
         tokio::spawn(async move { axum::serve(listener, bucket).await });
         mock
@@ -145,6 +148,13 @@ async fn fixture(policy: Option<DeepScanPolicy>) -> Fixture {
                         .map(|key| json!({"service_id": Uuid::nil(), "name": "a", "age_recipient": key}))
                         .collect::<Vec<_>>(),
                 )
+            }),
+        )
+        .route(
+            "/api/v1/deep-scan/verdicts/{sha256}",
+            get(|State(mock): State<Mock>| async move {
+                let verdict = mock.seen.lock().unwrap().verdict.clone();
+                verdict.map(Json).ok_or(StatusCode::NOT_FOUND)
             }),
         )
         .route("/api/v1/deep-scan/submissions", post(submit))
@@ -207,12 +217,12 @@ async fn enrolled_state(
 }
 
 impl Fixture {
-    fn store(&self) -> &Store {
+    pub(super) fn store(&self) -> &Store {
         &self.mock.store
     }
 
     /// Puts a file into the quarantine records and returns its hash.
-    fn quarantine(&self, content: &[u8]) -> String {
+    pub(super) fn quarantine(&self, content: &[u8]) -> String {
         let sha256 = hex::encode(Sha256::digest(content));
         let vault = self.dir.path().join(format!("{sha256}.quar"));
         std::fs::write(&vault, content).unwrap();
@@ -230,24 +240,24 @@ impl Fixture {
         sha256
     }
 
-    async fn run_after(&mut self, minutes: i64) {
+    pub(super) async fn run_after(&mut self, minutes: i64) {
         self.now += Duration::minutes(minutes);
         run_once(&self.state, self.now).await;
     }
 
-    async fn set_policy(&self, policy: Option<DeepScanPolicy>) {
+    pub(super) async fn set_policy(&self, policy: Option<DeepScanPolicy>) {
         self.state.inner.write().await.device.spec.deep_scan = policy;
     }
 
-    fn entry(&self, sha256: &str) -> QueuedSample {
+    pub(super) fn entry(&self, sha256: &str) -> QueuedSample {
         self.store().deep_scan_entry(sha256).unwrap().unwrap()
     }
 
-    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+    pub(super) fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
         self.mock.seen.lock().unwrap()
     }
 
-    fn counts(&self) -> (usize, usize) {
+    pub(super) fn counts(&self) -> (usize, usize) {
         let seen = self.seen();
         (seen.submissions.len(), seen.objects.len())
     }

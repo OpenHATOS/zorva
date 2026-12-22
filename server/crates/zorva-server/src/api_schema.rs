@@ -1155,6 +1155,8 @@ pub(crate) struct SyncDeepScanPolicySchema {
     upload_unknown_executables: Option<bool>,
     /// The default is 200.
     max_upload_mib: Option<u32>,
+    /// Permits the upload of scripts that `zorva-cli run-script` checks. The default is `false`.
+    upload_scripts: Option<bool>,
     /// `allow`, `ask_user` or `block`. The default is `ask_user`.
     unknown_script: Option<String>,
     /// The default is 300.

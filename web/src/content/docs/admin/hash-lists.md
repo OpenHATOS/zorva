@@ -26,6 +26,7 @@ The agent applies the lists at these times:
 | A download completes | The file goes into quarantine. | `ZORVA_PROTECTION_WATCH_DIRS` contains the folder. |
 | A program starts | The program does not start, and the file goes into quarantine. | On-access scans are on, and a watched folder contains the program. |
 | You run `zorva-cli protect scan` | The scan reports a threat. | None |
+| You run `zorva-cli run-script` | The script does not start. | None |
 
 :::caution
 A `deny` entry does not stop a program outside the watched folders. If on-access

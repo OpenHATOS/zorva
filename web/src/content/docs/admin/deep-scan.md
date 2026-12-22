@@ -203,6 +203,9 @@ and the signed policy permits it. The policy has these values:
 |---|---|---|
 | `upload_quarantined` | `off`: the device sends nothing. `ask_admin`: the device sends the hash, the size and the path of a quarantined file. It sends the file after an administrator requests it. `auto`: the device sends each quarantined file. | `off` |
 | `upload_unknown_executables` | `true`: the device sends a program that starts in a watched folder, if no RPM package owns it and it is on no hash list. This needs on-access scans. | `false` |
+| `upload_scripts` | `true`: the device sends a script that a user starts with `zorva-cli run-script`, if it is on no hash list. | `false` |
+| `unknown_script` | What `zorva-cli run-script` does with a script that is on no list and has no verdict. `allow`: start it. `ask_user`: ask the user. `block`: do not start it. | `ask_user` |
+| `script_verdict_wait_secs` | Longest time that `zorva-cli run-script` waits for a verdict, from 1 to 3600 seconds. | `300` |
 | `max_upload_mib` | Largest file that the device sends. | `200` |
 
 To change these values for a device, open the device in the console and go to
@@ -218,11 +221,40 @@ These rules always apply:
   the upload starts. If it cannot record the event, it does not send the file.
 - The device examines the policy again immediately before the upload.
 - The device sends no more than 20 files or hashes in one hour. A file that an
-  administrator requested does not count.
+  administrator requested does not count. Scripts have their own limit of 20 in
+  one hour.
 - If the server is not available, the files wait. If an upload fails, the device
   tries again after 1, 5 and 30 minutes, and then stops.
 - If you turn a setting on, the device does not send files from before the
   change. In quarantine, an administrator can still request them.
+
+## Check install scripts
+
+Many installers tell the user to start a script with `curl … | sh`. Tell your
+users to use `zorva-cli run-script <address>` as an alternative. The command
+downloads the script one time, checks it and starts the same bytes. See
+[Check an install script](/zorva/user/run-script/) for the steps of the user.
+
+- To get a verdict for each unknown script, set `upload_scripts` to `true`. The
+  analysis downloads the files that the script asks for, and shows them to the
+  user.
+- To permit only known scripts, also set `unknown_script` to `block`. A script
+  then starts only if it is on an `allow` list or has the verdict `clean`.
+- With `unknown_script` set to `allow`, the command still asks the user when the
+  verdict is `suspicious`.
+- The verdict is for the interpreter in the first line of the script, or for
+  `sh`. If a user selects a different one with `--shell`, a good result does not
+  apply.
+- To permit or block one script on all devices, add its SHA-256 hash to the
+  [hash list](/zorva/admin/hash-lists/).
+
+:::caution
+The policy applies to `zorva-cli run-script` only. It does not stop a user who
+starts a script with `sh` or `curl … | sh`.
+:::
+
+The server stores the address of the script without its user name, password,
+query and fragment, because these parts can contain secrets.
 
 ## Request a file from a device
 

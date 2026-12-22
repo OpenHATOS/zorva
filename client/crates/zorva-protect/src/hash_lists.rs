@@ -99,14 +99,20 @@ impl HashLists {
         lists
     }
 
-    /// Returns the decision for a file at a time.
+    /// Returns the entry that applies to a file at a time.
     #[must_use]
-    pub fn decide(&self, sha256: &str, now: DateTime<Utc>) -> ListDecision {
+    pub fn entry(&self, sha256: &str, now: DateTime<Utc>) -> Option<&HashListEntry> {
         self.entries
             .get(sha256)
             .into_iter()
             .flatten()
             .find(|entry| entry.expires_at.is_none_or(|end| now < end))
+    }
+
+    /// Returns the decision for a file at a time.
+    #[must_use]
+    pub fn decide(&self, sha256: &str, now: DateTime<Utc>) -> ListDecision {
+        self.entry(sha256, now)
             .map_or(ListDecision::None, |entry| match entry.kind {
                 ListKind::Deny => ListDecision::Deny(entry.source),
                 ListKind::Allow => ListDecision::Allow(entry.source),

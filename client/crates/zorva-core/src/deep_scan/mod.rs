@@ -240,6 +240,8 @@ pub struct DeepScanPolicy {
     pub upload_quarantined: UploadMode,
     /// Upload of executable files that no package owns and that are on no list.
     pub upload_unknown_executables: bool,
+    /// Upload of scripts that `zorva-cli run-script` checks and that are on no list.
+    pub upload_scripts: bool,
     /// Largest file that the agent uploads, in MiB.
     pub max_upload_mib: u32,
     /// Action for a script that is on no list.
@@ -253,6 +255,7 @@ impl Default for DeepScanPolicy {
         Self {
             upload_quarantined: UploadMode::Off,
             upload_unknown_executables: false,
+            upload_scripts: false,
             max_upload_mib: 200,
             unknown_script: UnknownScriptAction::AskUser,
             script_verdict_wait_secs: 300,
@@ -292,6 +295,18 @@ pub struct VerdictResponse {
     pub verdict: Verdict,
     /// Identifier of the latest report.
     pub report_id: Uuid,
+    /// Files that a script downloaded in the analysis. An older server does not send them.
+    #[serde(default)]
+    pub downloads: Vec<ScriptDownload>,
+}
+
+/// A file that a script downloaded in the analysis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDownload {
+    /// Address of the file.
+    pub url: String,
+    /// SHA-256 of the file.
+    pub sha256: String,
 }
 
 /// Response to a submission request.
@@ -872,6 +887,20 @@ mod tests {
             serde_json::to_value(&r).unwrap(),
             serde_json::json!({"status": "pending", "submission_id": Uuid::nil()})
         );
+    }
+
+    #[test]
+    fn a_policy_from_before_run_script_permits_no_script_upload() {
+        let policy: DeepScanPolicy =
+            serde_json::from_str(r#"{"upload_quarantined":"auto","unknown_script":"allow"}"#)
+                .unwrap();
+        assert!(!policy.upload_scripts);
+        let old: VerdictResponse = serde_json::from_str(&format!(
+            r#"{{"verdict":"clean","report_id":"{}"}}"#,
+            Uuid::nil()
+        ))
+        .unwrap();
+        assert_eq!(old.downloads, []);
     }
 
     #[test]

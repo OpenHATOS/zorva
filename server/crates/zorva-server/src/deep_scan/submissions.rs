@@ -140,6 +140,15 @@ pub(crate) struct VerdictResponseSchema {
     verdict: VerdictSchema,
     #[schema(format = "uuid")]
     report_id: String,
+    downloads: Vec<ScriptDownloadSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes a file that a script downloaded")]
+pub(crate) struct ScriptDownloadSchema {
+    url: String,
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    sha256: String,
 }
 
 /// Query of the device verdict route.
@@ -257,8 +266,11 @@ pub(crate) async fn submit_from_device(
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
     body: Bytes,
 ) -> Result<Json<SubmissionResponse>, ApiError> {
-    let submission: DeviceSubmission = parse_body(&body)?;
+    let mut submission: DeviceSubmission = parse_body(&body)?;
     require_device_tls_identity(&state.store, submission.device_id, peer).await?;
+    // The verdict is for all users of the organization. One user must not select a program
+    // that does nothing with the script.
+    submission.request.interpreter = None;
     let tenant = device_tenant(&state, submission.device_id).await?;
     let submitter = Submitter::Device(submission.device_id);
     Ok(Json(
@@ -328,10 +340,23 @@ pub(crate) async fn verdict_for_device(
         .map_err(|error: DeepScanError| ApiError::BadRequest(error.to_string()))?;
     require_device_tls_identity(&state.store, query.device_id, peer).await?;
     let tenant = device_tenant(&state, query.device_id).await?;
-    let (report_id, verdict) = store::latest_verdict(&state.store, tenant, &sha256)
+    verdict_of(&state, tenant, &sha256).await.map(Json)
+}
+
+/// Returns the verdict of a tenant for a hash, with the downloads of a script.
+pub(super) async fn verdict_of(
+    state: &AppState,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+) -> Result<VerdictResponse, ApiError> {
+    let (report_id, verdict) = store::latest_verdict(&state.store, tenant, sha256)
         .await?
         .ok_or_else(|| ApiError::NotFound("no verdict for this hash".to_owned()))?;
-    Ok(Json(VerdictResponse { verdict, report_id }))
+    Ok(VerdictResponse {
+        verdict,
+        report_id,
+        downloads: store::script_downloads(&state.store, tenant, sha256).await?,
+    })
 }
 
 /// Accepts a deep scan submission from an administrator (Admin or Owner).
@@ -414,7 +439,7 @@ mod tests {
     use tower::ServiceExt as _;
     use utoipa::OpenApi as _;
     use zorva_core::AdminRole;
-    use zorva_core::deep_scan::{NetworkProfile, SubmissionSource, Verdict};
+    use zorva_core::deep_scan::{NetworkProfile, ScriptDownload, SubmissionSource, Verdict};
 
     use super::*;
     use crate::deep_scan::config::DeepScanConfig;
@@ -514,6 +539,45 @@ mod tests {
         assert!(upload.url.contains(
             "X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bx-amz-checksum-sha256"
         ));
+    }
+
+    /// The verdict is for all users of the organization. With a harmless interpreter, one user
+    /// could make a `clean` verdict for a bad script.
+    #[tokio::test]
+    async fn a_device_cannot_select_the_interpreter() {
+        let state = AppState::default().with_deep_scan(config());
+        let app = build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        let peer = enroll_test_peer(&app, device, "deep-scan-host").await;
+        let mut request = submission(SubmissionSource::Script);
+        request.interpreter = Some("true".to_owned());
+        let response = post_json_with_peer(
+            &app,
+            "/api/v1/deep-scan/submissions",
+            &DeviceSubmission {
+                device_id: device,
+                request,
+            },
+            Some(peer.clone()),
+        )
+        .await;
+        let SubmissionResponse::Upload { submission_id, .. } = body_json(response).await else {
+            panic!("expected an upload response");
+        };
+        let response = post_json_with_peer(
+            &app,
+            &format!("/api/v1/deep-scan/submissions/{submission_id}/uploaded"),
+            &DeviceUploaded { device_id: device },
+            Some(peer),
+        )
+        .await;
+        let uploaded: UploadedResponse = body_json(response).await;
+        let job = store::lease_job(&state.store, Uuid::new_v4(), Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.job_id, uploaded.job_id);
+        assert_eq!(job.interpreter, None);
     }
 
     #[tokio::test]
@@ -824,7 +888,10 @@ mod tests {
                 rule_verdict: Verdict::Malicious,
                 ai_verdict: None,
                 summary: "drops a miner".into(),
-                details: serde_json::json!({}),
+                details: serde_json::json!({ "dynamic": { "network_profile": "proxied", "requests": [
+                    { "method": "GET", "url": "https://example.org/tool", "status": 200, "size": 9,
+                      "sha256": "b".repeat(64) }
+                ] } }),
             },
             now,
         )
@@ -836,7 +903,11 @@ mod tests {
             body_json::<VerdictResponse>(response).await,
             VerdictResponse {
                 verdict: Verdict::Malicious,
-                report_id
+                report_id,
+                downloads: vec![ScriptDownload {
+                    url: "https://example.org/tool".into(),
+                    sha256: "b".repeat(64),
+                }],
             }
         );
     }
@@ -869,6 +940,7 @@ mod tests {
         let verdict = serde_json::to_value(VerdictResponse {
             verdict: Verdict::Clean,
             report_id: Uuid::nil(),
+            downloads: Vec::new(),
         })
         .unwrap();
         assert_eq!(keys("VerdictResponseSchema"), wire_keys(&verdict));

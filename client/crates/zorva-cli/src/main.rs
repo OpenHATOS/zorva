@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use std::process::ExitCode;
-use zorva_cli::{Cli, run};
+use zorva_cli::{Cli, CliError, run};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -12,6 +12,8 @@ async fn main() -> ExitCode {
             println!("{output}");
             ExitCode::SUCCESS
         }
+        // The script gave its own messages.
+        Err(CliError::ScriptExit(code)) => ExitCode::from(code),
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
