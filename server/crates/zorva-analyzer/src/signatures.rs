@@ -16,6 +16,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -39,6 +40,7 @@ const MAX_NAME_CHARS: usize = 40;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(5);
 const FRESHCLAM_TIMEOUT: Duration = Duration::from_mins(30);
 const MKFS_TIMEOUT: Duration = Duration::from_mins(5);
+const MAX_REDIRECTS: usize = 10;
 const BLOCK_BYTES: u64 = 4096;
 /// Free space for the file system structures.
 const MARGIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -161,6 +163,32 @@ pub struct SignaturesImage {
     pub yara_incomplete: bool,
 }
 
+/// Signatures in the disk image. The files in `signatures.dir` can be newer.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Contents {
+    clamav: bool,
+    yara: bool,
+    /// Names of the sources with downloaded rules.
+    downloaded: BTreeSet<String>,
+}
+
+impl Contents {
+    /// Reads the files that go into the disk image.
+    fn of(staging: &Path) -> Self {
+        let yara = staging.join(YARA_DIR);
+        Self {
+            clamav: has_database(&staging.join(CLAMAV_DIR)),
+            yara: files_below(&yara).next().is_some(),
+            downloaded: files_below(&yara)
+                .filter_map(|path| {
+                    let source = path.strip_prefix(&yara).ok()?.parent()?.to_str()?;
+                    (path.file_name()? == DOWNLOADED_RULES).then(|| source.to_owned())
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Manages the signature files and their disk image.
 #[derive(Debug)]
 pub struct Signatures {
@@ -180,6 +208,13 @@ impl Signatures {
     pub fn new(config: SignaturesConfig, tools: SignatureTools) -> Result<Self, SignatureError> {
         let http = reqwest::Client::builder()
             .timeout(DOWNLOAD_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if redirect_is_permitted(attempt.previous(), attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("the redirect is not permitted")
+                }
+            }))
             .user_agent(concat!("zorva-analyzer/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| SignatureError::Update(vec![error.to_string()]))?;
@@ -212,6 +247,33 @@ impl Signatures {
         self.config.image_path.with_extension("updated")
     }
 
+    /// File with the [`Contents`] of the disk image.
+    fn contents_path(&self) -> PathBuf {
+        self.config.image_path.with_extension("contents")
+    }
+
+    fn contents(&self) -> Option<Contents> {
+        if !self.config.image_path.exists() {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(self.contents_path()).ok()?).ok()
+    }
+
+    /// Waits until no other process changes the files. The lock ends when the file closes.
+    async fn lock_files(&self) -> Result<fs::File, SignatureError> {
+        let path = self.config.image_path.with_extension("lock");
+        if let Some(parent) = path.parent() {
+            create_dir(parent)?;
+        }
+        tokio::task::spawn_blocking(move || {
+            fs::File::create(&path)
+                .and_then(|file| file.lock().map(|()| file))
+                .map_err(|error| io_error(&path, error))
+        })
+        .await
+        .map_err(|error| SignatureError::Update(vec![error.to_string()]))?
+    }
+
     /// Configured rule sources with different names.
     fn sources(&self) -> Vec<(&str, Result<RuleSource, String>)> {
         let mut names = BTreeSet::new();
@@ -241,6 +303,7 @@ impl Signatures {
     /// sources are updated.
     pub async fn update(&self) -> Result<(), SignatureError> {
         let _guard = self.lock.lock().await;
+        let _file = self.lock_files().await?;
         create_dir(&self.config.dir)?;
         let mut errors = Vec::new();
         let mut updated = false;
@@ -264,7 +327,7 @@ impl Signatures {
             }
         }
         updated |= self.remove_old_rules(&names)?;
-        if updated || !self.config.image_path.exists() {
+        if updated || self.contents().is_none() {
             self.build_image().await?;
         }
         if errors.is_empty() {
@@ -282,24 +345,26 @@ impl Signatures {
     ///
     /// Returns [`SignatureError`] when the image cannot be built.
     pub async fn image(&self) -> Result<SignaturesImage, SignatureError> {
-        if !self.config.image_path.exists() {
+        let contents = if let Some(contents) = self.contents() {
+            contents
+        } else {
             let _guard = self.lock.lock().await;
-            if !self.config.image_path.exists() {
+            let _file = self.lock_files().await?;
+            if let Some(contents) = self.contents() {
+                contents
+            } else {
                 create_dir(&self.config.dir)?;
-                self.build_image().await?;
+                self.build_image().await?
             }
-        }
+        };
         Ok(SignaturesImage {
             path: self.config.image_path.clone(),
-            has_clamav: has_database(&self.config.dir.join(CLAMAV_DIR)),
-            has_yara: files_below(&self.config.dir.join(YARA_DIR))
-                .next()
-                .is_some(),
+            has_clamav: contents.clamav,
+            has_yara: contents.yara,
             yara_incomplete: self.sources().iter().any(|(_, source)| {
-                source.as_ref().map_or(true, |source| {
-                    let dir = self.config.dir.join(YARA_DIR).join(&source.name);
-                    !dir.join(DOWNLOADED_RULES).exists()
-                })
+                source
+                    .as_ref()
+                    .map_or(true, |source| !contents.downloaded.contains(&source.name))
             }),
         })
     }
@@ -410,11 +475,11 @@ impl Signatures {
         Ok(removed)
     }
 
-    async fn build_image(&self) -> Result<(), SignatureError> {
+    async fn build_image(&self) -> Result<Contents, SignatureError> {
         let staging = self.config.dir.join(STAGING_DIR);
         let source = self.config.dir.clone();
         let target = staging.clone();
-        let size = tokio::task::spawn_blocking(move || {
+        let (size, contents) = tokio::task::spawn_blocking(move || {
             remove_dir(&target)?;
             for name in [CLAMAV_DIR, YARA_DIR, KEYS_DIR] {
                 create_dir(&target.join(name))?;
@@ -422,7 +487,7 @@ impl Signatures {
                     copy_tree(&source.join(name), &target.join(name))?;
                 }
             }
-            Ok(image_size(&target))
+            Ok((image_size(&target), Contents::of(&target)))
         })
         .await
         .map_err(|error| SignatureError::Update(vec![error.to_string()]))??;
@@ -455,9 +520,28 @@ impl Signatures {
         // The VM monitor process reads the file with its own UID.
         fs::set_permissions(&temp, fs::Permissions::from_mode(0o444))
             .map_err(|error| io_error(&temp, error))?;
+        // A crash after this step leaves no contents, so the next start builds the image again.
+        let contents_path = self.contents_path();
+        match fs::remove_file(&contents_path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(io_error(&contents_path, error));
+            }
+            _ => {}
+        }
         // Running VMs keep the old file.
-        fs::rename(&temp, image).map_err(|error| io_error(image, error))
+        fs::rename(&temp, image).map_err(|error| io_error(image, error))?;
+        let text = serde_json::to_vec(&contents)
+            .map_err(|error| SignatureError::Update(vec![error.to_string()]))?;
+        fs::write(&contents_path, text).map_err(|error| io_error(&contents_path, error))?;
+        Ok(contents)
     }
+}
+
+/// Tells if a download can follow a redirect. A source with HTTPS can have no hash, so
+/// each later address must have HTTPS too.
+fn redirect_is_permitted(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    let was_secure = previous.iter().any(|url| url.scheme() == "https");
+    previous.len() <= MAX_REDIRECTS && (!was_secure || next.scheme() == "https")
 }
 
 async fn run_program(
@@ -547,5 +631,27 @@ fn io_error(path: &Path, source: io::Error) -> SignatureError {
     SignatureError::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redirect_cannot_go_from_https_to_http() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        let (secure, plain) = (url("https://a.example/r"), url("http://b.example/r"));
+        assert!(redirect_is_permitted(
+            std::slice::from_ref(&secure),
+            &url("https://b.example/r")
+        ));
+        assert!(!redirect_is_permitted(
+            std::slice::from_ref(&secure),
+            &plain
+        ));
+        // This source has a hash.
+        assert!(redirect_is_permitted(std::slice::from_ref(&plain), &plain));
+        assert!(!redirect_is_permitted(&vec![secure.clone(); 11], &secure));
     }
 }

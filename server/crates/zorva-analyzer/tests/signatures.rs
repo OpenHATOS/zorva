@@ -25,6 +25,7 @@ echo "$$" > "$dir/daily.cvd"
 struct Fixture {
     root: PathBuf,
     yara_urls: Vec<String>,
+    mkfs: PathBuf,
 }
 
 impl Drop for Fixture {
@@ -40,6 +41,7 @@ impl Fixture {
         let fixture = Self {
             root,
             yara_urls: vec![],
+            mkfs: SignatureTools::default().mkfs,
         };
         fixture.freshclam(FRESHCLAM);
         fixture
@@ -63,7 +65,7 @@ impl Fixture {
         .unwrap();
         let tools = SignatureTools {
             freshclam: self.path("freshclam"),
-            ..SignatureTools::default()
+            mkfs: self.mkfs.clone(),
         };
         Signatures::new(config.signatures, tools).unwrap()
     }
@@ -195,6 +197,38 @@ async fn signatures_with_one_bad_source_update_the_other_sources() {
     assert!(image.has_clamav && !image.has_yara);
     assert!(image.yara_incomplete);
     assert!(signatures.is_stale(), "the next check must try again");
+}
+
+/// The guest reads the disk image, so new downloads do not count before they are in it.
+#[tokio::test]
+async fn signatures_that_are_not_in_the_image_are_missing() {
+    let mut fixture = Fixture::new();
+    fixture.signatures().image().await.unwrap();
+    let origin = serve(RULE).await;
+    fixture.yara_urls = vec![format!("{origin}/good.yar#sha256={RULE_SHA256}")];
+    let mkfs = std::mem::replace(&mut fixture.mkfs, "false".into());
+    fixture.signatures().update().await.unwrap_err();
+    let image = fixture.signatures().image().await.unwrap();
+    assert!(!image.has_clamav && !image.has_yara && image.yara_incomplete);
+
+    fixture.mkfs = mkfs;
+    fixture.signatures().update().await.unwrap();
+    let image = fixture.signatures().image().await.unwrap();
+    assert!(image.has_clamav && image.has_yara && !image.yara_incomplete);
+}
+
+/// The service and the manual command can update at the same time.
+#[tokio::test]
+async fn signatures_updates_of_two_processes_do_not_overlap() {
+    let fixture = Fixture::new();
+    fixture.freshclam(&FRESHCLAM.replace(
+        "grep -q",
+        "mkdir \"$(dirname \"$0\")/busy\" || exit 8\nsleep 0.3\nrmdir \"$(dirname \"$0\")/busy\"\ngrep -q",
+    ));
+    let (service, command) = (fixture.signatures(), fixture.signatures());
+    let (service, command) = tokio::join!(service.update(), command.update());
+    service.unwrap();
+    command.unwrap();
 }
 
 #[tokio::test]

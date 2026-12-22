@@ -257,6 +257,8 @@ journalctl -u zorva-analyzer
 | `cannot open /dev/kvm` | Turn on virtualization in the firmware, and load the KVM module. |
 | `must have the same version` | Install `firecracker` and `jailer` from the same release. |
 | `the state directory path is too long` | Use a shorter `server.state_dir`. |
+| `another process uses the state directory` | Stop the other `zorva-analyzer run` process. Only one service can use a state directory. |
+| `Read-only file system` for your own `server.state_dir` | The systemd unit permits write access only to `/var/lib/zorva-analyzer`. Enter `sudo systemctl edit zorva-analyzer`, and add the lines `[Service]` and `ReadWritePaths=/your/directory`. |
 | `signatures.missing` in the report | Run `zorva-analyzer signatures update` and correct the error that it shows. |
 | `the run did not finish in ... seconds` | Increase `sandbox.run_time_limit_secs`. |
 | `the VM stopped without a result` | Increase `sandbox.vm_memory_mib`. |

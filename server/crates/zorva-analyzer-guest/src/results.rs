@@ -57,7 +57,11 @@ impl StaticRunResult {
             |result| result.floss = None,
             |result| result.shellcheck.clear(),
             |result| result.capa = None,
-            |result| result.unpacked.truncate(MIN_KEPT_ENTRIES),
+            |result| {
+                // A packed file has an effect on the verdict.
+                result.unpacked.sort_by_key(|file| !file.packed);
+                result.unpacked.truncate(MIN_KEPT_ENTRIES);
+            },
             |result| {
                 result.tool_errors.truncate(MIN_KEPT_ENTRIES);
                 result.signatures.truncate(MIN_KEPT_ENTRIES);
@@ -385,6 +389,26 @@ mod tests {
         assert_eq!(result.clamav_hits.len(), 1);
         assert_eq!(result.limits[0].limit, Limit::ResultSize);
         assert!(serde_json::to_vec(&result).unwrap().len() <= 2_000);
+    }
+
+    #[test]
+    fn a_short_result_keeps_a_packed_file() {
+        let file = |packed| UnpackedFile {
+            path: "p".repeat(200),
+            size: 1,
+            sha256: "a".repeat(64),
+            depth: 1,
+            unpacker: "7z".to_owned(),
+            packed,
+        };
+        let mut unpacked = vec![file(false); 1000];
+        unpacked.push(file(true));
+        let mut result = StaticRunResult {
+            unpacked,
+            ..StaticRunResult::default()
+        };
+        result.limit_size(10_000);
+        assert!(result.unpacked.iter().any(|file| file.packed));
     }
 
     #[test]
