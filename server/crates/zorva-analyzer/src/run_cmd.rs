@@ -10,6 +10,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use zorva_core::deep_scan::AnalysisServiceStatus;
 
+use crate::ai::Ai;
 use crate::client::{AnalyzerApi, ApiClient};
 use crate::config::Config;
 use crate::fetch::{ObjectClient, RunDir};
@@ -62,6 +63,16 @@ pub async fn serve(
     config: Config,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error>> {
+    // A wrong API key file is an error of the configuration, so the service does not start.
+    let ai = config.ai.as_ref().map(Ai::new).transpose()?;
+    if let Some(settings) = &config.ai {
+        tracing::warn!(
+            classifier = %settings.classifier_model,
+            explainer = %settings.explainer_model,
+            address = %settings.base_url,
+            "AI is on: a part of each report goes to the AI provider"
+        );
+    }
     let state_dir = &config.server.state_dir;
     let paths = HostPaths::default();
     let _lock = lock_state_dir(state_dir)?;
@@ -113,7 +124,8 @@ pub async fn serve(
             helper: std::env::current_exe()?,
         },
         config: config.clone(),
-    });
+    })
+    .with_ai(ai);
     if let Err(reason) = dynamic_gate(&config.sandbox, &host_state(&config.sandbox, &paths)) {
         tracing::warn!("{reason}");
     }

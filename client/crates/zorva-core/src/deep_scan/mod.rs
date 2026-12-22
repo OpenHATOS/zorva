@@ -444,6 +444,30 @@ pub struct StaticReport {
     pub tool_errors: Vec<ReportToolError>,
     /// Behavior of the sample. `None` when the sample did not start.
     pub dynamic: Option<DynamicReport>,
+    /// Opinion of AI models. `None` when the service does not use AI.
+    pub ai: Option<AiReport>,
+}
+
+/// Opinion of AI models about a report. A sample can try to change it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiReport {
+    /// Model that gave the verdict.
+    pub classifier_model: String,
+    /// Model that wrote the explanation.
+    pub explainer_model: String,
+    /// Verdict of the classifier.
+    pub verdict: Option<Verdict>,
+    /// Confidence of the classifier, from 0 to 100.
+    pub confidence_percent: Option<u8>,
+    /// Behaviors that the classifier found, for example `persistence`.
+    pub behaviors: Vec<String>,
+    /// Explanation as plain text.
+    pub explanation: Option<String>,
+    /// MITRE ATT&CK identifiers.
+    pub techniques: Vec<String>,
+    /// Why a part of the opinion is missing.
+    pub error: Option<String>,
 }
 
 /// Behavior of a sample in a VM.

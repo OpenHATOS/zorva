@@ -97,7 +97,10 @@ impl StaticPipeline {
             dynamic: run.report(job.network_profile),
         };
         let run_artifacts = run.artifacts(&mut info.notes);
-        let report = build_report(&trace, Some(&result), &info);
+        let mut report = build_report(&trace, Some(&result), &info);
+        if let Some(ai) = &self.ai {
+            report = ai.review(report).await;
+        }
         upload(
             self.api.as_ref(),
             &self.objects,

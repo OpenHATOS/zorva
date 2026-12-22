@@ -1,0 +1,19 @@
+{
+  "answers": {
+    "verdict": {
+      "type": "choice",
+      "choice": "malicious",
+      "confidence": 0.914,
+      "probabilities": { "clean": 0.01, "suspicious": 0.076, "malicious": 0.914, "unknown": 0 }
+    },
+    "persistence": { "type": "noul", "noul": 0.96 },
+    "credential_access": { "type": "noul", "noul": 0.12 },
+    "download_and_start": { "type": "noul", "noul": 0.5 },
+    "privilege_escalation": { "type": "refusal" },
+    "destruction": { "type": "noul", "noul": 0.02 }
+  },
+  "id": "gen-dec-1789738314-X5e5eKGQdvR9rblyX250",
+  "model": "typesafe/jev-1.13-20260917",
+  "provider": "TypeSafe",
+  "usage": { "cost": 0.000019992, "input_tokens": 476, "output_tokens": 70 }
+}

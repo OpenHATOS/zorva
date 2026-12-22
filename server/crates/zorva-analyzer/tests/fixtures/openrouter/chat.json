@@ -1,0 +1,18 @@
+{
+  "id": "gen-1789738315-abc",
+  "object": "chat.completion",
+  "created": 1789738315,
+  "model": "deepseek/deepseek-v4.1-flash",
+  "provider": "Example",
+  "choices": [
+    {
+      "index": 0,
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "content": "{\"summary\":\"The program adds a cron entry and starts again each hour.\",\"techniques\":[\"T1053.003\",\"T1053.003\",\"persistence\",\"T99\",\"T1105\"]}"
+      }
+    }
+  ],
+  "usage": { "prompt_tokens": 900, "completion_tokens": 60, "total_tokens": 960 }
+}
