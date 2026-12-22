@@ -239,7 +239,13 @@ pub(crate) async fn register_mesh_node(
                 .get(&req.device_id)
                 .map(|d| d.record.hostname.clone())
                 .ok_or_else(|| ApiError::NotFound(format!("device {} not found", req.device_id)))?;
-            let node = build_mesh_node(req, &hostname, guard.mesh.nodes.values(), &reserved)?;
+            let node = build_mesh_node(
+                req,
+                &hostname,
+                guard.mesh.nodes.values(),
+                guard.bootstrap.assignments.values(),
+                &reserved,
+            )?;
             guard.mesh.nodes.insert(node.device_id, node.clone());
             Ok(Json(node))
         }
@@ -285,14 +291,29 @@ fn build_mesh_node<'a>(
     req: MeshRegisterRequest,
     hostname: &str,
     existing: impl Iterator<Item = &'a MeshNodeConfig>,
+    bootstrap_assignments: impl Iterator<Item = &'a crate::bootstrap_alloc::BootstrapAssignment>,
     reserved: &HashSet<std::net::IpAddr>,
 ) -> Result<MeshNodeConfig, ApiError> {
     let mut used_v4 = HashSet::new();
     let mut used_v6 = HashSet::new();
     let mut previous = None;
+    let mut bootstrap_for_device = None;
     let label = req
         .magic_dns_label
         .unwrap_or_else(|| sanitize_dns_label(hostname));
+    for assignment in bootstrap_assignments {
+        if assignment.device_id == req.device_id {
+            bootstrap_for_device = Some(assignment);
+            continue;
+        }
+        if assignment.wireguard_pubkey == req.wireguard_pubkey {
+            return Err(ApiError::BadRequest(
+                "mesh public key conflicts with a bootstrap assignment".to_owned(),
+            ));
+        }
+        used_v4.insert(assignment.ipv4_cgnat);
+        used_v6.extend(assignment.ipv6_ula);
+    }
     for node in existing {
         if node.device_id == req.device_id {
             previous = Some(node);
@@ -311,7 +332,34 @@ fn build_mesh_node<'a>(
         used_v4.insert(node.ipv4_cgnat);
         used_v6.extend(node.ipv6_ula);
     }
-    let (ipv4_cgnat, ipv6_ula) = if let Some(node) = previous {
+    let (ipv4_cgnat, ipv6_ula) = if let Some(assignment) = bootstrap_for_device {
+        if assignment.state == crate::bootstrap_alloc::BootstrapAssignmentState::Conflict {
+            return Err(ApiError::BadRequest(
+                "existing bootstrap address assignment is in conflict".to_owned(),
+            ));
+        }
+        if assignment.state == crate::bootstrap_alloc::BootstrapAssignmentState::Removing {
+            return Err(ApiError::BadRequest(
+                "existing bootstrap address assignment is being removed".to_owned(),
+            ));
+        }
+        if reserved.contains(&assignment.ipv4_cgnat.into())
+            || assignment
+                .ipv6_ula
+                .is_some_and(|address| reserved.contains(&address.into()))
+        {
+            return Err(ApiError::BadRequest(
+                "existing bootstrap address conflicts with the private management address"
+                    .to_owned(),
+            ));
+        }
+        if assignment.wireguard_pubkey != req.wireguard_pubkey {
+            return Err(ApiError::BadRequest(
+                "mesh public key does not match the device bootstrap assignment".to_owned(),
+            ));
+        }
+        (assignment.ipv4_cgnat, assignment.ipv6_ula)
+    } else if let Some(node) = previous {
         if reserved.contains(&node.ipv4_cgnat.into())
             || node
                 .ipv6_ula
@@ -355,7 +403,7 @@ async fn register_postgres_node(
 ) -> Result<MeshNodeConfig, ApiError> {
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
     // Keep address selection and registration exclusive across server processes.
-    sqlx::query("LOCK TABLE mesh_nodes IN SHARE ROW EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE bootstrap_address_assignments, mesh_nodes IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::Internal)?;
@@ -370,10 +418,55 @@ async fn register_postgres_node(
             .fetch_all(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
+    let bootstrap_rows = sqlx::query(
+        "SELECT device_id, ipv4_cgnat, ipv6_ula, wireguard_pubkey, identity_sha256, code_hash, state, generation, conflict_reason, recovery_response_json, recovery_expires_at, created_at, updated_at
+         FROM bootstrap_address_assignments",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    let bootstrap_assignments: Vec<crate::bootstrap_alloc::BootstrapAssignment> = bootstrap_rows
+        .into_iter()
+        .map(|row| {
+            use sqlx::Row as _;
+            let id: uuid::Uuid = row.try_get("device_id").map_err(|_| ApiError::Internal)?;
+            let ipv4: String = row.try_get("ipv4_cgnat").map_err(|_| ApiError::Internal)?;
+            let ipv6: Option<String> = row.try_get("ipv6_ula").map_err(|_| ApiError::Internal)?;
+            let state_str: String = row.try_get("state").map_err(|_| ApiError::Internal)?;
+            Ok(crate::bootstrap_alloc::BootstrapAssignment {
+                device_id: DeviceId::from_uuid(id),
+                ipv4_cgnat: ipv4.parse().map_err(|_| ApiError::Internal)?,
+                ipv6_ula: ipv6
+                    .map(|s| s.parse())
+                    .transpose()
+                    .map_err(|_| ApiError::Internal)?,
+                wireguard_pubkey: row
+                    .try_get("wireguard_pubkey")
+                    .map_err(|_| ApiError::Internal)?,
+                identity_sha256: row
+                    .try_get("identity_sha256")
+                    .map_err(|_| ApiError::Internal)?,
+                code_hash: row.try_get("code_hash").map_err(|_| ApiError::Internal)?,
+                state: crate::bootstrap_alloc::BootstrapAssignmentState::parse(&state_str)
+                    .ok_or(ApiError::Internal)?,
+                generation: row.try_get("generation").map_err(|_| ApiError::Internal)?,
+                conflict_reason: row
+                    .try_get("conflict_reason")
+                    .map_err(|_| ApiError::Internal)?,
+                recovery_response: None,
+                recovery_expires_at: row
+                    .try_get("recovery_expires_at")
+                    .map_err(|_| ApiError::Internal)?,
+                created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                updated_at: row.try_get("updated_at").map_err(|_| ApiError::Internal)?,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
     let node = build_mesh_node(
         req,
         &hostname,
         existing.iter().map(|item| &item.0),
+        bootstrap_assignments.iter(),
         reserved,
     )?;
     sqlx::query(
@@ -1487,6 +1580,7 @@ mod tests {
             request.clone(),
             "device",
             std::iter::empty(),
+            std::iter::empty(),
             &HashSet::new(),
         )
         .unwrap();
@@ -1495,6 +1589,7 @@ mod tests {
             request.clone(),
             "device",
             std::iter::empty(),
+            std::iter::empty(),
             &HashSet::from([first_v4.into()]),
         )
         .unwrap();
@@ -1502,6 +1597,7 @@ mod tests {
         let by_v6 = build_mesh_node(
             request.clone(),
             "device",
+            std::iter::empty(),
             std::iter::empty(),
             &HashSet::from([first_v6.into()]),
         )
@@ -1512,6 +1608,7 @@ mod tests {
             request.clone(),
             "device",
             std::iter::empty(),
+            std::iter::empty(),
             &HashSet::from([first_v6.into(), second_v4.into()]),
         )
         .unwrap();
@@ -1520,6 +1617,7 @@ mod tests {
             request.clone(),
             "device",
             std::iter::once(&original),
+            std::iter::empty(),
             &HashSet::from([first_v4.into()]),
         )
         .unwrap_err();
@@ -1528,6 +1626,7 @@ mod tests {
             request,
             "device",
             std::iter::once(&original),
+            std::iter::empty(),
             &HashSet::new(),
         )
         .unwrap();
@@ -1554,8 +1653,14 @@ mod tests {
             advertised_subnets: Vec::new(),
             magic_dns_label: Some("device".to_owned()),
         };
-        let updated =
-            build_mesh_node(request, "device", std::iter::once(&old), &HashSet::new()).unwrap();
+        let updated = build_mesh_node(
+            request,
+            "device",
+            std::iter::once(&old),
+            std::iter::empty(),
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(updated.ipv4_cgnat, old.ipv4_cgnat);
         assert_eq!(updated.ipv6_ula, old.ipv6_ula);
     }

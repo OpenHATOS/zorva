@@ -13,8 +13,8 @@ use zorva_core::{
     AdminSessionInfo, CodeEnrollRequest, CreateEnrollmentCodeRequest, DeviceAssignment,
     DeviceRecord, DeviceSpec, DeviceState, DeviceStatus, EnrollmentCodeBundle, EnrollmentCodeView,
     EnrollmentState, FormFactor, PackageSummary, Platform, WireGuardBootstrap,
-    generate_random_token, hash_token_hex, mesh_slot, sha256_fingerprint_hex,
-    sign_wireguard_bootstrap, validate_hostname, verify_ca_pin_sha256,
+    generate_random_token, hash_token_hex, sha256_fingerprint_hex, sign_wireguard_bootstrap,
+    validate_hostname, verify_ca_pin_sha256,
 };
 
 // These schema-only types describe the permissively licensed wire types without
@@ -347,7 +347,16 @@ pub(crate) async fn enroll_reviewed(
     }
     ensure_enrollment_allowed(&state.store, token, record.id).await?;
     verify_bootstrap_key_binding(state, &req)?;
-    let bootstrap = issue_bootstrap(state, record.id, req.wireguard_pubkey_b64.as_deref()).await?;
+    let code_hash = hash_token_hex(token.trim());
+    let prepared = allocate_and_sign_bootstrap(
+        state,
+        record.id,
+        req.wireguard_pubkey_b64.as_deref(),
+        &identity,
+        Some(&code_hash),
+    )
+    .await?;
+    let bootstrap = prepared.as_ref().map(|(signed, _)| signed.clone());
     let device_id = record.id;
     let record = match redeem_code(&state.store, token, record, Some(issued)).await {
         Ok(record) => record,
@@ -356,14 +365,29 @@ pub(crate) async fn enroll_reviewed(
             return Err(error);
         }
     };
-    Ok((
-        StatusCode::CREATED,
-        Json(zorva_core::CsrEnrollResponse {
-            enrollment: record.enrollment,
-            certificate: cert,
-            wireguard_bootstrap: bootstrap,
-        }),
-    ))
+    let response = zorva_core::CsrEnrollResponse {
+        enrollment: record.enrollment,
+        certificate: cert,
+        wireguard_bootstrap: bootstrap,
+    };
+    if let Some((_, generation)) = prepared {
+        let _ = crate::bootstrap_alloc::store_recovery_response(&state.store, device_id, &response)
+            .await;
+        if let Some(config) = state.public_enroll()
+            && let Err(err) = crate::bootstrap_alloc::provision_fenced_assignment(
+                &state.store,
+                state.wireguard_host(),
+                config,
+                device_id,
+                generation,
+            )
+            .await
+        {
+            tracing::error!(%err, %device_id, "fenced WireGuard peer provisioning failed; assignment remains pending");
+            return Err(ApiError::Internal);
+        }
+    }
+    Ok((StatusCode::CREATED, Json(response)))
 }
 
 /// Redeems only CA-pinned codes with a usable device `WireGuard` key on the public listener.
@@ -405,59 +429,88 @@ pub(crate) async fn enroll_bootstrap_csr(
     let identity = csr_identity_sha256(&req.csr)?;
     ensure_enrollment_allowed_for_token(state, record.id).await?;
     verify_bootstrap_key_binding(state, &req)?;
-    let bootstrap = issue_bootstrap(state, record.id, req.wireguard_pubkey_b64.as_deref()).await?;
-    match &state.store {
-        DeviceStore::Memory(mem) => {
-            let mut guard = mem.write().await;
-            if guard.devices.contains_key(&record.id) {
-                return Err(ApiError::Forbidden(
-                    "device ID already registered".to_owned(),
-                ));
+    let prepared = allocate_and_sign_bootstrap(
+        state,
+        record.id,
+        req.wireguard_pubkey_b64.as_deref(),
+        &identity,
+        None,
+    )
+    .await?;
+    let bootstrap = prepared.as_ref().map(|(signed, _)| signed.clone());
+    let device_id = record.id;
+    let persist_res: Result<(), ApiError> = async {
+        match &state.store {
+            DeviceStore::Memory(mem) => {
+                let mut guard = mem.write().await;
+                if guard.devices.contains_key(&record.id) {
+                    return Err(ApiError::Forbidden(
+                        "device ID already registered".to_owned(),
+                    ));
+                }
+                guard.certificates.insert(
+                    cert.fingerprint_sha256.clone(),
+                    crate::StoredDeviceCert {
+                        device_id: record.id,
+                        fingerprint_sha256: cert.fingerprint_sha256.clone(),
+                        not_after: cert.not_after,
+                        revoked_at: None,
+                        identity_sha256: Some(identity.clone()),
+                    },
+                );
+                guard.devices.insert(
+                    record.id,
+                    StoredDevice {
+                        record,
+                        policy_sequence: 0,
+                        last_confirmed_check_state: None,
+                        packages: None,
+                        flatpak: None,
+                        firmware: None,
+                    },
+                );
             }
-            guard.certificates.insert(
-                cert.fingerprint_sha256.clone(),
-                crate::StoredDeviceCert {
-                    device_id: record.id,
-                    fingerprint_sha256: cert.fingerprint_sha256.clone(),
-                    not_after: cert.not_after,
-                    revoked_at: None,
-                    identity_sha256: Some(identity.clone()),
-                },
-            );
-            guard.devices.insert(
-                record.id,
-                StoredDevice {
-                    record,
-                    policy_sequence: 0,
-                    last_confirmed_check_state: None,
-                    packages: None,
-                    flatpak: None,
-                    firmware: None,
-                },
-            );
+            DeviceStore::Postgres(pool) => {
+                let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+                insert_postgres_device(&mut tx, &record).await?;
+                crate::store_postgres_device_cert(
+                    &mut tx,
+                    record.id,
+                    &cert,
+                    req.csr.tpm_backed,
+                    Some(&identity),
+                )
+                .await?;
+                tx.commit().await.map_err(|_| ApiError::Internal)?;
+            }
         }
-        DeviceStore::Postgres(pool) => {
-            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
-            insert_postgres_device(&mut tx, &record).await?;
-            crate::store_postgres_device_cert(
-                &mut tx,
-                record.id,
-                &cert,
-                req.csr.tpm_backed,
-                Some(&identity),
-            )
-            .await?;
-            tx.commit().await.map_err(|_| ApiError::Internal)?;
-        }
+        Ok(())
     }
-    Ok((
-        StatusCode::CREATED,
-        Json(zorva_core::CsrEnrollResponse {
-            enrollment: EnrollmentState::Enrolled,
-            certificate: cert,
-            wireguard_bootstrap: bootstrap,
-        }),
-    ))
+    .await;
+    if let Err(err) = persist_res {
+        rollback_bootstrap(state, bootstrap.as_ref(), device_id).await;
+        return Err(err);
+    }
+    let response = zorva_core::CsrEnrollResponse {
+        enrollment: EnrollmentState::Enrolled,
+        certificate: cert,
+        wireguard_bootstrap: bootstrap,
+    };
+    if let Some((_, generation)) = prepared
+        && let Some(config) = state.public_enroll()
+        && let Err(err) = crate::bootstrap_alloc::provision_fenced_assignment(
+            &state.store,
+            state.wireguard_host(),
+            config,
+            device_id,
+            generation,
+        )
+        .await
+    {
+        tracing::error!(%err, %device_id, "fenced WireGuard peer provisioning failed; assignment remains pending");
+        return Err(ApiError::Internal);
+    }
+    Ok((StatusCode::CREATED, Json(response)))
 }
 
 fn verify_bootstrap_key_binding(
@@ -477,55 +530,66 @@ fn verify_bootstrap_key_binding(
     })
 }
 
+#[cfg(test)]
 async fn issue_bootstrap(
     state: &AppState,
     device_id: zorva_core::DeviceId,
     public_key: Option<&str>,
 ) -> Result<Option<zorva_core::enrollment::SignedWireGuardBootstrap>, ApiError> {
+    let Some((signed, generation)) =
+        allocate_and_sign_bootstrap(state, device_id, public_key, "test-identity-sha256", None)
+            .await?
+    else {
+        return Ok(None);
+    };
+    if let Some(config) = state.public_enroll() {
+        crate::bootstrap_alloc::provision_fenced_assignment(
+            &state.store,
+            state.wireguard_host(),
+            config,
+            device_id,
+            generation,
+        )
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    }
+    Ok(Some(signed))
+}
+
+async fn allocate_and_sign_bootstrap(
+    state: &AppState,
+    device_id: zorva_core::DeviceId,
+    public_key: Option<&str>,
+    identity_sha256: &str,
+    code_hash: Option<&str>,
+) -> Result<Option<(zorva_core::enrollment::SignedWireGuardBootstrap, i64)>, ApiError> {
     let (Some(config), Some(public_key)) = (state.public_enroll(), public_key) else {
         return Ok(None);
     };
-    if public_key.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "wireguard_pubkey_b64 must not be empty".to_owned(),
-        ));
-    }
-    let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device_id));
-    if crate::mesh::management_reservations(Some(config)).contains(&ipv4.into()) {
-        return Err(ApiError::BadRequest(
-            "bootstrap address conflicts with the private management address".to_owned(),
-        ));
-    }
-    let (address_in_use, key_in_use) = match &state.store {
-        DeviceStore::Memory(mem) => {
-            let guard = mem.read().await;
-            let nodes = &guard.mesh.nodes;
-            (nodes.values().any(|node| node.ipv4_cgnat == ipv4),
-             nodes.values().any(|node| node.wireguard_pubkey == public_key.trim()))
-        }
-        DeviceStore::Postgres(pool) => sqlx::query_as::<_, (bool, bool)>(
-            "SELECT EXISTS (SELECT 1 FROM mesh_nodes WHERE ipv4_cgnat = $1), EXISTS (SELECT 1 FROM mesh_nodes WHERE wireguard_pubkey = $2)",
-        )
-        .bind(ipv4.to_string())
-        .bind(public_key.trim())
-        .fetch_one(pool)
-        .await
-        .map_err(|_| ApiError::Internal)?,
+    let reserved = crate::mesh::management_reservations(Some(config));
+    let host_peers = if let Some(interface) = config.wireguard_interface.as_deref() {
+        state
+            .wireguard_host()
+            .list_peers(interface)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
     };
-    if address_in_use {
-        return Err(ApiError::BadRequest(
-            "bootstrap address conflicts with a registered mesh node".to_owned(),
-        ));
-    }
-    if key_in_use {
-        return Err(ApiError::BadRequest(
-            "bootstrap public key conflicts with a registered mesh node".to_owned(),
-        ));
-    }
+    let assignment = crate::bootstrap_alloc::allocate_bootstrap_assignment(
+        &state.store,
+        device_id,
+        public_key,
+        identity_sha256,
+        code_hash,
+        &reserved,
+        &host_peers,
+    )
+    .await?;
     let payload = WireGuardBootstrap {
         device_id,
-        device_public_key_b64: public_key.trim().to_owned(),
-        address: format!("{ipv4}/32"),
+        device_public_key_b64: assignment.wireguard_pubkey,
+        address: format!("{}/32", assignment.ipv4_cgnat),
         server_public_key_b64: config.server_public_key_b64.clone(),
         endpoint: config.endpoint.clone(),
         private_management_url: config.private_management_url.clone(),
@@ -533,17 +597,7 @@ async fn issue_bootstrap(
     };
     let key = state.active_signing_key().await;
     let signed = sign_wireguard_bootstrap(&key, payload).map_err(|_| ApiError::Internal)?;
-    crate::provision_peer(
-        config,
-        &signed.payload.device_public_key_b64,
-        &signed.payload.address,
-    )
-    .await
-    .map_err(|err| {
-        tracing::error!(%err, "wireguard peer provisioning failed");
-        ApiError::Internal
-    })?;
-    Ok(Some(signed))
+    Ok(Some((signed, assignment.generation)))
 }
 
 fn prepare_csr_enrollment(
@@ -957,12 +1011,18 @@ async fn rollback_bootstrap(
     bootstrap: Option<&zorva_core::enrollment::SignedWireGuardBootstrap>,
     device_id: zorva_core::DeviceId,
 ) {
-    let (Some(signed), Some(config)) = (bootstrap, state.public_enroll()) else {
+    if bootstrap.is_none() {
         return;
-    };
-    if let Err(error) = crate::deprovision_peer(config, &signed.payload.device_public_key_b64).await
+    }
+    if let Err(error) = crate::bootstrap_alloc::begin_device_unenroll_removal(
+        &state.store,
+        state.wireguard_host(),
+        state.public_enroll(),
+        device_id,
+    )
+    .await
     {
-        tracing::warn!(%error, device = %device_id, "peer rollback failed");
+        tracing::warn!(%error, device = %device_id, "bootstrap assignment rollback deferred");
     }
 }
 
@@ -1512,38 +1572,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_rejects_the_literal_management_address() {
+    async fn bootstrap_excludes_the_literal_management_address() {
         let mut state = public_enroll_state();
         let device = DeviceId::new();
-        let (address, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let (reserved_ip, _) = zorva_core::mesh::allocate_overlay_ips(0);
         let mut config = state.public_enroll().unwrap().clone();
-        config.private_management_url = format!("https://{address}:8443");
+        config.private_management_url = format!("https://{reserved_ip}:8443");
         state.set_public_enroll(std::sync::Arc::new(config));
-        assert!(matches!(
-            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
-            Err(ApiError::BadRequest(message)) if message.contains("management address")
-        ));
+        let signed = issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ=="))
+            .await
+            .expect("skips management IP")
+            .expect("configured");
+        assert_ne!(signed.payload.address, format!("{reserved_ip}/32"));
     }
 
     #[tokio::test]
-    async fn bootstrap_rejects_an_explicit_management_address_for_a_dns_origin() {
+    async fn bootstrap_excludes_an_explicit_management_address_for_a_dns_origin() {
         let mut state = public_enroll_state();
         let device = DeviceId::new();
-        let (address, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let (reserved_ip, _) = zorva_core::mesh::allocate_overlay_ips(0);
         let mut config = state.public_enroll().unwrap().clone();
-        config.private_management_ips = vec![address.into()];
+        config.private_management_ips = vec![reserved_ip.into()];
         state.set_public_enroll(std::sync::Arc::new(config));
-        assert!(matches!(
-            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
-            Err(ApiError::BadRequest(message)) if message.contains("management address")
-        ));
+        let signed = issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ=="))
+            .await
+            .expect("skips explicit management IP")
+            .expect("configured");
+        assert_ne!(signed.payload.address, format!("{reserved_ip}/32"));
     }
 
     #[tokio::test]
-    async fn bootstrap_rejects_an_existing_mesh_address() {
+    async fn bootstrap_excludes_existing_mesh_address_and_rejects_duplicate_pubkey() {
         let state = public_enroll_state();
         let device = DeviceId::new();
-        let (ipv4, ipv6) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let (ipv4, ipv6) = zorva_core::mesh::allocate_overlay_ips(0);
         let DeviceStore::Memory(memory) = &state.store else {
             panic!("memory store required")
         };
@@ -1554,31 +1616,30 @@ mod tests {
                 device_id: owner,
                 ipv4_cgnat: ipv4,
                 ipv6_ula: Some(ipv6),
-                wireguard_pubkey: String::new(),
+                wireguard_pubkey: "b3duZXIta2V5".to_owned(),
                 endpoints: Vec::new(),
                 advertised_subnets: Vec::new(),
                 magic_dns_label: "existing".to_owned(),
             },
         );
+        // Allocator skips the existing mesh node IP instead of colliding (RFC-0007-R3).
+        let signed = issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ=="))
+            .await
+            .expect("allocates distinct IP")
+            .expect("configured");
+        assert_ne!(signed.payload.address, format!("{ipv4}/32"));
+
+        // Duplicate public key across different devices is still rejected.
+        let other = DeviceId::new();
         assert!(matches!(
-            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
-            Err(ApiError::BadRequest(message)) if message.contains("registered mesh node")
-        ));
-        {
-            let mut guard = memory.write().await;
-            let node = guard.mesh.nodes.get_mut(&owner).unwrap();
-            node.ipv4_cgnat = "192.0.2.1".parse().unwrap();
-            node.wireguard_pubkey = "ZGV2aWNlLWtleQ==".to_owned();
-        }
-        assert!(matches!(
-            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            issue_bootstrap(&state, other, Some("b3duZXIta2V5")).await,
             Err(ApiError::BadRequest(message)) if message.contains("public key")
         ));
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
-    async fn postgres_bootstrap_rejects_an_existing_mesh_address() {
+    async fn postgres_bootstrap_excludes_existing_mesh_address_and_rejects_duplicate_key() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").unwrap();
         let mut state = AppState::connect_postgres(&url, None, None, None)
             .await
@@ -1588,7 +1649,7 @@ mod tests {
         ));
         let device = DeviceId::new();
         let owner = DeviceId::new();
-        let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(mesh_slot(device));
+        let (ipv4, _) = zorva_core::mesh::allocate_overlay_ips(0);
         let DeviceStore::Postgres(pool) = &state.store else {
             panic!("PostgreSQL required")
         };
@@ -1596,18 +1657,21 @@ mod tests {
             .bind(owner.as_uuid()).execute(pool).await.unwrap();
         sqlx::query("INSERT INTO mesh_nodes (device_id, ipv4_cgnat, wireguard_pubkey, magic_dns_label, config, updated_at) VALUES ($1, $2, 'fixture', 'fixture', '{}'::jsonb, now())")
             .bind(owner.as_uuid()).bind(ipv4.to_string()).execute(pool).await.unwrap();
+        let signed = issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ=="))
+            .await
+            .expect("skips existing mesh address")
+            .expect("configured");
+        assert_ne!(signed.payload.address, format!("{ipv4}/32"));
         assert!(matches!(
-            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
-            Err(ApiError::BadRequest(message)) if message.contains("registered mesh node")
-        ));
-        sqlx::query("UPDATE mesh_nodes SET ipv4_cgnat = '192.0.2.1', wireguard_pubkey = 'ZGV2aWNlLWtleQ==' WHERE device_id = $1")
-            .bind(owner.as_uuid()).execute(pool).await.unwrap();
-        assert!(matches!(
-            issue_bootstrap(&state, device, Some("ZGV2aWNlLWtleQ==")).await,
+            issue_bootstrap(&state, DeviceId::new(), Some("fixture")).await,
             Err(ApiError::BadRequest(message)) if message.contains("public key")
         ));
-        // These partial records only model address and key collisions. Remove
-        // the owner and its cascading mesh row before other tests list devices.
+        // Clean up partial fixture rows before other tests list devices.
+        sqlx::query("DELETE FROM bootstrap_address_assignments WHERE device_id = $1")
+            .bind(device.as_uuid())
+            .execute(pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM devices WHERE id = $1")
             .bind(owner.as_uuid())
             .execute(pool)
