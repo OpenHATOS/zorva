@@ -585,6 +585,27 @@ Windows agent refuses the command and returns a failed result. A Linux agent kee
 enforcement that earlier releases allowed. The server records an enqueue refusal in the administrator
 audit log as `remote_command_denied`. For an agent refusal, see the failed result in the device command list.
 
+### Multi-tenant isolation
+
+Single-organization self-hosted servers run inside a seeded `default` tenant
+(`00000000-0000-0000-0000-000000000001`). Existing devices, packs, and
+administrator accounts stay in that tenant after upgrade with their original
+IDs intact.
+
+When you host multiple organizations on one server:
+
+- Create an organization with `POST /api/v1/tenants` and assign members with
+  `POST /api/v1/tenants/{id}/members`.
+- Switch an operator session with `POST /api/v1/tenants/select` (or pick the
+  organization from the console top bar, which appears only when an operator
+  belongs to more than one tenant).
+- Devices enrolled through an enrollment code belong to the code's tenant. All
+  device sync, mesh map, command, alert, and webhook traffic uses the tenant
+  derived from the authenticated device identity.
+- Cross-tenant API reads and mutations return RFC 9457 `403 Forbidden`, and
+  PostgreSQL composite foreign keys reject cross-tenant links in storage.
+- Local client enforcement remains unchanged when a device is offline.
+
 ### Register a mesh node
 
 To enable the agent’s mesh, set `ZORVA_MESH_ENDPOINT` in the systemd

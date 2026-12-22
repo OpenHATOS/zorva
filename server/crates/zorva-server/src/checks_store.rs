@@ -687,8 +687,10 @@ pub(crate) async fn get_device_check_history(
 ))]
 pub(crate) async fn get_fleet_compliance(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<FleetComplianceReport>, ApiError> {
-    let (input, mut catalog) = build_compliance_report_input(&state).await?;
+    let (input, mut catalog) =
+        build_compliance_report_input_for_tenant(&state, tenant.tenant_id).await?;
     for definition in zorva_core::windows_baseline::all_definitions() {
         catalog.insert(definition.id.clone(), definition);
     }
@@ -742,6 +744,16 @@ pub(crate) async fn get_fleet_compliance(
     }))
 }
 
+pub(crate) async fn build_compliance_report_input_for_tenant(
+    state: &AppState,
+    tenant_id: uuid::Uuid,
+) -> Result<(ComplianceReportInput, BTreeMap<CheckId, CheckDefinition>), ApiError> {
+    let mut records = crate::raw_devices_for_tenant(&state.store, tenant_id).await?;
+    crate::project_check_freshness_for_many(&state.store, &mut records).await?;
+    build_compliance_report_input_for_records(state, records).await
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "used in compliance tests"))]
 pub(crate) async fn build_compliance_report_input(
     state: &AppState,
 ) -> Result<(ComplianceReportInput, BTreeMap<CheckId, CheckDefinition>), ApiError> {
@@ -1324,6 +1336,7 @@ mod catalog_tests {
         assert!(!changed.status.compliant);
         let Json(list) = crate::list_devices(
             State(state.clone()),
+            axum::Extension(crate::tenancy::TenantContext::default()),
             axum::extract::Query(crate::DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -1435,6 +1448,7 @@ mod catalog_tests {
         assert_eq!(group_changed.status.state, DeviceState::Stale);
         let Json(list) = crate::list_devices(
             State(state.clone()),
+            axum::Extension(crate::tenancy::TenantContext::default()),
             axum::extract::Query(crate::DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -1814,9 +1828,12 @@ mod catalog_tests {
             .expect("member");
         sqlx::query("INSERT INTO check_exceptions VALUES ($1, $2, 'group', $1, 'fixture', 'fixture', now(), now() + interval '1 hour')")
             .bind(&group).bind(id.as_str()).execute(pool).await.expect("exception");
-        let Json(report) = get_fleet_compliance(State(state.clone()))
-            .await
-            .expect("fleet report");
+        let Json(report) = get_fleet_compliance(
+            State(state.clone()),
+            axum::Extension(crate::tenancy::TenantContext::default()),
+        )
+        .await
+        .expect("fleet report");
         assert!(report.total_devices >= 2);
         assert_eq!(
             report
@@ -1832,9 +1849,12 @@ mod catalog_tests {
             .execute(pool)
             .await
             .expect("expire exception");
-        let Json(report) = get_fleet_compliance(State(state.clone()))
-            .await
-            .expect("fleet report");
+        let Json(report) = get_fleet_compliance(
+            State(state.clone()),
+            axum::Extension(crate::tenancy::TenantContext::default()),
+        )
+        .await
+        .expect("fleet report");
         assert_eq!(
             report
                 .top_failing_checks
@@ -1845,7 +1865,12 @@ mod catalog_tests {
             2
         );
         set_spec(&state, first, &zorva_core::DeviceSpec::default()).await;
-        let Json(report) = get_fleet_compliance(State(state.clone())).await.unwrap();
+        let Json(report) = get_fleet_compliance(
+            State(state.clone()),
+            axum::Extension(crate::tenancy::TenantContext::default()),
+        )
+        .await
+        .unwrap();
         assert!(!report.fleet_score_current);
         assert_eq!(
             report
