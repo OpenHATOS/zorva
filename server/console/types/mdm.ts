@@ -362,7 +362,15 @@ export interface DeviceListResponse {
   devices: DeviceRecord[]
 }
 
-export type AdminRole = 'owner' | 'admin' | 'viewer'
+export type AdminRole =
+  | 'owner'
+  | 'admin'
+  | 'viewer'
+  | 'read_only'
+  | 'triage_analyst'
+  | 'reverse_engineer'
+  | 'incident_responder'
+  | 'global_admin'
 
 export interface AdminUser {
   id: string

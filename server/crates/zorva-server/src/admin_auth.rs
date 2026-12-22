@@ -227,6 +227,7 @@ pub(crate) struct AdminAuthMemory {
     pub challenges: HashMap<String, StoredChallenge>,
     pub oidc_states: HashMap<String, (DateTime<Utc>, String)>,
     pub audit_events: Vec<AdminAuditEvent>,
+    pub sealed_audit: Vec<crate::audit_integrity::SealedAuditEntry>,
 }
 
 /// Inserts a single-use bootstrap token (1h TTL) when zero admins exist, returning the raw token.
@@ -379,7 +380,12 @@ pub(crate) async fn complete_bootstrap(
                     record: passkey,
                 },
             );
-            guard.admin_auth.audit_events.push(audit);
+            crate::audit_integrity::push_sealed_audit_memory(
+                &mut guard,
+                &state.audit_integrity_key,
+                crate::tenancy::DEFAULT_TENANT_ID,
+                audit,
+            );
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
@@ -442,14 +448,25 @@ pub(crate) async fn complete_bootstrap(
             .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
-            sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
-                .bind(&audit.event_id).bind(&audit.actor).bind(&audit.action).bind(&audit.outcome)
-                .bind(&audit.detail).bind(audit.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
+            crate::audit_integrity::insert_sealed_audit_pg(
+                &mut tx,
+                &state.audit_integrity_key,
+                crate::tenancy::DEFAULT_TENANT_ID,
+                &audit,
+            )
+            .await?;
             tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
 
-    issue_session_response(&state.store, user, StatusCode::CREATED, None).await
+    issue_session_response(
+        &state.store,
+        &state.audit_integrity_key,
+        user,
+        StatusCode::CREATED,
+        None,
+    )
+    .await
 }
 
 #[utoipa::path(post, path = "/api/v1/auth/passkey/login/start",
@@ -530,6 +547,7 @@ async fn create_challenge(
 pub(crate) async fn passkey_register_finish(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(req): Json<PasskeyRegisterFinishRequest>,
 ) -> Result<StatusCode, ApiError> {
     let challenge =
@@ -570,7 +588,12 @@ pub(crate) async fn passkey_register_finish(
                     },
                 },
             );
-            store.admin_auth.audit_events.push(audit);
+            crate::audit_integrity::push_sealed_audit_memory(
+                &mut store,
+                &state.audit_integrity_key,
+                tenant.tenant_id,
+                audit,
+            );
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
@@ -590,9 +613,13 @@ pub(crate) async fn passkey_register_finish(
                     "sign-in key could not be registered".to_owned(),
                 ));
             }
-            sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
-                .bind(&audit.event_id).bind(&audit.actor).bind(&audit.action).bind(&audit.outcome)
-                .bind(&audit.detail).bind(audit.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
+            crate::audit_integrity::insert_sealed_audit_pg(
+                &mut tx,
+                &state.audit_integrity_key,
+                tenant.tenant_id,
+                &audit,
+            )
+            .await?;
             tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
@@ -723,13 +750,15 @@ pub(crate) async fn passkey_login_finish(
             }
             advance_postgres_counter(pool, &req.credential_id, req.sign_count).await?;
             let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
+            let role = AdminRole::from_str_name(&role_str)
+                .ok_or_else(|| ApiError::Forbidden("unrecognized administrator role".to_owned()))?;
             AdminUser {
                 id: row.try_get("id").map_err(|_| ApiError::Internal)?,
                 email: row.try_get("email").map_err(|_| ApiError::Internal)?,
                 display_name: row
                     .try_get("display_name")
                     .map_err(|_| ApiError::Internal)?,
-                role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                role,
                 created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
             }
         }
@@ -737,6 +766,7 @@ pub(crate) async fn passkey_login_finish(
 
     issue_session_response(
         &state.store,
+        &state.audit_integrity_key,
         user,
         StatusCode::OK,
         Some(("passkey_login", "passkey sign-in")),
@@ -998,6 +1028,7 @@ pub(crate) async fn oidc_callback(
     let user = upsert_oidc_admin(&state.store, &email, &display_name).await?;
     let response = issue_session_response(
         &state.store,
+        &state.audit_integrity_key,
         user,
         StatusCode::OK,
         Some(("oidc_login", "OIDC sign-in")),
@@ -1064,7 +1095,7 @@ async fn upsert_oidc_admin(
                 .admin_auth
                 .users
                 .values()
-                .any(|user| user.role == AdminRole::Owner)
+                .any(|user| user.role.is_global_admin())
             {
                 return Err(ApiError::Forbidden(
                     "complete Owner setup before OIDC sign-in".to_owned(),
@@ -1095,7 +1126,7 @@ async fn upsert_oidc_admin(
         }
         DeviceStore::Postgres(pool) => {
             let owner_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM admin_users WHERE role = 'owner')",
+                "SELECT EXISTS (SELECT 1 FROM admin_users WHERE role IN ('owner', 'global_admin'))",
             )
             .fetch_one(pool)
             .await
@@ -1114,11 +1145,14 @@ async fn upsert_oidc_admin(
             .map_err(|_| ApiError::Internal)?
             {
                 let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
+                let role = AdminRole::from_str_name(&role_str).ok_or_else(|| {
+                    ApiError::Forbidden("unrecognized administrator role".to_owned())
+                })?;
                 return Ok(AdminUser {
                     id: row.try_get("id").map_err(|_| ApiError::Internal)?,
                     email: row.try_get("email").map_err(|_| ApiError::Internal)?,
                     display_name: row.try_get("display_name").map_err(|_| ApiError::Internal)?,
-                    role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                    role,
                     created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
                 });
             }
@@ -1223,11 +1257,14 @@ pub(crate) async fn list_admin_users(
             rows.into_iter()
                 .map(|r| -> Result<AdminUser, ApiError> {
                     let role_str: String = r.try_get("role").map_err(|_| ApiError::Internal)?;
+                    let role = AdminRole::from_str_name(&role_str).ok_or_else(|| {
+                        ApiError::Forbidden("unrecognized administrator role".to_owned())
+                    })?;
                     Ok(AdminUser {
                         id: r.try_get("id").map_err(|_| ApiError::Internal)?,
                         email: r.try_get("email").map_err(|_| ApiError::Internal)?,
                         display_name: r.try_get("display_name").map_err(|_| ApiError::Internal)?,
-                        role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                        role,
                         created_at: r.try_get("created_at").map_err(|_| ApiError::Internal)?,
                     })
                 })
@@ -1254,12 +1291,13 @@ pub(crate) async fn list_admin_users(
 pub(crate) async fn update_admin_role(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Path(id): Path<String>,
     Json(req): Json<AdminRoleUpdateRequest>,
 ) -> Result<Json<AdminUser>, ApiError> {
-    if session.user.role != AdminRole::Owner {
+    if !tenant.role.is_global_admin() {
         return Err(ApiError::Forbidden(
-            "only an Owner may modify administrator roles".to_owned(),
+            "only an Owner or Global Admin may modify administrator roles".to_owned(),
         ));
     }
     let target_id = Uuid::parse_str(&id)
@@ -1271,10 +1309,11 @@ pub(crate) async fn update_admin_role(
                 .admin_auth
                 .users
                 .get(&session.user.id)
-                .is_some_and(|user| user.role == AdminRole::Owner)
+                .is_some_and(|user| user.role.is_global_admin())
             {
                 return Err(ApiError::Forbidden(
-                    "only a current Owner may modify administrator roles".to_owned(),
+                    "only a current Owner or Global Admin may modify administrator roles"
+                        .to_owned(),
                 ));
             }
             let current = guard
@@ -1282,18 +1321,18 @@ pub(crate) async fn update_admin_role(
                 .users
                 .get(&target_id)
                 .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
-            if current.role == AdminRole::Owner
-                && req.role != AdminRole::Owner
+            if current.role.is_global_admin()
+                && !req.role.is_global_admin()
                 && guard
                     .admin_auth
                     .users
                     .values()
-                    .filter(|user| user.role == AdminRole::Owner)
+                    .filter(|user| user.role.is_global_admin())
                     .count()
                     <= 1
             {
                 return Err(ApiError::Forbidden(
-                    "the last Owner cannot be demoted".to_owned(),
+                    "the last Owner or Global Admin cannot be demoted".to_owned(),
                 ));
             }
             let user = guard
@@ -1306,11 +1345,14 @@ pub(crate) async fn update_admin_role(
             guard
                 .tenancy
                 .memberships
-                .insert((crate::tenancy::DEFAULT_TENANT_ID, target_id), req.role);
-            guard
-                .admin_auth
-                .audit_events
-                .push(role_change_audit(&session.user.email, &updated));
+                .insert((tenant.tenant_id, target_id), req.role);
+            let event = role_change_audit(&session.user.email, &updated);
+            crate::audit_integrity::push_sealed_audit_memory(
+                &mut guard,
+                &state.audit_integrity_key,
+                tenant.tenant_id,
+                event,
+            );
             updated
         }
         DeviceStore::Postgres(pool) => {
@@ -1325,9 +1367,14 @@ pub(crate) async fn update_admin_role(
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(|_| ApiError::Internal)?;
-            if actor_role.as_deref() != Some("owner") {
+            if !actor_role
+                .as_deref()
+                .and_then(AdminRole::from_str_name)
+                .is_some_and(AdminRole::is_global_admin)
+            {
                 return Err(ApiError::Forbidden(
-                    "only a current Owner may modify administrator roles".to_owned(),
+                    "only a current Owner or Global Admin may modify administrator roles"
+                        .to_owned(),
                 ));
             }
             let current: String = sqlx::query_scalar("SELECT role FROM admin_users WHERE id = $1")
@@ -1336,15 +1383,18 @@ pub(crate) async fn update_admin_role(
                 .await
                 .map_err(|_| ApiError::Internal)?
                 .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
-            if current == "owner" && req.role != AdminRole::Owner {
-                let owners: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM admin_users WHERE role = 'owner'")
-                        .fetch_one(&mut *tx)
-                        .await
-                        .map_err(|_| ApiError::Internal)?;
+            let current_is_global =
+                AdminRole::from_str_name(&current).is_some_and(AdminRole::is_global_admin);
+            if current_is_global && !req.role.is_global_admin() {
+                let owners: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM admin_users WHERE role IN ('owner', 'global_admin')",
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| ApiError::Internal)?;
                 if owners <= 1 {
                     return Err(ApiError::Forbidden(
-                        "the last Owner cannot be demoted".to_owned(),
+                        "the last Owner or Global Admin cannot be demoted".to_owned(),
                     ));
                 }
             }
@@ -1362,7 +1412,7 @@ pub(crate) async fn update_admin_role(
                  VALUES ($1, $2, $3, now())
                  ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role",
             )
-            .bind(crate::tenancy::DEFAULT_TENANT_ID)
+            .bind(tenant.tenant_id)
             .bind(target_id)
             .bind(req.role.as_str())
             .execute(&mut *tx)
@@ -1378,9 +1428,13 @@ pub(crate) async fn update_admin_role(
                 created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
             };
             let event = role_change_audit(&session.user.email, &updated);
-            sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
-                .bind(&event.event_id).bind(&event.actor).bind(&event.action).bind(&event.outcome)
-                .bind(&event.detail).bind(event.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
+            crate::audit_integrity::insert_sealed_audit_pg(
+                &mut tx,
+                &state.audit_integrity_key,
+                tenant.tenant_id,
+                &event,
+            )
+            .await?;
             tx.commit().await.map_err(|_| ApiError::Internal)?;
             updated
         }
@@ -1571,22 +1625,21 @@ pub(crate) async fn require_admin_session(
     )
     .await?;
 
+    if *req.method() == Method::TRACE {
+        let response = next.run(req).await;
+        if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(response);
+        }
+        return Err(ApiError::Forbidden(
+            "TRACE method is denied by fail-closed RBAC policy".to_owned(),
+        ));
+    }
+
+    let action =
+        crate::rbac::authorize_admin_request(tenant_ctx.role, req.method(), req.uri().path())?;
+
     let is_mutation = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if is_mutation {
-        let self_service = req.method() == Method::POST
-            && matches!(
-                req.uri().path(),
-                "/api/v1/auth/logout"
-                    | "/api/v1/auth/passkey/register/start"
-                    | "/api/v1/auth/passkey/register/finish"
-                    | "/api/v1/telemetry/browser"
-                    | "/api/v1/tenants/select"
-            );
-        if !self_service && !tenant_ctx.role.can_mutate() {
-            return Err(ApiError::Forbidden(
-                "viewer role cannot perform state-changing actions".to_owned(),
-            ));
-        }
         let csrf_hdr = req
             .headers()
             .get("x-csrf-token")
@@ -1599,9 +1652,39 @@ pub(crate) async fn require_admin_session(
         }
     }
 
+    let actor_email = session.user.email.clone();
+    let method_str = req.method().as_str().to_owned();
+    let path_str = req.uri().path().to_owned();
+    let active_tenant_id = tenant_ctx.tenant_id;
+
     req.extensions_mut().insert(session);
     req.extensions_mut().insert(tenant_ctx);
-    Ok(next.run(req).await)
+    let response = next.run(req).await;
+
+    if is_mutation
+        && response.status().is_success()
+        && path_str != "/api/v1/telemetry/browser"
+        && !path_str.ends_with("/logs/search")
+    {
+        let action_name = format!("rbac.{action:?}").to_ascii_lowercase();
+        let detail = format!("{method_str} {path_str}");
+        if crate::audit_integrity::record_sealed_audit(
+            &state.store,
+            &state.audit_integrity_key,
+            active_tenant_id,
+            Some(&actor_email),
+            &action_name,
+            "success",
+            &detail,
+        )
+        .await
+        .is_err()
+        {
+            tracing::error!(action = %action_name, "failed to seal administrator audit event");
+        }
+    }
+
+    Ok(response)
 }
 
 async fn take_valid_challenge(
@@ -1651,6 +1734,7 @@ async fn take_valid_challenge(
 
 async fn issue_session_response(
     store: &DeviceStore,
+    audit_key: &[u8; 32],
     user: AdminUser,
     status: StatusCode,
     login_audit: Option<(&str, &str)>,
@@ -1694,11 +1778,12 @@ async fn issue_session_response(
                 },
             );
             if let Some(event) = audit {
-                guard
-                    .tenancy
-                    .admin_audit_tenants
-                    .insert(event.event_id.clone(), initial_tenant);
-                guard.admin_auth.audit_events.push(event);
+                crate::audit_integrity::push_sealed_audit_memory(
+                    &mut guard,
+                    audit_key,
+                    initial_tenant,
+                    event,
+                );
             }
         }
         DeviceStore::Postgres(pool) => {
@@ -1725,9 +1810,13 @@ async fn issue_session_response(
             .await
             .map_err(|_| ApiError::Internal)?;
             if let Some(event) = audit {
-                sqlx::query("INSERT INTO admin_audit_events (event_id, tenant_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
-                    .bind(&event.event_id).bind(initial_tenant).bind(&event.actor).bind(&event.action).bind(&event.outcome)
-                    .bind(&event.detail).bind(event.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
+                crate::audit_integrity::insert_sealed_audit_pg(
+                    &mut tx,
+                    audit_key,
+                    initial_tenant,
+                    &event,
+                )
+                .await?;
             }
             tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
@@ -1815,6 +1904,7 @@ mod login_audit_tests {
         for action in ["passkey_login", "oidc_login"] {
             let response = issue_session_response(
                 &state.store,
+                &state.audit_integrity_key,
                 account.clone(),
                 StatusCode::OK,
                 Some((action, "fixture")),
@@ -1860,6 +1950,7 @@ mod login_audit_tests {
             assert!(matches!(
                 issue_session_response(
                     &state.store,
+                    &state.audit_integrity_key,
                     account.clone(),
                     StatusCode::OK,
                     Some((action, "fixture"))
@@ -1887,6 +1978,7 @@ mod login_audit_tests {
             assert_eq!(
                 issue_session_response(
                     &state.store,
+                    &state.audit_integrity_key,
                     account.clone(),
                     StatusCode::OK,
                     Some((action, "fixture"))
@@ -1954,6 +2046,8 @@ async fn load_and_extend_session(
                 return Ok(None);
             };
             let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
+            let role = AdminRole::from_str_name(&role_str)
+                .ok_or_else(|| ApiError::Forbidden("unrecognized administrator role".to_owned()))?;
             let tenant_id: Uuid = row.try_get("tenant_id").map_err(|_| ApiError::Internal)?;
             Ok(Some((
                 AdminSessionInfo {
@@ -1963,7 +2057,7 @@ async fn load_and_extend_session(
                         display_name: row
                             .try_get("display_name")
                             .map_err(|_| ApiError::Internal)?,
-                        role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                        role,
                         created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
                     },
                     csrf_token: row.try_get("csrf_token").map_err(|_| ApiError::Internal)?,

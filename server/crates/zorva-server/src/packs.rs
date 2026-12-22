@@ -2248,6 +2248,7 @@ mod windows_assignment_tests {
         let result = crate::commands::enqueue_device_command(
             State(state.clone()),
             Extension(owner_session()),
+            Extension(crate::tenancy::TenantContext::default()),
             Path(device.to_string()),
             Json(EnqueueCommandRequest {
                 kind: RemoteCommandKind::Lock,
@@ -2293,6 +2294,7 @@ mod windows_assignment_tests {
         let lock_res = crate::commands::enqueue_device_command(
             State(state.clone()),
             Extension(owner_session()),
+            Extension(crate::tenancy::TenantContext::default()),
             Path(device.to_string()),
             Json(EnqueueCommandRequest {
                 kind: RemoteCommandKind::Lock,
@@ -2311,6 +2313,7 @@ mod windows_assignment_tests {
         let vt_res = crate::commands::enqueue_device_command(
             State(state.clone()),
             Extension(owner_session()),
+            Extension(crate::tenancy::TenantContext::default()),
             Path(device.to_string()),
             Json(EnqueueCommandRequest {
                 kind: RemoteCommandKind::VtLockdown,

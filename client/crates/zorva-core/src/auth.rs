@@ -3,22 +3,57 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Privileged console role for an authenticated MDM administrator.
+///
+/// Includes the five RFC-0008 fine-grained roles (`ReadOnly`, `TriageAnalyst`,
+/// `ReverseEngineer`, `IncidentResponder`, `GlobalAdmin`) alongside the legacy
+/// `Owner`, `Admin`, and `Viewer` roles for non-destructive upgrade compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdminRole {
-    /// Full control including admin/role management and destructive actions.
+    /// Legacy full-control role (maps non-destructively to [`Self::GlobalAdmin`]).
     Owner,
-    /// Can read fleet state and execute policy/device operations.
+    /// Legacy fleet administrator role (maps non-destructively to [`Self::GlobalAdmin`]).
     Admin,
-    /// Read-only access to fleet inventory, checks, and audit logs.
+    /// Legacy read-only/triage viewer role (maps non-destructively to [`Self::TriageAnalyst`]).
     Viewer,
+    /// Strict read-only access to device inventory, check status, and compliance reports.
+    ReadOnly,
+    /// Read inventory/compliance plus protection events and triage telemetry.
+    TriageAnalyst,
+    /// Triage access plus deep-scan sample submission and analysis inspection.
+    ReverseEngineer,
+    /// Triage/analysis access plus host isolation and approved remote response commands.
+    IncidentResponder,
+    /// Full tenant and platform administration including policies, roles, secrets, and audit logs.
+    GlobalAdmin,
 }
 
 impl AdminRole {
+    /// Returns the normalized RFC-0008 role without removing existing access on upgrade.
+    #[must_use]
+    pub const fn canonical_rfc0008(self) -> Self {
+        match self {
+            Self::Owner | Self::Admin | Self::GlobalAdmin => Self::GlobalAdmin,
+            Self::Viewer | Self::TriageAnalyst => Self::TriageAnalyst,
+            Self::ReadOnly => Self::ReadOnly,
+            Self::ReverseEngineer => Self::ReverseEngineer,
+            Self::IncidentResponder => Self::IncidentResponder,
+        }
+    }
+
+    /// Returns true if this role has full global-administrator privileges.
+    #[must_use]
+    pub const fn is_global_admin(self) -> bool {
+        matches!(self.canonical_rfc0008(), Self::GlobalAdmin)
+    }
+
     /// Returns true if this role may invoke state-changing admin endpoints.
     #[must_use]
     pub const fn can_mutate(self) -> bool {
-        matches!(self, Self::Owner | Self::Admin)
+        matches!(
+            self.canonical_rfc0008(),
+            Self::GlobalAdmin | Self::IncidentResponder | Self::ReverseEngineer
+        )
     }
 
     /// Returns the canonical snake-case string representation.
@@ -28,16 +63,26 @@ impl AdminRole {
             Self::Owner => "owner",
             Self::Admin => "admin",
             Self::Viewer => "viewer",
+            Self::ReadOnly => "read_only",
+            Self::TriageAnalyst => "triage_analyst",
+            Self::ReverseEngineer => "reverse_engineer",
+            Self::IncidentResponder => "incident_responder",
+            Self::GlobalAdmin => "global_admin",
         }
     }
 
-    /// Parses a role from its snake-case string representation.
+    /// Parses a role from its snake-case string representation (returns `None` for unknown roles).
     #[must_use]
     pub fn from_str_name(raw: &str) -> Option<Self> {
         match raw.trim() {
             "owner" => Some(Self::Owner),
             "admin" => Some(Self::Admin),
             "viewer" => Some(Self::Viewer),
+            "read_only" => Some(Self::ReadOnly),
+            "triage_analyst" => Some(Self::TriageAnalyst),
+            "reverse_engineer" => Some(Self::ReverseEngineer),
+            "incident_responder" => Some(Self::IncidentResponder),
+            "global_admin" => Some(Self::GlobalAdmin),
             _ => None,
         }
     }
