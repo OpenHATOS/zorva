@@ -46,7 +46,8 @@ pub(crate) async fn update(
     .map(Json)
 }
 
-/// Changes one part of a device specification and records the change in the audit log.
+/// Changes one part of a device specification and records the change in the audit log of the
+/// tenant of the device.
 ///
 /// PostgreSQL does both in one transaction.
 pub(crate) async fn change_device_spec(
@@ -75,6 +76,12 @@ pub(crate) async fn change_device_spec(
                 change(&mut device.record.spec);
                 device.record.spec.clone()
             };
+            if let Some(tenant) = guard.tenancy.device_tenants.get(&device_id).copied() {
+                guard
+                    .tenancy
+                    .admin_audit_tenants
+                    .insert(event.event_id.clone(), tenant);
+            }
             guard.admin_auth.audit_events.push(event);
             saved
         }
@@ -96,9 +103,9 @@ pub(crate) async fn change_device_spec(
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| crate::ApiError::Internal)?;
-            sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
+            sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at, tenant_id) SELECT $1, $2, $3, $4, $5, $6, tenant_id FROM devices WHERE id = $7")
                 .bind(&event.event_id).bind(&event.actor).bind(&event.action).bind(&event.outcome)
-                .bind(&event.detail).bind(event.occurred_at).execute(&mut *tx).await
+                .bind(&event.detail).bind(event.occurred_at).bind(device_id.as_uuid()).execute(&mut *tx).await
                 .map_err(|_| crate::ApiError::Internal)?;
             tx.commit().await.map_err(|_| crate::ApiError::Internal)?;
             spec

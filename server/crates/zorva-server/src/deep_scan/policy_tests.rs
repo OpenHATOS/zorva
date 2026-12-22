@@ -106,6 +106,72 @@ async fn policy_scenario(state: AppState) {
     assert!(details.iter().any(|text| text.ends_with(": off")));
 }
 
+async fn audit_scenario(state: AppState) {
+    let app = build_router(state.clone(), &[]);
+    let owner = create_test_admin_session(&state, AdminRole::Owner).await;
+    let slug = format!("second-{}", DeviceId::new());
+    let tenant = json!({ "slug": slug, "display_name": "Second" });
+    let (_, tenant) = call(&app, &owner, Method::POST, "/api/v1/tenants", &tenant).await;
+    let tenant_id: uuid::Uuid = tenant["id"].as_str().unwrap().parse().unwrap();
+    let id = DeviceId::new();
+    register_test_device(&app, id, "second-tenant").await;
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard.tenancy.device_tenants.insert(id, tenant_id);
+        }
+        DeviceStore::Postgres(pool) => {
+            sqlx::query("DELETE FROM device_certificates WHERE device_id = $1")
+                .bind(id.as_uuid())
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE devices SET tenant_id = $2 WHERE id = $1")
+                .bind(id.as_uuid())
+                .bind(tenant_id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    let select = json!({ "tenant_id": tenant_id });
+    call(
+        &app,
+        &owner,
+        Method::POST,
+        "/api/v1/tenants/select",
+        &select,
+    )
+    .await;
+    let uri = format!("/api/v1/devices/{id}/deep-scan-policy");
+    let policy = json!({ "upload_quarantined": "auto" });
+    let (status, _) = call(&app, &owner, Method::PUT, &uri, &policy).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, events) = call(
+        &app,
+        &owner,
+        Method::GET,
+        "/api/v1/admin/audit",
+        &Value::Null,
+    )
+    .await;
+    assert!(
+        events.to_string().contains("deep_scan.policy.update"),
+        "the organization of the device sees the change: {events}"
+    );
+}
+
+#[tokio::test]
+async fn a_policy_change_is_in_the_audit_log_of_the_device_tenant() {
+    audit_scenario(AppState::default()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_a_policy_change_is_in_the_audit_log_of_the_device_tenant() {
+    audit_scenario(postgres().await).await;
+}
+
 #[tokio::test]
 async fn an_administrator_sets_the_policy_of_a_device() {
     policy_scenario(AppState::default()).await;
@@ -114,12 +180,15 @@ async fn an_administrator_sets_the_policy_of_a_device() {
 #[tokio::test]
 #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
 async fn postgres_an_administrator_sets_the_policy_of_a_device() {
+    policy_scenario(postgres().await).await;
+}
+
+async fn postgres() -> AppState {
     let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("ZORVA_TEST_DATABASE_URL");
     let pool = PgPool::connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    policy_scenario(AppState {
+    AppState {
         store: DeviceStore::Postgres(pool),
         ..AppState::default()
-    })
-    .await;
+    }
 }
