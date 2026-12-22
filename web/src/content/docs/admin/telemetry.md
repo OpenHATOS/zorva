@@ -22,8 +22,8 @@ policy that enables the signal. The server replaces device identity fields
 with the authenticated device ID and hostname before it forwards a batch.
 Each device can send at most 120 requests in a rolling minute. A batch can
 contain at most 4 MiB compressed and 16 MiB after decompression. If the store
-is unavailable, the server returns HTTP 503 for telemetry requests; other
-server functions remain available.
+is unavailable, the server returns HTTP 503 for telemetry requests. Other
+server functions stay available.
 
 ### Set device telemetry policy
 
@@ -95,6 +95,20 @@ has a Unix timestamp in milliseconds and a value. The steps are 60 seconds,
 If the store is unavailable, the API returns 503. It also returns 503 when a
 result has more than 10,000 rows. Select a shorter range if this occurs.
 
+### RPM server installations
+
+The `zorva-server` RPM does not install OpenObserve. Start OpenObserve as a
+container on the private network. Set `ZORVA_O2_URL`, `ZORVA_O2_USER` and
+`ZORVA_O2_PASSWORD` in `/etc/zorva/server.env`. Use
+`sudo systemctl restart mdm-api` after you change `/etc/zorva/server.env`.
+
+### Keep a copy of the telemetry data
+
+The `zorva-server backup` command keeps the PostgreSQL database and the server
+keys. It does not include OpenObserve data. Use a different procedure for the
+OpenObserve data volume or storage volume. Stop the telemetry services before
+you make a copy of the volume.
+
 ### Compose
 
 Add `ZORVA_O2_PASSWORD` to `zorva-compose.env`. Use a unique password with
@@ -124,23 +138,25 @@ restart both services. The `systemd-zorva-openobserve` volume retains the data.
 The telemetry image adds a small health probe and a BusyBox shell to the pinned
 OpenObserve image. Podman Compose can use the shell to start the probe. The probe
 checks the store's local `/healthz` endpoint. The server status endpoint also
-reports whether the store is reachable from the server. BusyBox is a separate
-GPL-2.0 program; its [source is available from BusyBox](https://busybox.net/source.html).
+reports if the store is reachable from the server. BusyBox is a different
+GPL-2.0 program. Its [source is available from BusyBox](https://busybox.net/source.html).
 
 ### Browser telemetry
 
 Browser telemetry for the administrator console is off by default. An Owner
-or Admin can enable it in **Settings**. The setting is stored on the server.
+or Admin can turn it on in **Settings**. The server keeps the setting.
 The console then sends uncaught exceptions, unhandled rejections, console
 errors, failed API requests, asset load failures, and basic RUM timings to
-the Zorva server. The server stores them in the private OpenObserve store.
-This is self-hosted only. It does not use a third-party RUM or SaaS service.
+the Zorva server. The server puts them in the private OpenObserve store.
+This feature is self-hosted only. It does not use a third-party RUM or SaaS
+service.
 
-The console scrubs the payload before it sends it. It does not send cookies,
-CSRF tokens, passwords, passkeys, enrolment codes, form values, search text,
-response bodies, DOM text, query strings, URL path IDs or source file contents.
+The console removes sensitive data from the payload before it sends it. It
+does not send cookies, CSRF tokens, passwords, passkeys, enrolment codes or
+form values. It also omits search text, response bodies, DOM text, query
+strings, URL path IDs and source file contents.
 Stack traces contain sanitized file, function and line frames only. The server
-also validates the payload and enforces event, stack, body size and rate limits.
+also checks the payload and enforces event, stack, body size and rate limits.
 
 Only Owner and Admin users can see the setting controls, change the setting or
 view recent console errors in **Settings**. A Viewer can read the setting
@@ -150,7 +166,7 @@ events. If the telemetry store is unavailable, the console keeps working.
 ### Search device logs
 
 Open a device and find **Logs**. Only Owner and Admin users can see this section.
-Each log search is recorded in the audit log.
+The server records each log search in the audit log.
 
 Set the search text, priority, system unit and time range. Select **Search**.
 The time range can be at most 7 days. A result page has at most 500 records.

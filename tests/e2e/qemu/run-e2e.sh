@@ -435,6 +435,7 @@ scp "${SSH_OPTS[@]}" -p -P "$SERVER_SSH_PORT" \
     "$SERVER_RPM" \
     "$RUN_DIR/https-server.pem" "$RUN_DIR/https-server.key" "$RUN_DIR/device-ca.env" \
     "$ROOT_DIR/tests/e2e/qemu/build-test-repo.sh" \
+    "$ROOT_DIR/tests/e2e/qemu/fake-o2.py" \
     fedora@127.0.0.1:/tmp/
 
 ssh "${SSH_OPTS[@]}" -p "$SERVER_SSH_PORT" fedora@127.0.0.1 bash -s "$ENROLL_TOKEN" "${SERVER_RPM##*/}" <<'REMOTE_SERVER'
@@ -448,6 +449,20 @@ sudo install -m 0600 /tmp/https-server.key /etc/zorva/tls-key.pem
 sudo install -m 0600 /tmp/device-ca.env /etc/zorva/server.env
 rm /tmp/https-server.key /tmp/device-ca.env
 sudo install -m 0755 /tmp/build-test-repo.sh /usr/local/bin/build-test-repo.sh
+sudo install -m 0755 /tmp/fake-o2.py /usr/local/bin/zorva-e2e-fake-o2.py
+
+sudo tee /etc/systemd/system/zorva-e2e-o2.service >/dev/null <<'UNIT'
+[Unit]
+Description=Minimal OpenObserve fixture for the telemetry VM scenario
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/zorva-e2e-fake-o2.py --port 15080
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
 
 sudo postgresql-setup --initdb
 sudo sed -i 's/ident$/scram-sha-256/g; s/peer$/trust/g' /var/lib/pgsql/data/pg_hba.conf
@@ -479,6 +494,9 @@ MDM_CORS_ORIGINS=http://127.0.0.1:13000,http://localhost:3000
 RUST_LOG=info
 MDM_POLICY_SIGNING_KEY=e2e-policy:$(openssl rand -base64 32)
 MDM_ESCROW_MASTER_KEY=$(openssl rand -hex 32)
+ZORVA_O2_URL=http://127.0.0.1:15080
+ZORVA_O2_USER=zorva-server@example.com
+ZORVA_O2_PASSWORD=e2e-o2-pass
 EOF
 
 sudo systemctl daemon-reload
@@ -486,7 +504,12 @@ test -x /usr/bin/zorva-server
 test -x /usr/bin/zorva-relay
 [[ "$(readlink /usr/bin/mdm-api)" == zorva-server ]]
 [[ "$(readlink /usr/bin/mdm-relay)" == zorva-relay ]]
-sudo systemctl enable --now hatos-test-repo mdm-api
+sudo systemctl enable --now zorva-e2e-o2 hatos-test-repo mdm-api
+for _ in $(seq 1 30); do
+    if curl -fsS http://127.0.0.1:15080/healthz >/dev/null 2>&1; then break; fi
+    sleep 0.2
+done
+curl -fsS http://127.0.0.1:15080/healthz >/dev/null
 sudo systemd-run --unit=zorva-bypass-fixture-dns /usr/sbin/dnsmasq \
     --keep-in-foreground --bind-interfaces --no-resolv --listen-address=10.42.0.10 \
     --address=/bypass-fixture.zorva.test/192.0.2.53
@@ -2051,6 +2074,34 @@ ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
 admin_get "/api/v1/devices/$DEVICE_ID/protection/events" |
     jq -e '[.[] | select(.target == "policy-offline.zorva.test")] | length == 1' >/dev/null
 echo "  The signed protection policy survived an offline restart and queued events until reporting resumed."
+
+echo "  Enabling device telemetry metrics and system logs for the VM scenario."
+jq -n '{metrics:{interval_secs:15},logs:{min_priority:"info",include_user_sessions:false,exclude_units:[]}}' |
+    api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+        -H 'Content-Type: application/json' -X PUT --data-binary @- \
+        "$API_URL/api/v1/devices/$DEVICE_ID/telemetry-policy" >/dev/null
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'sudo zorva-cli sync && sudo zorva-cli sync'
+sleep 35
+ssh "${SSH_OPTS[@]}" -p "$CLIENT_SSH_PORT" fedora@127.0.0.1 \
+    'sudo systemd-run --quiet --collect --wait --unit=zorva-e2e-marker logger -p user.err zorva-e2e-marker'
+summary=""
+for _ in $(seq 1 30); do
+    summary="$(admin_get "/api/v1/devices/$DEVICE_ID/telemetry/summary" || true)"
+    if jq -e '.values | length > 0' >/dev/null 2>&1 <<<"$summary"; then break; fi
+    sleep 2
+done
+jq -e '.values | length > 0' <<<"$summary" >/dev/null
+log_page=""
+for _ in $(seq 1 30); do
+    log_page="$(api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
+        -H 'Content-Type: application/json' --data-binary '{"text":"zorva-e2e-marker","limit":50}' \
+        "$API_URL/api/v1/devices/$DEVICE_ID/logs/search" || true)"
+    if jq -e '.records | length == 1' >/dev/null 2>&1 <<<"$log_page"; then break; fi
+    sleep 2
+done
+jq -e '.records | length == 1 and (.[0].message | contains("zorva-e2e-marker"))' <<<"$log_page" >/dev/null
+echo "  Telemetry metrics populated the device summary and the system-unit marker log search returned one record."
 
 last_seen="$(admin_get "/api/v1/devices/$DEVICE_ID" | jq -er '.status.last_seen')"
 api_curl -fsS -H "@$RUN_DIR/admin.header" -H "X-CSRF-Token: $CSRF_TOKEN" \
