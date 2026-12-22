@@ -1,14 +1,17 @@
 //! Restricted local quarantine vault with safe restore and permanent deletion.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 use zorva_core::protection::{
-    AlertSeverity, EventKind, QuarantineEntry, ScanReport, SecurityEvent,
+    AlertSeverity, EventKind, QuarantineEntry, ScanReport, ScanVerdict, SecurityEvent,
 };
 
+use crate::hash_lists::HASH_LIST_RULE;
 use crate::store::{Store, StoreError};
 
 /// Errors returned by quarantine operations.
@@ -79,6 +82,46 @@ pub fn quarantine_file(
     let _ = store.insert_event(&event);
 
     Ok(entry)
+}
+
+/// Moves a file that a hash list blocked into quarantine. The file stays if its content is
+/// not the content that was blocked.
+///
+/// # Errors
+///
+/// Returns [`QuarantineError`] if the file cannot be read or moved.
+pub fn quarantine_blocked_file(
+    quarantine_dir: &Path,
+    path: &Path,
+    sha256: &str,
+    store: &Store,
+) -> Result<Option<QuarantineEntry>, QuarantineError> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let file_size = file.metadata()?.len();
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 65_536];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if hex::encode(hasher.finalize()) != sha256 {
+        return Ok(None);
+    }
+    let report = ScanReport {
+        path: path.display().to_string(),
+        sha256: sha256.to_owned(),
+        file_size,
+        verdict: ScanVerdict::Malicious,
+        rule_name: Some(HASH_LIST_RULE.to_owned()),
+        quarantined_id: None,
+    };
+    quarantine_file(quarantine_dir, &report, store).map(Some)
 }
 
 /// Restores a quarantined file back to its original path and removes its vault record.
@@ -169,10 +212,8 @@ fn set_quarantine_file_permissions(_path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use tempfile::tempdir;
-    use zorva_core::protection::ScanVerdict;
-
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn quarantine_and_restore_round_trip() {

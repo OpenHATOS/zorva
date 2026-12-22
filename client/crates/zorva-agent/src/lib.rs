@@ -3020,6 +3020,11 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let cleanup_failed = false;
     state.apply_protection_policy().await;
+    if let Some(protection) = &state.protection
+        && let Err(error) = protection.clear_signed_hash_list().await
+    {
+        tracing::warn!(%error, "could not delete the hash list of the server");
+    }
     mesh_runtime::clear(state, false).await;
     if let Some(ref id_store) = state.identity_store {
         let _ = id_store.store_cert(None);
@@ -3133,6 +3138,11 @@ async fn sync_request(
     Ok(http.post(endpoint).json(payload))
 }
 
+fn hash_list_version(state: &ServiceState, api_url: &str) -> Option<u64> {
+    let protection = state.protection.as_ref()?;
+    Some(protection.hash_list_version(api_url))
+}
+
 async fn pending_protection_events(
     state: &ServiceState,
     api_url: &str,
@@ -3192,6 +3202,7 @@ async fn apply_successful_sync(
 ) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     let ack = response.protection_events_ack;
     let commands = std::mem::take(&mut response.pending_commands);
+    let hash_list = response.hash_list.take();
     let result = apply_signed_sync_response(
         state,
         api_url,
@@ -3212,6 +3223,20 @@ async fn apply_successful_sync(
         && let Err(err) = protection.acknowledge_event_page(api_url, ack)
     {
         tracing::warn!(%err, "failed to save acknowledged protection cursor");
+    }
+    if let (Some(protection), Some(list)) = (&state.protection, hash_list) {
+        let keyring = state.effective_policy_keyring().await;
+        if let Err(error) = protection
+            .apply_signed_hash_list(api_url, &keyring, &list)
+            .await
+        {
+            tracing::warn!(%error, "kept the last hash list");
+            if matches!(error, zorva_protect::hash_lists::HashListError::Invalid(_)) {
+                state
+                    .record_tamper_event(TamperEventKind::PolicyBundleTampered, error.to_string())
+                    .await;
+            }
+        }
     }
     if !commands.is_empty() {
         isolation_commands::process(state, api_url, payload.device_id, certificate, commands).await;
@@ -3370,6 +3395,7 @@ async fn sync_with_trial(
     )
     .await;
     payload.protection_events = pending_protection_events(state, &api_url).await;
+    payload.hash_list_version = hash_list_version(state, &api_url);
 
     let endpoint = format!("{api_url}/api/v1/sync");
     let request = sync_request(state, &endpoint, &payload, &cert).await?;
@@ -5497,6 +5523,76 @@ mod tests {
             .await
             .expect("call sync");
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn sync_applies_the_signed_hash_list_and_reports_an_old_one() {
+        use zorva_core::deep_scan::{HashListPayload, sign_hash_list};
+
+        let signing_key = zorva_core::PolicySigningKey::generate("k1").unwrap();
+        let config = ServiceConfig::default();
+        let probe = test_state(&config);
+        let device_id = probe.inner.read().await.device.id;
+        let response = |sequence, list_version| SyncResponse {
+            enrollment: EnrollmentState::Enrolled,
+            spec: DeviceSpec::default(),
+            synced_at: Utc::now(),
+            signed_bundle: Some(sign_test_bundle(
+                &signing_key,
+                device_id,
+                sequence,
+                DeviceSpec::default(),
+            )),
+            pending_commands: Vec::new(),
+            protection_events_ack: None,
+            hash_list: Some(
+                sign_hash_list(
+                    &signing_key,
+                    &HashListPayload {
+                        schema_version: 1,
+                        tenant_id: "default".to_owned(),
+                        version: list_version,
+                        issued_at: Utc::now(),
+                        entries: Vec::new(),
+                    },
+                )
+                .unwrap(),
+            ),
+        };
+        let (api_url, management_ca, _server) =
+            spawn_mock_sync_server(vec![response(1, 5), response(2, 4)]).await;
+        let config = ServiceConfig {
+            api_url: Some(api_url.clone()),
+            management_ca: Some(management_ca),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let protection = zorva_protect::ServiceState::with_store(
+            &embedded_protection_config(&config, directory.path()),
+            zorva_protect::store::Store::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        let mut state = test_state(&config);
+        state.protection = Some(protection.clone());
+        state.inner.write().await.device.id = device_id;
+
+        assert!(perform_sync(&state).await.is_ok());
+        assert_eq!(protection.hash_list_version(&api_url), 5);
+        assert_eq!(
+            state.inner.read().await.device.status.tamper_events,
+            Vec::new()
+        );
+
+        assert!(
+            perform_sync(&state).await.is_ok(),
+            "the policy still applies"
+        );
+        assert_eq!(protection.hash_list_version(&api_url), 5);
+        assert_eq!(
+            state.inner.read().await.device.status.tamper_events.len(),
+            1
+        );
     }
 
     pub(super) fn sign_test_bundle(

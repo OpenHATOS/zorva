@@ -179,6 +179,11 @@ pub async fn run_download_watcher(
                 match report {
                     Ok(Ok(report)) => {
                         debug!(path = %report.path, verdict = ?report.verdict, "scanned downloaded file");
+                        if let Some(event) = super::package_exception_event(&report)
+                            && let Err(error) = store.insert_event(&event)
+                        {
+                            warn!(%error, "could not record a hash list exception");
+                        }
                         if report.verdict == ScanVerdict::Malicious {
                             let q_dir = quarantine_dir.clone();
                             let store_clone = store.clone();

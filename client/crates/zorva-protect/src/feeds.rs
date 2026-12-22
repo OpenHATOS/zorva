@@ -1,5 +1,7 @@
 //! Threat intelligence index, built-in baseline feeds, and online open-source feed parsers.
 
+use crate::hash_lists::{HASH_LIST_RULE, HashLists, ListDecision, SharedHashLists};
+use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -76,6 +78,7 @@ pub struct ThreatIndex {
 
     last_updated_at: Option<Timestamp>,
     signed_feed_version: Option<u64>,
+    hash_lists: SharedHashLists,
 }
 
 impl ThreatIndex {
@@ -440,21 +443,54 @@ impl ThreatIndex {
     /// Checks whether a SHA-256 hex digest is explicitly allowlisted.
     #[must_use]
     pub fn is_hash_allowlisted(&self, sha256: &str) -> bool {
-        self.custom_allow_hashes
-            .contains(&sha256.trim().to_ascii_lowercase())
+        use zorva_core::deep_scan::ListSource::{Admin, Local};
+        let digest = sha256.trim().to_ascii_lowercase();
+        match self.hash_lists.decide(&digest, Utc::now()) {
+            ListDecision::Deny(Admin | Local) => false,
+            // A local rule that blocks the file comes before a server entry.
+            ListDecision::Allow(Admin | Local) if !self.custom_block_hashes.contains(&digest) => {
+                true
+            }
+            // An `allow` entry from analysis does not turn off the local engines.
+            _ => self.custom_allow_hashes.contains(&digest),
+        }
+    }
+
+    /// Replaces the hash lists.
+    pub fn set_hash_lists(&mut self, lists: HashLists) {
+        self.hash_lists = SharedHashLists::new(lists);
+    }
+
+    /// Returns the hash lists.
+    #[must_use]
+    pub fn hash_lists(&self) -> &HashLists {
+        &self.hash_lists
+    }
+
+    /// Replaces the feeds and the rules, but keeps the hash lists, which have another source.
+    pub(crate) fn replace_feeds(&mut self, mut index: Self) {
+        index.hash_lists = SharedHashLists::clone(&self.hash_lists);
+        *self = index;
     }
 
     /// Checks whether a SHA-256 hex digest matches a blocked hash (respecting allowlists).
     #[must_use]
     pub fn match_blocked_hash(&self, sha256: &str) -> Option<String> {
         let digest = sha256.trim().to_ascii_lowercase();
-        if self.custom_allow_hashes.contains(&digest) {
+        if self.is_hash_allowlisted(&digest) {
             return None;
         }
         if self.custom_block_hashes.contains(&digest) {
             return Some("custom_hash_blocklist".to_owned());
         }
-        self.feed_hashes.get(&digest).cloned()
+        if let Some(rule) = self.feed_hashes.get(&digest) {
+            return Some(rule.clone());
+        }
+        matches!(
+            self.hash_lists.decide(&digest, Utc::now()),
+            ListDecision::Deny(_)
+        )
+        .then(|| HASH_LIST_RULE.to_owned())
     }
 
     pub(crate) const fn set_signed_feed_version(&mut self, version: u64) {

@@ -21,6 +21,7 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
 zorva-ipc = { workspace = true, features = ["legacy-protection"], optional = true }
 zorva-core.workspace = true
@@ -36,6 +37,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
 tower.workspace = true
 tower-http = { version = "0.7", features = ["compression-gzip", "cors", "limit", "timeout", "trace"] }
 tracing.workspace = true

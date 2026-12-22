@@ -260,7 +260,9 @@ mod linux_impl {
         evaluate_timed_scan, is_within_watched_dirs,
     };
     use crate::feeds::ThreatIndex;
+    use crate::hash_lists::HASH_LIST_RULE;
     use crate::scanner::engine::{has_non_exec_extension, scan_reader_with_yara};
+    use crate::scanner::quarantine::quarantine_blocked_file;
     use crate::scanner::yara::YaraRuleSet;
     use crate::store::Store;
 
@@ -316,6 +318,7 @@ mod linux_impl {
         threats: Arc<RwLock<ThreatIndex>>,
         yara_rules: Arc<YaraRuleSet>,
         store: Store,
+        quarantine_dir: PathBuf,
         policy_gen: Arc<AtomicU64>,
         active_flag: &Arc<AtomicBool>,
         coverage_degraded: &Arc<AtomicBool>,
@@ -353,6 +356,7 @@ mod linux_impl {
                             "failed to persist fanotify execution_blocked event"
                         );
                     }
+                    quarantine_listed_file(&quarantine_dir, &event, &audit_store);
                 }
             })
             .map_err(|err| {
@@ -396,6 +400,22 @@ mod linux_impl {
             thread: Some(thread),
             audit_thread: Some(audit_thread),
         })
+    }
+
+    /// Puts a file into quarantine after a hash list stopped its start.
+    fn quarantine_listed_file(quarantine_dir: &Path, event: &SecurityEvent, store: &Store) {
+        if event.rule_name.as_deref() != Some(HASH_LIST_RULE)
+            || event.execution_outcome != Some(zorva_core::protection::ExecutionOutcome::Blocked)
+        {
+            return;
+        }
+        let Some(sha256) = &event.file_sha256 else {
+            return;
+        };
+        let path = Path::new(&event.target);
+        if let Err(error) = quarantine_blocked_file(quarantine_dir, path, sha256, store) {
+            warn!(%error, path = %event.target, "could not quarantine a blocked file");
+        }
     }
 
     fn contains_symlink_component(dir: &Path) -> bool {
@@ -760,9 +780,21 @@ mod linux_impl {
             .await;
 
             let (decision, cacheable) = match timed {
-                Some((result, index)) => evaluate_timed_scan(Some(result), &policy, &|sha| {
-                    index.is_hash_allowlisted(sha)
-                }),
+                Some((result, index)) => {
+                    let report = result.as_ref().ok();
+                    if let Some(event) = report.and_then(crate::scanner::package_exception_event)
+                        && let Err(error) = audit_tx_c.try_send(event)
+                    {
+                        warn!(%error, "dropping a hash list exception event");
+                    }
+                    let expires =
+                        report.is_some_and(|report| index.hash_lists().expires(&report.sha256));
+                    let (decision, cacheable) =
+                        evaluate_timed_scan(Some(result), &policy, &|sha| {
+                            index.is_hash_allowlisted(sha)
+                        });
+                    (decision, cacheable && !expires)
+                }
                 None => evaluate_timed_scan(None, &policy, &|_| false),
             };
             if cacheable && let Ok(mut guard) = cache_c.lock() {
@@ -946,14 +978,15 @@ mod linux_impl {
                 false
             }
         };
-        if let FanotifyDecision::Deny { rule_name, .. } = decision {
+        if let FanotifyDecision::Deny { rule_name, sha256 } = decision {
             let target = resolved_path.display().to_string();
             let rule_label = rule_name
                 .clone()
                 .unwrap_or_else(|| "Fanotify.Policy".to_owned());
             let security_event = SecurityEvent {
                 network_src_ip: None,
-                file_sha256: None,
+                // The audit thread needs the hash to put the file into quarantine.
+                file_sha256: (rule_label == HASH_LIST_RULE).then(|| sha256.clone()),
                 execution_outcome: Some(if !response_written {
                     zorva_core::protection::ExecutionOutcome::Unconfirmed
                 } else if audit_only {
@@ -984,6 +1017,48 @@ mod linux_impl {
         use super::*;
 
         #[test]
+        fn a_blocked_file_goes_into_quarantine_only_when_it_did_not_change() {
+            use sha2::{Digest as _, Sha256};
+            use zorva_core::protection::ExecutionOutcome;
+
+            let directory = tempfile::tempdir().unwrap();
+            let vault = directory.path().join("vault");
+            let store = Store::open_in_memory().unwrap();
+            let file = directory.path().join("tool");
+            std::fs::write(&file, b"harmless").unwrap();
+            let sha256 = hex::encode(Sha256::digest(b"harmless"));
+            let event = |outcome, rule: &str, sha256: &str| SecurityEvent {
+                network_src_ip: None,
+                file_sha256: Some(sha256.to_owned()),
+                execution_outcome: Some(outcome),
+                id: Uuid::new_v4(),
+                kind: EventKind::ExecutionBlocked,
+                mitre_techniques: Vec::new(),
+                severity: AlertSeverity::Critical,
+                summary: String::new(),
+                target: file.display().to_string(),
+                rule_name: Some(rule.to_owned()),
+                occurred_at: Timestamp::now(),
+                process: None,
+            };
+            for kept in [
+                event(ExecutionOutcome::Audited, HASH_LIST_RULE, &sha256),
+                event(ExecutionOutcome::Blocked, "Other.Rule", &sha256),
+                event(ExecutionOutcome::Blocked, HASH_LIST_RULE, &"0".repeat(64)),
+            ] {
+                quarantine_listed_file(&vault, &kept, &store);
+                assert!(file.exists());
+            }
+            quarantine_listed_file(
+                &vault,
+                &event(ExecutionOutcome::Blocked, HASH_LIST_RULE, &sha256),
+                &store,
+            );
+            assert!(!file.exists());
+            assert_eq!(store.list_quarantine().unwrap()[0].sha256, sha256);
+        }
+
+        #[test]
         fn skipped_root_marks_coverage_degraded_without_stopping_valid_root() {
             let directory = tempfile::tempdir().unwrap();
             let valid = directory.path().join("watched");
@@ -1012,6 +1087,7 @@ pub fn start_fanotify_monitor(
     _threats: Arc<tokio::sync::RwLock<crate::feeds::ThreatIndex>>,
     _yara_rules: Arc<crate::scanner::yara::YaraRuleSet>,
     _store: crate::store::Store,
+    _quarantine_dir: PathBuf,
     _policy_gen: Arc<std::sync::atomic::AtomicU64>,
     _active_flag: &Arc<AtomicBool>,
     _coverage_degraded: &Arc<AtomicBool>,

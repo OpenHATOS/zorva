@@ -12,6 +12,7 @@ pub mod feed_store;
 pub mod feeds;
 pub mod fim;
 pub mod fim_rpm;
+pub mod hash_lists;
 pub mod network;
 pub mod recovery;
 pub mod scanner;
@@ -43,6 +44,7 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
+use zorva_core::deep_scan::{HashListEntry, SignedHashList, verify_hash_list};
 use zorva_core::protection::{
     AlertSeverity, CreateRuleRequest, CreateSnapshotRequest, DEFAULT_DATA_DIR,
     DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest,
@@ -52,18 +54,23 @@ use zorva_core::protection::{
     ScanReport, ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
     SnapshotRecord,
 };
+use zorva_core::{PolicyBundleError, PolicyKeyRing};
 #[cfg(feature = "standalone")]
 use zorva_ipc::legacy_protection::ApiClient;
 
 use crate::auth::{AuthPolicy, PeerCreds, PolkitAction};
 use crate::feed_store::{FeedStore, parse_verifying_key_hex};
 use crate::feeds::{ThreatIndex, extract_url_host, normalize_fqdn, parse_ip_or_cidr};
+use crate::hash_lists::{DEFAULT_HASH_LIST_DIR, HashListError, HashLists, read_local_lists};
 use crate::network::{dns, nftables};
 use crate::scanner::engine::scan_file_with_yara;
 use crate::scanner::quarantine::{QuarantineError, delete_entry, quarantine_file, restore_entry};
 use crate::scanner::watcher::{discover_download_dirs, run_download_watcher};
 use crate::scanner::yara::YaraRuleSet;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
+
+/// Time between two reads of the local hash lists.
+const HASH_LIST_RELOAD: Duration = Duration::from_secs(60);
 
 /// Command-line and environment configuration for `eep-service`.
 #[derive(Debug, Clone, Parser)]
@@ -96,6 +103,10 @@ pub struct ServiceConfig {
     /// Directories to watch for newly downloaded files (auto-discovers `/home/*/Downloads` if empty).
     #[arg(long = "watch-dir", env = "EEP_WATCH_DIRS", value_delimiter = ',')]
     pub watch_dirs: Vec<PathBuf>,
+
+    /// Folder with local hash lists (`*.toml`).
+    #[arg(long, env = "ZORVA_HASH_LIST_DIR", default_value = DEFAULT_HASH_LIST_DIR)]
+    pub hash_list_dir: PathBuf,
 
     /// Enable `nftables` outbound IP/CIDR blocking (`table inet eep`).
     #[arg(long, env = "EEP_ENABLE_NFTABLES", default_value_t = false)]
@@ -244,6 +255,7 @@ impl ServiceConfig {
             enforce_polkit: true,
             listen: None,
             data_dir,
+            hash_list_dir: PathBuf::from(DEFAULT_HASH_LIST_DIR),
             watch_dirs: Vec::new(),
             enable_nftables: false,
             nftables_table: nftables::FirewallTable::Zorva,
@@ -347,6 +359,9 @@ pub struct ServiceState {
     btrfs: Arc<recovery::btrfs::BtrfsManager>,
     store: Store,
     quarantine_dir: PathBuf,
+    hash_list_dir: PathBuf,
+    /// Local entries in use. The lock also puts all list updates in order.
+    local_hash_entries: Arc<tokio::sync::Mutex<Vec<HashListEntry>>>,
     nftables_table: Option<nftables::FirewallTable>,
     automatic_isolation: Option<Arc<dyn AutomaticIsolation>>,
     local_dns_answers: Option<Arc<dyn dns::LocalDnsAnswers>>,
@@ -533,7 +548,9 @@ impl ServiceState {
             .filter(|h| !h.trim().is_empty())
             .unwrap_or_else(|| "fedora-workstation".to_owned());
 
-        let (threats, feed_store) = Self::load_threats_and_feed_store(config, &store)?;
+        let (mut threats, feed_store) = Self::load_threats_and_feed_store(config, &store)?;
+        let local_hash_entries = read_local_lists(&config.hash_list_dir);
+        threats.set_hash_lists(load_hash_lists(&store, local_hash_entries.clone()));
 
         let yara_rules = Arc::new(YaraRuleSet::load_from_dir(
             &config.data_dir.join("rules").join("yara"),
@@ -588,6 +605,8 @@ impl ServiceState {
                 last_sync_at: None,
             })),
             threats: Arc::new(RwLock::new(threats)),
+            hash_list_dir: config.hash_list_dir.clone(),
+            local_hash_entries: Arc::new(tokio::sync::Mutex::new(local_hash_entries)),
             yara_rules,
             policy_generation: Arc::new(AtomicU64::new(1)),
             fanotify_active: Arc::new(AtomicBool::new(false)),
@@ -961,6 +980,83 @@ impl ServiceState {
         .map_err(|error| ServiceError::Internal(format!("USB preview task failed: {error}")))?
     }
 
+    /// Returns the version of the hash list from this server, or 0.
+    #[must_use]
+    pub fn hash_list_version(&self, server: &str) -> u64 {
+        match self.store.signed_hash_list_version(server) {
+            Ok(found) => found.map_or(0, |(_, version)| version),
+            Err(error) => {
+                warn!(%error, "could not read the version of the signed hash list");
+                0
+            }
+        }
+    }
+
+    /// Verifies the hash list of a server, saves it and then uses it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HashListError`] if the document is not valid, is older than the document of
+    /// the same server and tenant, or cannot be saved. The device then keeps its lists.
+    pub async fn apply_signed_hash_list(
+        &self,
+        server: &str,
+        keyring: &PolicyKeyRing,
+        list: &SignedHashList,
+    ) -> Result<(), HashListError> {
+        let payload = verify_hash_list(keyring, list, 0)?;
+        let local = self.local_hash_entries.lock().await;
+        if let Some((tenant, last_accepted)) = self.store.signed_hash_list_version(server)?
+            && tenant == payload.tenant_id
+            && payload.version < last_accepted
+        {
+            return Err(PolicyBundleError::ReplayedSequence {
+                sequence: payload.version,
+                last_accepted,
+            }
+            .into());
+        }
+        self.store.save_signed_hash_list(server, &payload)?;
+        self.use_hash_lists(HashLists::new(Some(&payload), local.clone()))
+            .await;
+        Ok(())
+    }
+
+    /// Deletes the hash list of the server. The local lists stay in effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the list cannot be deleted.
+    pub async fn clear_signed_hash_list(&self) -> Result<(), StoreError> {
+        let local = self.local_hash_entries.lock().await;
+        self.store.delete_signed_hash_list()?;
+        self.use_hash_lists(HashLists::new(None, local.clone()))
+            .await;
+        Ok(())
+    }
+
+    /// Reads the local list files again and uses their changes.
+    async fn reload_local_hash_lists(&self) {
+        let dir = self.hash_list_dir.clone();
+        let Ok(entries) = tokio::task::spawn_blocking(move || read_local_lists(&dir)).await else {
+            return;
+        };
+        let mut local = self.local_hash_entries.lock().await;
+        if *local == entries {
+            return;
+        }
+        info!(entries = entries.len(), "local hash lists changed");
+        self.use_hash_lists(load_hash_lists(&self.store, entries.clone()))
+            .await;
+        *local = entries;
+    }
+
+    async fn use_hash_lists(&self, lists: HashLists) {
+        self.threats.write().await.set_hash_lists(lists);
+        // The verdict cache must not keep results from before the change.
+        self.policy_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Reads one page of unacknowledged events for a management server.
     ///
     /// # Errors
@@ -1233,6 +1329,15 @@ impl ServiceState {
         self.sync_nftables().await;
         Ok(())
     }
+}
+
+/// Joins the saved server list with local entries.
+fn load_hash_lists(store: &Store, local: Vec<HashListEntry>) -> HashLists {
+    let signed = store.signed_hash_list().unwrap_or_else(|error| {
+        warn!(%error, "could not read the signed hash list");
+        None
+    });
+    HashLists::new(signed.as_ref(), local)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1774,6 +1879,11 @@ async fn post_scan(
             .map_err(|e| ServiceError::Internal(e.to_string()))?
             .map_err(|e| ServiceError::Internal(format!("scan failed: {e}")))?;
 
+    if let Some(event) = scanner::package_exception_event(&report)
+        && let Err(error) = state.store.insert_event(&event)
+    {
+        warn!(%error, "could not record a hash list exception");
+    }
     if report.verdict == ScanVerdict::Malicious {
         scanner::record_detection(&state.store, &report, "on-demand scan").map_err(|error| {
             ServiceError::Internal(format!("could not record scan detection: {error}"))
@@ -2106,6 +2216,8 @@ impl ProtectionRuntime {
             }
         }
 
+        start_hash_list_reload(state, &shutdown_rx, &mut bg_tasks);
+
         // 4b-d. Start runtime behavioral detection engines if enabled.
         let fanotify_handle = start_fanotify_guard(config, state);
         let proc_monitor_handle = start_process_monitor(config, state).await;
@@ -2213,6 +2325,24 @@ async fn start_dns_filter(
     Some(config.nftables_table)
 }
 
+/// Reads the local hash lists again each minute, so a change needs no restart.
+fn start_hash_list_reload(
+    state: &ServiceState,
+    shutdown_rx: &watch::Receiver<bool>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    let state = state.clone();
+    let mut shutdown = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        while tokio::time::timeout(HASH_LIST_RELOAD, shutdown.wait_for(|stop| *stop))
+            .await
+            .is_err()
+        {
+            state.reload_local_hash_lists().await;
+        }
+    }));
+}
+
 fn start_fanotify_guard(
     config: &ServiceConfig,
     state: &ServiceState,
@@ -2242,6 +2372,7 @@ fn start_fanotify_guard(
         Arc::clone(&state.threats),
         Arc::clone(&state.yara_rules),
         state.store.clone(),
+        state.quarantine_dir.clone(),
         Arc::clone(&state.policy_generation),
         &state.fanotify_active,
         &state.fanotify_coverage_degraded,
@@ -2898,6 +3029,7 @@ mod tests {
             socket_mode: 0o666,
             enforce_polkit: false,
             listen: None,
+            hash_list_dir: data_dir.join("hash-lists.d"),
             data_dir,
             watch_dirs: Vec::new(),
             enable_nftables: false,
@@ -2933,6 +3065,264 @@ mod tests {
             api_url: None,
             sync_interval_secs: 30,
             hostname: Some("fedora-test".to_owned()),
+        }
+    }
+
+    mod hash_list_tests {
+        use super::*;
+        use chrono::Utc;
+        use sha2::{Digest as _, Sha256};
+        use zorva_core::PolicySigningKey;
+        use zorva_core::deep_scan::{HashListPayload, ListKind, ListSource, sign_hash_list};
+
+        const SERVER: &str = "https://zorva.example";
+
+        struct Fixture {
+            dir: tempfile::TempDir,
+            state: ServiceState,
+            key: PolicySigningKey,
+            ring: PolicyKeyRing,
+        }
+
+        fn fixture() -> Fixture {
+            let dir = tempdir().unwrap();
+            let config = test_config(dir.path().to_path_buf());
+            let key = PolicySigningKey::generate("test").unwrap();
+            let ring = PolicyKeyRing::from_keys(&[key.public_key()]).unwrap();
+            Fixture {
+                state: ServiceState::from_config(&config).unwrap(),
+                dir,
+                key,
+                ring,
+            }
+        }
+
+        impl Fixture {
+            async fn apply(
+                &self,
+                tenant: &str,
+                version: u64,
+                entries: &[(&str, ListKind, ListSource)],
+            ) -> Result<(), HashListError> {
+                let payload = HashListPayload {
+                    schema_version: 1,
+                    tenant_id: tenant.to_owned(),
+                    version,
+                    issued_at: Utc::now(),
+                    entries: entries
+                        .iter()
+                        .map(|(sha256, kind, source)| HashListEntry {
+                            sha256: sha256.parse().unwrap(),
+                            kind: *kind,
+                            source: *source,
+                            expires_at: None,
+                            note: None,
+                        })
+                        .collect(),
+                };
+                let list = sign_hash_list(&self.key, &payload).unwrap();
+                self.state
+                    .apply_signed_hash_list(SERVER, &self.ring, &list)
+                    .await
+            }
+
+            /// Writes a file and returns its path and its hash.
+            fn file(&self, name: &str, content: &[u8]) -> (PathBuf, String) {
+                let path = self.dir.path().join(name);
+                std::fs::write(&path, content).unwrap();
+                (path, hex::encode(Sha256::digest(content)))
+            }
+
+            async fn scan(&self, path: &Path) -> ScanReport {
+                scan(&self.state, path).await
+            }
+        }
+
+        async fn scan(state: &ServiceState, path: &Path) -> ScanReport {
+            let index = state.threats.read().await.clone();
+            scan_file_with_yara(path, &index, &state.yara_rules).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_deny_entry_blocks_the_file_and_clears_cached_verdicts() {
+            let f = fixture();
+            let (path, sha) = f.file("tool", b"harmless");
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Clean);
+            let before = f.state.policy_generation.load(Ordering::Relaxed);
+            f.apply("t", 1, &[(&sha, ListKind::Deny, ListSource::Admin)])
+                .await
+                .unwrap();
+            let report = f.scan(&path).await;
+            assert_eq!(report.verdict, ScanVerdict::Malicious);
+            assert_eq!(report.rule_name.as_deref(), Some("DeepScan.HashList"));
+            assert!(f.state.policy_generation.load(Ordering::Relaxed) > before);
+            f.state.clear_signed_hash_list().await.unwrap();
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Clean);
+            assert_eq!(f.state.hash_list_version(SERVER), 0);
+        }
+
+        #[tokio::test]
+        async fn only_an_administrator_allow_entry_overrides_a_local_detection() {
+            let f = fixture();
+            let (path, sha) = f.file("eicar", EICAR_SIGNATURE);
+            f.apply("t", 1, &[(&sha, ListKind::Allow, ListSource::Analysis)])
+                .await
+                .unwrap();
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Malicious);
+            f.apply("t", 2, &[(&sha, ListKind::Allow, ListSource::Admin)])
+                .await
+                .unwrap();
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Clean);
+        }
+
+        #[tokio::test]
+        async fn a_feed_update_keeps_the_hash_lists() {
+            let f = fixture();
+            let (path, sha) = f.file("tool", b"harmless");
+            f.apply("t", 1, &[(&sha, ListKind::Deny, ListSource::Analysis)])
+                .await
+                .unwrap();
+            f.state
+                .threats
+                .write()
+                .await
+                .replace_feeds(ThreatIndex::with_baseline());
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Malicious);
+        }
+
+        #[tokio::test]
+        async fn the_last_signed_list_stays_after_a_restart_without_server() {
+            let f = fixture();
+            let (path, sha) = f.file("tool", b"harmless");
+            f.apply("t", 7, &[(&sha, ListKind::Deny, ListSource::Analysis)])
+                .await
+                .unwrap();
+            let restarted =
+                ServiceState::from_config(&test_config(f.dir.path().to_path_buf())).unwrap();
+            assert_eq!(
+                scan(&restarted, &path).await.verdict,
+                ScanVerdict::Malicious
+            );
+            assert_eq!(restarted.hash_list_version(SERVER), 7);
+            // A new server starts its own count.
+            assert_eq!(restarted.hash_list_version("https://other.example"), 0);
+        }
+
+        #[tokio::test]
+        async fn a_bad_signature_or_a_lower_version_keeps_the_list() {
+            let mut f = fixture();
+            let (path, sha) = f.file("tool", b"harmless");
+            f.apply("t", 5, &[(&sha, ListKind::Deny, ListSource::Admin)])
+                .await
+                .unwrap();
+            assert!(matches!(
+                f.apply("t", 4, &[]).await,
+                Err(HashListError::Invalid(
+                    PolicyBundleError::ReplayedSequence { .. }
+                ))
+            ));
+            let key = std::mem::replace(&mut f.key, PolicySigningKey::generate("test").unwrap());
+            assert!(matches!(
+                f.apply("t", 6, &[]).await,
+                Err(HashListError::Invalid(PolicyBundleError::InvalidSignature))
+            ));
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Malicious);
+            assert_eq!(f.state.hash_list_version(SERVER), 5);
+            // Each tenant has its own count.
+            f.key = key;
+            f.apply("other", 1, &[]).await.unwrap();
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Clean);
+        }
+
+        #[tokio::test]
+        async fn local_rules_and_administrator_entries_have_a_fixed_order() {
+            let f = fixture();
+            let (blocked, blocked_sha) = f.file("blocked", b"one");
+            let (allowed, allowed_sha) = f.file("allowed", b"two");
+            for (value, action) in [
+                (&blocked_sha, RuleAction::Block),
+                (&allowed_sha, RuleAction::Allow),
+            ] {
+                f.state
+                    .store
+                    .insert_rule(&PolicyRule {
+                        id: Uuid::new_v4(),
+                        kind: RuleKind::Sha256,
+                        action,
+                        value: value.clone(),
+                        reason: None,
+                        created_at: Timestamp::now(),
+                    })
+                    .unwrap();
+            }
+            f.state.reload_rules().await.unwrap();
+            f.apply(
+                "t",
+                1,
+                &[
+                    (&blocked_sha, ListKind::Allow, ListSource::Admin),
+                    (&allowed_sha, ListKind::Deny, ListSource::Admin),
+                ],
+            )
+            .await
+            .unwrap();
+            assert_eq!(f.scan(&blocked).await.verdict, ScanVerdict::Malicious);
+            assert_eq!(f.scan(&allowed).await.verdict, ScanVerdict::Malicious);
+        }
+
+        #[tokio::test]
+        async fn a_changed_local_file_needs_no_restart_and_no_server() {
+            let f = fixture();
+            let (path, sha) = f.file("tool", b"harmless");
+            let lists = f.dir.path().join("hash-lists.d");
+            std::fs::create_dir(&lists).unwrap();
+            std::fs::write(
+                lists.join("own.toml"),
+                format!("[[entry]]\nsha256 = \"{sha}\"\nkind = \"deny\"\n"),
+            )
+            .unwrap();
+            f.state.reload_local_hash_lists().await;
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Malicious);
+            let generation = f.state.policy_generation.load(Ordering::Relaxed);
+            f.state.reload_local_hash_lists().await;
+            assert_eq!(
+                f.state.policy_generation.load(Ordering::Relaxed),
+                generation,
+                "no change keeps the cache"
+            );
+            // A new server list does not remove the local entry.
+            f.apply("t", 1, &[]).await.unwrap();
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Malicious);
+        }
+
+        #[tokio::test]
+        async fn a_wrong_verdict_does_not_block_a_file_of_an_installed_package() {
+            let f = fixture();
+            let (path, sha) = f.file("bash", b"system program");
+            let lists = |source| {
+                let entry = HashListEntry {
+                    sha256: sha.parse().unwrap(),
+                    kind: ListKind::Deny,
+                    source,
+                    expires_at: None,
+                    note: None,
+                };
+                let payload = HashListPayload {
+                    schema_version: 1,
+                    tenant_id: "t".to_owned(),
+                    version: 1,
+                    issued_at: Utc::now(),
+                    entries: vec![entry],
+                };
+                HashLists::new(Some(&payload), Vec::new()).with_package_check(|_, _| true)
+            };
+            f.state.use_hash_lists(lists(ListSource::Analysis)).await;
+            let report = f.scan(&path).await;
+            assert_eq!(report.verdict, ScanVerdict::Clean);
+            let event = scanner::package_exception_event(&report).expect("event");
+            assert!(event.summary.contains("installed package"));
+            f.state.use_hash_lists(lists(ListSource::Admin)).await;
+            assert_eq!(f.scan(&path).await.verdict, ScanVerdict::Malicious);
         }
     }
 

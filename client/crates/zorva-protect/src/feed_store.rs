@@ -224,7 +224,7 @@ impl FeedStore {
         self.write_meta_atomic(&meta)?;
 
         // Atomic in-memory hot-swap only after disk persistence succeeds.
-        *index = candidate;
+        index.replace_feeds(candidate);
         Ok(meta)
     }
 
@@ -290,7 +290,7 @@ impl FeedStore {
 
         let candidate = self.load_verified_version(prev_ver, custom_rules)?;
         let repaired = self.repair_meta_for_version(prev_ver, &meta.source)?;
-        *index = candidate;
+        index.replace_feeds(candidate);
         record_rollback_event(
             store,
             &format!(
