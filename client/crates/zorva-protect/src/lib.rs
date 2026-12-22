@@ -2699,6 +2699,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[derive(Debug)]
     struct MemUsbReadOnly {
         path: PathBuf,
@@ -2706,6 +2707,7 @@ mod tests {
         blocks: std::sync::Mutex<Vec<crate::usb_readonly::UsbBlockDeviceState>>,
     }
 
+    #[cfg(unix)]
     impl crate::usb_readonly::UsbReadOnlyBackend for MemUsbReadOnly {
         fn udev_rule_path(&self) -> &Path {
             &self.path
@@ -2742,6 +2744,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn enforcing_usb_readonly_policy_requires_preview_verifies_and_recovers() {
         use std::sync::Mutex;
