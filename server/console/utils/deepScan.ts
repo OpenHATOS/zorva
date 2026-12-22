@@ -237,7 +237,7 @@ export interface AiOpinion {
   techniques: string
   explanation: string
   models: string
-  error: string
+  problem: string
 }
 
 /**
@@ -256,7 +256,9 @@ export function aiOpinion(report: { details: unknown }): AiOpinion | null {
     techniques: texts(ai.techniques).join(', '),
     explanation: typeof ai.explanation === 'string' ? ai.explanation : '',
     models: [ai.classifier_model, ai.explainer_model].filter(name => typeof name === 'string').join(', '),
-    error: typeof ai.error === 'string' ? ai.error : '',
+    problem: typeof ai.error === 'string'
+      ? `${ai.verdict || ai.explanation ? 'A part of the opinion is missing' : 'AI was not available'}: ${ai.error}.`
+      : '',
   }
 }
 

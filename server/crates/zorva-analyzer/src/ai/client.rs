@@ -53,6 +53,8 @@ pub(super) enum AiError {
     Timeout,
     #[error("the AI provider does not accept the API key")]
     Key,
+    #[error("the AI provider does not permit the request")]
+    Forbidden,
     #[error("there is no credit for the AI provider")]
     Credit,
     #[error("no provider offers the model with the data rules of the configuration")]
@@ -73,6 +75,8 @@ pub(super) struct Opinion {
     pub(super) verdict: Verdict,
     pub(super) confidence_percent: Option<u8>,
     pub(super) behaviors: Vec<String>,
+    /// The model read only the start of the document.
+    pub(super) truncated: bool,
 }
 
 /// Text of the explainer before the checks.
@@ -121,7 +125,8 @@ impl OpenRouter {
             .map_err(|_| AiError::Connect)?;
         match response.status() {
             StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(AiError::Key),
+            StatusCode::UNAUTHORIZED => return Err(AiError::Key),
+            StatusCode::FORBIDDEN => return Err(AiError::Forbidden),
             StatusCode::PAYMENT_REQUIRED => return Err(AiError::Credit),
             StatusCode::NOT_FOUND => return Err(AiError::NoProvider),
             StatusCode::TOO_MANY_REQUESTS => return Err(AiError::TooMany),
@@ -142,6 +147,8 @@ impl OpenRouter {
         #[derive(Deserialize)]
         struct Answers {
             answers: BTreeMap<String, Value>,
+            #[serde(default)]
+            truncated: bool,
         }
         let mut questions = json!({ "verdict": {
             "type": "choice",
@@ -162,7 +169,7 @@ impl OpenRouter {
             "questions": questions,
             "provider": { "data_collection": self.data_collection },
         });
-        let answers = self.call::<Answers>("decisions", &body).await?.answers;
+        let Answers { answers, truncated } = self.call("decisions", &body).await?;
         let (verdict, confidence_percent) =
             verdict_of(answers.get("verdict").ok_or(AiError::Invalid)?)?;
         let behaviors = BEHAVIORS
@@ -179,6 +186,7 @@ impl OpenRouter {
             verdict,
             confidence_percent,
             behaviors,
+            truncated,
         })
     }
 
@@ -190,11 +198,13 @@ impl OpenRouter {
         }
         #[derive(Deserialize)]
         struct Choice {
+            finish_reason: Option<String>,
             message: Message,
         }
         #[derive(Deserialize)]
         struct Message {
             content: Option<String>,
+            refusal: Option<String>,
         }
         let instructions = format!(
             "You explain the report of a malware analysis to the administrator of a small \
@@ -230,12 +240,13 @@ impl OpenRouter {
             },
         });
         let chat: Chat = self.call("chat/completions", &body).await?;
-        let content = chat
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|choice| choice.message.content)
-            .ok_or(AiError::Invalid)?;
+        let choice = chat.choices.into_iter().next().ok_or(AiError::Invalid)?;
+        if choice.message.refusal.is_some()
+            || choice.finish_reason.as_deref() == Some("content_filter")
+        {
+            return Err(AiError::Refused);
+        }
+        let content = choice.message.content.ok_or(AiError::Invalid)?;
         serde_json::from_str(&content).map_err(|_| AiError::Invalid)
     }
 }

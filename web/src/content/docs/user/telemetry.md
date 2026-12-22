@@ -69,3 +69,8 @@ upload in the local event log before it starts the upload.
 
 Zorva encrypts the file on your device. Only the analysis system of your
 organization can read it.
+
+Your administrator can also get an opinion from AI. Then a part of the analysis
+report goes to an outside service. The file itself does not go there. The part
+has, for example, the programs that started and the servers that they contacted.
+Refer to [Get an opinion from AI](/zorva/admin/deep-scan-analyzer/#get-an-opinion-from-ai).

@@ -231,6 +231,7 @@ async fn each_error_gives_a_report_without_ai() {
     let echo = format!("{{\"error\":{{\"message\":\"bad key {KEY}\"}}}}");
     for (status, text, expected) in [
         (401, echo.clone(), "API key"),
+        (403, echo.clone(), "permit"),
         (402, echo.clone(), "credit"),
         (404, echo.clone(), "provider"),
         (429, echo.clone(), "too many"),
@@ -269,6 +270,14 @@ async fn each_error_gives_a_report_without_ai() {
     let reviewed = slow.ai.review(report(Verdict::Suspicious)).await;
     assert_eq!(reviewed.verdict, Verdict::Suspicious);
     assert!(opinion(&reviewed).error.unwrap().contains("in time"));
+
+    // The connection closes before the answer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+    let closed = ai_for(url, true).review(report(Verdict::Clean)).await;
+    assert_eq!(closed.verdict, Verdict::Clean);
+    assert!(opinion(&closed).error.unwrap().contains("connect"));
 
     // Nothing listens on this port.
     let gone = ai_for("http://127.0.0.1:1/v1".to_owned(), true);
@@ -309,4 +318,33 @@ async fn only_valid_technique_identifiers_stay() {
     let found = opinion(&reviewed).techniques;
     assert_eq!(found.len(), 10);
     assert_eq!(found[..2], ["T1059.001", "T1000"]);
+}
+
+#[tokio::test]
+async fn a_refusal_and_a_shortened_report_have_a_clear_text() {
+    let f = fixture().await;
+    let mut chat: Value = serde_json::from_str(CHAT).unwrap();
+    for (field, value) in [
+        ("refusal", json!("I cannot help")),
+        ("finish_reason", json!("content_filter")),
+    ] {
+        let mut chat = chat.clone();
+        if field == "refusal" {
+            chat["choices"][0]["message"]["refusal"] = value;
+            chat["choices"][0]["message"]["content"] = Value::Null;
+        } else {
+            chat["choices"][0]["finish_reason"] = value;
+        }
+        f.set("/v1/chat/completions", 200, chat.to_string());
+        let error = opinion(&f.ai.review(report(Verdict::Clean)).await).error;
+        assert!(error.unwrap().contains("refused"), "{field}");
+    }
+    chat["choices"][0]["message"]["refusal"] = Value::Null;
+    f.set("/v1/chat/completions", 200, chat.to_string());
+    let mut decisions: Value = serde_json::from_str(DECISIONS).unwrap();
+    decisions["truncated"] = true.into();
+    f.set("/v1/decisions", 200, decisions.to_string());
+    let opinion = opinion(&f.ai.review(report(Verdict::Clean)).await);
+    assert_eq!(opinion.verdict, Some(Verdict::Malicious));
+    assert!(opinion.error.unwrap().contains("only the start"));
 }

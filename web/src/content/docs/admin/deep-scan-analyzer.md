@@ -340,15 +340,23 @@ if your rules do not permit it.
 The service sends:
 
 - the verdict of the rules, and the names of the rules and signatures that
-  matched, with the messages of the detections
-- the file type, the capabilities, and the hosts in a script
-- the behavior in the VM: programs with their options, changed files with their
-  hashes, connections, DNS names, and web addresses without user name, password
-  and query
+  matched, without their messages
+- the file type, the capabilities, the hosts in a script, if the file has a
+  valid or trusted signature, and the number of unpacked files
+- the behavior in the VM: programs with their process and user IDs and their
+  options, changed files with their sizes and hashes, connections, DNS names,
+  and the end of the run
+- for each web request, only the scheme, host and port of the address, with the
+  method, the status, and the size and hash of the answer
+- the limits that the analysis reached
 
 The service does not send the sample, the strings in it, the text of a script,
-the output of the tools, or the device, the path and the user of the submission.
-A path or a web address in the behavior can contain a private name.
+the output of the tools, or the names of files in an archive. It also does not
+send the device, the path and the user of the submission.
+
+The service replaces arguments and names that can be a password or a key. This
+is not perfect. A private name or a secret in the path of a program, in the path
+of a changed file or in a DNS name can leave your organization.
 
 1. Make an API key at OpenRouter. Set a credit limit for the key.
 2. Write the key into a file that only `root` can read:

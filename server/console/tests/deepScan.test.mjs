@@ -214,13 +214,15 @@ test('the opinion of AI is separate from the result of the rules', () => {
   }
   assert.deepEqual(aiOpinion(report), {
     verdict: 'malicious (confidence 91 %)', behaviors: 'persistence, download and start', techniques: 'T1053.003',
-    explanation: '<b>Adds</b> a cron entry.', models: 'a/classifier, b/explainer', error: '',
+    explanation: '<b>Adds</b> a cron entry.', models: 'a/classifier, b/explainer', problem: '',
   })
   assert.equal(aiOpinion({ details: { reasons: [] } }), null)
   assert.equal(aiOpinion({ details: null }), null)
   const failed = aiOpinion({ details: { ai: { error: 'the model refused the question', verdict: null } } })
   assert.equal(failed.verdict, 'none')
-  assert.equal(failed.error, 'the model refused the question')
+  assert.equal(failed.problem, 'AI was not available: the model refused the question.')
+  const half = aiOpinion({ details: { ai: { error: 'the model refused the question', verdict: 'clean' } } })
+  assert.equal(half.problem, 'A part of the opinion is missing: the model refused the question.')
 })
 
 test('the status of an analysis service shows where data goes', () => {

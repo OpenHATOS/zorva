@@ -59,7 +59,7 @@
           <p class="muted">
             This opinion can be wrong, and the file can try to change it. It cannot make a verdict less strict.
           </p>
-          <p v-if="opinion.error" role="status">A part of the opinion is missing: {{ opinion.error }}.</p>
+          <p v-if="opinion.problem" role="status">{{ opinion.problem }}</p>
           <p v-if="opinion.explanation" class="ai-text">{{ opinion.explanation }}</p>
           <dl>
             <dt>Verdict of AI</dt><dd>{{ opinion.verdict }}</dd>

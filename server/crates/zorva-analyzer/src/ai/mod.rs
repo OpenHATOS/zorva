@@ -65,6 +65,9 @@ impl Ai {
             .map(ToString::to_string)
             .collect();
         errors.dedup();
+        if opinion.as_ref().is_ok_and(|opinion| opinion.truncated) {
+            errors.push("the classifier read only the start of the report".to_owned());
+        }
         let mut ai = AiReport {
             classifier_model: self.provider.classifier_model.clone(),
             explainer_model: self.provider.explainer_model.clone(),

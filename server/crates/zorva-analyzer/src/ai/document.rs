@@ -55,12 +55,10 @@ fn shortened_document(rule_verdict: Verdict, details: &StaticReport, limit: usiz
     let mut document = json!({
         "rule_verdict": rule_verdict,
         "reasons": lists.take(&details.reasons, |reason| {
-            // The message of an incomplete analysis can have the output of a tool.
-            let detection = matches!(reason.verdict, Verdict::Malicious | Verdict::Suspicious);
+            // The message can have the name of a file in an archive or text from the VM.
             json!({
                 "rule": reason.rule_id,
                 "verdict": reason.verdict,
-                "message": detection.then_some(&reason.message),
             })
         }),
         "file_type": details.file_type.as_ref().map(|kind| {
@@ -99,11 +97,11 @@ fn behavior(run: &DynamicReport, lists: &mut Lists) -> Value {
                 "command": safe_command(&process.argv) })
         }),
         "changed_files": lists.take(&run.files, |file| {
-            json!({ "path": file.path, "size": file.size, "sha256": file.sha256,
+            json!({ "path": safe_path(&file.path), "size": file.size, "sha256": file.sha256,
                 "executable": file.executable })
         }),
         "persistence": lists.take(&run.persistence, |change| {
-            json!({ "kind": change.kind, "path": change.path })
+            json!({ "kind": change.kind, "path": safe_path(&change.path) })
         }),
         "connections": lists.take(&run.connections, |connection| {
             json!({ "address": connection.address, "port": connection.port })
@@ -120,75 +118,92 @@ fn behavior(run: &DynamicReport, lists: &mut Lists) -> Value {
 
 /// Maximum number of arguments of a command.
 const MAX_ARGUMENTS: usize = 20;
+/// First arguments that say what a system program does.
+const SUBCOMMANDS: &[&str] = &[
+    "add",
+    "create",
+    "daemon-reload",
+    "disable",
+    "enable",
+    "exec",
+    "install",
+    "link",
+    "mask",
+    "remove",
+    "restart",
+    "run",
+    "start",
+    "status",
+    "stop",
+    "update",
+    "upgrade",
+];
+/// A longer name with letters and digits can be a key.
+const MAX_MIXED_NAME: usize = 12;
+const MAX_NAME: usize = 40;
 
 /// Removes the arguments that can be a secret or a part of the sample.
 fn safe_command(argv: &[String]) -> Vec<String> {
     argv.iter()
         .take(MAX_ARGUMENTS)
         .enumerate()
-        .map(|(index, argument)| {
-            let plain = match index {
-                0 => is_path(argument),
-                // For example `enable` of `systemctl`.
-                1 => {
-                    (1..=20).contains(&argument.len())
-                        && argument
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b == b'-')
-                }
-                _ => false,
-            };
-            if plain {
-                argument.clone()
-            } else {
-                safe_argument(argument)
+        .map(|(index, argument)| match index {
+            0 if !argument.is_empty() && !argument.contains(char::is_whitespace) => {
+                safe_path(argument)
             }
+            1 if SUBCOMMANDS.contains(&argument.as_str()) => argument.clone(),
+            _ => safe_argument(argument),
         })
         .collect()
 }
 
 fn safe_argument(argument: &str) -> String {
-    let is_name = |text: &str| {
-        !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    };
+    if argument.contains(char::is_whitespace) {
+        return REMOVED.to_owned();
+    }
     if let Some(long) = argument.strip_prefix("--") {
-        let (name, value) = long
+        let (name, has_value) = long
             .split_once('=')
             .map_or((long, false), |(name, _)| (name, true));
-        return match (is_name(name) && name.len() <= 30, value) {
+        let is_name = (1..=30).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+        return match (is_name, has_value) {
             (true, false) => argument.to_owned(),
             (true, true) => format!("--{name}={REMOVED}"),
             (false, _) => REMOVED.to_owned(),
         };
     }
     // A longer one can have a value, such as `-psecret`.
-    let is_short_option = argument
-        .strip_prefix('-')
-        .is_some_and(|name| is_name(name) && name.len() <= 2);
-    if is_short_option || argument.starts_with('/') && is_path(argument) {
-        return argument.to_owned();
+    let is_short_option = argument.strip_prefix('-').is_some_and(|name| {
+        (1..=2).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric())
+    });
+    if is_short_option {
+        argument.to_owned()
+    } else if argument.starts_with('/') {
+        safe_path(argument)
+    } else {
+        safe_url(argument).unwrap_or_else(|| REMOVED.to_owned())
     }
-    safe_url(argument).unwrap_or_else(|| REMOVED.to_owned())
 }
 
-fn is_path(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_alphanumeric() || "/._+-@:".contains(c))
+/// Removes the names in a path that can be a key.
+fn safe_path(path: &str) -> String {
+    let safe = |name: &str| {
+        let has = |test: fn(&char) -> bool| name.chars().any(|c| test(&c));
+        let is_mixed = has(char::is_ascii_digit) && has(char::is_ascii_alphabetic);
+        name.chars().count() <= if is_mixed { MAX_MIXED_NAME } else { MAX_NAME }
+    };
+    path.split('/')
+        .map(|name| if safe(name) { name } else { REMOVED })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
-/// Returns the scheme, the host and the path of an address.
+/// Returns the scheme, the host and the port of an address. The path can be a password, for
+/// example in the address of a webhook.
 fn safe_url(text: &str) -> Option<String> {
-    let mut url: Url = text.parse().ok()?;
-    if !matches!(url.scheme(), "http" | "https" | "ftp") {
-        return None;
-    }
-    url.set_username("").ok()?;
-    url.set_password(None).ok()?;
-    url.set_query(None);
-    url.set_fragment(None);
-    Some(url.into())
+    let url: Url = text.parse().ok()?;
+    matches!(url.scheme(), "http" | "https" | "ftp").then(|| url.origin().ascii_serialization())
 }
 
 #[cfg(test)]
@@ -212,7 +227,7 @@ mod tests {
     fn full() -> AnalysisReport {
         report(json!({
             "reasons": [
-                { "rule_id": "yara.x", "verdict": "malicious", "message": "SENT-reason" },
+                { "rule_id": "yara.x", "verdict": "malicious", "message": "HIDDEN-reason" },
                 { "rule_id": "SENT-id", "verdict": "unknown", "message": "HIDDEN-tool-output" }],
             "trusted_signature": "HIDDEN-signer", "image_version": "HIDDEN-image",
             "notes": ["HIDDEN-note"],
@@ -246,7 +261,7 @@ mod tests {
                 "connections": [{ "pid": 1, "address": "192.0.2.1", "port": 443 }],
                 "dns_names": ["SENT-dns"],
                 "requests": [{ "method": "GET", "status": 200, "size": 1, "sha256": "SENT-body",
-                    "url": "https://HIDDEN-user:HIDDEN-password@example.org/SENT-path?t=HIDDEN-token#HIDDEN" }],
+                    "url": "https://HIDDEN-user:HIDDEN-password@SENT-server.example/HIDDEN-path?t=HIDDEN-token#HIDDEN" }],
                 "limits": [{ "limit": "SENT-run-limit", "subject": "HIDDEN-subject" }],
                 "tool_errors": [{ "tool": "HIDDEN-tool", "message": "HIDDEN-error" }]
             }
@@ -256,9 +271,13 @@ mod tests {
     #[test]
     fn the_document_has_only_the_permitted_fields() {
         let sent = document(&full()).to_string();
-        assert!(!sent.contains("HIDDEN"), "{sent}");
+        // The host of an address gets lowercase letters.
+        assert!(!sent.to_lowercase().contains("hidden"), "{sent}");
+        assert!(
+            sent.contains("\"url\":\"https://sent-server.example\""),
+            "{sent}"
+        );
         for name in [
-            "reason",
             "id",
             "mime",
             "rule",
@@ -277,7 +296,6 @@ mod tests {
             "kind",
             "persistence",
             "dns",
-            "path",
             "body",
             "run-limit",
         ] {
@@ -292,10 +310,26 @@ mod tests {
             ("-c", "-c"),
             ("--data", "--data"),
             ("--password=secret", "--password=…"),
+            ("--SECRETflag", "…"),
             ("-psecret", "…"),
             ("/etc/cron.d/x", "/etc/cron.d/x"),
             ("/a b", "…"),
-            ("https://u:p@a.example/x?key=1#2", "https://a.example/x"),
+            // A long name with letters and digits can be a key.
+            ("/tmp/SECRETbase64abc/x", "/tmp/…/x"),
+            (
+                "https://u:p@a.example:8443/x?key=1#2",
+                "https://a.example:8443",
+            ),
+            // In these services, the path is the password.
+            (
+                "https://hooks.slack.com/services/T0/B0/XXSECRET",
+                "https://hooks.slack.com",
+            ),
+            (
+                "https://a.example/%20password%20is%20hunter2",
+                "https://a.example",
+            ),
+            ("https://a.example/ password is hunter2", "…"),
             ("Authorization: Bearer abc", "…"),
             ("rm -rf /", "…"),
             ("hunter2", "…"),
@@ -303,11 +337,65 @@ mod tests {
         ] {
             assert_eq!(safe_argument(argument), expected, "{argument}");
         }
-        assert_eq!(
-            safe_command(&["/usr/bin/systemctl", "enable", "secret"].map(str::to_owned)),
-            ["/usr/bin/systemctl", "enable", "…"]
-        );
-        assert_eq!(safe_command(&["my secret".to_owned()]), ["…"]);
+        for (command, expected) in [
+            (
+                ["/usr/bin/systemctl", "enable"],
+                ["/usr/bin/systemctl", "enable"],
+            ),
+            (["/opt/tool", "correcthorse"], ["/opt/tool", "…"]),
+            (["my secret", "/etc/x"], ["…", "/etc/x"]),
+        ] {
+            assert_eq!(safe_command(&command.map(str::to_owned)), expected);
+        }
+    }
+
+    /// The messages of the real rules have names of files, limits and errors of the VM.
+    #[test]
+    fn messages_of_the_rules_stay_on_the_host() {
+        use zorva_analyzer_guest::results::{
+            Limit, LimitHit, ScriptFinding, ScriptRule, Severity, StaticRunResult, UnpackedFile,
+            YaraHit,
+        };
+
+        use crate::report::{RunInfo, build_report};
+        use crate::verdict::{DynamicOutcome, RunContext, score};
+        let result = StaticRunResult {
+            unpacked: vec![UnpackedFile {
+                path: "HIDDEN payroll.bin".to_owned(),
+                size: 1,
+                sha256: "HIDDEN".to_owned(),
+                depth: 1,
+                unpacker: "7z".to_owned(),
+                packed: true,
+            }],
+            yara_hits: vec![YaraHit {
+                rule: "a_rule".to_owned(),
+                namespace: "space".to_owned(),
+                tags: vec!["suspicious".to_owned()],
+                severity_hint: Severity::Suspicious,
+                path: "sample/HIDDEN merger.docm".to_owned(),
+            }],
+            script_findings: vec![ScriptFinding {
+                rule: ScriptRule::CredentialRead,
+                severity: Severity::Suspicious,
+                path: "HIDDEN client.sh".to_owned(),
+                line: 3,
+                hosts: Vec::new(),
+            }],
+            limits: vec![LimitHit {
+                limit: Limit::ResultSize,
+                subject: "HIDDEN".to_owned(),
+            }],
+            ..StaticRunResult::default()
+        };
+        let stopped = DynamicOutcome::Stopped("the guest failed: HIDDEN output".to_owned());
+        let trace = score(&result, RunContext::default(), &stopped);
+        let built = build_report(&trace, Some(&result), &RunInfo::default());
+        assert!(built.details.to_string().contains("HIDDEN merger"));
+        let sent = document(&built).to_string();
+        assert!(!sent.contains("HIDDEN"), "{sent}");
+        assert!(sent.contains("yara.space.a_rule"), "{sent}");
+        assert!(sent.contains("dynamic.stopped_early"), "{sent}");
     }
 
     #[test]
