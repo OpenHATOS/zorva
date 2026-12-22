@@ -3058,7 +3058,7 @@
               },
               {
                 "$ref": "#/components/schemas/VerdictSchema",
-                "description": "Verdict of the report. Empty while the job has no report."
+                "description": "Verdict in effect. A change of an administrator comes before the verdict of the report.\nEmpty while the job has no report."
               }
             ]
           }

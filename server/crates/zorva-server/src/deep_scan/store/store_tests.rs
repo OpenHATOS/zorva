@@ -333,6 +333,14 @@ async fn a_verdict_change_of_one_tenant_does_not_change_another_tenant(env: Env)
     );
     assert_eq!(env.verdict(one, &hash(1)).await, Some(Verdict::Clean));
     assert_eq!(env.verdict(two, &hash(1)).await, Some(Verdict::Malicious));
+    for (tenant, verdict) in [(one, Verdict::Clean), (two, Verdict::Malicious)] {
+        let jobs = list_jobs(&env.store, tenant, 10).await.unwrap();
+        assert_eq!(
+            jobs[0].verdict,
+            Some(verdict),
+            "the list shows the verdict in effect"
+        );
+    }
     let change = get_job(&env.store, one, job)
         .await
         .unwrap()

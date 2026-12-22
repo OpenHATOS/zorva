@@ -83,6 +83,8 @@
       </ul>
     </div>
 
+    <DeepScanSettings v-if="api.role.value === 'owner'" />
+
     <div v-if="canView" class="card" aria-labelledby="browser-events-title">
       <div class="heading">
         <h2 id="browser-events-title">Recent console errors</h2>

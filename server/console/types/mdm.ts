@@ -1,3 +1,5 @@
+import type { DeepScanPolicy } from '../utils/deepScan'
+
 export type Platform = 'hatos' | 'fedora' | 'windows' | 'macos' | 'ios' | 'android'
 export type FormFactor = 'mobile' | 'iot' | 'desktop' | 'server'
 export type EnrollmentState = 'standalone' | 'pending' | 'enrolled' | 'revoked'
@@ -119,6 +121,7 @@ export interface BrowserTelemetryEventsResponse {
 
 export interface DeviceSpec {
   telemetry?: TelemetryPolicy | null
+  deep_scan?: DeepScanPolicy | null
   target_os_version: string | null
   policies: Record<string, string>
   packages: string[]

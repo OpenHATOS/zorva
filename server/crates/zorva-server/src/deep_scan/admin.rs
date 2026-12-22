@@ -28,7 +28,8 @@ struct JobSummarySchema {
     sha256: String,
     state: JobStateSchema,
     source: SubmissionSourceSchema,
-    /// Verdict of the report. Empty while the job has no report.
+    /// Verdict in effect. A change of an administrator comes before the verdict of the report.
+    /// Empty while the job has no report.
     verdict: Option<VerdictSchema>,
     attempts: u32,
     #[schema(format = DateTime)]

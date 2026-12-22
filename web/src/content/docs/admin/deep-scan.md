@@ -259,8 +259,8 @@ The server changes the [hash list](/zorva/admin/hash-lists/) of your
 organization. `malicious` blocks the file, and `clean` permits it.
 `suspicious` and `unknown` remove the entry of the analysis.
 
-The report of the analysis does not change. The job detail shows your verdict
-and your reason. A later analysis does not replace your verdict.
+The report of the analysis does not change. The job list and the job detail show
+your verdict. The job detail also shows your reason. A later analysis does not replace your verdict.
 
 ## See the jobs
 

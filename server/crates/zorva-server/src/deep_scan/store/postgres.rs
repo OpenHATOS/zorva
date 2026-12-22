@@ -627,11 +627,13 @@ pub(super) async fn reject_job(
 macro_rules! summary_sql {
     ($tail:literal) => {
         concat!(
-            "SELECT j.job_id, j.sha256, j.state, s.source, r.verdict, j.attempts, j.created_at, j.updated_at,
-                j.network_profile, j.last_error
+            "SELECT j.job_id, j.sha256, j.state, s.source, j.attempts, j.created_at, j.updated_at,
+                j.network_profile, j.last_error,
+                CASE WHEN r.verdict IS NOT NULL THEN COALESCE(o.verdict, r.verdict) END AS verdict
              FROM analysis_jobs j
              JOIN analysis_submissions s ON s.submission_id = j.submission_id
-             LEFT JOIN analysis_reports r ON r.job_id = j.job_id ",
+             LEFT JOIN analysis_reports r ON r.job_id = j.job_id
+             LEFT JOIN verdict_overrides o ON o.tenant_id = j.tenant_id AND o.sha256 = j.sha256 ",
             $tail
         )
     };

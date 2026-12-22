@@ -116,7 +116,7 @@ pub(crate) struct JobSummary {
     pub state: JobState,
     /// Reason for the first submission.
     pub source: SubmissionSource,
-    /// Verdict of the report, when the job has one.
+    /// Verdict in effect, when the job has a report. A change of an administrator comes first.
     pub verdict: Option<Verdict>,
     /// Number of lease attempts.
     pub attempts: u32,

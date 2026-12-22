@@ -1,5 +1,20 @@
 import type { BrowserTelemetryEvent } from '~/utils/browserTelemetry'
 import type {
+  AnalysisServiceSummary,
+  DeepScanJob,
+  DeepScanJobDetail,
+  DeepScanPolicy,
+  DeepScanRecipient,
+  DeepScanSettingsUpdate,
+  DeepScanSettingsView,
+  DeepScanStatus,
+  DeepScanVerdict,
+  HashLists,
+  SubmissionRequest,
+  SubmissionResponse,
+  WaitingSubmission,
+} from '~/utils/deepScan'
+import type {
   AccessGrant,
   AdminSessionInfo,
   AlertChannelView,
@@ -481,6 +496,68 @@ export function useMdmApi() {
     })
   }
 
+  const deepScanPath = '/api/v1/admin/deep-scan'
+
+  const deepScan = {
+    deepScanStatus: () => apiFetch<DeepScanStatus>(`${deepScanPath}/status`),
+    async deepScanVerdict(sha256: string): Promise<{ verdict: DeepScanVerdict } | null> {
+      try {
+        return await apiFetch<{ verdict: DeepScanVerdict }>(`${deepScanPath}/verdicts/${encodeURIComponent(sha256)}`)
+      } catch (error) {
+        if ((error as { statusCode?: number }).statusCode === 404) return null
+        throw error
+      }
+    },
+    deepScanRecipients: () => apiFetch<DeepScanRecipient[]>(`${deepScanPath}/recipients`),
+    submitDeepScan: (body: SubmissionRequest) =>
+      apiFetch<SubmissionResponse>(`${deepScanPath}/submissions`, { method: 'POST', body }),
+    confirmDeepScanUpload: (id: string) =>
+      apiFetch<{ job_id: string }>(`${deepScanPath}/submissions/${encodeURIComponent(id)}/uploaded`, { method: 'POST' }),
+    listDeepScanJobs: () => apiFetch<DeepScanJob[]>(`${deepScanPath}/jobs`),
+    getDeepScanJob: (id: string) => apiFetch<DeepScanJobDetail>(`${deepScanPath}/jobs/${encodeURIComponent(id)}`),
+    listWaitingSubmissions: (approval: 'pending' | 'requested') =>
+      apiFetch<WaitingSubmission[]>(`${deepScanPath}/submissions?approval=${approval}`),
+    requestSample: (submissionId: string) =>
+      apiFetch<{ expires_at: string }>(`${deepScanPath}/requests`, {
+        method: 'POST',
+        body: { submission_id: submissionId },
+      }),
+    changeVerdict: (sha256: string, verdict: DeepScanVerdict, reason: string) =>
+      apiFetch<{ previous_verdict: DeepScanVerdict }>(`${deepScanPath}/verdicts/${encodeURIComponent(sha256)}`, {
+        method: 'PUT',
+        body: { verdict, reason },
+      }),
+    getHashLists: () => apiFetch<HashLists>(`${deepScanPath}/lists`),
+    putHashListEntry: (sha256: string, entry: { kind: 'allow' | 'deny'; expires_at: string | null; note: string | null }) =>
+      apiFetch<void>(`${deepScanPath}/lists/${encodeURIComponent(sha256)}`, { method: 'PUT', body: entry }),
+    deleteHashListEntry: (sha256: string) =>
+      apiFetch<void>(`${deepScanPath}/lists/${encodeURIComponent(sha256)}`, { method: 'DELETE' }),
+    getDeepScanSettings: () => apiFetch<DeepScanSettingsView>(`${deepScanPath}/settings`),
+    putDeepScanSettings: (body: DeepScanSettingsUpdate) =>
+      apiFetch<DeepScanSettingsView>(`${deepScanPath}/settings`, { method: 'PUT', body }),
+    deleteDeepScanSettings: () => apiFetch<void>(`${deepScanPath}/settings`, { method: 'DELETE' }),
+    getBucketRules: (origin: string) =>
+      apiFetch<{ lifecycle: unknown; cors: unknown }>(
+        `${deepScanPath}/settings/bucket-rules?origin=${encodeURIComponent(origin)}`,
+      ),
+    listAnalysisServices: () => apiFetch<AnalysisServiceSummary[]>(`${deepScanPath}/services`),
+    createServiceCode: () =>
+      apiFetch<{ code: string; expires_at: string }>(`${deepScanPath}/services/codes`, { method: 'POST' }),
+    revokeAnalysisService: (id: string) =>
+      apiFetch<void>(`${deepScanPath}/services/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
+    updateDeepScanPolicy: (deviceId: string, policy: DeepScanPolicy | null) =>
+      apiFetch<DeviceSpec>(`/api/v1/devices/${encodeURIComponent(deviceId)}/deep-scan-policy`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(policy),
+      }),
+  }
+
+  /** Role in the active organization. */
+  const role = computed(() =>
+    tenants.value.find(tenant => tenant.id === activeTenantId.value)?.role ?? session.value?.user.role ?? null,
+  )
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -556,6 +633,8 @@ export function useMdmApi() {
     deleteMeshGrant,
     listMeshCerts,
     checkHealth,
+    ...deepScan,
+    role,
     tenants,
     activeTenantId,
     refreshTenants,

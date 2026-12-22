@@ -542,7 +542,11 @@ impl DeepScanMemory {
             .reports
             .iter()
             .find(|report| report.job_id == job.id)
-            .map(|report| report.report.verdict);
+            .map(|report| {
+                self.lists
+                    .verdict_change(job.tenant, &job.sha256)
+                    .map_or(report.report.verdict, |change| change.verdict)
+            });
         Some(JobSummary {
             job_id: job.id,
             sha256: job.sha256.parse().ok()?,

@@ -14,6 +14,7 @@
             {{ t.display_name }}
           </option>
         </select>
+        <NuxtLink to="/deep-scan" class="nav-link">Deep scan</NuxtLink>
         <NuxtLink to="/settings" class="nav-link">Settings</NuxtLink>
         <span v-if="apiBase" class="api-badge">API: {{ apiBase }}</span>
       </div>

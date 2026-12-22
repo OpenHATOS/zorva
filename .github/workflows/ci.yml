@@ -115,11 +115,8 @@ jobs:
       - name: Audit console dependencies
         run: npm audit --audit-level=moderate
 
-      - name: Test assignment editing
-        run: npm run test:assignment
-
-      - name: Test Windows fleet filters and previews
-        run: npm run test:windows
+      - name: Test the console
+        run: npm test
 
       - name: Generate the console
         run: npm run generate

@@ -1487,6 +1487,9 @@ pub fn build_public_enroll_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+#[cfg(test)]
+mod console_tests;
+
 fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
     use tower_http::services::{ServeDir, ServeFile};
 
@@ -1497,6 +1500,10 @@ fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
         ("/fleet", "fleet/index.html"),
         ("/mesh", "mesh/index.html"),
         ("/settings", "settings/index.html"),
+        ("/windows", "windows/index.html"),
+        ("/deep-scan", "deep-scan/index.html"),
+        ("/deep-scan/lists", "deep-scan/lists/index.html"),
+        ("/deep-scan/{id}", "200.html"),
         ("/devices/{id}", "200.html"),
     ] {
         let page = ServeFile::new(directory.join(file));
