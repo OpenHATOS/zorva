@@ -1178,20 +1178,17 @@ pub(crate) async fn oidc_callback(
     }
 
     let email = info.email.trim().to_ascii_lowercase();
-    if !info.email_verified || email.is_empty() {
-        return Err(ApiError::Unauthorized(
-            "OIDC provider must verify the email address".to_owned(),
-        ));
-    }
     let display_name = info
         .name
         .or(verified_id.name)
         .unwrap_or_else(|| email.clone());
     let user = crate::oidc_binding::resolve_or_provision_oidc_user(
         &state.store,
+        &state.audit_integrity_key,
         &verified_id.issuer,
         &verified_id.subject,
         &email,
+        info.email_verified,
         &display_name,
     )
     .await?;
@@ -1216,9 +1213,11 @@ mod oidc_bootstrap_tests {
         assert!(matches!(
             crate::oidc_binding::resolve_or_provision_oidc_user(
                 &state.store,
+                &state.audit_integrity_key,
                 "https://idp.example.test",
                 "sub-first",
                 "first@example.test",
+                true,
                 "First",
             )
             .await,
@@ -1239,9 +1238,11 @@ mod oidc_bootstrap_tests {
         mem.write().await.admin_auth.users.insert(owner.id, owner);
         let user = crate::oidc_binding::resolve_or_provision_oidc_user(
             &state.store,
+            &state.audit_integrity_key,
             "https://idp.example.test",
             "sub-new",
             "new@example.test",
+            true,
             "New",
         )
         .await
@@ -1259,9 +1260,11 @@ mod oidc_bootstrap_tests {
         assert!(matches!(
             crate::oidc_binding::resolve_or_provision_oidc_user(
                 &state.store,
+                &state.audit_integrity_key,
                 "https://idp.example.test",
                 "sub-first",
                 "first@example.test",
+                true,
                 "First",
             )
             .await,

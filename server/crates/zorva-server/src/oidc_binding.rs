@@ -113,19 +113,35 @@ pub struct UnlinkOidcIdentityRequest {
     pub subject: String,
 }
 
+/// Request body for `POST /api/v1/admin/users/{id}/oidc-identities` (Owner/GlobalAdmin recovery).
+#[derive(Debug, Deserialize)]
+pub struct AdminBindOidcIdentityRequest {
+    /// Verified OIDC issuer URL.
+    pub issuer: String,
+    /// Verified OIDC subject identifier.
+    pub subject: String,
+    /// Optional informational email recorded at link time.
+    #[serde(default)]
+    pub email_at_link: Option<String>,
+}
+
 /// Resolves an administrator account by verified `(issuer, subject)`, or provisions a brand-new
 /// Viewer account when no existing account uses that email (RFC-0008).
 ///
-/// NEVER links an existing unlinked account by email address alone.
+/// NEVER links an existing unlinked account by email address alone. Existing bindings remain
+/// usable even if the provider omits `email_verified`; new-account provisioning requires a
+/// verified non-empty email and seals an `oidc_identity_provisioned` audit record atomically.
 #[expect(
     clippy::too_many_lines,
-    reason = "Handles identical (issuer, subject) lookup, collision rejection, and atomic provisioning in both stores"
+    reason = "Handles identical (issuer, subject) lookup, collision rejection, and atomic provisioning + audit in both stores"
 )]
 pub(crate) async fn resolve_or_provision_oidc_user(
     store: &DeviceStore,
+    audit_key: &[u8; 32],
     issuer: &str,
     subject: &str,
     email: &str,
+    email_verified: bool,
     display_name: &str,
 ) -> Result<AdminUser, ApiError> {
     let now = Utc::now();
@@ -146,6 +162,11 @@ pub(crate) async fn resolve_or_provision_oidc_user(
                     .ok_or_else(|| {
                         ApiError::Unauthorized("bound administrator missing".to_owned())
                     });
+            }
+            if !email_verified || email.is_empty() {
+                return Err(ApiError::Unauthorized(
+                    "OIDC provider must verify the email address".to_owned(),
+                ));
             }
             if !guard
                 .admin_auth
@@ -188,6 +209,20 @@ pub(crate) async fn resolve_or_provision_oidc_user(
                     created_at: now,
                 },
             );
+            let audit = AdminAuditEvent {
+                event_id: Uuid::new_v4().to_string(),
+                actor: Some(user.email.clone()),
+                action: "oidc_identity_provisioned".to_owned(),
+                outcome: "success".to_owned(),
+                detail: format!("issuer={issuer} subject={subject}"),
+                occurred_at: now,
+            };
+            audit_integrity::push_sealed_audit_memory(
+                &mut guard,
+                audit_key,
+                tenancy::DEFAULT_TENANT_ID,
+                audit,
+            );
             Ok(user)
         }
         DeviceStore::Postgres(pool) => {
@@ -219,6 +254,12 @@ pub(crate) async fn resolve_or_provision_oidc_user(
                 };
                 tx.commit().await.map_err(|_| ApiError::Internal)?;
                 return Ok(user);
+            }
+
+            if !email_verified || email.is_empty() {
+                return Err(ApiError::Unauthorized(
+                    "OIDC provider must verify the email address".to_owned(),
+                ));
             }
 
             let owner_exists: bool = sqlx::query_scalar(
@@ -287,6 +328,21 @@ pub(crate) async fn resolve_or_provision_oidc_user(
             .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Conflict("OIDC identity is already linked".to_owned()))?;
+            let audit = AdminAuditEvent {
+                event_id: Uuid::new_v4().to_string(),
+                actor: Some(user.email.clone()),
+                action: "oidc_identity_provisioned".to_owned(),
+                outcome: "success".to_owned(),
+                detail: format!("issuer={issuer} subject={subject}"),
+                occurred_at: now,
+            };
+            audit_integrity::insert_sealed_audit_pg(
+                &mut tx,
+                audit_key,
+                tenancy::DEFAULT_TENANT_ID,
+                &audit,
+            )
+            .await?;
             tx.commit().await.map_err(|_| ApiError::Internal)?;
             Ok(user)
         }
@@ -876,6 +932,136 @@ pub(crate) async fn unlink_oidc_identity(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /api/v1/admin/users/{id}/oidc-identities` — Owner/GlobalAdmin-mediated explicit binding
+/// for migrating or recovering existing OIDC-only administrator accounts without passkeys.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Atomically inserts explicit admin-mediated OIDC identity binding and sealed audit event in both stores"
+)]
+pub(crate) async fn admin_bind_oidc_identity(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<tenancy::TenantContext>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(req): Json<AdminBindOidcIdentityRequest>,
+) -> Result<(StatusCode, Json<OidcIdentityView>), ApiError> {
+    if !tenant.role.is_global_admin() {
+        return Err(ApiError::Forbidden(
+            "only an Owner or Global Admin may bind another operator's OIDC identity".to_owned(),
+        ));
+    }
+    let target_id = Uuid::parse_str(&id)
+        .map_err(|_| ApiError::BadRequest(format!("invalid admin UUID: {id}")))?;
+    let issuer = req.issuer.trim().to_owned();
+    let subject = req.subject.trim().to_owned();
+    if issuer.is_empty() || subject.is_empty() {
+        return Err(ApiError::BadRequest(
+            "issuer and subject must not be empty".to_owned(),
+        ));
+    }
+    let now = Utc::now();
+    let email_at_link = req
+        .email_at_link
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+
+    let view = match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if !guard.admin_auth.users.contains_key(&target_id) {
+                return Err(ApiError::NotFound(format!("admin {target_id} not found")));
+            }
+            let key = (issuer.clone(), subject.clone());
+            if guard.admin_auth.oidc_identities.contains_key(&key) {
+                return Err(ApiError::Conflict(
+                    "this OIDC identity is already bound to an administrator account".to_owned(),
+                ));
+            }
+            let stored = StoredOidcIdentity {
+                issuer: issuer.clone(),
+                subject: subject.clone(),
+                user_id: target_id,
+                email_at_link: email_at_link.clone(),
+                created_at: now,
+            };
+            guard.admin_auth.oidc_identities.insert(key, stored);
+            let audit = AdminAuditEvent {
+                event_id: Uuid::new_v4().to_string(),
+                actor: Some(session.user.email.clone()),
+                action: "oidc_identity_admin_linked".to_owned(),
+                outcome: "success".to_owned(),
+                detail: format!("target={target_id} issuer={issuer} subject={subject}"),
+                occurred_at: now,
+            };
+            audit_integrity::push_sealed_audit_memory(
+                &mut guard,
+                &state.audit_integrity_key,
+                tenant.tenant_id,
+                audit,
+            );
+            OidcIdentityView {
+                issuer,
+                subject,
+                email_at_link,
+                created_at: now,
+            }
+        }
+        DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM admin_users WHERE id = $1)")
+                    .bind(target_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
+            if !exists {
+                return Err(ApiError::NotFound(format!("admin {target_id} not found")));
+            }
+            let inserted = sqlx::query(
+                "INSERT INTO admin_oidc_identities (issuer, subject, user_id, email_at_link, created_at)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (issuer, subject) DO NOTHING",
+            )
+            .bind(&issuer)
+            .bind(&subject)
+            .bind(target_id)
+            .bind(&email_at_link)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            if inserted.rows_affected() == 0 {
+                return Err(ApiError::Conflict(
+                    "this OIDC identity is already bound to an administrator account".to_owned(),
+                ));
+            }
+            let audit = AdminAuditEvent {
+                event_id: Uuid::new_v4().to_string(),
+                actor: Some(session.user.email.clone()),
+                action: "oidc_identity_admin_linked".to_owned(),
+                outcome: "success".to_owned(),
+                detail: format!("target={target_id} issuer={issuer} subject={subject}"),
+                occurred_at: now,
+            };
+            audit_integrity::insert_sealed_audit_pg(
+                &mut tx,
+                &state.audit_integrity_key,
+                tenant.tenant_id,
+                &audit,
+            )
+            .await?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
+            OidcIdentityView {
+                issuer,
+                subject,
+                email_at_link,
+                created_at: now,
+            }
+        }
+    };
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1385,6 +1571,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unlink_resp.status(), StatusCode::NO_CONTENT);
+
+        // 9. Owner-mediated recovery for an existing OIDC-only account without a passkey.
+        let other_me_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header(header::COOKIE, &other_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let other_session: AdminSessionInfo = serde_json::from_slice(
+            &axum::body::to_bytes(other_me_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let recover_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/users/{}/oidc-identities",
+                        other_session.user.id
+                    ))
+                    .header(header::COOKIE, &owner_cookie)
+                    .header("x-csrf-token", &owner_csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "issuer": issuer,
+                            "subject": "idp-legacy-oidc-only-sub",
+                            "email_at_link": other_session.user.email,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recover_resp.status(), StatusCode::CREATED);
+
+        // Verify the recovered OIDC-only operator can now sign in via OIDC and retains their role.
+        {
+            let start = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/auth/oidc/login")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let headers = start.headers().clone();
+            let body = axum::body::to_bytes(start.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let (st_cookie, st_val, nonce) = parse_oidc_start(&headers, &body);
+            {
+                let mut g = shared.lock().unwrap();
+                g.nonce = nonce;
+                g.id_sub = "idp-legacy-oidc-only-sub".to_owned();
+                g.userinfo_sub = "idp-legacy-oidc-only-sub".to_owned();
+                g.email = other_session.user.email.clone();
+            }
+            let cb = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/auth/oidc/callback?code=c&state={st_val}"))
+                        .header(header::COOKIE, st_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cb.status(), StatusCode::OK);
+            let recovered_session: AdminSessionInfo = serde_json::from_slice(
+                &axum::body::to_bytes(cb.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(recovered_session.user.id, other_session.user.id);
+            assert_eq!(recovered_session.user.role, AdminRole::Admin);
+        }
 
         mock_task.abort();
     }

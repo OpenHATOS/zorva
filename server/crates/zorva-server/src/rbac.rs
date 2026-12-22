@@ -204,7 +204,7 @@ fn classify_write_action(method: &Method, tail: &[&str]) -> Option<ActionGroup> 
         }
         ["tenants" | "enrollment-codes"]
         | ["tenants", _, "members"]
-        | ["admin", "users", _, "role"]
+        | ["admin", "users", _, "role" | "oidc-identities"]
         | ["audit", "sinks"]
         | ["admin", "deep-scan", "services", "codes"]
         | ["admin", "deep-scan", "services", _, "revoke"]

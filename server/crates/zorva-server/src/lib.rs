@@ -1013,6 +1013,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             "/api/v1/admin/users/{id}/role",
             post(admin_auth::update_admin_role),
         )
+        .route(
+            "/api/v1/admin/users/{id}/oidc-identities",
+            post(oidc_binding::admin_bind_oidc_identity),
+        )
         .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
         .route(
             "/api/v1/admin/audit/verify",

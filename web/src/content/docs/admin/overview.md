@@ -658,6 +658,20 @@ an existing account across the `SameSite=Strict` admin session cookie boundary:
    Removing a binding requires at least one registered sign-in key so account
    recovery stays available.
 
+Before upgrading a server that already has OIDC-only accounts without sign-in
+keys, identify those accounts in PostgreSQL:
+
+```sql
+SELECT u.id, u.email, u.role
+FROM admin_users u
+LEFT JOIN admin_passkeys p ON p.user_id = u.id
+WHERE p.credential_id IS NULL;
+```
+
+Ask each listed operator to register a sign-in key before upgrading, or after
+upgrade have a `global_admin` or `owner` explicitly bind their verified
+`(issuer, subject)` with `POST /api/v1/admin/users/{id}/oidc-identities`.
+
 ### Register a mesh node
 
 To enable the agent’s mesh, set `ZORVA_MESH_ENDPOINT` in the systemd
