@@ -800,13 +800,17 @@ impl AppModel {
             button("FQDN").on_press(Message::SelectRuleKind(RuleKind::Fqdn)),
             button("IP/CIDR").on_press(Message::SelectRuleKind(RuleKind::Ip)),
             button("URL").on_press(Message::SelectRuleKind(RuleKind::Url)),
+            button("Executable").on_press(Message::SelectRuleKind(RuleKind::Executable)),
             text(format!("Selected: {:?}", self.new_rule_kind)),
         ]
         .spacing(8);
 
         let form = row![
-            text_input("Enter domain, IP/CIDR, or URL...", &self.new_rule_value)
-                .on_input(Message::RuleInputChanged),
+            text_input(
+                "Enter domain, IP/CIDR, URL, or /absolute/executable...",
+                &self.new_rule_value
+            )
+            .on_input(Message::RuleInputChanged),
             button("Block").on_press(Message::AddBlockRule),
             button("Allow").on_press(Message::AddAllowRule),
         ]

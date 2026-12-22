@@ -393,6 +393,8 @@ pub enum ProtectionRuleKind {
     Url,
     /// SHA-256 file digest.
     Sha256,
+    /// Absolute executable path for per-application local egress rules.
+    Executable,
 }
 
 impl From<ProtectionRuleKind> for zorva_core::protection::RuleKind {
@@ -402,6 +404,7 @@ impl From<ProtectionRuleKind> for zorva_core::protection::RuleKind {
             ProtectionRuleKind::Fqdn => Self::Fqdn,
             ProtectionRuleKind::Url => Self::Url,
             ProtectionRuleKind::Sha256 => Self::Sha256,
+            ProtectionRuleKind::Executable => Self::Executable,
         }
     }
 }

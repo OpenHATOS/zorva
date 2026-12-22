@@ -711,6 +711,36 @@ A root process can change the setting for the current service run
 with `POST /v1/protect/network/dns-bypass` and a JSON `enabled` value
 on the agent’s Unix socket.
 
+### Per-process network attribution and per-application egress rules
+
+Set `ZORVA_PROTECTION_NETWORK_ATTRIBUTION=true` (or
+`EEP_ENABLE_NETWORK_ATTRIBUTION=true` for the standalone service) and restart
+the agent to enable local socket-to-process attribution. Status exposes the
+active and degraded state to the device user without collecting packet payloads
+or message content.
+
+When a local process sends a direct UDP query to the DNS filter on loopback,
+the collector verifies socket ownership through `/proc/net/{tcp,tcp6,udp,udp6}`,
+`/proc/<pid>/fd`, and `/proc/<pid>/stat` start time (preventing PID-reuse
+misattribution) and attaches the initiating PID, UID, and executable path to
+blocked DNS events. If a query arrives via a local forwarder such as
+`systemd-resolved`, if a socket is shared across multiple processes, or if
+kernel evidence is incomplete, the event leaves process attribution unknown
+instead of guessing. Collector errors mark status degraded.
+
+Administrators can add local per-application rules that work offline without a
+management server:
+
+```sh
+sudo zorva-cli protect rules block executable /usr/bin/curl --reason "Block curl egress"
+sudo zorva-cli protect rules allow executable /usr/bin/curl --reason "Override allow"
+```
+
+Use `POST /api/v1/rules/preview` (requires `ManagePolicy` authorization) to
+preview a rule's scope and matching active processes before applying it. Run
+`scripts/test-fedora45-network-attribution-vm.sh` against a local Fedora 45 VM
+image to verify attributed block events end to end.
+
 ### Enable local process monitoring
 
 Set `ZORVA_PROTECTION_PROCESS_MONITOR=true` in the agent’s systemd service

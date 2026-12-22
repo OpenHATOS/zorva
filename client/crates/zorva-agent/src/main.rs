@@ -295,6 +295,8 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     }
     config.protection_process_monitor = std::env::var("ZORVA_PROTECTION_PROCESS_MONITOR")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    config.protection_network_attribution = std::env::var("ZORVA_PROTECTION_NETWORK_ATTRIBUTION")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     config.protection_event_sync = std::env::var("ZORVA_SYNC_PROTECTION_EVENTS")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     Ok(())

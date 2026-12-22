@@ -71,6 +71,8 @@ pub struct ThreatIndex {
 
     custom_block_hashes: HashSet<String>,
     custom_allow_hashes: HashSet<String>,
+    custom_block_executables: HashSet<String>,
+    custom_allow_executables: HashSet<String>,
 
     last_updated_at: Option<Timestamp>,
     signed_feed_version: Option<u64>,
@@ -112,6 +114,23 @@ impl ThreatIndex {
         self.last_updated_at = Some(Timestamp::now());
     }
 
+    fn apply_custom_ip_net(&mut self, net: IpNet, action: RuleAction) {
+        match (net, action) {
+            (IpNet::V4(v4), RuleAction::Block) => {
+                self.custom_block_ipv4.insert(v4);
+            }
+            (IpNet::V4(v4), RuleAction::Allow) => {
+                self.custom_allow_ipv4.insert(v4);
+            }
+            (IpNet::V6(v6), RuleAction::Block) => {
+                self.custom_block_ipv6.insert(v6);
+            }
+            (IpNet::V6(v6), RuleAction::Allow) => {
+                self.custom_allow_ipv6.insert(v6);
+            }
+        }
+    }
+
     /// Rebuilds the custom rule overlay from persisted [`PolicyRule`] records.
     pub fn apply_custom_rules(&mut self, rules: &[PolicyRule]) {
         self.custom_block_ipv4.clear();
@@ -122,25 +141,14 @@ impl ThreatIndex {
         self.custom_allow_fqdns.clear();
         self.custom_block_hashes.clear();
         self.custom_allow_hashes.clear();
+        self.custom_block_executables.clear();
+        self.custom_allow_executables.clear();
 
         for rule in rules {
             match rule.kind {
                 RuleKind::Ip => {
                     if let Some(net) = parse_ip_or_cidr(&rule.value) {
-                        match (net, rule.action) {
-                            (IpNet::V4(v4), RuleAction::Block) => {
-                                self.custom_block_ipv4.insert(v4);
-                            }
-                            (IpNet::V4(v4), RuleAction::Allow) => {
-                                self.custom_allow_ipv4.insert(v4);
-                            }
-                            (IpNet::V6(v6), RuleAction::Block) => {
-                                self.custom_block_ipv6.insert(v6);
-                            }
-                            (IpNet::V6(v6), RuleAction::Allow) => {
-                                self.custom_allow_ipv6.insert(v6);
-                            }
-                        }
+                        self.apply_custom_ip_net(net, rule.action);
                     }
                 }
                 RuleKind::Fqdn => {
@@ -159,22 +167,7 @@ impl ThreatIndex {
                 RuleKind::Url => {
                     if let Some(extracted) = extract_url_host(&rule.value) {
                         match extracted {
-                            UrlHost::Ip(IpNet::V4(v4)) => match rule.action {
-                                RuleAction::Block => {
-                                    self.custom_block_ipv4.insert(v4);
-                                }
-                                RuleAction::Allow => {
-                                    self.custom_allow_ipv4.insert(v4);
-                                }
-                            },
-                            UrlHost::Ip(IpNet::V6(v6)) => match rule.action {
-                                RuleAction::Block => {
-                                    self.custom_block_ipv6.insert(v6);
-                                }
-                                RuleAction::Allow => {
-                                    self.custom_allow_ipv6.insert(v6);
-                                }
-                            },
+                            UrlHost::Ip(net) => self.apply_custom_ip_net(net, rule.action),
                             UrlHost::Fqdn(domain) => match rule.action {
                                 RuleAction::Block => {
                                     self.custom_block_fqdns.insert(domain);
@@ -199,8 +192,34 @@ impl ThreatIndex {
                         }
                     }
                 }
+                RuleKind::Executable => {
+                    if let Ok(path) =
+                        crate::network::attribution::validate_executable_rule_path(&rule.value)
+                    {
+                        match rule.action {
+                            RuleAction::Block => {
+                                self.custom_block_executables.insert(path);
+                            }
+                            RuleAction::Allow => {
+                                self.custom_allow_executables.insert(path);
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /// Checks whether outbound traffic from `exe_path` is blocked by a local per-application
+    /// egress rule (`Allow` overrides `Block`, RFC-0009-R5).
+    #[must_use]
+    pub fn match_blocked_executable(&self, exe_path: &str) -> Option<String> {
+        if self.custom_allow_executables.contains(exe_path) {
+            return None;
+        }
+        self.custom_block_executables
+            .contains(exe_path)
+            .then(|| "egress.executable_block".to_owned())
     }
 
     /// Inserts a single IP/CIDR indicator into the feed set.

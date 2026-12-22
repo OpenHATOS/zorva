@@ -44,11 +44,12 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use zorva_core::protection::{
     AlertSeverity, CreateRuleRequest, CreateSnapshotRequest, DEFAULT_DATA_DIR,
-    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest, EngineHealth,
-    EventKind, EventPage, FeedStats, IsolationRequest, PersistenceEntry, PolicyRule,
-    ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry, RestoreRequest,
-    RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, ScanRequest,
-    ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest, SnapshotRecord,
+    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest,
+    EgressRulePreview, EngineHealth, EventKind, EventPage, FeedStats, IsolationRequest,
+    PersistenceEntry, PolicyRule, ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry,
+    RestoreRequest, RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind,
+    ScanReport, ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
+    SnapshotRecord,
 };
 #[cfg(feature = "standalone")]
 use zorva_ipc::legacy_protection::ApiClient;
@@ -151,6 +152,10 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_ENABLE_PROCESS_MONITOR", default_value_t = false)]
     pub enable_process_monitor: bool,
 
+    /// Enable local per-process outbound network attribution (RFC-0009).
+    #[arg(long, env = "EEP_ENABLE_NETWORK_ATTRIBUTION", default_value_t = false)]
+    pub enable_network_attribution: bool,
+
     /// Enable ransomware canary decoy files and entropy-burst detection.
     #[arg(long, env = "EEP_ENABLE_RANSOMWARE_GUARD", default_value_t = false)]
     pub enable_ransomware_guard: bool,
@@ -245,6 +250,7 @@ impl ServiceConfig {
             fanotify_audit_only: false,
             fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
+            enable_network_attribution: false,
             enable_ransomware_guard: false,
             enable_persistence_auditor: false,
             fim_paths: Vec::new(),
@@ -327,6 +333,7 @@ pub struct ServiceState {
     auth: AuthPolicy,
     feed_store: Option<FeedStore>,
     process_cache: Arc<RwLock<detection::process::ProcessLineageCache>>,
+    network_attribution: Arc<network::attribution::NetworkAttributionCollector>,
     btrfs: Arc<recovery::btrfs::BtrfsManager>,
     store: Store,
     quarantine_dir: PathBuf,
@@ -560,6 +567,9 @@ impl ServiceState {
             auth,
             feed_store,
             process_cache: Arc::new(RwLock::new(detection::process::ProcessLineageCache::new())),
+            network_attribution: Arc::new(network::attribution::NetworkAttributionCollector::new(
+                config.enable_network_attribution,
+            )),
             btrfs,
             store,
             quarantine_dir,
@@ -635,6 +645,10 @@ impl ServiceState {
         engine_health.fanotify_coverage_degraded = engine_health
             .fanotify_active
             .then(|| self.fanotify_coverage_degraded.load(Ordering::Relaxed));
+        engine_health.network_attribution_active = self.network_attribution.is_active();
+        engine_health.network_attribution_degraded = engine_health
+            .network_attribution_active
+            .then(|| self.network_attribution.is_degraded());
 
         ServiceStatus {
             endpoint_id: guard.endpoint_id,
@@ -1241,6 +1255,7 @@ fn protection_routes() -> Router<ServiceState> {
         .route("/quarantine/{id}", delete(delete_quarantine))
         .route("/scan", post(post_scan))
         .route("/rules", post(post_rule))
+        .route("/rules/preview", post(post_rule_preview))
         .route("/usb-policy", post(post_usb_policy))
         .route("/usb-policy/preview", post(post_usb_policy_preview))
         .route("/usb-policy/recover", post(post_usb_policy_recover))
@@ -1667,6 +1682,23 @@ async fn post_rule(
     Ok((StatusCode::CREATED, Json(rule)))
 }
 
+async fn post_rule_preview(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+    Json(req): Json<CreateRuleRequest>,
+) -> Result<Json<EgressRulePreview>, ServiceError> {
+    state.authorize(PolkitAction::ManagePolicy, creds).await?;
+    let normalized = validate_rule_value(req.kind, &req.value)?;
+    let active_processes = state.process_cache.read().await.snapshot(256);
+    let preview = network::attribution::preview_egress_rule(
+        req.kind,
+        &normalized,
+        req.action,
+        &active_processes,
+    );
+    Ok(Json(preview))
+}
+
 async fn delete_rule(
     State(state): State<ServiceState>,
     creds: Option<Extension<ConnectInfo<PeerCreds>>>,
@@ -1807,6 +1839,8 @@ fn validate_rule_value(kind: RuleKind, raw: &str) -> Result<String, ServiceError
             }
             Ok(digest)
         }
+        RuleKind::Executable => network::attribution::validate_executable_rule_path(raw)
+            .map_err(ServiceError::BadRequest),
     }
 }
 
@@ -2003,6 +2037,7 @@ async fn start_dns_filter(
             Arc::clone(&dns_state.threats),
             dns_state.store.clone(),
             dns_state.local_dns_answers.clone(),
+            Some(Arc::clone(&dns_state.network_attribution)),
             shutdown_rx,
         )
         .await;
@@ -2593,6 +2628,7 @@ mod tests {
             fanotify_audit_only: false,
             fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
+            enable_network_attribution: false,
             enable_ransomware_guard: false,
             enable_persistence_auditor: false,
             fim_paths: Vec::new(),
@@ -2940,5 +2976,98 @@ mod tests {
             .await
             .expect("router");
         assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn executable_egress_rule_preview_and_creation_enforce_auth_and_report_health() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = test_config(dir.path().to_path_buf());
+        config.enforce_polkit = true;
+        config.enable_network_attribution = true;
+
+        let state = ServiceState::in_memory(&config, dir.path().join("quarantine"))
+            .expect("in-memory state");
+        let status = state.status().await;
+        assert!(status.engine_health.network_attribution_active);
+        assert_eq!(
+            status.engine_health.network_attribution_degraded,
+            Some(false)
+        );
+
+        let app = build_router(state.clone());
+        let body =
+            r#"{"kind":"executable","value":"/usr/bin/curl","action":"block","reason":"test"}"#;
+        let non_root = ConnectInfo(PeerCreds {
+            uid: 1000,
+            gid: 1000,
+            pid: None,
+        });
+        let root = ConnectInfo(PeerCreds {
+            uid: 0,
+            gid: 0,
+            pid: None,
+        });
+
+        // Non-root caller is rejected for preview (RFC-0009-R6).
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rules/preview")
+                    .header("content-type", "application/json")
+                    .extension(non_root)
+                    .body(Body::from(body))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // Authorized preview succeeds and reports scope (RFC-0009-R13).
+        let preview_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rules/preview")
+                    .header("content-type", "application/json")
+                    .extension(root)
+                    .body(Body::from(body))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(preview_res.status(), StatusCode::OK);
+        let preview_bytes = axum::body::to_bytes(preview_res.into_body(), 64 * 1024)
+            .await
+            .expect("bytes");
+        let preview: EgressRulePreview =
+            serde_json::from_slice(&preview_bytes).expect("decode preview");
+        assert_eq!(preview.kind, RuleKind::Executable);
+        assert_eq!(preview.value, "/usr/bin/curl");
+
+        // Authorized creation persists the offline rule and loads it into ThreatIndex (RFC-0009-R5).
+        let created = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rules")
+                    .header("content-type", "application/json")
+                    .extension(root)
+                    .body(Body::from(body))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert!(
+            state
+                .threats
+                .read()
+                .await
+                .match_blocked_executable("/usr/bin/curl")
+                .is_some()
+        );
     }
 }
