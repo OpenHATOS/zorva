@@ -4,15 +4,16 @@
 //! presigned URL, because a URL gives access to the object store.
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 use super::jobs::{JobStateSchema, NetworkProfileSchema};
-use super::store::{self, DEFAULT_TENANT, JobDetail, JobSummary};
+use super::store::{self, JobDetail, JobSummary};
 use super::submissions::{SubmissionSourceSchema, VerdictSchema, parse_id};
+use crate::tenancy::TenantContext;
 use crate::{ApiError, AppState};
 
 const DEFAULT_LIMIT: u32 = 50;
@@ -66,6 +67,16 @@ struct StoredReportSchema {
 }
 
 #[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes a verdict of an administrator")]
+struct VerdictOverrideSchema {
+    verdict: VerdictSchema,
+    reason: String,
+    changed_by: String,
+    #[schema(format = DateTime)]
+    changed_at: String,
+}
+
+#[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes the detail of a job")]
 struct JobDetailSchema {
     #[schema(format = "uuid")]
@@ -82,6 +93,8 @@ struct JobDetailSchema {
     updated_at: String,
     network_profile: NetworkProfileSchema,
     last_error: Option<String>,
+    /// Verdict of an administrator. It is in effect in place of the verdict of the report.
+    verdict_change: Option<VerdictOverrideSchema>,
     submissions: Vec<SubmissionInfoSchema>,
     report: Option<StoredReportSchema>,
 }
@@ -105,11 +118,12 @@ pub(crate) struct JobsQuery {
               (status = 500, description = "Store failure")))]
 pub(crate) async fn list_jobs(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Query(query): Query<JobsQuery>,
 ) -> Result<Json<Vec<JobSummary>>, ApiError> {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     Ok(Json(
-        store::list_jobs(&state.store, DEFAULT_TENANT, limit).await?,
+        store::list_jobs(&state.store, tenant.tenant_id, limit).await?,
     ))
 }
 
@@ -127,10 +141,11 @@ pub(crate) async fn list_jobs(
               (status = 500, description = "Store failure")))]
 pub(crate) async fn get_job(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<JobDetail>, ApiError> {
     let job_id: Uuid = parse_id(&id, "job id")?;
-    store::get_job(&state.store, DEFAULT_TENANT, job_id)
+    store::get_job(&state.store, tenant.tenant_id, job_id)
         .await?
         .map(Json)
         .ok_or_else(|| ApiError::NotFound(format!("job {job_id} not found")))
@@ -153,6 +168,7 @@ mod tests {
 
     use super::*;
     use crate::deep_scan::store::{BeginOutcome, Submitter};
+    use crate::tenancy::DEFAULT_TENANT_ID as DEFAULT_TENANT;
     use crate::tests::create_test_admin_session;
     use crate::{ApiDoc, build_router};
 

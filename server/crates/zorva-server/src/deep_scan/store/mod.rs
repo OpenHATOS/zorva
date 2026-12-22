@@ -4,8 +4,10 @@
 //! service records. It never holds sample bytes. Both backends (PostgreSQL and
 //! memory) follow the rules in [`decide_submission`] and the job lifecycle.
 
+mod lists;
 mod memory;
 mod postgres;
+mod requests;
 mod services;
 
 use chrono::{DateTime, Duration, Utc};
@@ -19,14 +21,25 @@ use zorva_core::deep_scan::{
 
 use crate::{ApiError, DeviceStore};
 
+pub(crate) use lists::{
+    ListedEntry, VerdictChange, VerdictOverride, delete_entry, list_document, list_entries,
+    list_version, override_verdict, put_entry,
+};
 pub(crate) use memory::DeepScanMemory;
+pub(crate) use requests::{Approval, ApprovalInfo, approval_of, list_approvals, request_sample};
 pub(crate) use services::{
     ServiceRecipient, ServiceRecord, ServiceSummary, active_recipients, add_service, consume_code,
     create_code, list_services, revoke_service, service_by_fingerprint, update_status,
 };
 
-/// The tenant of every record in version 1 (RFC-0008 adds more tenants).
-pub(crate) const DEFAULT_TENANT: &str = "default";
+/// A sample of one tenant. Two tenants never share a sample (RFC-0010-R28, R37).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SampleRef {
+    /// Tenant that submitted the sample.
+    pub tenant: Uuid,
+    /// SHA-256 of the plaintext sample.
+    pub sha256: Sha256Hex,
+}
 
 /// Identity that made a submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +70,11 @@ pub(crate) enum BeginOutcome {
     /// An upload or an analysis for the hash is already in progress.
     Pending {
         /// New submission identifier.
+        submission_id: Uuid,
+    },
+    /// The submitter has no encrypted sample. An administrator must ask for it.
+    PendingAdmin {
+        /// Identifier of the submission that waits.
         submission_id: Uuid,
     },
 }
@@ -149,6 +167,8 @@ pub(crate) struct JobDetail {
     pub network_profile: NetworkProfile,
     /// Last failure reason.
     pub last_error: Option<String>,
+    /// Verdict of an administrator of the tenant, when there is one.
+    pub verdict_change: Option<VerdictOverride>,
     /// Submissions of the sample.
     pub submissions: Vec<SubmissionInfo>,
     /// Report, when the job is finished.
@@ -174,6 +194,32 @@ pub(crate) enum Decision {
     Pending,
 }
 
+impl Decision {
+    fn outcome(self, submission_id: Uuid, needs_admin: bool) -> BeginOutcome {
+        match self {
+            Self::Known { report_id, verdict } => BeginOutcome::Known {
+                submission_id,
+                verdict,
+                report_id,
+            },
+            Self::NeedsUpload { .. } if needs_admin => BeginOutcome::PendingAdmin { submission_id },
+            Self::NeedsUpload { .. } => BeginOutcome::NeedsUpload { submission_id },
+            Self::Pending => BeginOutcome::Pending { submission_id },
+        }
+    }
+}
+
+/// Stored state of a sample when a submission starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SampleState {
+    /// Upload state.
+    pub upload: UploadState,
+    /// End of the upload URL. Empty when no URL was issued.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Whether the submitter has the open upload. After a failed upload it can start again.
+    pub own_upload: bool,
+}
+
 /// Decides the outcome of a submission from the stored state of its hash.
 ///
 /// A report wins (RFC-0010-R4), with one exception: an `unknown` report of a
@@ -181,17 +227,16 @@ pub(crate) enum Decision {
 /// its hash. Without the exception, a wrong upload would block the analysis of
 /// the real file. An open upload gives `Pending`
 /// (RFC-0010-R38). An expired upload URL gives a new upload.
-// RFC-0010-R37: after RFC-0008, filter the report lookup by tenant here.
 pub(crate) fn decide_submission(
     latest_report: Option<(Uuid, Verdict)>,
-    sample: Option<(UploadState, Option<DateTime<Utc>>)>,
+    sample: Option<SampleState>,
     now: DateTime<Utc>,
 ) -> Decision {
     let rejected = matches!(
-        (latest_report, sample),
+        (latest_report, sample.map(|sample| sample.upload)),
         (
             Some((_, Verdict::Unknown)),
-            Some((UploadState::Deleted | UploadState::AwaitingUpload, _))
+            Some(UploadState::Deleted | UploadState::AwaitingUpload)
         )
     );
     if let Some((report_id, verdict)) = latest_report
@@ -199,13 +244,14 @@ pub(crate) fn decide_submission(
     {
         return Decision::Known { report_id, verdict };
     }
-    match sample {
-        None => Decision::NeedsUpload { reset: false },
-        Some((UploadState::AwaitingUpload, Some(expires))) if expires > now => Decision::Pending,
-        Some((UploadState::Uploaded, _)) => Decision::Pending,
-        Some((UploadState::AwaitingUpload | UploadState::Deleted, _)) => {
-            Decision::NeedsUpload { reset: true }
-        }
+    let Some(sample) = sample else {
+        return Decision::NeedsUpload { reset: false };
+    };
+    let open = sample.expires_at.is_some_and(|expires| expires > now);
+    match sample.upload {
+        UploadState::AwaitingUpload if open && !sample.own_upload => Decision::Pending,
+        UploadState::Uploaded => Decision::Pending,
+        UploadState::AwaitingUpload | UploadState::Deleted => Decision::NeedsUpload { reset: true },
     }
 }
 
@@ -226,6 +272,12 @@ pub(crate) fn profile_for(source: SubmissionSource) -> NetworkProfile {
 
 pub(crate) fn conflict_deleted() -> ApiError {
     ApiError::Conflict("the sample was deleted, so a new submission is necessary".to_owned())
+}
+
+pub(crate) fn conflict_other_upload() -> ApiError {
+    ApiError::Conflict(
+        "this submission has no open upload, so a new submission is necessary".to_owned(),
+    )
 }
 
 pub(crate) fn conflict_not_leased() -> ApiError {
@@ -259,7 +311,7 @@ pub(crate) fn rejected_report(reason: &str) -> AnalysisReport {
 /// Returns [`ApiError::Internal`] when the store fails.
 pub(crate) async fn begin_submission(
     store: &DeviceStore,
-    tenant: &str,
+    tenant: Uuid,
     submitter: &Submitter,
     req: &SubmissionRequest,
     now: DateTime<Utc>,
@@ -388,7 +440,7 @@ pub(crate) async fn fail_job(
 }
 
 /// Fails a job without a retry because its sample does not match, and marks the
-/// sample as deleted. Returns the sample hash.
+/// sample as deleted. Returns the sample.
 ///
 /// # Errors
 ///
@@ -399,7 +451,7 @@ pub(crate) async fn reject_job(
     service_id: Uuid,
     reason: &str,
     now: DateTime<Utc>,
-) -> Result<Sha256Hex, ApiError> {
+) -> Result<SampleRef, ApiError> {
     match store {
         DeviceStore::Postgres(pool) => {
             postgres::reject_job(pool, job_id, service_id, reason, now).await
@@ -412,7 +464,7 @@ pub(crate) async fn reject_job(
     }
 }
 
-/// Returns the sample hash of a job after a lease check.
+/// Returns the sample of a job after a lease check.
 ///
 /// # Errors
 ///
@@ -422,7 +474,7 @@ pub(crate) async fn job_sample(
     job_id: Uuid,
     service_id: Uuid,
     now: DateTime<Utc>,
-) -> Result<Sha256Hex, ApiError> {
+) -> Result<SampleRef, ApiError> {
     match store {
         DeviceStore::Postgres(pool) => postgres::job_sample(pool, job_id, service_id, now).await,
         DeviceStore::Memory(mem) => mem
@@ -433,18 +485,20 @@ pub(crate) async fn job_sample(
     }
 }
 
-/// Returns the latest report for a sample hash.
+/// Returns the latest report of a tenant for a sample hash. A verdict that an administrator of
+/// the tenant set comes before the verdict of the report.
 ///
 /// # Errors
 ///
 /// Returns [`ApiError::Internal`] when the store fails.
 pub(crate) async fn latest_verdict(
     store: &DeviceStore,
+    tenant: Uuid,
     sha256: &Sha256Hex,
 ) -> Result<Option<(Uuid, Verdict)>, ApiError> {
     match store {
-        DeviceStore::Postgres(pool) => postgres::latest_verdict(pool, sha256).await,
-        DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.latest_verdict(sha256)),
+        DeviceStore::Postgres(pool) => postgres::latest_verdict(pool, tenant, sha256).await,
+        DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.latest_verdict(tenant, sha256)),
     }
 }
 
@@ -455,7 +509,7 @@ pub(crate) async fn latest_verdict(
 /// Returns [`ApiError::Internal`] when the store fails.
 pub(crate) async fn list_jobs(
     store: &DeviceStore,
-    tenant: &str,
+    tenant: Uuid,
     limit: u32,
 ) -> Result<Vec<JobSummary>, ApiError> {
     match store {
@@ -471,14 +525,24 @@ pub(crate) async fn list_jobs(
 /// Returns [`ApiError::Internal`] when the store fails.
 pub(crate) async fn get_job(
     store: &DeviceStore,
-    tenant: &str,
+    tenant: Uuid,
     job_id: Uuid,
 ) -> Result<Option<JobDetail>, ApiError> {
     match store {
-        DeviceStore::Postgres(pool) => postgres::get_job(pool, tenant, job_id).await,
+        DeviceStore::Postgres(pool) => {
+            let Some(mut detail) = postgres::get_job(pool, tenant, job_id).await? else {
+                return Ok(None);
+            };
+            detail.verdict_change =
+                lists::verdict_change_in(pool, tenant, &detail.summary.sha256).await?;
+            Ok(Some(detail))
+        }
         DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.get_job(tenant, job_id)),
     }
 }
+
+#[cfg(test)]
+mod store_tests;
 
 #[cfg(test)]
 mod tests {
@@ -489,11 +553,41 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap()
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "the function takes an option")]
+    fn sample(upload: UploadState, expires_at: Option<DateTime<Utc>>) -> Option<SampleState> {
+        Some(SampleState {
+            upload,
+            expires_at,
+            own_upload: false,
+        })
+    }
+
+    #[test]
+    fn the_same_submitter_can_start_its_open_upload_again() {
+        let own = SampleState {
+            upload: UploadState::AwaitingUpload,
+            expires_at: Some(now() + Duration::seconds(1)),
+            own_upload: true,
+        };
+        assert_eq!(
+            decide_submission(None, Some(own), now()),
+            Decision::NeedsUpload { reset: true }
+        );
+        let uploaded = SampleState {
+            upload: UploadState::Uploaded,
+            ..own
+        };
+        assert_eq!(
+            decide_submission(None, Some(uploaded), now()),
+            Decision::Pending
+        );
+    }
+
     #[test]
     fn report_wins_over_any_sample_state() {
         let report = (Uuid::from_u128(1), Verdict::Malicious);
         assert_eq!(
-            decide_submission(Some(report), Some((UploadState::Deleted, None)), now()),
+            decide_submission(Some(report), sample(UploadState::Deleted, None), now()),
             Decision::Known {
                 report_id: report.0,
                 verdict: report.1
@@ -515,24 +609,24 @@ mod tests {
             (UploadState::AwaitingUpload, expires, Decision::Pending),
         ] {
             assert_eq!(
-                decide_submission(unknown, Some((state, expires)), now()),
+                decide_submission(unknown, sample(state, expires), now()),
                 decision
             );
         }
         // The analysis of a correct sample gave no verdict.
         assert!(matches!(
-            decide_submission(unknown, Some((UploadState::Uploaded, None)), now()),
+            decide_submission(unknown, sample(UploadState::Uploaded, None), now()),
             Decision::Known { .. }
         ));
     }
 
     #[test]
     fn open_upload_is_pending_and_expired_upload_is_reset() {
-        let open = Some((
+        let open = sample(
             UploadState::AwaitingUpload,
             Some(now() + Duration::seconds(1)),
-        ));
-        let expired = Some((UploadState::AwaitingUpload, Some(now())));
+        );
+        let expired = sample(UploadState::AwaitingUpload, Some(now()));
         assert_eq!(decide_submission(None, open, now()), Decision::Pending);
         assert_eq!(
             decide_submission(None, expired, now()),
@@ -543,7 +637,7 @@ mod tests {
             Decision::NeedsUpload { reset: false }
         );
         assert_eq!(
-            decide_submission(None, Some((UploadState::Uploaded, None)), now()),
+            decide_submission(None, sample(UploadState::Uploaded, None), now()),
             Decision::Pending
         );
     }

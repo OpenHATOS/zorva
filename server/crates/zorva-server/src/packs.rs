@@ -1020,6 +1020,7 @@ pub(crate) async fn update_device_spec(
         ));
     }
     validate_telemetry_policy(&new_spec)?;
+    crate::deep_scan::policy::validate_policy(new_spec.deep_scan.as_ref())?;
     let uuid = Uuid::parse_str(&raw_id)
         .map_err(|_| ApiError::BadRequest("device id must be a valid UUID".to_owned()))?;
     let device_id = DeviceId::from_uuid(uuid);

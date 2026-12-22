@@ -6,13 +6,14 @@ use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 use zorva_core::deep_scan::{
     AnalysisJob, AnalysisReport, JobFailure, LEASE_SECS, MAX_ATTEMPTS, NetworkProfile, Sha256Hex,
-    SubmissionRequest, SubmissionSource,
+    SubmissionRequest, SubmissionSource, Verdict,
 };
 
 use super::{
-    BeginOutcome, Decision, JobDetail, JobState, JobSummary, StoredReport, SubmissionInfo,
-    Submitter, UploadState, conflict_deleted, conflict_not_leased, decide_submission, profile_for,
-    rejected_report, unknown_report, upload_expiry,
+    Approval, ApprovalInfo, BeginOutcome, Decision, JobDetail, JobState, JobSummary, SampleRef,
+    SampleState, StoredReport, SubmissionInfo, Submitter, UploadState, conflict_deleted,
+    conflict_not_leased, conflict_other_upload, decide_submission, profile_for, rejected_report,
+    unknown_report, upload_expiry,
 };
 use crate::ApiError;
 
@@ -24,12 +25,14 @@ struct Sample {
     file_type: Option<String>,
     upload_state: UploadState,
     upload_expires_at: Option<DateTime<Utc>>,
+    /// Submission that has the open upload URL.
+    upload_submission: Option<Uuid>,
 }
 
 #[derive(Debug, Clone)]
 struct Submission {
     id: Uuid,
-    tenant: String,
+    tenant: Uuid,
     sha256: String,
     device_id: Option<Uuid>,
     admin_email: Option<String>,
@@ -37,13 +40,24 @@ struct Submission {
     source_url: Option<String>,
     path: Option<String>,
     interpreter: Option<String>,
+    approval: Option<Approval>,
+    requested_by: Option<String>,
     created_at: DateTime<Utc>,
+}
+
+impl Submission {
+    fn is_from(&self, submitter: &Submitter) -> bool {
+        match submitter {
+            Submitter::Device(id) => self.device_id == Some(id.as_uuid()),
+            Submitter::Admin(email) => self.admin_email.as_deref() == Some(email.as_str()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Job {
     id: Uuid,
-    tenant: String,
+    tenant: Uuid,
     sha256: String,
     submission_id: Uuid,
     state: JobState,
@@ -60,6 +74,7 @@ struct Job {
 struct ReportRecord {
     id: Uuid,
     job_id: Uuid,
+    tenant: Uuid,
     sha256: String,
     report: AnalysisReport,
     created_at: DateTime<Utc>,
@@ -69,7 +84,9 @@ struct ReportRecord {
 #[derive(Debug, Default)]
 pub(crate) struct DeepScanMemory {
     pub(super) services: super::services::ServicesMemory,
-    samples: HashMap<String, Sample>,
+    pub(super) lists: super::lists::ListsMemory,
+    pub(crate) settings: Option<crate::deep_scan::settings::StoredSettings>,
+    samples: HashMap<(Uuid, String), Sample>,
     submissions: Vec<Submission>,
     jobs: Vec<Job>,
     reports: Vec<ReportRecord>,
@@ -92,67 +109,92 @@ impl DeepScanMemory {
 
     pub(crate) fn latest_verdict(
         &self,
+        tenant: Uuid,
         sha256: &Sha256Hex,
-    ) -> Option<(Uuid, zorva_core::deep_scan::Verdict)> {
-        self.reports
+    ) -> Option<(Uuid, Verdict)> {
+        let report = self
+            .reports
             .iter()
             .rev()
-            .find(|report| report.sha256 == sha256.as_str())
-            .map(|report| (report.id, report.report.verdict))
+            .find(|report| report.tenant == tenant && report.sha256 == sha256.as_str())?;
+        let verdict = self
+            .lists
+            .verdict_change(tenant, sha256.as_str())
+            .map_or(report.report.verdict, |change| change.verdict);
+        Some((report.id, verdict))
     }
 
     pub(crate) fn begin_submission(
         &mut self,
-        tenant: &str,
+        tenant: Uuid,
         submitter: &Submitter,
         req: &SubmissionRequest,
         now: DateTime<Utc>,
     ) -> BeginOutcome {
-        let sha = req.sha256.as_str();
-        let decision = decide_submission(
-            self.latest_verdict(&req.sha256),
-            self.samples
-                .get(sha)
-                .map(|sample| (sample.upload_state, sample.upload_expires_at)),
-            now,
-        );
-        let fresh_sample = || Sample {
-            size: req.size,
-            encrypted_sha256: req.encrypted_sha256.clone(),
-            encrypted_size: req.encrypted_size,
-            file_type: req.file_type.clone(),
-            upload_state: UploadState::AwaitingUpload,
-            upload_expires_at: Some(upload_expiry(now)),
-        };
-        if let Decision::NeedsUpload { .. } = decision {
-            self.samples.insert(sha.to_owned(), fresh_sample());
+        let sha = req.sha256.as_str().to_owned();
+        let key = (tenant, sha.clone());
+        let has_object = req.encrypted_object().is_some();
+        let sample = self.samples.get(&key).map(|sample| SampleState {
+            upload: sample.upload_state,
+            expires_at: sample.upload_expires_at,
+            own_upload: has_object
+                && self.submissions.iter().any(|submission| {
+                    Some(submission.id) == sample.upload_submission && submission.is_from(submitter)
+                }),
+        });
+        let decision = decide_submission(self.latest_verdict(tenant, &req.sha256), sample, now);
+        let needs_admin = !has_object && matches!(decision, Decision::NeedsUpload { .. });
+        if needs_admin
+            && let Some(waiting) = self.submissions.iter().find(|submission| {
+                submission.tenant == tenant
+                    && submission.sha256 == sha
+                    && submission.is_from(submitter)
+                    && matches!(
+                        submission.approval,
+                        Some(Approval::Pending | Approval::Requested)
+                    )
+            })
+        {
+            return BeginOutcome::PendingAdmin {
+                submission_id: waiting.id,
+            };
         }
         let submission_id = Uuid::new_v4();
+        if matches!(decision, Decision::NeedsUpload { .. })
+            && (has_object || !self.samples.contains_key(&key))
+        {
+            self.samples.insert(
+                key,
+                Sample {
+                    size: req.size,
+                    encrypted_sha256: req.encrypted_sha256.clone(),
+                    encrypted_size: req.encrypted_size,
+                    file_type: req.file_type.clone(),
+                    upload_state: UploadState::AwaitingUpload,
+                    upload_expires_at: has_object.then(|| upload_expiry(now)),
+                    upload_submission: has_object.then_some(submission_id),
+                },
+            );
+        }
         let (device_id, admin_email) = match submitter {
             Submitter::Device(id) => (Some(id.as_uuid()), None),
             Submitter::Admin(email) => (None, Some(email.clone())),
         };
         self.submissions.push(Submission {
             id: submission_id,
-            tenant: tenant.to_owned(),
-            sha256: sha.to_owned(),
+            tenant,
+            sha256: sha,
             device_id,
             admin_email,
             source: req.source,
             source_url: req.source_url.clone(),
             path: req.path.clone(),
             interpreter: req.interpreter.clone(),
+            approval: needs_admin.then_some(Approval::Pending),
+            requested_by: None,
             created_at: now,
         });
-        match decision {
-            Decision::Known { report_id, verdict } => BeginOutcome::Known {
-                submission_id,
-                verdict,
-                report_id,
-            },
-            Decision::NeedsUpload { .. } => BeginOutcome::NeedsUpload { submission_id },
-            Decision::Pending => BeginOutcome::Pending { submission_id },
-        }
+        decision.outcome(submission_id, needs_admin)
     }
 
     pub(crate) fn mark_uploaded(
@@ -168,31 +210,41 @@ impl DeepScanMemory {
             .find(|submission| submission.id == submission_id)
             .ok_or_else(|| ApiError::NotFound(format!("submission {submission_id} not found")))?
             .clone();
-        let owner = match submitter {
-            Submitter::Device(id) => submission.device_id == Some(id.as_uuid()),
-            Submitter::Admin(email) => submission.admin_email.as_deref() == Some(email.as_str()),
-        };
-        if !owner {
+        if !submission.is_from(submitter) {
             return Err(ApiError::Forbidden(
                 "the submission belongs to another identity".to_owned(),
             ));
         }
-        if let Some(job) = self
-            .jobs
-            .iter()
-            .find(|job| job.sha256 == submission.sha256 && job.state != JobState::Failed)
-        {
+        if let Some(job) = self.jobs.iter().find(|job| {
+            job.tenant == submission.tenant
+                && job.sha256 == submission.sha256
+                && job.state != JobState::Failed
+        }) {
             return Ok(job.id);
         }
         let sample = self
             .samples
-            .get_mut(&submission.sha256)
+            .get_mut(&(submission.tenant, submission.sha256.clone()))
             .ok_or(ApiError::Internal)?;
         if sample.upload_state == UploadState::Deleted {
             return Err(conflict_deleted());
         }
+        if sample.encrypted_sha256.is_none()
+            || (sample.upload_state == UploadState::AwaitingUpload
+                && sample.upload_submission != Some(submission_id))
+        {
+            return Err(conflict_other_upload());
+        }
         sample.upload_state = UploadState::Uploaded;
         sample.upload_expires_at = None;
+        for waiting in &mut self.submissions {
+            if waiting.tenant == submission.tenant
+                && waiting.sha256 == submission.sha256
+                && waiting.approval.is_some()
+            {
+                waiting.approval = Some(Approval::Uploaded);
+            }
+        }
         let job_id = Uuid::new_v4();
         self.jobs.push(Job {
             id: job_id,
@@ -247,9 +299,11 @@ impl DeepScanMemory {
         job.last_error = Some(reason.to_owned());
         job.updated_at = now;
         let sha256 = job.sha256.clone();
+        let tenant = job.tenant;
         self.reports.push(ReportRecord {
             id: Uuid::new_v4(),
             job_id,
+            tenant,
             sha256,
             report,
             created_at: now,
@@ -275,7 +329,7 @@ impl DeepScanMemory {
         job.lease_expires_at = Some(lease_expires_at);
         job.updated_at = now;
         let job = job.clone();
-        let sample = self.samples.get(&job.sha256)?;
+        let sample = self.samples.get(&(job.tenant, job.sha256.clone()))?;
         let submission = self
             .submissions
             .iter()
@@ -318,11 +372,12 @@ impl DeepScanMemory {
         job_id: Uuid,
         service_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<Sha256Hex, ApiError> {
-        self.live_lease(job_id, service_id, now)?
-            .sha256
-            .parse()
-            .map_err(|_| ApiError::Internal)
+    ) -> Result<SampleRef, ApiError> {
+        let job = self.live_lease(job_id, service_id, now)?;
+        Ok(SampleRef {
+            tenant: job.tenant,
+            sha256: job.sha256.parse().map_err(|_| ApiError::Internal)?,
+        })
     }
 
     pub(crate) fn extend_lease(
@@ -350,12 +405,15 @@ impl DeepScanMemory {
         report: &AnalysisReport,
         now: DateTime<Utc>,
     ) -> Result<Uuid, ApiError> {
-        let sha256 = self.live_lease(job_id, service_id, now)?.sha256.clone();
+        let SampleRef { tenant, sha256 } = self.job_sample(job_id, service_id, now)?;
+        self.lists
+            .apply_report(tenant, &sha256, report.verdict, now);
         let report_id = Uuid::new_v4();
         self.reports.push(ReportRecord {
             id: report_id,
             job_id,
-            sha256,
+            tenant,
+            sha256: sha256.as_str().to_owned(),
             report: report.clone(),
             created_at: now,
         });
@@ -402,13 +460,76 @@ impl DeepScanMemory {
         service_id: Uuid,
         reason: &str,
         now: DateTime<Utc>,
-    ) -> Result<Sha256Hex, ApiError> {
-        let sha256 = self.job_sample(job_id, service_id, now)?;
+    ) -> Result<SampleRef, ApiError> {
+        let sample_ref = self.job_sample(job_id, service_id, now)?;
         self.finish_failed(job_id, reason, rejected_report(reason), now);
-        if let Some(sample) = self.samples.get_mut(sha256.as_str()) {
+        let key = (sample_ref.tenant, sample_ref.sha256.as_str().to_owned());
+        if let Some(sample) = self.samples.get_mut(&key) {
             sample.upload_state = UploadState::Deleted;
         }
-        Ok(sha256)
+        Ok(sample_ref)
+    }
+
+    pub(super) fn list_approvals(
+        &self,
+        tenant: Uuid,
+        approval: Approval,
+        limit: u32,
+    ) -> Vec<ApprovalInfo> {
+        self.submissions
+            .iter()
+            .rev()
+            .filter(|submission| {
+                submission.tenant == tenant && submission.approval == Some(approval)
+            })
+            .filter_map(|submission| {
+                let key = (tenant, submission.sha256.clone());
+                Some(ApprovalInfo {
+                    submission_id: submission.id,
+                    sha256: submission.sha256.parse().ok()?,
+                    size: self.samples.get(&key)?.size,
+                    device_id: submission.device_id?,
+                    source: submission.source,
+                    path: submission.path.clone(),
+                    approval,
+                    requested_by: submission.requested_by.clone(),
+                    created_at: submission.created_at,
+                })
+            })
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect()
+    }
+
+    pub(super) fn approval_of(
+        &self,
+        tenant: Uuid,
+        submission_id: Uuid,
+    ) -> Option<(Option<Uuid>, String, Option<Approval>)> {
+        self.submissions
+            .iter()
+            .find(|submission| submission.id == submission_id && submission.tenant == tenant)
+            .map(|submission| {
+                (
+                    submission.device_id,
+                    submission.sha256.clone(),
+                    submission.approval,
+                )
+            })
+    }
+
+    pub(super) fn set_requested(&mut self, tenant: Uuid, submission_id: Uuid, admin: &str) {
+        for submission in &mut self.submissions {
+            if submission.id == submission_id
+                && submission.tenant == tenant
+                && matches!(
+                    submission.approval,
+                    Some(Approval::Pending | Approval::Requested)
+                )
+            {
+                submission.approval = Some(Approval::Requested);
+                submission.requested_by = Some(admin.to_owned());
+            }
+        }
     }
 
     fn summary(&self, job: &Job) -> Option<JobSummary> {
@@ -434,7 +555,7 @@ impl DeepScanMemory {
         })
     }
 
-    pub(crate) fn list_jobs(&self, tenant: &str, limit: u32) -> Vec<JobSummary> {
+    pub(crate) fn list_jobs(&self, tenant: Uuid, limit: u32) -> Vec<JobSummary> {
         self.jobs
             .iter()
             .rev()
@@ -444,7 +565,7 @@ impl DeepScanMemory {
             .collect()
     }
 
-    pub(crate) fn get_job(&self, tenant: &str, job_id: Uuid) -> Option<JobDetail> {
+    pub(crate) fn get_job(&self, tenant: Uuid, job_id: Uuid) -> Option<JobDetail> {
         let job = self
             .jobs
             .iter()
@@ -477,6 +598,7 @@ impl DeepScanMemory {
             summary,
             network_profile: job.network_profile,
             last_error: job.last_error.clone(),
+            verdict_change: self.lists.verdict_change(tenant, &job.sha256),
             submissions,
             report,
         })
@@ -492,7 +614,8 @@ mod tests {
 
     use super::*;
 
-    const TENANT: &str = super::super::DEFAULT_TENANT;
+    const TENANT: Uuid = crate::tenancy::DEFAULT_TENANT_ID;
+    const OTHER: Uuid = Uuid::from_u128(2);
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap()
@@ -541,7 +664,8 @@ mod tests {
     fn second_submission_of_same_hash_while_upload_open_is_pending() {
         let mut store = DeepScanMemory::default();
         let first = store.begin_submission(TENANT, &admin(), &request("a"), now());
-        let second = store.begin_submission(TENANT, &admin(), &request("a"), now());
+        let other = Submitter::Admin("other@example.org".to_owned());
+        let second = store.begin_submission(TENANT, &other, &request("a"), now());
         assert!(matches!(first, BeginOutcome::NeedsUpload { .. }));
         assert!(matches!(second, BeginOutcome::Pending { .. }));
     }
@@ -554,7 +678,7 @@ mod tests {
         let again = store.begin_submission(TENANT, &admin(), &request("a"), later);
         assert!(matches!(again, BeginOutcome::NeedsUpload { .. }));
         assert_eq!(
-            store.samples[&"a".repeat(64)].upload_expires_at,
+            store.samples[&(TENANT, "a".repeat(64))].upload_expires_at,
             Some(later + Duration::seconds(900))
         );
     }
@@ -672,7 +796,10 @@ mod tests {
             JobState::Failed
         );
         let sha = Sha256Hex::from_str(&"a".repeat(64)).unwrap();
-        assert_eq!(store.latest_verdict(&sha).unwrap().1, Verdict::Unknown);
+        assert_eq!(
+            store.latest_verdict(TENANT, &sha).unwrap().1,
+            Verdict::Unknown
+        );
         let detail = store.get_job(TENANT, job_id).unwrap();
         assert_eq!(detail.last_error.as_deref(), Some("vm did not boot"));
     }
@@ -703,9 +830,9 @@ mod tests {
         let sha256 = store
             .reject_job(job_id, service, "hash mismatch", now())
             .unwrap();
-        assert_eq!(sha256.as_str(), "a".repeat(64));
+        assert_eq!(sha256.sha256.as_str(), "a".repeat(64));
         assert_eq!(
-            store.samples[sha256.as_str()].upload_state,
+            store.samples[&(TENANT, "a".repeat(64))].upload_state,
             UploadState::Deleted
         );
 
@@ -727,7 +854,10 @@ mod tests {
         assert_eq!(store.jobs[0].state, JobState::Failed);
         assert_eq!(store.jobs[0].id, job_id);
         let sha = Sha256Hex::from_str(&"a".repeat(64)).unwrap();
-        assert_eq!(store.latest_verdict(&sha).unwrap().1, Verdict::Unknown);
+        assert_eq!(
+            store.latest_verdict(TENANT, &sha).unwrap().1,
+            Verdict::Unknown
+        );
     }
 
     #[test]
@@ -742,7 +872,7 @@ mod tests {
             .collect();
         assert_eq!(listed, vec![newer, older]);
         assert_eq!(store.list_jobs(TENANT, 1).len(), 1);
-        assert_eq!(store.list_jobs("other-tenant", 10).len(), 0);
-        assert!(store.get_job("other-tenant", older).is_none());
+        assert_eq!(store.list_jobs(OTHER, 10).len(), 0);
+        assert!(store.get_job(OTHER, older).is_none());
     }
 }

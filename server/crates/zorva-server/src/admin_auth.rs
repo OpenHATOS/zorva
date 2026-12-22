@@ -2367,6 +2367,19 @@ const ROUTES: &[(&str, RouteZone)] = &[
         RouteZone::Admin,
     ),
     ("/api/v1/admin/deep-scan/submissions", RouteZone::Admin),
+    ("/api/v1/admin/deep-scan/requests", RouteZone::Admin),
+    ("/api/v1/admin/deep-scan/settings", RouteZone::Admin),
+    ("/api/v1/admin/deep-scan/status", RouteZone::Admin),
+    (
+        "/api/v1/admin/deep-scan/settings/bucket-rules",
+        RouteZone::Admin,
+    ),
+    ("/api/v1/admin/deep-scan/lists", RouteZone::Admin),
+    ("/api/v1/admin/deep-scan/lists/{sha256}", RouteZone::Admin),
+    (
+        "/api/v1/admin/deep-scan/verdicts/{sha256}",
+        RouteZone::Admin,
+    ),
     (
         "/api/v1/admin/deep-scan/submissions/{id}/uploaded",
         RouteZone::Admin,
@@ -2403,6 +2416,7 @@ const ROUTES: &[(&str, RouteZone)] = &[
     ("/api/v1/devices/{id}/telemetry/metrics", RouteZone::Admin),
     ("/api/v1/devices/{id}/logs/search", RouteZone::Admin),
     ("/api/v1/devices/{id}/telemetry-policy", RouteZone::Admin),
+    ("/api/v1/devices/{id}/deep-scan-policy", RouteZone::Admin),
     ("/api/v1/devices/{id}/protection/events", RouteZone::Admin),
     ("/api/v1/devices/{id}/packages", RouteZone::Admin),
     ("/api/v1/devices/{id}/assignment", RouteZone::Admin),

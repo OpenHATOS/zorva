@@ -44,7 +44,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1028,7 +1028,44 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         )
         .route(
             "/api/v1/admin/deep-scan/submissions",
-            post(deep_scan::submissions::submit_from_admin).layer(deep_scan_body_limit()),
+            post(deep_scan::submissions::submit_from_admin)
+                .layer(deep_scan_body_limit())
+                .get(deep_scan::requests::list_submissions),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/requests",
+            post(deep_scan::requests::request_sample).layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/status",
+            get(deep_scan::policy::deep_scan_status),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/settings",
+            get(deep_scan::settings::get_deep_scan_settings)
+                .put(deep_scan::settings::put_deep_scan_settings)
+                .delete(deep_scan::settings::delete_deep_scan_settings)
+                .layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/settings/bucket-rules",
+            get(deep_scan::settings::bucket_rules),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/lists",
+            get(deep_scan::lists::get_lists),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/lists/{sha256}",
+            put(deep_scan::lists::put_list_entry)
+                .delete(deep_scan::lists::delete_list_entry)
+                .layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/verdicts/{sha256}",
+            get(deep_scan::policy::verdict_for_admin)
+                .put(deep_scan::lists::put_verdict)
+                .layer(deep_scan_body_limit()),
         )
         .route(
             "/api/v1/admin/deep-scan/submissions/{id}/uploaded",
@@ -1090,6 +1127,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/devices/{id}/telemetry-policy",
             axum::routing::put(telemetry::policy::update),
+        )
+        .route(
+            "/api/v1/devices/{id}/deep-scan-policy",
+            axum::routing::put(deep_scan::policy::put_device_policy).layer(deep_scan_body_limit()),
         )
         .route(
             "/api/v1/devices/{id}/protection/events",
@@ -1690,6 +1731,19 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     deep_scan::jobs::fail_analysis_job,
     deep_scan::jobs::reject_analysis_job_sample,
     deep_scan::jobs::report_analysis_service_status,
+    deep_scan::policy::deep_scan_status,
+    deep_scan::policy::verdict_for_admin,
+    deep_scan::policy::put_device_policy,
+    deep_scan::settings::get_deep_scan_settings,
+    deep_scan::settings::put_deep_scan_settings,
+    deep_scan::settings::delete_deep_scan_settings,
+    deep_scan::settings::bucket_rules,
+    deep_scan::requests::list_submissions,
+    deep_scan::requests::request_sample,
+    deep_scan::lists::get_lists,
+    deep_scan::lists::put_list_entry,
+    deep_scan::lists::delete_list_entry,
+    deep_scan::lists::put_verdict,
     deep_scan::admin::list_jobs,
     deep_scan::admin::get_job,
     revoke_device,
@@ -2849,6 +2903,9 @@ async fn sync_device(
         .into_iter()
         .filter(|command| effective.allows(command.payload.kind.required_capability()))
         .collect();
+    let hash_list =
+        deep_scan::lists::list_for_sync(&state, req.device_id, req.hash_list_version, synced_at)
+            .await?;
 
     Ok(Json(SyncResponse {
         enrollment,
@@ -2857,7 +2914,7 @@ async fn sync_device(
         signed_bundle: Some(bundle),
         pending_commands,
         protection_events_ack,
-        hash_list: None,
+        hash_list,
     }))
 }
 

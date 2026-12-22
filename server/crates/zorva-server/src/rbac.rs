@@ -65,7 +65,7 @@ pub const fn role_allows(role: AdminRole, action: ActionGroup) -> bool {
 /// Evaluates whether `role` is permitted to enqueue a specific [`RemoteCommandKind`].
 ///
 /// Incident Responders may issue containment and triage commands (`Lock`, `IsolateHost`,
-/// `ReleaseIsolation`, `RerunChecks`). Destructive or host-disruptive commands
+/// `ReleaseIsolation`, `RerunChecks`, `RequestSample`). Destructive or host-disruptive commands
 /// (`Reboot`, `VtLockdown`, `CryptographicWipe`) require `GlobalAdmin`.
 #[must_use]
 pub const fn role_allows_command(role: AdminRole, kind: RemoteCommandKind) -> bool {
@@ -77,6 +77,7 @@ pub const fn role_allows_command(role: AdminRole, kind: RemoteCommandKind) -> bo
                 | RemoteCommandKind::IsolateHost
                 | RemoteCommandKind::ReleaseIsolation
                 | RemoteCommandKind::RerunChecks
+                | RemoteCommandKind::RequestSample
         ),
         _ => false,
     }
@@ -105,9 +106,12 @@ fn classify_read_action(tail: &[&str]) -> Option<ActionGroup> {
         | ["auth", "oidc", "link", "pending"]
         | ["auth", "oidc", "identities"]
         | ["tenants"] => Some(ActionGroup::SelfService),
-        ["admin", "users"] | ["audit", "sinks"] | ["alerts", "channels"] | ["enrollment-codes"] => {
-            Some(ActionGroup::ManageEnrollmentUsersMeshDestinations)
-        }
+        ["admin", "deep-scan", "settings"]
+        | ["admin", "deep-scan", "settings", "bucket-rules"]
+        | ["admin", "users"]
+        | ["audit", "sinks"]
+        | ["alerts", "channels"]
+        | ["enrollment-codes"] => Some(ActionGroup::ManageEnrollmentUsersMeshDestinations),
         ["admin", "audit"] | ["admin", "audit", "verify"] | ["audit"] => {
             Some(ActionGroup::ReadAuditRecords)
         }
@@ -129,8 +133,12 @@ fn classify_read_action(tail: &[&str]) -> Option<ActionGroup> {
         | ["devices", _, "telemetry", "summary" | "metrics"] => {
             Some(ActionGroup::ReadFleetInventory)
         }
-        ["admin", "deep-scan", "jobs" | "recipients" | "services"]
-        | ["admin", "deep-scan", "jobs", _]
+        [
+            "admin",
+            "deep-scan",
+            "jobs" | "recipients" | "services" | "lists" | "submissions" | "status",
+        ]
+        | ["admin", "deep-scan", "jobs" | "verdicts", _]
         | ["telemetry", "browser", "events"]
         | ["alerts", "deliveries"]
         | ["protection", "events", "ocsf"]
@@ -172,7 +180,9 @@ fn classify_write_action(method: &Method, tail: &[&str]) -> Option<ActionGroup> 
         {
             Some(ActionGroup::ChangeIsolation)
         }
-        ["devices", _, "commands"] if *method == Method::POST => {
+        ["devices", _, "commands"] | ["admin", "deep-scan", "requests"]
+            if *method == Method::POST =>
+        {
             Some(ActionGroup::CreateRemoteCommand)
         }
         ["devices", _, "recovery-keys"] | ["devices", _, "recovery-keys", _, "reveal"]
@@ -189,7 +199,13 @@ fn classify_write_action(method: &Method, tail: &[&str]) -> Option<ActionGroup> 
         {
             Some(ActionGroup::ManagePoliciesAndFleet)
         }
-        ["telemetry", "browser", "settings"] | ["devices", _, "spec" | "telemetry-policy"]
+        ["telemetry", "browser", "settings"]
+        | [
+            "devices",
+            _,
+            "spec" | "telemetry-policy" | "deep-scan-policy",
+        ]
+        | ["admin", "deep-scan", "verdicts", _]
             if *method == Method::PUT =>
         {
             Some(ActionGroup::ManagePoliciesAndFleet)
@@ -197,7 +213,7 @@ fn classify_write_action(method: &Method, tail: &[&str]) -> Option<ActionGroup> 
         ["packs" | "groups" | "exceptions", _] if *method == Method::DELETE => {
             Some(ActionGroup::ManagePoliciesAndFleet)
         }
-        ["packs", _] | ["devices", _, "assignment"]
+        ["packs", _] | ["devices", _, "assignment"] | ["admin", "deep-scan", "lists", _]
             if matches!(*method, Method::PUT | Method::DELETE) =>
         {
             Some(ActionGroup::ManagePoliciesAndFleet)
@@ -216,6 +232,9 @@ fn classify_write_action(method: &Method, tail: &[&str]) -> Option<ActionGroup> 
         | ["devices", _, "unenroll-token" | "revoke"]
             if *method == Method::POST =>
         {
+            Some(ActionGroup::ManageEnrollmentUsersMeshDestinations)
+        }
+        ["admin", "deep-scan", "settings"] if matches!(*method, Method::PUT | Method::DELETE) => {
             Some(ActionGroup::ManageEnrollmentUsersMeshDestinations)
         }
         ["alerts", "channels", _]
@@ -279,7 +298,8 @@ mod tests {
                 .replace("{rollout_id}", "roll-1")
                 .replace("{exception_id}", "exc-1")
                 .replace("{channel_id}", "ch-1")
-                .replace("{code_id}", "code-1");
+                .replace("{code_id}", "code-1")
+                .replace("{sha256}", &"a".repeat(64));
             let mapped = [Method::GET, Method::POST, Method::PUT, Method::DELETE]
                 .iter()
                 .any(|m| classify_admin_action(m, &sample_path).is_some());

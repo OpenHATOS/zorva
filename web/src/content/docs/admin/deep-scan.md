@@ -10,7 +10,8 @@ administrator sends the file for analysis in an isolated virtual machine. The
 result is a verdict and a report.
 
 :::caution
-Devices do not send files automatically yet. A job stays queued until an analysis service leases it.
+A job stays queued until an analysis service leases it. Without an analysis
+service, there are no results.
 :::
 
 The server keeps the job queue. The
@@ -33,6 +34,14 @@ different host.
 
 If a report exists for a hash, the server returns that verdict at once. No
 second upload is necessary. Only one upload for a hash is open at a time.
+
+Each organization on the server has its own samples, jobs, reports and hash
+lists. An organization cannot see that another organization has the same file.
+If two organizations submit the same file, the server analyses it two times.
+
+The object names in the store are `samples/ORGANIZATION/SHA256.age` and
+`artifacts/ORGANIZATION/SHA256/JOB/NAME`. `ORGANIZATION` is the identifier of
+the organization.
 
 If an uploaded file does not agree with its declared hash, the analysis
 service rejects it. The server deletes the file and permits a new upload for
@@ -80,8 +89,43 @@ Cloudflare API.
 
 ## Configure the server
 
-Deep scan is off until you set `ZORVA_DEEP_SCAN_S3_ENDPOINT`. If you set the
-endpoint and a required value is missing, the server does not start. It names
+Deep scan is off until you give the server the values of the object store. You
+can use one of these methods:
+
+- **Settings in the console or the API.** Only an Owner of the default
+  organization can see and change them, because the store is common to all
+  organizations of the server. A restart is not necessary.
+- **Environment variables.** They come before the settings. If you use them,
+  the settings are read-only.
+
+### Settings
+
+In the console, open **Settings** and go to **Deep scan**. You can also send
+`PUT /api/v1/admin/deep-scan/settings`. Use these values:
+
+| Value | Meaning | Default |
+|---|---|---|
+| `endpoint` | Origin of the object store. It must use `https://`. `http://` is possible only for the server computer, for example `http://127.0.0.1:3900`. | Required |
+| `region` | Signing region of the store. | `auto` |
+| `bucket` | Name of the bucket. | Required |
+| `addressing` | `path` or `virtual-host`. | `path` |
+| `access_key_id` | Access key identifier. | Required |
+| `secret_access_key` | Secret access key. If you do not send it, the stored secret stays. | Required the first time |
+| `max_upload_mib` | Largest encrypted upload in MiB. | `200` |
+| `sample_retention_days` | Days for the lifecycle rule of `samples/`. | `30` |
+| `artifact_retention_days` | Days for the lifecycle rule of `artifacts/`. | `90` |
+
+- `GET /api/v1/admin/deep-scan/settings` shows the values. It never shows the
+  secret. The server encrypts the secret before it stores it.
+- `DELETE /api/v1/admin/deep-scan/settings` removes the values and turns deep
+  scan off.
+- `GET /api/v1/admin/deep-scan/settings/bucket-rules?origin=https://zorva.example.org`
+  returns the lifecycle rule and the CORS rule for your values. The server does
+  not change the bucket. Set the rules in the store.
+
+### Environment variables
+
+If you set the endpoint and a required value is missing, the server does not start. It names
 the missing variable.
 
 | Variable | Meaning | Default |
@@ -107,10 +151,12 @@ An analysis service has its own client certificate. A device certificate does
 not work for an analysis service. A service certificate does not work for a
 device.
 
-Only an Owner can enrol or revoke a service.
+Only an Owner of the default organization can enrol or revoke a service. A
+service gets the samples of all organizations on the server.
 
-1. Send `POST /api/v1/admin/deep-scan/services/codes` with an Owner session.
-   The answer contains a one-time code. The code is valid for one hour. The
+1. In the console, open **Settings**, go to **Deep scan** and click **Create an
+   enrolment code**. You can also send
+   `POST /api/v1/admin/deep-scan/services/codes` with an Owner session. The answer contains a one-time code. The code is valid for one hour. The
    server stores only a hash of the code.
 2. On the analysis host, run `zorva-analyzer enroll --code CODE`. The service
    sends `POST /api/v1/analysis/enroll` with the code, a name, an Ed25519 public
@@ -131,6 +177,22 @@ Devices and the console get the recipient keys from
 `GET /api/v1/deep-scan/recipients` (device) and
 `GET /api/v1/admin/deep-scan/recipients` (administrator).
 
+## Submit a file from the console
+
+An Owner, an Admin, an Incident Responder or a Reverse Engineer can submit a
+file.
+
+1. In the console, open **Deep scan**.
+2. Select a file, and click **Submit file**.
+
+The browser calculates the hash. If the hash has a verdict, the console shows it
+and sends nothing. If not, the browser encrypts the file and uploads it directly
+to the object store. The Zorva server does not receive the file. The console then
+shows a link to the job.
+
+If the console tells you that the browser could not send the file to the object
+store, examine the CORS rule of the bucket.
+
 ## What a device sends
 
 A Linux device sends files only when it is enrolled, endpoint protection is on
@@ -141,6 +203,11 @@ and the signed policy permits it. The policy has these values:
 | `upload_quarantined` | `off`: the device sends nothing. `ask_admin`: the device sends the hash, the size and the path of a quarantined file. It sends the file after an administrator requests it. `auto`: the device sends each quarantined file. | `off` |
 | `upload_unknown_executables` | `true`: the device sends a program that starts in a watched folder, if no RPM package owns it and it is on no hash list. This needs on-access scans. | `false` |
 | `max_upload_mib` | Largest file that the device sends. | `200` |
+
+To change these values for a device, open the device in the console and go to
+**Deep scan**. You can also send `PUT /api/v1/devices/{id}/deep-scan-policy`
+with the values, or with `null` to turn deep scan off. The device gets the
+signed policy at the next sync.
 
 These rules always apply:
 
@@ -156,9 +223,52 @@ These rules always apply:
 - If you turn a setting on, the device does not send files from before the
   change. In quarantine, an administrator can still request them.
 
+## Request a file from a device
+
+With `ask_admin`, a device sends only the hash, the size and the path of a file.
+An administrator then decides if the device sends the file.
+
+1. In the console, open **Deep scan**. **Files that wait for a request** shows the
+   files. All administrator roles can read this list.
+2. Click **Request sample**. An Owner, an Admin or an Incident Responder can do
+   this.
+
+The API requests are `GET /api/v1/admin/deep-scan/submissions?approval=pending`
+and `POST /api/v1/admin/deep-scan/requests` with the `submission_id`.
+
+The server puts a signed command into the queue of the device. The device can
+use the command for 7 days. The command cannot change the policy: if the policy
+of the device is `off`, the device refuses the command. The device user sees
+each upload.
+
+If the agent on the device is too old to send files, the server answers 409.
+Update the agent, and send the request again.
+
+## Change a verdict
+
+An analysis can be wrong. An Owner or an Admin can change the verdict of a hash:
+
+1. In the console, open **Deep scan** and open the job.
+2. Below **Change verdict**, select the verdict and write the reason. Click
+   **Change verdict**.
+
+The API request is `PUT /api/v1/admin/deep-scan/verdicts/{sha256}` with a
+`verdict` (`clean`, `suspicious`, `malicious` or `unknown`) and a `reason`.
+
+The server changes the [hash list](/zorva/admin/hash-lists/) of your
+organization. `malicious` blocks the file, and `clean` permits it.
+`suspicious` and `unknown` remove the entry of the analysis.
+
+The report of the analysis does not change. The job detail shows your verdict
+and your reason. A later analysis does not replace your verdict.
+
 ## See the jobs
 
-Any administrator role can read the job list and the job detail:
+In the console, open **Deep scan** to see the jobs, and click a job to see its
+report. Any administrator role can read them. The report shows text from the
+file. Do not open the addresses in it.
+
+The API requests are:
 
 - `GET /api/v1/admin/deep-scan/jobs?limit=50` lists jobs, newest first. The
   largest limit is 200.
@@ -176,5 +286,12 @@ The job view never shows an upload or download URL.
 The server records these events in the administrator audit log:
 
 - `deep_scan.submission.create` for each administrator submission.
+- `deep_scan.sample.request` for each request to a device.
+- `deep_scan.list.put`, `deep_scan.list.delete` and `deep_scan.verdict.change`
+  for changes of the hash lists. The events contain the old value and the new
+  value.
+- `deep_scan.policy.update` for the deep scan policy of a device.
+- `deep_scan.settings.change` and `deep_scan.settings.delete` for the settings.
+  The events do not contain the secret.
 - `deep_scan.service.code_create`, `deep_scan.service.enroll` and
   `deep_scan.service.revoke` for service management.

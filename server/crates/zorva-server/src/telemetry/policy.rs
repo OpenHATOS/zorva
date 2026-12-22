@@ -34,22 +34,45 @@ pub(crate) async fn update(
         })?;
     }
     let device_id = crate::parse_device_id(&id)?;
+    change_device_spec(
+        &state.store,
+        device_id,
+        session.user.email,
+        "telemetry.policy.update",
+        format!("updated telemetry policy for device {device_id}"),
+        |spec| spec.telemetry = policy,
+    )
+    .await
+    .map(Json)
+}
+
+/// Changes one part of a device specification and records the change in the audit log.
+///
+/// PostgreSQL does both in one transaction.
+pub(crate) async fn change_device_spec(
+    store: &crate::DeviceStore,
+    device_id: zorva_core::DeviceId,
+    actor: String,
+    action: &str,
+    detail: String,
+    change: impl FnOnce(&mut DeviceSpec),
+) -> Result<DeviceSpec, crate::ApiError> {
     let event = AdminAuditEvent {
         event_id: uuid::Uuid::new_v4().to_string(),
-        actor: Some(session.user.email),
-        action: "telemetry.policy.update".into(),
+        actor: Some(actor),
+        action: action.to_owned(),
         outcome: "success".into(),
-        detail: format!("updated telemetry policy for device {device_id}"),
+        detail,
         occurred_at: chrono::Utc::now(),
     };
-    let saved = match &state.store {
+    let saved = match store {
         crate::DeviceStore::Memory(memory) => {
             let mut guard = memory.write().await;
             let saved = {
                 let device = guard.devices.get_mut(&device_id).ok_or_else(|| {
                     crate::ApiError::NotFound(format!("device {device_id} not found"))
                 })?;
-                device.record.spec.telemetry = policy;
+                change(&mut device.record.spec);
                 device.record.spec.clone()
             };
             guard.admin_auth.audit_events.push(event);
@@ -66,7 +89,7 @@ pub(crate) async fn update(
             .map_err(|_| crate::ApiError::Internal)?
             .ok_or_else(|| crate::ApiError::NotFound(format!("device {device_id} not found")))?
             .0;
-            spec.telemetry = policy;
+            change(&mut spec);
             sqlx::query("UPDATE devices SET spec = $2 WHERE id = $1")
                 .bind(device_id.as_uuid())
                 .bind(sqlx::types::Json(&spec))
@@ -81,7 +104,7 @@ pub(crate) async fn update(
             spec
         }
     };
-    Ok(Json(saved))
+    Ok(saved)
 }
 
 #[cfg(test)]

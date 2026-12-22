@@ -26,9 +26,11 @@ use zorva_core::deep_scan::{
 
 use super::config::DeepScanConfig;
 use super::presign::{Addressing, S3Target, presign_delete};
+use super::store::SampleRef;
 use super::store::{self, ServiceRecord};
 use super::submissions::sample_key;
 use crate::build_router;
+use crate::tenancy::DEFAULT_TENANT_ID;
 use crate::tests::create_test_admin_session;
 use crate::{AppState, tls};
 
@@ -222,7 +224,15 @@ async fn deep_scan_round_trip_against_s3_store() {
     assert_eq!(downloaded.bytes().await.unwrap().as_ref(), good.as_slice());
 
     // Clean up the object. The tampered submission left none.
-    let delete = presign_delete(&target, &sample_key(&request.sha256), Utc::now(), 60);
+    let delete = presign_delete(
+        &target,
+        &sample_key(&SampleRef {
+            tenant: DEFAULT_TENANT_ID,
+            sha256: request.sha256.clone(),
+        }),
+        Utc::now(),
+        60,
+    );
     let deleted = send(&http, &delete, Vec::new()).await;
     let (status, text) = (deleted.status(), deleted.text().await.unwrap());
     assert!(status.is_success(), "{status}: {text}");

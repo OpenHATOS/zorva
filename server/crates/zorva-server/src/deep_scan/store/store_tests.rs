@@ -1,0 +1,559 @@
+//! Scenarios that must give the same result in the memory store and in PostgreSQL.
+
+use std::str::FromStr as _;
+
+use sqlx::PgPool;
+use zorva_core::deep_scan::{HashListEntry, ListKind, ListSource, MAX_HASH_LIST_ENTRIES};
+
+use super::*;
+
+/// A store with a list service.
+struct Env {
+    store: DeviceStore,
+    service: Uuid,
+    now: DateTime<Utc>,
+}
+
+/// Runs each scenario on the memory store and on PostgreSQL. The name of the inner module has
+/// the text `postgres_`, which `scripts/test-server-postgres.sh` looks for.
+macro_rules! scenarios {
+    ($($name:ident),+ $(,)?) => {
+        mod memory_store {
+            $(#[tokio::test]
+            async fn $name() {
+                super::$name(super::Env::memory()).await;
+            })+
+        }
+        mod postgres_store {
+            $(#[tokio::test]
+            #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+            async fn $name() {
+                super::$name(super::Env::postgres().await).await;
+            })+
+        }
+    };
+}
+
+scenarios!(
+    malicious_adds_a_deny_entry_and_clean_adds_an_allow_entry_for_seven_days,
+    suspicious_and_unknown_add_no_entry,
+    an_administrator_entry_comes_before_an_analysis_entry,
+    each_change_increases_the_version_one_time,
+    an_expired_entry_is_not_in_the_document,
+    a_verdict_change_of_one_tenant_does_not_change_another_tenant,
+    a_verdict_change_replaces_the_analysis_entry,
+    a_verdict_change_needs_a_report,
+    a_submission_without_encrypted_object_is_pending_admin,
+    a_request_sample_needs_the_tenant_and_a_waiting_submission,
+    a_device_can_start_its_own_upload_again,
+    another_tenant_does_not_get_the_verdict_or_the_job,
+    entry_50001_is_refused,
+);
+
+fn microseconds(at: DateTime<Utc>) -> DateTime<Utc> {
+    // PostgreSQL stores microseconds.
+    DateTime::from_timestamp_micros(at.timestamp_micros()).unwrap()
+}
+
+impl Env {
+    fn memory() -> Self {
+        Self {
+            store: crate::AppState::default().store,
+            service: Uuid::new_v4(),
+            now: microseconds(Utc::now()),
+        }
+    }
+
+    async fn postgres() -> Self {
+        let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("ZORVA_TEST_DATABASE_URL");
+        let pool = PgPool::connect(&url).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let service = Uuid::new_v4();
+        let env = Self {
+            store: DeviceStore::Postgres(pool),
+            service,
+            now: microseconds(Utc::now()),
+        };
+        add_service(
+            &env.store,
+            &ServiceRecord {
+                service_id: service,
+                name: "test".into(),
+                fingerprint_sha256: service.to_string(),
+                age_recipient: "age1test".into(),
+                created_at: env.now,
+            },
+        )
+        .await
+        .unwrap();
+        env
+    }
+
+    async fn tenant(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        if let DeviceStore::Postgres(pool) = &self.store {
+            sqlx::query("INSERT INTO tenants (id, slug, display_name) VALUES ($1, $2, 'Test')")
+                .bind(id)
+                .bind(id.to_string())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        id
+    }
+
+    async fn begin(&self, tenant: Uuid, device: DeviceId, req: &SubmissionRequest) -> BeginOutcome {
+        begin_submission(
+            &self.store,
+            tenant,
+            &Submitter::Device(device),
+            req,
+            self.now,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn uploaded(&self, submission_id: Uuid, device: DeviceId) -> Result<Uuid, ApiError> {
+        let submitter = Submitter::Device(device);
+        mark_uploaded(&self.store, submission_id, &submitter, None, self.now).await
+    }
+
+    /// Submits a hash, runs the analysis and stores a report with the verdict.
+    async fn analysed(&self, tenant: Uuid, sha256: &Sha256Hex, verdict: Verdict) -> Uuid {
+        let device = DeviceId::new();
+        let BeginOutcome::NeedsUpload { submission_id } =
+            self.begin(tenant, device, &request(sha256)).await
+        else {
+            panic!("expected an upload");
+        };
+        let job_id = self.uploaded(submission_id, device).await.unwrap();
+        let job = lease_job(&self.store, self.service, self.now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.job_id, job_id);
+        let report = AnalysisReport {
+            verdict,
+            rule_verdict: verdict,
+            ai_verdict: None,
+            summary: "test".into(),
+            details: serde_json::Value::Null,
+        };
+        complete_job(&self.store, job_id, self.service, &report, self.now)
+            .await
+            .unwrap();
+        job_id
+    }
+
+    async fn document(&self, tenant: Uuid) -> (u64, Vec<HashListEntry>) {
+        self.document_at(tenant, self.now).await
+    }
+
+    async fn document_at(&self, tenant: Uuid, at: DateTime<Utc>) -> (u64, Vec<HashListEntry>) {
+        let document = list_document(&self.store, tenant, at).await.unwrap();
+        assert_eq!(document.tenant_id, tenant.to_string());
+        assert_eq!(
+            document.version,
+            list_version(&self.store, tenant).await.unwrap()
+        );
+        (document.version, document.entries)
+    }
+
+    async fn put(&self, tenant: Uuid, entry: &HashListEntry) -> Option<HashListEntry> {
+        put_entry(&self.store, tenant, entry, "admin@example.org", self.now)
+            .await
+            .unwrap()
+    }
+
+    async fn change(
+        &self,
+        tenant: Uuid,
+        sha256: &Sha256Hex,
+        verdict: Verdict,
+    ) -> Result<Verdict, ApiError> {
+        let change = VerdictChange {
+            sha256,
+            verdict,
+            reason: "checked",
+            admin: "admin@example.org",
+        };
+        override_verdict(&self.store, tenant, change, self.now).await
+    }
+
+    async fn verdict(&self, tenant: Uuid, sha256: &Sha256Hex) -> Option<Verdict> {
+        latest_verdict(&self.store, tenant, sha256)
+            .await
+            .unwrap()
+            .map(|(_, verdict)| verdict)
+    }
+}
+
+fn hash(value: u128) -> Sha256Hex {
+    Sha256Hex::from_str(&format!("{value:064x}")).unwrap()
+}
+
+fn request(sha256: &Sha256Hex) -> SubmissionRequest {
+    SubmissionRequest {
+        sha256: sha256.clone(),
+        size: 10,
+        encrypted_sha256: Some(hash(0xe)),
+        encrypted_size: Some(100),
+        file_type: None,
+        source: SubmissionSource::Quarantine,
+        source_url: None,
+        path: Some("/home/sam/tool.bin".into()),
+        interpreter: None,
+    }
+}
+
+fn hash_only(sha256: &Sha256Hex) -> SubmissionRequest {
+    SubmissionRequest {
+        encrypted_sha256: None,
+        encrypted_size: None,
+        ..request(sha256)
+    }
+}
+
+fn entry(sha256: &Sha256Hex, kind: ListKind, source: ListSource) -> HashListEntry {
+    HashListEntry {
+        sha256: sha256.clone(),
+        kind,
+        source,
+        expires_at: None,
+        note: None,
+    }
+}
+
+async fn malicious_adds_a_deny_entry_and_clean_adds_an_allow_entry_for_seven_days(env: Env) {
+    let tenant = env.tenant().await;
+    env.analysed(tenant, &hash(1), Verdict::Malicious).await;
+    env.analysed(tenant, &hash(2), Verdict::Clean).await;
+    let allow = HashListEntry {
+        expires_at: Some(env.now + Duration::days(7)),
+        ..entry(&hash(2), ListKind::Allow, ListSource::Analysis)
+    };
+    let deny = entry(&hash(1), ListKind::Deny, ListSource::Analysis);
+    assert_eq!(env.document(tenant).await, (2, vec![deny, allow]));
+}
+
+async fn suspicious_and_unknown_add_no_entry(env: Env) {
+    let tenant = env.tenant().await;
+    env.analysed(tenant, &hash(1), Verdict::Suspicious).await;
+    env.analysed(tenant, &hash(2), Verdict::Unknown).await;
+    assert_eq!(env.document(tenant).await, (0, Vec::new()));
+}
+
+async fn an_administrator_entry_comes_before_an_analysis_entry(env: Env) {
+    let tenant = env.tenant().await;
+    let allow = entry(&hash(1), ListKind::Allow, ListSource::Admin);
+    let deny = entry(&hash(1), ListKind::Deny, ListSource::Analysis);
+    env.put(tenant, &allow).await;
+    env.analysed(tenant, &hash(1), Verdict::Malicious).await;
+    assert_eq!(env.document(tenant).await, (2, vec![allow.clone()]));
+
+    // The administrator sees both entries.
+    let listed = list_entries(&env.store, tenant).await.unwrap();
+    let mut origins: Vec<_> = listed
+        .iter()
+        .map(|listed| (listed.entry.clone(), listed.created_by.as_deref()))
+        .collect();
+    origins.sort_by_key(|(_, created_by)| created_by.is_none());
+    assert_eq!(
+        origins,
+        vec![
+            (allow.clone(), Some("admin@example.org")),
+            (deny.clone(), None)
+        ]
+    );
+
+    // An administrator entry that expired does not hide the analysis entry.
+    let expired = HashListEntry {
+        expires_at: Some(env.now),
+        ..allow
+    };
+    env.put(tenant, &expired).await;
+    assert_eq!(env.document(tenant).await, (3, vec![deny]));
+
+    // The order of the entries has no effect.
+    let tenant = env.tenant().await;
+    env.analysed(tenant, &hash(1), Verdict::Malicious).await;
+    let allow = entry(&hash(1), ListKind::Allow, ListSource::Admin);
+    env.put(tenant, &allow).await;
+    assert_eq!(env.document(tenant).await, (2, vec![allow]));
+}
+
+async fn each_change_increases_the_version_one_time(env: Env) {
+    let tenant = env.tenant().await;
+    let deny = entry(&hash(1), ListKind::Deny, ListSource::Admin);
+    assert_eq!(env.put(tenant, &deny).await, None);
+    assert_eq!(env.document(tenant).await.0, 1);
+    // The same entry again is no change.
+    assert_eq!(env.put(tenant, &deny).await, Some(deny.clone()));
+    assert_eq!(env.document(tenant).await.0, 1);
+    let allow = entry(&hash(1), ListKind::Allow, ListSource::Admin);
+    assert_eq!(env.put(tenant, &allow).await, Some(deny));
+    assert_eq!(env.document(tenant).await.0, 2);
+
+    let (second, third) = (
+        entry(&hash(2), ListKind::Deny, ListSource::Admin),
+        entry(&hash(3), ListKind::Deny, ListSource::Admin),
+    );
+    tokio::join!(env.put(tenant, &second), env.put(tenant, &third));
+    let (version, entries) = env.document(tenant).await;
+    assert_eq!((version, entries.len()), (4, 3));
+
+    let removed = delete_entry(&env.store, tenant, &hash(1)).await.unwrap();
+    assert_eq!(removed, vec![allow]);
+    assert_eq!(env.document(tenant).await.0, 5);
+    let removed = delete_entry(&env.store, tenant, &hash(1)).await.unwrap();
+    assert_eq!(removed, Vec::new());
+    assert_eq!(env.document(tenant).await.0, 5);
+}
+
+async fn an_expired_entry_is_not_in_the_document(env: Env) {
+    let tenant = env.tenant().await;
+    let short = HashListEntry {
+        expires_at: Some(env.now + Duration::hours(1)),
+        ..entry(&hash(1), ListKind::Allow, ListSource::Admin)
+    };
+    env.put(tenant, &short).await;
+    assert_eq!(env.document(tenant).await.1, vec![short]);
+    let later = env.now + Duration::hours(1);
+    assert_eq!(env.document_at(tenant, later).await, (1, Vec::new()));
+}
+
+async fn a_verdict_change_of_one_tenant_does_not_change_another_tenant(env: Env) {
+    let (one, two) = (env.tenant().await, env.tenant().await);
+    let job = env.analysed(one, &hash(1), Verdict::Malicious).await;
+    let other = env.analysed(two, &hash(1), Verdict::Malicious).await;
+    assert_eq!(
+        env.change(one, &hash(1), Verdict::Clean).await.unwrap(),
+        Verdict::Malicious
+    );
+    assert_eq!(env.verdict(one, &hash(1)).await, Some(Verdict::Clean));
+    assert_eq!(env.verdict(two, &hash(1)).await, Some(Verdict::Malicious));
+    let change = get_job(&env.store, one, job)
+        .await
+        .unwrap()
+        .unwrap()
+        .verdict_change;
+    let expected = VerdictOverride {
+        verdict: Verdict::Clean,
+        reason: "checked".into(),
+        changed_by: "admin@example.org".into(),
+        changed_at: env.now,
+    };
+    assert_eq!(change, Some(expected));
+    let detail = get_job(&env.store, two, other).await.unwrap().unwrap();
+    assert_eq!(detail.verdict_change, None);
+    assert_eq!(env.document(one).await.1[0].kind, ListKind::Allow);
+    let (version, entries) = env.document(two).await;
+    assert_eq!((version, entries[0].kind), (1, ListKind::Deny));
+    // A new submission gets the verdict of the administrator.
+    let known = env.begin(one, DeviceId::new(), &request(&hash(1))).await;
+    assert!(matches!(
+        known,
+        BeginOutcome::Known {
+            verdict: Verdict::Clean,
+            ..
+        }
+    ));
+}
+
+async fn a_verdict_change_replaces_the_analysis_entry(env: Env) {
+    let tenant = env.tenant().await;
+    env.analysed(tenant, &hash(1), Verdict::Malicious).await;
+    env.change(tenant, &hash(1), Verdict::Clean).await.unwrap();
+    // The decision of an administrator does not expire.
+    let allow = entry(&hash(1), ListKind::Allow, ListSource::Analysis);
+    assert_eq!(env.document(tenant).await, (2, vec![allow]));
+    assert_eq!(
+        env.change(tenant, &hash(1), Verdict::Suspicious)
+            .await
+            .unwrap(),
+        Verdict::Clean
+    );
+    assert_eq!(env.document(tenant).await, (3, Vec::new()));
+}
+
+async fn a_verdict_change_needs_a_report(env: Env) {
+    let (one, two) = (env.tenant().await, env.tenant().await);
+    env.analysed(one, &hash(1), Verdict::Malicious).await;
+    assert!(matches!(
+        env.change(two, &hash(1), Verdict::Clean).await,
+        Err(ApiError::NotFound(_))
+    ));
+    assert_eq!(env.document(two).await, (0, Vec::new()));
+}
+
+async fn a_submission_without_encrypted_object_is_pending_admin(env: Env) {
+    let tenant = env.tenant().await;
+    let device = DeviceId::new();
+    let outcome = env.begin(tenant, device, &hash_only(&hash(1))).await;
+    let BeginOutcome::PendingAdmin { submission_id } = outcome else {
+        panic!("expected pending_admin, got {outcome:?}");
+    };
+    // The device asks again and gets the same submission.
+    assert_eq!(
+        env.begin(tenant, device, &hash_only(&hash(1))).await,
+        outcome
+    );
+    let waiting = list_approvals(&env.store, tenant, Approval::Pending, 10)
+        .await
+        .unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].submission_id, submission_id);
+    assert_eq!(waiting[0].device_id, device.as_uuid());
+    assert_eq!(waiting[0].size, 10);
+    assert_eq!(waiting[0].path.as_deref(), Some("/home/sam/tool.bin"));
+    // There is no object, so an analysis cannot start.
+    assert!(matches!(
+        env.uploaded(submission_id, device).await,
+        Err(ApiError::Conflict(_))
+    ));
+
+    assert_eq!(
+        request_sample(&env.store, tenant, submission_id, "admin@example.org")
+            .await
+            .unwrap(),
+        device
+    );
+    let requested = list_approvals(&env.store, tenant, Approval::Requested, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        requested[0].requested_by.as_deref(),
+        Some("admin@example.org")
+    );
+
+    let BeginOutcome::NeedsUpload {
+        submission_id: upload,
+    } = env.begin(tenant, device, &request(&hash(1))).await
+    else {
+        panic!("expected an upload");
+    };
+    env.uploaded(upload, device).await.unwrap();
+    let uploaded = list_approvals(&env.store, tenant, Approval::Uploaded, 10)
+        .await
+        .unwrap();
+    assert_eq!(uploaded.len(), 1);
+    assert_eq!(uploaded[0].submission_id, submission_id);
+}
+
+async fn a_request_sample_needs_the_tenant_and_a_waiting_submission(env: Env) {
+    let (one, two) = (env.tenant().await, env.tenant().await);
+    let device = DeviceId::new();
+    let BeginOutcome::PendingAdmin { submission_id } =
+        env.begin(one, device, &hash_only(&hash(1))).await
+    else {
+        panic!("expected pending_admin");
+    };
+    assert!(matches!(
+        request_sample(&env.store, two, submission_id, "admin@example.org").await,
+        Err(ApiError::NotFound(_))
+    ));
+    assert_eq!(
+        list_approvals(&env.store, two, Approval::Pending, 10)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+    let BeginOutcome::NeedsUpload { submission_id } =
+        env.begin(one, device, &request(&hash(2))).await
+    else {
+        panic!("expected an upload");
+    };
+    assert!(matches!(
+        request_sample(&env.store, one, submission_id, "admin@example.org").await,
+        Err(ApiError::Conflict(_))
+    ));
+    // A known hash needs no approval.
+    env.uploaded(submission_id, device).await.unwrap();
+    assert!(matches!(
+        env.begin(one, DeviceId::new(), &hash_only(&hash(2))).await,
+        BeginOutcome::Pending { .. }
+    ));
+}
+
+async fn a_device_can_start_its_own_upload_again(env: Env) {
+    let tenant = env.tenant().await;
+    let (device, other) = (DeviceId::new(), DeviceId::new());
+    let BeginOutcome::NeedsUpload { submission_id: old } =
+        env.begin(tenant, device, &request(&hash(1))).await
+    else {
+        panic!("expected an upload");
+    };
+    let BeginOutcome::Pending {
+        submission_id: waiting,
+    } = env.begin(tenant, other, &request(&hash(1))).await
+    else {
+        panic!("another device must wait");
+    };
+    let BeginOutcome::NeedsUpload { submission_id: new } =
+        env.begin(tenant, device, &request(&hash(1))).await
+    else {
+        panic!("the same device can start again");
+    };
+    // Only the submission with the open upload starts the analysis.
+    for (submission, from) in [(old, device), (waiting, other)] {
+        assert!(matches!(
+            env.uploaded(submission, from).await,
+            Err(ApiError::Conflict(_))
+        ));
+    }
+    env.uploaded(new, device).await.unwrap();
+}
+
+async fn another_tenant_does_not_get_the_verdict_or_the_job(env: Env) {
+    let (one, two) = (env.tenant().await, env.tenant().await);
+    let job_id = env.analysed(one, &hash(1), Verdict::Malicious).await;
+    assert_eq!(env.verdict(two, &hash(1)).await, None);
+    assert!(get_job(&env.store, two, job_id).await.unwrap().is_none());
+    assert!(matches!(
+        env.begin(two, DeviceId::new(), &hash_only(&hash(1))).await,
+        BeginOutcome::PendingAdmin { .. }
+    ));
+    // Its own upload gives its own job (RFC-0010-R37).
+    let own = env.analysed(two, &hash(1), Verdict::Malicious).await;
+    assert_ne!(own, job_id);
+}
+
+async fn entry_50001_is_refused(env: Env) {
+    let tenant = env.tenant().await;
+    let count = u128::try_from(MAX_HASH_LIST_ENTRIES).unwrap();
+    let first = HashListEntry {
+        expires_at: Some(env.now + Duration::hours(1)),
+        ..entry(&hash(1), ListKind::Deny, ListSource::Admin)
+    };
+    env.put(tenant, &first).await;
+    if let DeviceStore::Postgres(pool) = &env.store {
+        sqlx::query(
+            "INSERT INTO hash_list_entries (tenant_id, sha256, source, kind, created_at)
+             SELECT $1, lpad(to_hex(n), 64, '0'), 'admin', 'deny', $2 FROM generate_series(2, $3) n",
+        )
+        .bind(tenant)
+        .bind(env.now)
+        .bind(i32::try_from(count).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    } else {
+        for n in 2..=count {
+            env.put(tenant, &entry(&hash(n), ListKind::Deny, ListSource::Admin))
+                .await;
+        }
+    }
+    let next = entry(&hash(count + 1), ListKind::Deny, ListSource::Admin);
+    let put = |at| put_entry(&env.store, tenant, &next, "admin@example.org", at);
+    assert!(matches!(put(env.now).await, Err(ApiError::Conflict(_))));
+    // A full list does not refuse the report of an analysis.
+    env.analysed(tenant, &hash(count + 2), Verdict::Malicious)
+        .await;
+    assert_eq!(env.document(tenant).await.1.len(), MAX_HASH_LIST_ENTRIES);
+    // A change of an entry that exists is possible.
+    env.put(tenant, &entry(&hash(2), ListKind::Allow, ListSource::Admin))
+        .await;
+    // An expired entry makes room.
+    put(env.now + Duration::hours(2)).await.unwrap();
+}

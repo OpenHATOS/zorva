@@ -6,6 +6,7 @@
 //! does not hold a live lease returns `409`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
@@ -162,8 +163,8 @@ pub(crate) struct ArtifactUrlsRequest {
     names: Vec<String>,
 }
 
-fn config(state: &AppState) -> Result<&DeepScanConfig, ApiError> {
-    state.deep_scan.as_deref().ok_or_else(|| {
+async fn config(state: &AppState) -> Result<Arc<DeepScanConfig>, ApiError> {
+    state.deep_scan_config().await?.ok_or_else(|| {
         ApiError::Unprocessable("deep scan is not configured on this server".to_owned())
     })
 }
@@ -251,11 +252,11 @@ pub(crate) async fn analysis_job_sample_url(
 ) -> Result<Json<PresignedRequest>, ApiError> {
     let service_id = require_analyzer(&state.store, peer).await?;
     let job_id = parse_id(&id, "job id")?;
-    let config = config(&state)?;
-    let sha256 = store::job_sample(&state.store, job_id, service_id, Utc::now()).await?;
+    let config = config(&state).await?;
+    let sample = store::job_sample(&state.store, job_id, service_id, Utc::now()).await?;
     Ok(Json(presign_get(
         &config.target,
-        &sample_key(&sha256),
+        &sample_key(&sample),
         Utc::now(),
         PRESIGN_TTL_SECS,
     )))
@@ -297,15 +298,18 @@ pub(crate) async fn analysis_job_artifact_urls(
             "invalid artifact name {name:?}: use 1 to 64 characters of letters, digits, dot, underscore and dash"
         )));
     }
-    let config = config(&state)?;
-    let sha256 = store::job_sample(&state.store, job_id, service_id, Utc::now()).await?;
+    let config = config(&state).await?;
+    let sample = store::job_sample(&state.store, job_id, service_id, Utc::now()).await?;
     let now = Utc::now();
     Ok(Json(
         request
             .names
             .into_iter()
             .map(|name| {
-                let key = format!("artifacts/{sha256}/{job_id}/{name}");
+                let key = format!(
+                    "artifacts/{}/{}/{job_id}/{name}",
+                    sample.tenant, sample.sha256
+                );
                 let url = presign_put_artifact(&config.target, &key, now, PRESIGN_TTL_SECS);
                 (name, url)
             })
@@ -413,13 +417,13 @@ pub(crate) async fn reject_analysis_job_sample(
             "reason is longer than {MAX_REJECT_REASON_CHARS} characters"
         )));
     }
-    let config = config(&state)?;
+    let config = config(&state).await?;
     let now = Utc::now();
-    let sha256 =
+    let sample =
         store::reject_job(&state.store, job_id, service_id, &rejection.reason, now).await?;
     Ok(Json(presign_delete(
         &config.target,
-        &sample_key(&sha256),
+        &sample_key(&sample),
         now,
         PRESIGN_TTL_SECS,
     )))
@@ -475,7 +479,8 @@ mod tests {
     use super::*;
     use crate::build_router;
     use crate::deep_scan::presign::{Addressing, S3Target};
-    use crate::deep_scan::store::{BeginOutcome, DEFAULT_TENANT, ServiceRecord, Submitter};
+    use crate::deep_scan::store::{BeginOutcome, ServiceRecord, Submitter};
+    use crate::tenancy::DEFAULT_TENANT_ID as DEFAULT_TENANT;
     use crate::tests::enroll_test_peer;
 
     const FINGERPRINT: &str = "analyzer-test-fingerprint";
@@ -643,7 +648,7 @@ mod tests {
         let url: PresignedRequest = body_json(response).await;
         assert_eq!(url.method, "GET");
         assert!(url.url.starts_with(&format!(
-            "http://127.0.0.1:39000/deep-scan/samples/{}.age?",
+            "http://127.0.0.1:39000/deep-scan/samples/00000000-0000-0000-0000-000000000001/{}.age?",
             "a".repeat(64)
         )));
         assert!(url.headers.is_empty());
@@ -863,7 +868,7 @@ mod tests {
         let delete: PresignedRequest = body_json(response).await;
         assert_eq!(delete.method, "DELETE");
         assert!(delete.url.starts_with(&format!(
-            "http://127.0.0.1:39000/deep-scan/samples/{}.age?",
+            "http://127.0.0.1:39000/deep-scan/samples/00000000-0000-0000-0000-000000000001/{}.age?",
             "a".repeat(64)
         )));
 
@@ -927,7 +932,7 @@ mod tests {
         let trace = &urls["trace.json"];
         assert_eq!(trace.method, "PUT");
         assert!(trace.url.contains(&format!(
-            "/artifacts/{}/{job_id}/trace.json?",
+            "/artifacts/00000000-0000-0000-0000-000000000001/{}/{job_id}/trace.json?",
             "a".repeat(64)
         )));
         assert!(

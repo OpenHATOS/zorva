@@ -18,9 +18,11 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zorva_core::deep_scan::{AnalyzerEnrollRequest, AnalyzerEnrollResponse};
-use zorva_core::{AdminRole, AdminSessionInfo, DeviceId};
+use zorva_core::{AdminSessionInfo, DeviceId};
 
+use super::settings::require_server_owner;
 use super::store::{self, ServiceRecipient, ServiceRecord, ServiceSummary};
+use crate::tenancy::TenantContext;
 use crate::{ApiError, AppState, DeviceStore, admin_auth, require_device_tls_identity, tls};
 
 /// Lifetime of an enrolment code.
@@ -181,16 +183,6 @@ fn fingerprint_of_pem(pem: &str) -> Result<String, ApiError> {
         }))
 }
 
-fn require_owner(session: &AdminSessionInfo) -> Result<(), ApiError> {
-    if session.user.role == AdminRole::Owner {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden(
-            "only an Owner can manage analysis services".to_owned(),
-        ))
-    }
-}
-
 /// Returns the identifier of the analysis service that owns the TLS client certificate.
 ///
 /// # Errors
@@ -232,8 +224,9 @@ pub(crate) async fn require_analyzer(
 pub(crate) async fn create_service_enrollment_code(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<TenantContext>,
 ) -> Result<Json<EnrollmentCode>, ApiError> {
-    require_owner(&session)?;
+    require_server_owner(&tenant)?;
     let code = generate_code()?;
     let expires_at = Utc::now() + CODE_TTL;
     store::create_code(
@@ -362,9 +355,10 @@ pub(crate) async fn list_analysis_services(
 pub(crate) async fn revoke_analysis_service(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    require_owner(&session)?;
+    require_server_owner(&tenant)?;
     let service_id =
         Uuid::parse_str(&id).map_err(|_| ApiError::BadRequest("invalid service id".to_owned()))?;
     if !store::revoke_service(&state.store, service_id, Utc::now()).await? {
@@ -427,6 +421,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use serde::de::DeserializeOwned;
     use tower::ServiceExt as _;
+    use zorva_core::AdminRole;
     use zorva_core::verify_device_csr;
 
     use super::*;

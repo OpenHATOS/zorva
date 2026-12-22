@@ -15,6 +15,22 @@ pub struct DeepScanConfig {
     pub max_upload_bytes: u64,
 }
 
+/// Checks the origin of an object store and removes a slash at its end.
+pub(super) fn parse_endpoint(value: &str) -> Result<String, String> {
+    let endpoint = value.trim().trim_end_matches('/').to_owned();
+    let url = reqwest::Url::parse(&endpoint).map_err(|error| format!("is not a URL: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("must be an http:// or https:// origin".to_owned());
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err("must not contain a path, query or fragment".to_owned());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("must not contain a user name or a password".to_owned());
+    }
+    Ok(endpoint)
+}
+
 impl DeepScanConfig {
     /// Reads deep scan settings from the environment.
     ///
@@ -29,19 +45,8 @@ impl DeepScanConfig {
         else {
             return Ok(None);
         };
-        let endpoint = endpoint.trim().trim_end_matches('/').to_owned();
-        let parsed = reqwest::Url::parse(&endpoint)
-            .map_err(|err| format!("ZORVA_DEEP_SCAN_S3_ENDPOINT: {err}"))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(
-                "ZORVA_DEEP_SCAN_S3_ENDPOINT must be an http:// or https:// origin".to_owned(),
-            );
-        }
-        if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(
-                "ZORVA_DEEP_SCAN_S3_ENDPOINT must not contain a path, query or fragment".to_owned(),
-            );
-        }
+        let endpoint = parse_endpoint(&endpoint)
+            .map_err(|error| format!("ZORVA_DEEP_SCAN_S3_ENDPOINT {error}"))?;
 
         let required = |name: &str| {
             get(name)

@@ -17,11 +17,6 @@ A device uses entries from two sources:
   keeps the last valid list and uses it when it is offline. When you unenrol
   the device, the agent deletes this list.
 
-:::caution
-The server does not send hash lists yet. Use local files until a later version
-adds this function.
-:::
-
 ## Where the agent blocks files
 
 The agent applies the lists at these times:
@@ -66,6 +61,38 @@ Write the hash in lowercase. To get the hash of a file, run `sha256sum FILE`.
 The agent reads the folder again each minute. A restart is not necessary. If a
 file has an error, the agent ignores all entries of that file and writes a
 warning to its log. The other files stay in effect.
+
+## Use the list of the server
+
+The server has one list for each organization. All enrolled Linux devices of the
+organization get it at the next sync. An agent that does not know hash lists
+does not get it.
+
+Two sources add entries:
+
+- **An analysis.** A `malicious` verdict adds a `deny` entry. A `clean` verdict
+  adds an `allow` entry that expires after 7 days. A `suspicious` or `unknown` verdict adds
+  no entry. See [Deep scan](/zorva/admin/deep-scan/).
+- **An administrator.** An Owner or an Admin can add and remove entries.
+
+In the console, open **Deep scan** and then **Hash lists**. You can also use these
+API requests:
+
+- `GET /api/v1/admin/deep-scan/lists` shows the version and all entries.
+- `PUT /api/v1/admin/deep-scan/lists/{sha256}` adds or replaces the entry of the
+  administrator. Send `kind` (`deny` or `allow`). `expires_at` and `note` are
+  optional.
+- `DELETE /api/v1/admin/deep-scan/lists/{sha256}` removes all entries for the
+  hash, also the entry of an analysis.
+
+:::caution
+A `deny` entry of an administrator applies to all Linux devices of the
+organization. Do not add the hash of a system program.
+:::
+
+A list has a maximum of 50,000 entries. If the list is full, the server refuses a new entry
+with the answer 409. A device that is offline keeps its last valid list and uses it after a
+restart.
 
 ## Which entry applies
 
