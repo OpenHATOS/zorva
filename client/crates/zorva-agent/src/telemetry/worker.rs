@@ -139,15 +139,30 @@ pub(super) async fn run_combined_observed<S: HostSource, F: FnOnce() -> S>(
     };
     let journal = async {
         if logs.is_some() {
-            journal_stream::run_journal_observed(
-                state,
-                spool,
-                cursor_dir,
-                logs_rx,
-                &observations,
-                journal_program,
-            )
-            .await
+            #[cfg(target_os = "linux")]
+            {
+                journal_stream::run_journal_observed(
+                    state,
+                    spool,
+                    cursor_dir,
+                    logs_rx,
+                    &observations,
+                    journal_program,
+                )
+                .await
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = journal_program;
+                super::windows_eventlog::run_eventlog_observed(
+                    state,
+                    spool,
+                    cursor_dir,
+                    logs_rx,
+                    &observations,
+                )
+                .await
+            }
         } else {
             std::future::pending().await
         }
@@ -247,15 +262,15 @@ pub(super) async fn run_observed<S: HostSource, F: FnOnce() -> S>(
 #[cfg(test)]
 mod combined_tests {
     use super::super::{
+        fs_private,
         journal::JournalCursor,
         spool::{Signal, SpoolScope},
     };
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::{fs, os::unix::fs::PermissionsExt as _};
     fn setup() -> (tempfile::TempDir, Spool, SpoolScope) {
         let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(dir.path());
         let scope = SpoolScope::new(
             zorva_core::DeviceId::from_uuid(uuid::Uuid::from_u128(1)),
             "https://manager.example",
@@ -321,8 +336,10 @@ mod combined_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn logs_only_worker_collects_synthetic_input_and_stops() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
         let (dir, state, spool, cursor, policy) =
             super::super::journal_stream::tests::fixture().await;
         let scope = {

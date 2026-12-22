@@ -6,7 +6,7 @@ sidebar:
 ---
 
 Telemetry is off by default. An administrator can configure host metrics and
-system logs for a managed Linux device through signed policy. Metrics can describe CPU, memory,
+system logs for a managed Linux or Windows device through signed policy. Metrics can describe CPU, memory,
 swap, disk space, load, network byte counts and uptime. They do not include the
 contents of your files or your messages.
 The metrics also include the device name, operating system and agent version.
@@ -21,10 +21,12 @@ Use `zorva telemetry metrics` to get your device's current metrics.
 This command works without enrolment or a management server. It does not send
 the sample to the server. Add `--json` for machine-readable output.
 
-If the administrator enables system logs, the agent reads new system journal
-records. System logs can contain user names and file names. By default, the
-agent excludes user session logs. The administrator can enable them and can
-exclude specified system units. The agent does not send its own service logs.
+If the administrator enables system logs, the agent reads new system logs
+from the systemd journal on Linux or the `System` and `Application` Event Log
+channels on Windows. System logs can contain user names and file names. By
+default, the agent excludes user session logs. The administrator can enable
+them and can exclude specified system units or Windows event providers. The
+agent does not send its own service logs.
 When user session logs are off, the agent omits records from user sessions,
 even if the process has a system user ID. It also omits records without a
 user ID unless they come from the kernel.

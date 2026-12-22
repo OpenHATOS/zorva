@@ -31,6 +31,9 @@ impl std::fmt::Debug for EnrollmentCodeInput {
 struct UsbPolicyForm {
     mode: String,
     allowlist: String,
+    enforce: bool,
+    recovery_method: String,
+    preview_snapshot_id: Option<String>,
     dirty: bool,
     preview: Option<String>,
     saving: bool,
@@ -41,6 +44,9 @@ impl Default for UsbPolicyForm {
         Self {
             mode: "audit".to_owned(),
             allowlist: String::new(),
+            enforce: false,
+            recovery_method: String::new(),
+            preview_snapshot_id: None,
             dirty: false,
             preview: None,
             saving: false,
@@ -79,7 +85,11 @@ pub enum Message {
     UsbModeChanged(String),
     /// Update the comma-separated USB allowlist field.
     UsbAllowlistChanged(String),
-    /// Save USB reporting policy after administrator authorization.
+    /// Toggle opt-in USB allowlist or read-only enforcement.
+    UsbEnforceToggled,
+    /// Update the declared local recovery method when enforcing.
+    UsbRecoveryMethodChanged(String),
+    /// Save USB policy after administrator authorization.
     SaveUsbPolicy,
     /// USB policy update completed.
     UsbPolicySaved(Result<Box<zorva_core::protection::UsbPolicyStatus>, String>),
@@ -87,6 +97,10 @@ pub enum Message {
     PreviewUsbPolicy,
     /// USB policy preview completed.
     UsbPolicyPreviewed(Result<Box<zorva_core::protection::UsbPolicyPreview>, String>),
+    /// Safely recover Zorva's recorded `USBGuard` state.
+    RecoverUsbPolicy,
+    /// `USBGuard` recovery completed.
+    UsbPolicyRecovered(Result<Box<zorva_core::protection::UsbPolicyRecoveryResult>, String>),
     /// Open a protection detail view.
     OpenProtection(ProtectionView),
     /// Protection details loaded or authorization failed.
@@ -154,20 +168,18 @@ impl App {
                 self.refresh()
             }
             Message::ProtectionLoaded(status) => self.set_protection(status),
-            Message::UsbModeChanged(value) => self.set_usb_input(value, true),
-            Message::UsbAllowlistChanged(value) => self.set_usb_input(value, false),
-            Message::SaveUsbPolicy => self.save_usb_policy(),
-            Message::UsbPolicySaved(result) => self.finish_usb_policy(result),
-            Message::PreviewUsbPolicy => self.preview_usb_policy(),
-            Message::UsbPolicyPreviewed(result) => self.finish_usb_preview(result),
+            msg @ (Message::UsbModeChanged(_)
+            | Message::UsbAllowlistChanged(_)
+            | Message::UsbEnforceToggled
+            | Message::UsbRecoveryMethodChanged(_)
+            | Message::SaveUsbPolicy
+            | Message::UsbPolicySaved(_)
+            | Message::PreviewUsbPolicy
+            | Message::UsbPolicyPreviewed(_)
+            | Message::RecoverUsbPolicy
+            | Message::UsbPolicyRecovered(_)) => self.handle_usb_message(msg),
             Message::VulnerabilitiesLoaded(result) => self.set_vulnerabilities(result),
-            Message::OpenProtection(view) => {
-                self.protection_details = ProtectionDetails::Loading(view);
-                Task::perform(
-                    protection::fetch(self.service_url.clone(), view),
-                    move |result| Message::ProtectionDetailsLoaded(view, result),
-                )
-            }
+            Message::OpenProtection(view) => self.open_protection(view),
             Message::ProtectionDetailsLoaded(view, result) => {
                 self.protection_details = ProtectionDetails::Loaded(view, result);
                 Task::none()
@@ -176,14 +188,7 @@ impl App {
                 self.protection_details = ProtectionDetails::Closed;
                 Task::none()
             }
-            Message::ChecksLoaded(Ok(health)) => {
-                self.busy = false;
-                if let Some(alert) = critical_high_failing_alert(&health) {
-                    self.banner = alert;
-                }
-                self.health = Some(*health);
-                Task::none()
-            }
+            Message::ChecksLoaded(Ok(health)) => self.finish_checks_loaded(*health),
             Message::ChecksLoaded(Err(err)) => self.set_checks_error(&err),
             Message::PackageAdvisoriesLoaded(result) => self.set_package_advisories(result),
             Message::RunChecks => {
@@ -334,6 +339,39 @@ impl App {
         Task::none()
     }
 
+    fn open_protection(&mut self, view: ProtectionView) -> Task<Message> {
+        self.protection_details = ProtectionDetails::Loading(view);
+        Task::perform(
+            protection::fetch(self.service_url.clone(), view),
+            move |result| Message::ProtectionDetailsLoaded(view, result),
+        )
+    }
+
+    fn finish_checks_loaded(&mut self, health: LocalChecksResponse) -> Task<Message> {
+        self.busy = false;
+        if let Some(alert) = critical_high_failing_alert(&health) {
+            self.banner = alert;
+        }
+        self.health = Some(health);
+        Task::none()
+    }
+
+    fn handle_usb_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::UsbModeChanged(value) => self.set_usb_input(value, true),
+            Message::UsbAllowlistChanged(value) => self.set_usb_input(value, false),
+            Message::UsbEnforceToggled => self.toggle_usb_enforce(),
+            Message::UsbRecoveryMethodChanged(value) => self.set_usb_recovery_method(value),
+            Message::SaveUsbPolicy => self.save_usb_policy(),
+            Message::UsbPolicySaved(result) => self.finish_usb_policy(result),
+            Message::PreviewUsbPolicy => self.preview_usb_policy(),
+            Message::UsbPolicyPreviewed(result) => self.finish_usb_preview(result),
+            Message::RecoverUsbPolicy => self.recover_usb_policy(),
+            Message::UsbPolicyRecovered(result) => self.finish_usb_recovery(result),
+            _ => Task::none(),
+        }
+    }
+
     fn set_usb_input(&mut self, value: String, mode: bool) -> Task<Message> {
         if mode {
             self.usb_form.mode = value;
@@ -342,14 +380,30 @@ impl App {
         }
         self.usb_form.dirty = true;
         self.usb_form.preview = None;
+        self.usb_form.preview_snapshot_id = None;
         Task::none()
     }
 
-    fn preview_usb_policy(&mut self) -> Task<Message> {
-        if self.usb_form.saving {
-            return Task::none();
-        }
-        let policy = zorva_core::protection::UsbPolicyUpdate {
+    fn toggle_usb_enforce(&mut self) -> Task<Message> {
+        self.usb_form.enforce = !self.usb_form.enforce;
+        self.usb_form.dirty = true;
+        self.usb_form.preview = None;
+        self.usb_form.preview_snapshot_id = None;
+        Task::none()
+    }
+
+    fn set_usb_recovery_method(&mut self, value: String) -> Task<Message> {
+        self.usb_form.recovery_method = value;
+        self.usb_form.dirty = true;
+        Task::none()
+    }
+
+    fn usb_policy_from_form(
+        &self,
+        include_confirmation: bool,
+    ) -> zorva_core::protection::UsbPolicyUpdate {
+        let recovery_method = self.usb_form.recovery_method.trim();
+        zorva_core::protection::UsbPolicyUpdate {
             mode: self.usb_form.mode.trim().to_owned(),
             allowlist: self
                 .usb_form
@@ -359,9 +413,22 @@ impl App {
                 .filter(|entry| !entry.is_empty())
                 .map(str::to_owned)
                 .collect(),
-        };
+            enforce: self.usb_form.enforce,
+            confirm_snapshot_id: include_confirmation
+                .then(|| self.usb_form.preview_snapshot_id.clone())
+                .flatten(),
+            recovery_method: (!recovery_method.is_empty()).then(|| recovery_method.to_owned()),
+        }
+    }
+
+    fn preview_usb_policy(&mut self) -> Task<Message> {
+        if self.usb_form.saving {
+            return Task::none();
+        }
+        let policy = self.usb_policy_from_form(false);
         self.usb_form.saving = true;
         self.usb_form.preview = None;
+        self.usb_form.preview_snapshot_id = None;
         "Authorizing USB policy preview…".clone_into(&mut self.banner);
         let target = self.service_url.clone();
         Task::perform(
@@ -384,12 +451,14 @@ impl App {
         self.usb_form.saving = false;
         match result {
             Ok(preview) => {
+                self.usb_form.preview_snapshot_id = Some(preview.snapshot_id.clone());
                 self.usb_form.preview = Some(preview.summary());
                 "USB preview is a point-in-time observation; no policy was saved."
                     .clone_into(&mut self.banner);
             }
             Err(error) => {
                 self.usb_form.preview = None;
+                self.usb_form.preview_snapshot_id = None;
                 self.banner = format!("USB policy preview failed: {error}");
             }
         }
@@ -397,23 +466,13 @@ impl App {
     }
 
     fn save_usb_policy(&mut self) -> Task<Message> {
-        self.usb_form.preview = None;
         if self.usb_form.saving {
             return Task::none();
         }
-        let policy = zorva_core::protection::UsbPolicyUpdate {
-            mode: self.usb_form.mode.trim().to_owned(),
-            allowlist: self
-                .usb_form
-                .allowlist
-                .split(',')
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .map(str::to_owned)
-                .collect(),
-        };
+        let policy = self.usb_policy_from_form(true);
+        self.usb_form.preview = None;
         self.usb_form.saving = true;
-        "Authorizing USB reporting policy change…".clone_into(&mut self.banner);
+        "Authorizing USB policy change…".clone_into(&mut self.banner);
         Task::perform(
             set_usb_policy(self.service_url.clone(), policy),
             Message::UsbPolicySaved,
@@ -429,9 +488,17 @@ impl App {
             Ok(policy) => {
                 self.usb_form.mode.clone_from(&policy.mode);
                 self.usb_form.allowlist = policy.allowlist.join(", ");
+                self.usb_form.enforce = policy.enforcement_requested;
+                self.usb_form.preview_snapshot_id = None;
                 self.usb_form.dirty = false;
-                "USB reporting policy saved; USB access is not enforced."
-                    .clone_into(&mut self.banner);
+                if policy.enforcement_active {
+                    "USB enforcement is active and verified.".clone_into(&mut self.banner);
+                } else if let Some(note) = &policy.enforcement_note {
+                    self.banner = format!("USB policy saved (enforcement inactive): {note}");
+                } else {
+                    "USB reporting policy saved; USB access is not enforced."
+                        .clone_into(&mut self.banner);
+                }
                 Task::perform(
                     fetch_protection(self.service_url.clone()),
                     Message::ProtectionLoaded,
@@ -444,9 +511,59 @@ impl App {
         }
     }
 
+    fn recover_usb_policy(&mut self) -> Task<Message> {
+        if self.usb_form.saving {
+            return Task::none();
+        }
+        self.usb_form.saving = true;
+        "Authorizing USBGuard recovery…".clone_into(&mut self.banner);
+        let target = self.service_url.clone();
+        Task::perform(
+            async move {
+                let client = LocalServiceClient::new(target).map_err(|error| error.to_string())?;
+                client
+                    .recover_usb_policy()
+                    .await
+                    .map(Box::new)
+                    .map_err(|error| error.to_string())
+            },
+            Message::UsbPolicyRecovered,
+        )
+    }
+
+    fn finish_usb_recovery(
+        &mut self,
+        result: Result<Box<zorva_core::protection::UsbPolicyRecoveryResult>, String>,
+    ) -> Task<Message> {
+        self.usb_form.saving = false;
+        match result {
+            Ok(outcome) => {
+                self.usb_form.preview = Some(outcome.message.clone());
+                if outcome.restored {
+                    self.usb_form.enforce = false;
+                    self.usb_form.preview_snapshot_id = None;
+                    self.banner = outcome.message;
+                    return Task::perform(
+                        fetch_protection(self.service_url.clone()),
+                        Message::ProtectionLoaded,
+                    );
+                }
+                self.banner = format!("USBGuard recovery stopped: {}", outcome.message);
+            }
+            Err(error) => {
+                self.banner = format!("USBGuard recovery failed: {error}");
+            }
+        }
+        Task::none()
+    }
+
     fn usb_policy_controls(&self) -> iced::widget::Column<'_, Message> {
         column![
-            text("USB reporting policy (decisions are not enforced)"),
+            text(if self.usb_form.enforce {
+                "USB policy (enforcing allowlist or read_only requires preview confirmation)"
+            } else {
+                "USB reporting policy (decisions are not enforced)"
+            }),
             text_input(
                 "Mode: off, audit, allowlist, or read_only",
                 &self.usb_form.mode
@@ -457,15 +574,39 @@ impl App {
                 &self.usb_form.allowlist
             )
             .on_input_maybe((!self.usb_form.saving).then_some(Message::UsbAllowlistChanged)),
-            button("Preview USB reporting policy")
-                .on_press_maybe((!self.usb_form.saving).then_some(Message::PreviewUsbPolicy)),
+            text_input(
+                "Recovery method when enforcing (for example ssh or serial)",
+                &self.usb_form.recovery_method
+            )
+            .on_input_maybe((!self.usb_form.saving).then_some(Message::UsbRecoveryMethodChanged)),
+            row![
+                button(if self.usb_form.enforce {
+                    "Disable USBGuard enforcement opt-in"
+                } else {
+                    "Enable USBGuard enforcement opt-in"
+                })
+                .on_press_maybe((!self.usb_form.saving).then_some(Message::UsbEnforceToggled)),
+                button("Preview USB policy")
+                    .on_press_maybe((!self.usb_form.saving).then_some(Message::PreviewUsbPolicy)),
+                button("Recover USBGuard state")
+                    .on_press_maybe((!self.usb_form.saving).then_some(Message::RecoverUsbPolicy)),
+            ]
+            .spacing(8),
             text(self.usb_form.preview.as_ref().map_or(
                 "",
                 |_| "Preview is a point-in-time observation; no policy was saved."
             )),
             text(self.usb_form.preview.as_deref().unwrap_or("")),
-            button("Save USB reporting policy")
-                .on_press_maybe((!self.usb_form.saving).then_some(Message::SaveUsbPolicy)),
+            button(if self.usb_form.enforce {
+                "Confirm and apply USBGuard enforcement"
+            } else {
+                "Save USB reporting policy"
+            })
+            .on_press_maybe(
+                (!self.usb_form.saving
+                    && (!self.usb_form.enforce || self.usb_form.preview_snapshot_id.is_some()))
+                .then_some(Message::SaveUsbPolicy)
+            ),
         ]
         .spacing(6)
     }
@@ -1138,9 +1279,11 @@ mod tests {
             proposal: zorva_core::protection::UsbPolicyUpdate {
                 mode: "audit".into(),
                 allowlist: vec![],
+                ..Default::default()
             },
             current: None,
             devices: vec![],
+            affected_devices: vec![],
             snapshot_id: "snapshot".into(),
         };
         let _ = model.update(Message::UsbPolicyPreviewed(Ok(Box::new(preview))));

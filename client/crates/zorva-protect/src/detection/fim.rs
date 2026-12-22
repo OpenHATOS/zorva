@@ -10,10 +10,9 @@ use std::time::Duration;
 use jiff::Timestamp;
 use notify::{Event, EventKind as NotifyEventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, watch};
-use uuid::Uuid;
-use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
 
 use crate::fim;
+use crate::fim_rpm;
 use crate::store::Store;
 
 // Bound scan frequency when a busy directory produces continuous notifications.
@@ -150,10 +149,90 @@ fn change_summary(change: &fim::FimChange) -> String {
     )
 }
 
+/// Executes one FIM scan cycle, classifying changes against any active per-file RPM
+/// transaction evidence and committing alerts, accepted changes, evidence consumption,
+/// and the updated baseline in one SQLite transaction (RFC-0006-R7).
+#[must_use]
+pub fn scan_and_commit_once(
+    store: &Store,
+    roots: &[PathBuf],
+    evidence_spool_dir: Option<&Path>,
+) -> fim_rpm::EvidenceProducerHealth {
+    let now_unix = Timestamp::now().as_second();
+    let health = if let Some(dir) = evidence_spool_dir {
+        fim_rpm::ingest_spool_into_store(dir, store, now_unix)
+    } else {
+        let _ = store.purge_expired_rpm_evidence(now_unix);
+        fim_rpm::EvidenceProducerHealth::Unavailable(
+            "no RPM evidence spool directory configured".to_owned(),
+        )
+    };
+    let current = match fim::capture(roots) {
+        Ok(baseline) => baseline,
+        Err(error) => {
+            tracing::warn!(%error, "file integrity capture failed");
+            return health;
+        }
+    };
+    let baseline = match store.load_fim_baseline() {
+        Ok(baseline) => baseline,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the file integrity baseline");
+            return health;
+        }
+    };
+    let initialized = match store.fim_baseline_initialized() {
+        Ok(initialized) => initialized,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the file integrity baseline state");
+            return health;
+        }
+    };
+    if !initialized {
+        if let Err(error) = store.replace_fim_baseline(&current) {
+            tracing::warn!(%error, "could not record the file integrity baseline");
+        } else {
+            tracing::info!(
+                files = current.len(),
+                "recorded the file integrity baseline"
+            );
+        }
+        return health;
+    }
+    let changes = fim::diff(&baseline, &current);
+    let active_evidence = store.load_active_rpm_evidence(now_unix).unwrap_or_default();
+    let classified =
+        fim_rpm::classify_fim_changes(changes, &active_evidence, now_unix, change_summary);
+    if let Err(error) = store.commit_fim_audit_with_evidence(
+        &classified.events,
+        &classified.accepted,
+        &classified.consumed_evidence_ids,
+        &current,
+    ) {
+        tracing::warn!(
+            %error,
+            "could not commit file integrity events, evidence, and baseline; will retry"
+        );
+    }
+    health
+}
+
 /// Captures a baseline, then reports drift after notifications and at each interval.
 pub async fn run_fim_monitor(
     store: Store,
     roots: Vec<PathBuf>,
+    interval: Duration,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_fim_monitor_with_evidence_dir(store, roots, None, interval, shutdown).await;
+}
+
+/// Captures a baseline and reports drift while consuming per-file RPM transaction evidence
+/// from an optional local spool directory without blocking or halting FIM if unavailable.
+pub async fn run_fim_monitor_with_evidence_dir(
+    store: Store,
+    roots: Vec<PathBuf>,
+    evidence_spool_dir: Option<PathBuf>,
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -194,61 +273,14 @@ pub async fn run_fim_monitor(
                     }
                 }
                 let paths = roots.clone();
-                let captured = tokio::task::spawn_blocking(move || fim::capture(&paths)).await;
-                let current = match captured {
-                    Ok(Ok(baseline)) => baseline,
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "file integrity capture failed");
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "file integrity task failed");
-                        continue;
-                    }
-                };
-                let baseline = match store.load_fim_baseline() {
-                    Ok(baseline) => baseline,
-                    Err(error) => {
-                        tracing::warn!(%error, "could not read the file integrity baseline");
-                        continue;
-                    }
-                };
-                let initialized = match store.fim_baseline_initialized() {
-                    Ok(initialized) => initialized,
-                    Err(error) => {
-                        tracing::warn!(%error, "could not read the file integrity baseline state");
-                        continue;
-                    }
-                };
-                if !initialized {
-                    if let Err(error) = store.replace_fim_baseline(&current) {
-                        tracing::warn!(%error, "could not record the file integrity baseline");
-                    } else {
-                        tracing::info!(files = current.len(), "recorded the file integrity baseline");
-                    }
-                    continue;
-                }
-                let events: Vec<_> = fim::diff(&baseline, &current).into_iter().map(|change| {
-                    SecurityEvent {
-            network_src_ip: None,
-            file_sha256: change.current.as_ref().and_then(|metadata| {
-                (!metadata.is_directory && !metadata.sha256.is_empty())
-                    .then(|| metadata.sha256.clone())
-            }),
-            execution_outcome: None,
-                        id: Uuid::new_v4(),
-                        kind: EventKind::IntegrityChanged,
-                        mitre_techniques: zorva_core::protection::event_techniques(EventKind::IntegrityChanged),
-                        severity: AlertSeverity::High,
-                        summary: change_summary(&change),
-                        target: change.path.clone(),
-                        rule_name: Some("fim".to_owned()),
-                        occurred_at: Timestamp::now(),
-                        process: None,
-                    }
-                }).collect();
-                if let Err(error) = store.commit_fim_audit(&events, &current) {
-                    tracing::warn!(%error, "could not commit file integrity events and baseline; will retry");
+                let store_clone = store.clone();
+                let spool_clone = evidence_spool_dir.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    let _ = scan_and_commit_once(&store_clone, &paths, spool_clone.as_deref());
+                })
+                .await
+                {
+                    tracing::warn!(%error, "file integrity scan task failed");
                 }
             }
         }
@@ -261,6 +293,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
+    use uuid::Uuid;
 
     #[test]
     fn summary_reports_content_and_permission_changes_without_guessing_large_file_content() {
@@ -679,6 +713,130 @@ mod tests {
         .await;
         shutdown.send(true).unwrap();
         task.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpm_evidence_accepts_matched_file_and_alerts_unrelated_or_repeated_change() {
+        use crate::fim_rpm::{
+            EvidenceProducerHealth, RpmFileAction, RpmFileEvidence, RpmTransactionResult,
+            write_evidence_batch_bounded,
+        };
+        use zorva_core::protection::AlertSeverity;
+
+        let dir = std::env::temp_dir().join(format!("zorva-fim-rpm-e2e-{}", Uuid::new_v4()));
+        let watched = dir.join("watched");
+        let spool = dir.join("spool");
+        std::fs::create_dir_all(&watched).unwrap();
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pkg_file = watched.join("pkg-owned");
+        let unrelated_file = watched.join("unrelated");
+        std::fs::write(&pkg_file, b"v1").unwrap();
+        std::fs::write(&unrelated_file, b"orig").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let health = scan_and_commit_once(&store, std::slice::from_ref(&watched), Some(&spool));
+        assert_eq!(health, EvidenceProducerHealth::Available);
+        let baseline = store.load_fim_baseline().unwrap();
+        let pkg_key = pkg_file.to_str().unwrap().to_owned();
+        let unrelated_key = unrelated_file.to_str().unwrap().to_owned();
+        let before_meta = baseline[&pkg_key].clone();
+
+        // Simulate an RPM upgrade of pkg_file alongside an unauthorized change to unrelated_file.
+        std::fs::write(&pkg_file, b"v2").unwrap();
+        std::fs::write(&unrelated_file, b"tampered").unwrap();
+        let after_snapshot = fim::capture(std::slice::from_ref(&watched)).unwrap();
+        let after_meta = after_snapshot[&pkg_key].clone();
+
+        let now = Timestamp::now().as_second();
+        let evidence = RpmFileEvidence {
+            evidence_id: "ev-e2e-1".to_owned(),
+            transaction_id: "tx-e2e-1".to_owned(),
+            transaction_result: RpmTransactionResult::Succeeded,
+            package_nevra: "demo-pkg-2.0-1.fc45.x86_64".to_owned(),
+            path_key: pkg_key.clone(),
+            action: RpmFileAction::Upgrade,
+            before: Some(before_meta),
+            after: Some(after_meta),
+            recorded_at_unix: now - 1,
+            expires_at_unix: now + 300,
+        };
+        write_evidence_batch_bounded(&spool, &[evidence]).unwrap();
+
+        let health = scan_and_commit_once(&store, std::slice::from_ref(&watched), Some(&spool));
+        assert_eq!(health, EvidenceProducerHealth::Available);
+
+        let events = store.list_events(10).unwrap();
+        assert!(
+            events.iter().any(|event| {
+                event.target == pkg_key
+                    && event.severity == AlertSeverity::Low
+                    && event.rule_name.as_deref() == Some("fim.rpm_evidence")
+            }),
+            "matched RPM file change should emit a Low accepted audit event"
+        );
+        assert!(
+            events.iter().any(|event| {
+                event.target == unrelated_key
+                    && event.severity == AlertSeverity::High
+                    && event.rule_name.as_deref() == Some("fim")
+            }),
+            "unrelated file change during RPM transaction must still raise a High alert"
+        );
+        let accepted = store.list_fim_accepted_changes(10).unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].evidence_id, "ev-e2e-1");
+        assert_eq!(accepted[0].package_nevra, "demo-pkg-2.0-1.fc45.x86_64");
+
+        // A subsequent modification to pkg_file without new evidence must alert at High.
+        std::fs::write(&pkg_file, b"v3-tampered").unwrap();
+        let _ = scan_and_commit_once(&store, std::slice::from_ref(&watched), Some(&spool));
+        let events_after = store.list_events(10).unwrap();
+        assert!(
+            events_after.iter().any(|event| {
+                event.target == pkg_key
+                    && event.severity == AlertSeverity::High
+                    && event.rule_name.as_deref() == Some("fim")
+            }),
+            "consumed evidence must not suppress a later change"
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_rpm_evidence_spool_keeps_fim_alerting() {
+        use crate::fim_rpm::EvidenceProducerHealth;
+        use zorva_core::protection::AlertSeverity;
+
+        let dir = std::env::temp_dir().join(format!("zorva-fim-rpm-unavail-{}", Uuid::new_v4()));
+        let watched = dir.join("watched");
+        let missing_spool = dir.join("missing-spool");
+        std::fs::create_dir_all(&watched).unwrap();
+        let file = watched.join("target");
+        std::fs::write(&file, b"initial").unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let health =
+            scan_and_commit_once(&store, std::slice::from_ref(&watched), Some(&missing_spool));
+        assert!(matches!(health, EvidenceProducerHealth::Unavailable(_)));
+
+        std::fs::write(&file, b"modified").unwrap();
+        let health =
+            scan_and_commit_once(&store, std::slice::from_ref(&watched), Some(&missing_spool));
+        assert!(matches!(health, EvidenceProducerHealth::Unavailable(_)));
+
+        let events = store.list_events(10).unwrap();
+        assert!(events.iter().any(|event| {
+            event.target == file.to_string_lossy()
+                && event.severity == AlertSeverity::High
+                && event.rule_name.as_deref() == Some("fim")
+        }));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

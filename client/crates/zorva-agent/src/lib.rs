@@ -168,6 +168,10 @@ pub struct ServiceConfig {
     pub protection_snapshot_paths: Option<(PathBuf, PathBuf)>,
     /// Observe local execution and process lineage through Linux tracefs.
     pub protection_process_monitor: bool,
+    /// Enable local per-process outbound network attribution (RFC-0009).
+    pub protection_network_attribution: bool,
+    /// Additional debugger or JIT runtime names/paths allowlisted for injection/fileless alerts.
+    pub protection_injection_allowlist: Vec<String>,
     /// Reject direct DNS and known encrypted DNS bypass traffic.
     pub protection_block_dns_bypass: bool,
     /// Hex-encoded Ed25519 public key for signed threat feed bundles.
@@ -231,6 +235,8 @@ impl Default for ServiceConfig {
             protection_canary_dirs: Vec::new(),
             protection_snapshot_paths: None,
             protection_process_monitor: false,
+            protection_network_attribution: false,
+            protection_injection_allowlist: Vec::new(),
             protection_block_dns_bypass: false,
             protection_feed_public_key: None,
             local_policy: None,
@@ -413,9 +419,9 @@ fn discard_invalid_telemetry(spec: &mut DeviceSpec) {
 #[derive(Debug, Clone)]
 pub struct ServiceState {
     inner: Arc<RwLock<InnerState>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     telemetry_runtime: Option<Arc<telemetry::runtime::TelemetryRuntime>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     telemetry_init_error: Option<std::io::ErrorKind>,
     http: Client,
     management_ca: Option<Certificate>,
@@ -731,9 +737,9 @@ impl ServiceState {
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
             enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             bootstrap_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             telemetry_runtime: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             telemetry_init_error: None,
             state_path: config.state_path.clone(),
             state_db,
@@ -1405,6 +1411,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/telemetry/metrics", get(get_local_telemetry_metrics))
         .route("/v1/usb-policy", post(update_usb_policy))
         .route("/v1/usb-policy/preview", post(preview_usb_policy))
+        .route("/v1/usb-policy/recover", post(recover_usb_policy))
         .route("/v1/mesh/status", get(get_mesh_status))
         .route("/v1/mesh/certs", post(mesh_runtime::issue_certificate))
         .route("/v1/cert/status", get(get_device_certificate_status))
@@ -1437,6 +1444,10 @@ fn embedded_protection_config(
     let mut protection =
         zorva_protect::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
     protection.enable_process_monitor = config.protection_process_monitor;
+    protection.enable_network_attribution = config.protection_network_attribution;
+    protection
+        .injection_allowlist
+        .clone_from(&config.protection_injection_allowlist);
     protection
         .fim_paths
         .clone_from(&config.protection_fim_paths);
@@ -1510,7 +1521,7 @@ where
     } else {
         ServiceState::new(&config)
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     initialize_telemetry(&mut state, &config).await;
     let device_id = state.inner.read().await.device.id;
     let protection = if let (Some(data_dir), Some(store)) =
@@ -1606,7 +1617,7 @@ where
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn initialize_telemetry(state: &mut ServiceState, config: &ServiceConfig) {
     if let Some(path) = config.state_path.as_deref().and_then(Path::parent) {
         let path = if path.as_os_str().is_empty() {
@@ -1632,9 +1643,8 @@ async fn initialize_telemetry(state: &mut ServiceState, config: &ServiceConfig) 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn prepare_telemetry_directory(state_dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
     let unsafe_directory = || {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -1642,24 +1652,44 @@ fn prepare_telemetry_directory(state_dir: &Path) -> std::io::Result<()> {
         )
     };
     let state_metadata = std::fs::symlink_metadata(state_dir)?;
-    if !state_metadata.file_type().is_dir()
-        || state_metadata.uid() != nix::unistd::geteuid().as_raw()
-        || state_metadata.mode() & 0o022 != 0
+    #[cfg(unix)]
     {
-        return Err(unsafe_directory());
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+        if !state_metadata.file_type().is_dir()
+            || state_metadata.uid() != nix::unistd::geteuid().as_raw()
+            || state_metadata.mode() & 0o022 != 0
+        {
+            return Err(unsafe_directory());
+        }
+        let telemetry = state_dir.join("telemetry");
+        match std::fs::DirBuilder::new().mode(0o700).create(&telemetry) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = std::fs::symlink_metadata(telemetry)?;
+        if !metadata.file_type().is_dir()
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(unsafe_directory());
+        }
     }
-    let telemetry = state_dir.join("telemetry");
-    match std::fs::DirBuilder::new().mode(0o700).create(&telemetry) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = std::fs::symlink_metadata(telemetry)?;
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-        || metadata.mode() & 0o077 != 0
+    #[cfg(not(unix))]
     {
-        return Err(unsafe_directory());
+        if state_metadata.file_type().is_symlink() || !state_metadata.file_type().is_dir() {
+            return Err(unsafe_directory());
+        }
+        let telemetry = state_dir.join("telemetry");
+        match std::fs::create_dir(&telemetry) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = std::fs::symlink_metadata(telemetry)?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+            return Err(unsafe_directory());
+        }
     }
     Ok(())
 }
@@ -1701,7 +1731,7 @@ async fn shutdown_runtime(
     protection: Option<zorva_protect::ProtectionRuntime>,
     mesh_owns_teardown: bool,
 ) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if let Some(runtime) = &state.telemetry_runtime
         && let Err(error) = runtime.shutdown().await
     {
@@ -2032,13 +2062,13 @@ async fn get_device_certificate_status(
 }
 
 async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatus> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let telemetry_status = if let Some(runtime) = &state.telemetry_runtime {
         Some(runtime.status().await)
     } else {
         None
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let telemetry_status = None;
     let guard = state.inner.read().await;
     let mut device = guard.device.clone();
@@ -2053,17 +2083,17 @@ async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatu
         device,
         api_url: guard.api_url.clone(),
         last_sync: guard.last_sync,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         telemetry_spool_limit_bytes: state
             .telemetry_runtime
             .as_ref()
             .map(|runtime| runtime.spool_limit_bytes()),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         telemetry_spool_limit_bytes: None,
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn get_local_telemetry_metrics() -> axum::response::Response {
     use telemetry::metrics::HostSource as _;
     static SAMPLER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -2121,7 +2151,7 @@ async fn get_local_telemetry_metrics() -> axum::response::Response {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 async fn get_local_telemetry_metrics() -> axum::response::Response {
     (
         StatusCode::NOT_IMPLEMENTED,
@@ -2670,6 +2700,41 @@ async fn preview_usb_policy(
         .map_err(IntoResponse::into_response)
 }
 
+async fn recover_usb_policy(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+) -> Result<Json<zorva_core::protection::UsbPolicyRecoveryResult>, axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    if peer
+        .as_ref()
+        .is_none_or(|Extension(ConnectInfo(info))| info.peer.is_none())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ProblemDetails::new(
+                "https://openhatos.org/problems/forbidden",
+                "Forbidden",
+                StatusCode::FORBIDDEN.as_u16(),
+                "USB policy recovery requires a Unix socket connection.",
+            )),
+        )
+            .into_response());
+    }
+    authorize_mutation(&state, peer, PolkitAction::ManageUsbPolicy)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let protection = state
+        .protection
+        .as_ref()
+        .filter(|_| cfg!(target_os = "linux"))
+        .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    protection
+        .recover_usb_policy()
+        .await
+        .map(Json)
+        .map_err(IntoResponse::into_response)
+}
+
 async fn authorize_mutation(
     state: &ServiceState,
     connect_info: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
@@ -2757,7 +2822,7 @@ async fn enroll(
             endpoint_changed,
         )
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if let Some(runtime) = &state.telemetry_runtime
         && let Err(error) = runtime.refresh(&state, false).await
     {
@@ -2927,7 +2992,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
         guard.device.status.applied_policy_sequence = None;
         guard.device.status.facts.remove("cert_serial");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let cleanup_failed = if state.telemetry_init_error.is_some() {
         true
     } else if let Some(runtime) = &state.telemetry_runtime {
@@ -2940,7 +3005,7 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
     } else {
         false
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let cleanup_failed = false;
     state.apply_protection_policy().await;
     mesh_runtime::clear(state, false).await;
@@ -3187,7 +3252,7 @@ async fn revoke_current_connection(state: &ServiceState, manager: &str, serial: 
         }
         guard.device.enrollment = EnrollmentState::Revoked;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if let Some(runtime) = &state.telemetry_runtime
         && let Err(error) = runtime.refresh(state, false).await
     {
@@ -3356,13 +3421,13 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         None => (None, None),
     };
     let mesh_state = mesh_runtime::configuration_state(state).await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let telemetry_status = if let Some(runtime) = &state.telemetry_runtime {
         Some(runtime.status().await)
     } else {
         None
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let telemetry_status = None;
     let guard = state.inner.read().await;
     let fresh = guard.check_results_fresh
@@ -3667,7 +3732,7 @@ async fn apply_signed_sync_response(
             guard.last_management_peer = verified_peer;
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if let Some(runtime) = &state.telemetry_runtime
         && let Err(error) = runtime.refresh(state, true).await
     {
@@ -4425,7 +4490,7 @@ mod tests {
         assert_eq!(outcome.enrollment, EnrollmentState::Standalone);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[tokio::test]
     async fn local_telemetry_metrics_work_without_enrollment() {
         let state = test_state(&ServiceConfig::default());

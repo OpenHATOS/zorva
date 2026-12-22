@@ -585,8 +585,9 @@ service environment to the device’s reachable UDP address and port,
 such as `192.0.2.20:51820`. Restart the service. On a successful HTTPS
 sync, the agent registers its public key, verifies the signed map, and
 configures `wg-mdm0`. The private key remains in the agent’s state directory.
-Use `zorva-cli net status` to see the local mesh address, configured peers, and
-grant rules. Add `--json` for structured output. The status reports applied
+Use `zorva-cli net status` to see the local mesh address, configured peers,
+grant rules, and private management path status (`active`, `degraded`, or
+`not configured`). Add `--json` for structured output. The status reports applied
 configuration. Test a private service to verify its connectivity.
 
 When the protection DNS filter is enabled, it answers `mesh.internal`
@@ -710,6 +711,36 @@ A root process can change the setting for the current service run
 with `POST /v1/protect/network/dns-bypass` and a JSON `enabled` value
 on the agent’s Unix socket.
 
+### Per-process network attribution and per-application egress rules
+
+Set `ZORVA_PROTECTION_NETWORK_ATTRIBUTION=true` (or
+`EEP_ENABLE_NETWORK_ATTRIBUTION=true` for the standalone service) and restart
+the agent to enable local socket-to-process attribution. Status exposes the
+active and degraded state to the device user without collecting packet payloads
+or message content.
+
+When a local process sends a direct UDP query to the DNS filter on loopback,
+the collector verifies socket ownership through `/proc/net/{tcp,tcp6,udp,udp6}`,
+`/proc/<pid>/fd`, and `/proc/<pid>/stat` start time (preventing PID-reuse
+misattribution) and attaches the initiating PID, UID, and executable path to
+blocked DNS events. If a query arrives via a local forwarder such as
+`systemd-resolved`, if a socket is shared across multiple processes, or if
+kernel evidence is incomplete, the event leaves process attribution unknown
+instead of guessing. Collector errors mark status degraded.
+
+Administrators can add local per-application rules that work offline without a
+management server:
+
+```sh
+sudo zorva-cli protect rules block executable /usr/bin/curl --reason "Block curl egress"
+sudo zorva-cli protect rules allow executable /usr/bin/curl --reason "Override allow"
+```
+
+Use `POST /api/v1/rules/preview` (requires `ManagePolicy` authorization) to
+preview a rule's scope and matching active processes before applying it. Run
+`scripts/test-fedora45-network-attribution-vm.sh` against a local Fedora 45 VM
+image to verify attributed block events end to end.
+
 ### Enable local process monitoring
 
 Set `ZORVA_PROTECTION_PROCESS_MONITOR=true` in the agent’s systemd service
@@ -740,11 +771,26 @@ activity. The process record includes `executable_unlinked` when known.
 The monitor also reports executions with a `memfd:` or `/memfd:` executable
 path as critical unless it can confirm the executable still has filesystem links.
 This path-based signal is not proof that an execution is malicious.
-The monitor uses scheduler tracepoints; it does not currently monitor
-`memfd_create`, `execveat`, `ptrace`, or `process_vm_writev` syscalls. An active
-process monitor therefore does not establish coverage for memory injection or
-every fileless execution. Issue [#13](https://github.com/OpenHATOS/zorva/issues/13)
-tracks that work.
+The monitor also enables kernel syscall tracepoints for `memfd_create`,
+`execveat`, `ptrace`, and `process_vm_writev` when the running kernel exposes
+them in `tracefs`. Correlated `memfd_create` followed by `execveat`
+(`AT_EMPTY_PATH` or open file descriptor) raises a critical
+`fileless_memfd_execveat` alert with parent process lineage. Unauthorized
+cross-process `ptrace` attachment or memory writes (`PTRACE_ATTACH`,
+`PTRACE_SEIZE`, `PTRACE_POKETEXT`, `PTRACE_POKEDATA`, `PTRACE_SETREGS`,
+`PTRACE_SETREGSET`) and `process_vm_writev` calls raise high or critical
+injection alerts (`ptrace_process_injection` and
+`process_vm_writev_injection`). Standard Linux debuggers (`gdb`, `gdbserver`,
+`lldb`, `lldb-server`, `strace`, `ltrace`, `valgrind`, `perf`, `rr`, `delve`,
+`dlv`, `rust-gdb`, `systemd-coredump`) are allowlisted by default so debugging
+does not cause false alerts. Add extra debugger or JIT runtime names or
+absolute paths with `ZORVA_PROTECTION_INJECTION_ALLOWLIST` (comma-separated, or
+`EEP_INJECTION_ALLOWLIST` for the standalone service). If a kernel build does
+not expose one of the syscall tracepoints, the monitor logs a warning and keeps
+scheduler tracepoint coverage active. Run
+`scripts/test-fedora45-fileless-vm.sh` against a local Fedora 45 VM image to
+verify `memfd_create` + `execveat` alerting and debugger allowlisting end to
+end.
 
 ### Enable Btrfs rollback
 
@@ -940,13 +986,20 @@ agent log for the error. On Linux, scans use open file descriptors and require
 targets as `nonutf8-hex:` followed by the hex-encoded absolute path bytes.
 Existing such files appear as added on the first scan after this upgrade.
 
-Package installations and updates can change monitored files and generate FIM
-alerts. The monitor does not suppress alerts for `dnf` or `rpm` transactions.
-Review the alert against the package operation to determine whether the change
-was expected. After it records the events, the agent replaces the baseline with
-the new snapshot; it does not wait for approval. The monitor compares snapshots,
-so a change that is reversed before a scan can be missed. It is not a complete
-record of every file operation.
+Package installations and updates can change monitored files. When a local RPM
+evidence producer writes signed-off per-file before-and-after records into the
+restricted `<data_dir>/fim-rpm-evidence` spool for a completed transaction, the
+monitor matches each changed file against exact path, action, digest, mode, and
+ownership evidence. Matched changes are recorded as low-severity
+`fim.rpm_evidence` audit events and stored in the local `fim_accepted_changes`
+table, and each evidence record is consumed once in the same SQLite transaction
+as the baseline update. The monitor never suppresses alerts for the whole device
+or for an entire transaction: files without matching evidence, changes from
+failed or incomplete transactions, and changes when the evidence spool is
+unavailable still raise high-severity `fim` alerts. After it records the events,
+the agent replaces the baseline with the new snapshot; it does not wait for
+approval. The monitor compares snapshots, so a change that is reversed before a
+scan can be missed. It is not a complete record of every file operation.
 
 The standalone service uses `EEP_FIM_PATHS` and
 `EEP_FIM_INTERVAL_SECS`.
@@ -1049,10 +1102,67 @@ Repeat `--allow` for each permitted `VID:PID`. Omitting it clears the list.
 Use `--mode off` to stop USB reporting.
 The agent validates and saves the policy locally, then reevaluates connected
 devices. The saved policy takes precedence over the service environment on
-later starts. This command changes reporting decisions only; it does not
-enforce access to USB devices.
+later starts. Without `--enforce`, the command changes reporting decisions only
+and does not enforce access to USB devices. Existing saved report-only policies
+stay report-only after an upgrade.
+
+To opt in to local USBGuard allowlist enforcement on Fedora, first preview the
+proposed policy with `--enforce` to inspect any connected devices that would be
+blocked and to obtain the snapshot digest:
+
+```sh
+sudo zorva-cli protect usb --mode allowlist --allow 1234:5678 --enforce --preview
+```
+
+Then confirm enforcement with the returned snapshot digest and declare a local
+recovery method (such as `ssh`, `serial`, or `local-console`) when connected
+devices would be blocked:
+
+```sh
+sudo zorva-cli protect usb --mode allowlist --allow 1234:5678 --enforce \
+  --confirm-snapshot <SNAPSHOT_ID> --recovery ssh
+```
+
+Zorva verifies the live device snapshot again before applying rules, records an
+ownership intent journal before writing `/etc/usbguard/rules.conf`, reloads
+`usbguard.service`, and verifies live `usbguard list-rules` output before
+reporting `USB enforcement: active`. If USBGuard is unavailable, status reports
+`degraded`. If non-Zorva USBGuard rules already exist or another administrator
+modifies the rules externally, Zorva reports `conflict` and leaves those rules
+untouched. To restore Zorva's recorded prior USBGuard state safely without
+removing foreign rules, run:
+
+```sh
+sudo zorva-cli protect usb --recover
+```
+
 For the standalone protection service, use the equivalent `eep-cli usb`
-command with the same options, or use the USB reporting form in `eep-gui`.
+command with the same options, or use the USB policy controls in `eep-gui`.
+
+To opt in to verified read-only write protection for removable USB mass-storage
+block devices on Fedora, preview and then confirm `read_only` mode with
+`--enforce`:
+
+```sh
+sudo zorva-cli protect usb --mode read_only --enforce --preview
+sudo zorva-cli protect usb --mode read_only --enforce \
+  --confirm-snapshot <SNAPSHOT_ID> --recovery ssh
+```
+
+Because USBGuard has no read-only target, Zorva writes a Zorva-owned pre-mount
+`udev` rule at `/etc/udev/rules.d/75-zorva-usb-readonly.rules` (ordered before
+`80-udisks2.rules`), runs `blockdev --setro` on attached USB whole disks and
+partitions, and verifies kernel `ro=1` status plus `/proc/self/mounts`.
+Supported paths are standard USB mass-storage class (`08`) kernel block devices
+and their partitions. Unsupported paths, including MTP/PTP imaging devices
+(class `06`), unclassified USB interfaces, SCSI generic pass-through (`sg*`)
+nodes, and devices already mounted read-write, are never reported as protected;
+status reports `degraded` with the uncovered path. Running
+`sudo zorva-cli protect usb --recover` removes only the Zorva-owned udev rule
+whose digest matches Zorva's journal and leaves administrator rules untouched.
+To run the bounded Fedora 45 QEMU virtual USB mass-storage write-verification
+test, use `scripts/test-fedora45-usb-readonly-vm.sh` with a local Fedora 45
+guest image.
 
 ## Apply a signed threat feed
 
@@ -1341,14 +1451,19 @@ These checks do not cover unmanaged peers and are not atomic with peer setup, so
 concurrent changes can still conflict. Do not rely
 on public bootstrap for multiple devices until
 the server has a shared, collision-safe allocation and recovery mechanism.
-The agent pauses mesh updates for a device with a saved or pending management
-bootstrap. The mesh status explains why. This prevents a mesh update from
-replacing the management peer until the agent can preserve and verify that path.
+When a device has a verified management bootstrap, the agent preserves the
+signed management peer, its host route, and an exact TCP grant rule for the
+private management endpoint during mesh map updates. Before the agent commits a
+map update or a replacement management peer, it checks the private `/readyz`
+endpoint over the mesh interface. If the check fails, the agent restores the
+last verified configuration and reports a `degraded` management path in
+`zorva-cli net status`. Mesh map updates stay paused while host isolation is
+active or while an initial bootstrap handoff is pending.
 On normal agent shutdown, the existing bootstrap interface stays present. Before
 sync, the agent tries to recreate a missing interface from the verified bootstrap
-and existing private key. It does not replace existing routes or change an
-existing interface. Recovery pauses while host isolation is active. Check the
-`wireguard_bootstrap` fact if recovery fails; the agent retries on a later sync.
+and existing private key without modifying existing routes or `nftables` host
+isolation chains. Check the `wireguard_bootstrap` fact or `zorva-cli net status`
+if recovery fails; the agent retries on a later sync.
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the
