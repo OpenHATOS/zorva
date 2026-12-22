@@ -114,6 +114,7 @@ pub(crate) fn local_status(
     Some(zorva_ipc::DeepScanLocalStatus {
         quarantined: policy.upload_quarantined,
         unknown_executables: policy.upload_unknown_executables,
+        scripts: policy.upload_scripts,
         last_upload: last_upload.and_then(|sample| {
             Some(zorva_ipc::UploadRecord {
                 at: sample.uploaded_at?,

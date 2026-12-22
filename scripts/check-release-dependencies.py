@@ -16,6 +16,7 @@ RELEASE_CRATES = {
     "zorva-mesh",
     "zorva-protect",
     "zorva-relay",
+    "zorva-script",
     "zorva-server",
 }
 

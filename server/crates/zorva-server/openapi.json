@@ -4636,6 +4636,22 @@
         ],
         "type": "object"
       },
+      "ScriptDownloadSchema": {
+        "properties": {
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "sha256"
+        ],
+        "type": "object"
+      },
       "SeriesResponse": {
         "properties": {
           "metric": {
@@ -5330,6 +5346,13 @@
             "description": "`off`, `ask_admin` or `auto`. The default is `off`.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "upload_scripts": {
+            "description": "Permits the upload of scripts that `zorva-cli run-script` checks. The default is `false`.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -7186,6 +7209,12 @@
       },
       "VerdictResponseSchema": {
         "properties": {
+          "downloads": {
+            "items": {
+              "$ref": "#/components/schemas/ScriptDownloadSchema"
+            },
+            "type": "array"
+          },
           "report_id": {
             "format": "uuid",
             "type": "string"
@@ -7196,7 +7225,8 @@
         },
         "required": [
           "verdict",
-          "report_id"
+          "report_id",
+          "downloads"
         ],
         "type": "object"
       },

@@ -231,4 +231,5 @@ test('the policy of a device has a short text', () => {
     'Quarantined files after a request; unknown programs',
   )
   assert.equal(policySummary({ upload_quarantined: 'auto' }), 'All quarantined files')
+  assert.equal(policySummary({ upload_scripts: true }), 'Scripts of zorva-cli run-script')
 })

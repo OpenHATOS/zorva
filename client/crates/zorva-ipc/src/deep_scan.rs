@@ -22,6 +22,9 @@ pub struct DeepScanLocalStatus {
     pub quarantined: UploadMode,
     /// Whether the agent uploads programs that are on no list and that no package owns.
     pub unknown_executables: bool,
+    /// Whether the agent uploads scripts that `zorva-cli run-script` checks.
+    #[serde(default)]
+    pub scripts: bool,
     /// Last complete upload, also when the policy is off now.
     pub last_upload: Option<UploadRecord>,
     /// Number of files that wait for an upload or for an administrator.
@@ -40,6 +43,9 @@ impl DeepScanLocalStatus {
         }
         if self.unknown_executables {
             sources.push("unknown programs");
+        }
+        if self.scripts {
+            sources.push("scripts of run-script");
         }
         let policy = if sources.is_empty() {
             "off".to_owned()
@@ -130,6 +136,16 @@ mod tests {
                 format!("Deep scan: {expected}\n")
             );
         }
+    }
+
+    #[test]
+    fn status_names_scripts() {
+        let mut shown = status(UploadMode::Off, false);
+        shown.scripts = true;
+        assert_eq!(
+            text(&shown),
+            "Deep scan: on (uploads: scripts of run-script)\n"
+        );
     }
 
     #[test]

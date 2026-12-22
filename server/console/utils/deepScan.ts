@@ -239,6 +239,7 @@ export type UploadMode = 'off' | 'ask_admin' | 'auto'
 export interface DeepScanPolicy {
   upload_quarantined?: UploadMode
   upload_unknown_executables?: boolean
+  upload_scripts?: boolean
   max_upload_mib?: number
   unknown_script?: 'allow' | 'ask_user' | 'block'
   script_verdict_wait_secs?: number
@@ -249,6 +250,7 @@ export function policySummary(policy: DeepScanPolicy | null | undefined): string
   if (policy?.upload_quarantined === 'ask_admin') sources.push('quarantined files after a request')
   if (policy?.upload_quarantined === 'auto') sources.push('all quarantined files')
   if (policy?.upload_unknown_executables) sources.push('unknown programs')
+  if (policy?.upload_scripts) sources.push('scripts of zorva-cli run-script')
   const summary = sources.join('; ') || 'off'
   return summary.charAt(0).toUpperCase() + summary.slice(1)
 }

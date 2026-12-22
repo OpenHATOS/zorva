@@ -67,6 +67,23 @@ pub(super) async fn latest_verdict(
     latest_verdict_in(pool, tenant, sha256.as_str()).await
 }
 
+pub(super) async fn latest_report(
+    pool: &PgPool,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+) -> Result<Option<AnalysisReport>, ApiError> {
+    let report: Option<Json<AnalysisReport>> = sqlx::query_scalar(
+        "SELECT report FROM analysis_reports WHERE tenant_id = $1 AND sha256 = $2
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .bind(sha256.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| db(&e))?;
+    Ok(report.map(|report| report.0))
+}
+
 /// A verdict of an administrator comes before the verdict of the report.
 pub(super) async fn latest_verdict_in<'e, E>(
     executor: E,

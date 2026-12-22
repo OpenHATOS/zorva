@@ -140,6 +140,15 @@ pub(crate) struct VerdictResponseSchema {
     verdict: VerdictSchema,
     #[schema(format = "uuid")]
     report_id: String,
+    downloads: Vec<ScriptDownloadSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes a file that a script downloaded")]
+pub(crate) struct ScriptDownloadSchema {
+    url: String,
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    sha256: String,
 }
 
 /// Query of the device verdict route.
@@ -328,10 +337,23 @@ pub(crate) async fn verdict_for_device(
         .map_err(|error: DeepScanError| ApiError::BadRequest(error.to_string()))?;
     require_device_tls_identity(&state.store, query.device_id, peer).await?;
     let tenant = device_tenant(&state, query.device_id).await?;
-    let (report_id, verdict) = store::latest_verdict(&state.store, tenant, &sha256)
+    verdict_of(&state, tenant, &sha256).await.map(Json)
+}
+
+/// Returns the verdict of a tenant for a hash, with the downloads of a script.
+pub(super) async fn verdict_of(
+    state: &AppState,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+) -> Result<VerdictResponse, ApiError> {
+    let (report_id, verdict) = store::latest_verdict(&state.store, tenant, sha256)
         .await?
         .ok_or_else(|| ApiError::NotFound("no verdict for this hash".to_owned()))?;
-    Ok(Json(VerdictResponse { verdict, report_id }))
+    Ok(VerdictResponse {
+        verdict,
+        report_id,
+        downloads: store::script_downloads(&state.store, tenant, sha256).await?,
+    })
 }
 
 /// Accepts a deep scan submission from an administrator (Admin or Owner).
@@ -414,7 +436,7 @@ mod tests {
     use tower::ServiceExt as _;
     use utoipa::OpenApi as _;
     use zorva_core::AdminRole;
-    use zorva_core::deep_scan::{NetworkProfile, SubmissionSource, Verdict};
+    use zorva_core::deep_scan::{NetworkProfile, ScriptDownload, SubmissionSource, Verdict};
 
     use super::*;
     use crate::deep_scan::config::DeepScanConfig;
@@ -824,7 +846,10 @@ mod tests {
                 rule_verdict: Verdict::Malicious,
                 ai_verdict: None,
                 summary: "drops a miner".into(),
-                details: serde_json::json!({}),
+                details: serde_json::json!({ "dynamic": { "network_profile": "proxied", "requests": [
+                    { "method": "GET", "url": "https://example.org/tool", "status": 200, "size": 9,
+                      "sha256": "b".repeat(64) }
+                ] } }),
             },
             now,
         )
@@ -836,7 +861,11 @@ mod tests {
             body_json::<VerdictResponse>(response).await,
             VerdictResponse {
                 verdict: Verdict::Malicious,
-                report_id
+                report_id,
+                downloads: vec![ScriptDownload {
+                    url: "https://example.org/tool".into(),
+                    sha256: "b".repeat(64),
+                }],
             }
         );
     }
@@ -869,6 +898,7 @@ mod tests {
         let verdict = serde_json::to_value(VerdictResponse {
             verdict: Verdict::Clean,
             report_id: Uuid::nil(),
+            downloads: Vec::new(),
         })
         .unwrap();
         assert_eq!(keys("VerdictResponseSchema"), wire_keys(&verdict));

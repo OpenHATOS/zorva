@@ -107,6 +107,19 @@ impl DeepScanMemory {
         }
     }
 
+    /// Returns the latest report of a tenant for a hash.
+    pub(crate) fn latest_report(
+        &self,
+        tenant: Uuid,
+        sha256: &Sha256Hex,
+    ) -> Option<&AnalysisReport> {
+        self.reports
+            .iter()
+            .rev()
+            .find(|report| report.tenant == tenant && report.sha256 == sha256.as_str())
+            .map(|report| &report.report)
+    }
+
     pub(crate) fn latest_verdict(
         &self,
         tenant: Uuid,
