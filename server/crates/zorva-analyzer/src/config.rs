@@ -1,8 +1,8 @@
 //! Configuration for the `zorva-analyzer` service.
 //!
 //! The service reads `/etc/zorva-analyzer/config.toml` by default. Section
-//! values have the defaults from RFC-0010 section 5.1. The `[ai]` section is
-//! accepted in phase 2 and ignored.
+//! values have the defaults from RFC-0010 section 5.1. Without the `[ai]`
+//! section, the service does not use AI.
 
 use std::path::{Path, PathBuf};
 
@@ -52,8 +52,23 @@ pub struct Config {
     pub images: ImagesConfig,
     /// Signature update settings.
     pub signatures: SignaturesConfig,
-    /// AI settings. Accepted and ignored in phase 2.
-    pub ai: Option<toml::Table>,
+    /// AI settings. Without them, no data goes to an AI provider.
+    pub ai: Option<AiConfig>,
+}
+
+/// AI section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiConfig {
+    /// File with the `OpenRouter` API key. Only its owner can have access.
+    pub api_key_file: PathBuf,
+    /// Model that gives a verdict through the Decisions API.
+    pub classifier_model: String,
+    /// Model that writes the explanation.
+    pub explainer_model: String,
+    /// Use only providers that do not collect the data.
+    pub deny_data_collection: bool,
+    /// Address of the API without a trailing slash.
+    pub base_url: String,
 }
 
 /// Server section.
@@ -134,7 +149,37 @@ struct RawConfig {
     sandbox: RawSandbox,
     images: RawImages,
     signatures: RawSignatures,
-    ai: Option<toml::Table>,
+    ai: Option<RawAi>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAi {
+    openrouter_api_key_file: PathBuf,
+    #[serde(default = "default_classifier")]
+    classifier_model: String,
+    #[serde(default = "default_explainer")]
+    explainer_model: String,
+    #[serde(default = "default_true")]
+    deny_provider_data_collection: bool,
+    #[serde(default = "default_ai_url")]
+    base_url: String,
+}
+
+fn default_classifier() -> String {
+    "typesafe/jev-1.13".to_owned()
+}
+
+fn default_explainer() -> String {
+    "deepseek/deepseek-v4.1-flash".to_owned()
+}
+
+fn default_ai_url() -> String {
+    "https://openrouter.ai/api/v1".to_owned()
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -255,7 +300,7 @@ impl Config {
             sandbox,
             images,
             signatures,
-            ai: raw.ai,
+            ai: raw.ai.map(resolve_ai).transpose()?,
         })
     }
 }
@@ -361,6 +406,98 @@ fn resolve_signatures(
         update_hours: raw.update_hours,
         yara_urls: raw.yara_urls,
     })
+}
+
+fn resolve_ai(raw: RawAi) -> Result<AiConfig, ConfigError> {
+    let model = |name: &str, field: &str| {
+        let name = name.trim();
+        if name.is_empty() {
+            Err(ConfigError::Invalid(format!(
+                "ai.{field} must not be empty"
+            )))
+        } else {
+            Ok(name.to_owned())
+        }
+    };
+    let url = reqwest::Url::parse(raw.base_url.trim())
+        .map_err(|error| ConfigError::Invalid(format!("ai.base_url: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ConfigError::Invalid(
+            "ai.base_url must be an HTTPS address without a query, fragment or credentials"
+                .to_owned(),
+        ));
+    }
+    if !transport_is_protected(&url) {
+        return Err(ConfigError::Invalid(
+            "ai.base_url must use HTTPS unless the host is a loopback address".to_owned(),
+        ));
+    }
+    Ok(AiConfig {
+        api_key_file: non_empty_path(raw.openrouter_api_key_file, "ai.openrouter_api_key_file")?,
+        classifier_model: model(&raw.classifier_model, "classifier_model")?,
+        explainer_model: model(&raw.explainer_model, "explainer_model")?,
+        deny_data_collection: raw.deny_provider_data_collection,
+        base_url: url.as_str().trim_end_matches('/').to_owned(),
+    })
+}
+
+impl AiConfig {
+    /// Reads the API key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when the file cannot be read, is empty, or other
+    /// accounts can read it.
+    pub fn read_key(&self) -> Result<ApiKey, ConfigError> {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = &self.api_key_file;
+        let io = |source| ConfigError::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut file = std::fs::File::open(path).map_err(io)?;
+        let mode = file.metadata().map_err(io)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(ConfigError::Invalid(format!(
+                "other accounts can use {} (mode {mode:o}). Set its mode to 600",
+                path.display()
+            )));
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(io)?;
+        let key = text.trim();
+        if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(ConfigError::Invalid(format!(
+                "{} has no valid API key",
+                path.display()
+            )));
+        }
+        Ok(ApiKey(key.to_owned()))
+    }
+}
+
+/// API key that does not show its value.
+#[derive(Clone)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    /// Returns the value for the request header.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey(…)")
+    }
 }
 
 fn non_empty_path(path: PathBuf, field: &str) -> Result<PathBuf, ConfigError> {
@@ -492,8 +629,10 @@ mod tests {
             yara_urls = ["https://rules.example.org/bundle.zip"]
 
             [ai]
-            classifier_model = "typesafe/jev-1.13"
-            explainer_model = "deepseek/deepseek-v4.1-flash"
+            openrouter_api_key_file = "/etc/zorva-analyzer/openrouter.key"
+            classifier_model = "a/b"
+            deny_provider_data_collection = false
+            base_url = "http://127.0.0.1:9/v1/"
             "#,
         )
         .unwrap();
@@ -534,7 +673,71 @@ mod tests {
             config.signatures.yara_urls,
             vec!["https://rules.example.org/bundle.zip".to_owned()]
         );
-        assert!(config.ai.is_some());
+        assert_eq!(
+            config.ai,
+            Some(AiConfig {
+                api_key_file: PathBuf::from("/etc/zorva-analyzer/openrouter.key"),
+                classifier_model: "a/b".to_owned(),
+                explainer_model: "deepseek/deepseek-v4.1-flash".to_owned(),
+                deny_data_collection: false,
+                base_url: "http://127.0.0.1:9/v1".to_owned(),
+            })
+        );
+    }
+
+    fn with_ai(lines: &str) -> Result<AiConfig, ConfigError> {
+        let text = format!("[server]\nurl = \"https://z.example\"\n[ai]\n{lines}");
+        Config::from_toml(&text).map(|config| config.ai.unwrap())
+    }
+
+    #[test]
+    fn ai_values_have_safe_defaults_and_bad_values_are_refused() {
+        let key = "openrouter_api_key_file = \"/k\"\n";
+        let ai = with_ai(key).unwrap();
+        assert!(ai.deny_data_collection);
+        assert_eq!(ai.classifier_model, "typesafe/jev-1.13");
+        assert_eq!(ai.base_url, "https://openrouter.ai/api/v1");
+        for (lines, expected) in [
+            ("", "openrouter_api_key_file"),
+            ("openrouter_api_key_file = \"\"", "openrouter_api_key_file"),
+            (&format!("{key}api_key = \"x\""), "unknown field"),
+            (
+                &format!("{key}classifier_model = \" \""),
+                "classifier_model",
+            ),
+            (&format!("{key}explainer_model = \"\""), "explainer_model"),
+            (&format!("{key}base_url = \"http://a.example/v1\""), "HTTPS"),
+            (
+                &format!("{key}base_url = \"https://u:p@a.example\""),
+                "base_url",
+            ),
+            (&format!("{key}base_url = \"file:///x\""), "base_url"),
+        ] {
+            let error = with_ai(lines).unwrap_err().to_string();
+            assert!(error.contains(expected), "{lines}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_key_file_must_be_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("zorva-ai-key-{}", std::process::id()));
+        let ai = with_ai(&format!("openrouter_api_key_file = {path:?}")).unwrap();
+        assert!(ai.read_key().is_err());
+        std::fs::write(&path, "sk-secret\n").unwrap();
+        let results = [0o644, 0o640, 0o600, 0o400].map(|mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            ai.read_key()
+        });
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, " \n").unwrap();
+        let empty = ai.read_key();
+        std::fs::remove_file(&path).unwrap();
+        assert!(results[0].is_err() && results[1].is_err() && empty.is_err());
+        let key = results[2].as_ref().unwrap();
+        assert_eq!(key.expose(), "sk-secret");
+        assert!(!format!("{key:?}").contains("secret"));
+        assert_eq!(results[3].as_ref().unwrap().expose(), "sk-secret");
     }
 
     #[test]
