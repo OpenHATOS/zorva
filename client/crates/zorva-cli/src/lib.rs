@@ -1149,17 +1149,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 if cli.json {
                     return Ok(serde_json::to_string_pretty(&status)?);
                 }
-                let mut output = format!(
-                    "Mesh address: {}\nConfigured peers: {}\nGrant rules: {}\nReconciled: {}",
-                    status.ipv4_cgnat.as_deref().unwrap_or("(none)"),
-                    status.peer_count,
-                    status.rule_count,
-                    if status.compliant { "yes" } else { "no" },
-                );
-                for note in status.notes {
-                    let _ = write!(output, "\n{note}");
-                }
-                Ok(output)
+                Ok(format_mesh_status(&status))
             }
         },
         Command::Cert { action } => match action {
@@ -2397,6 +2387,26 @@ fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
     out.trim_end().to_owned()
 }
 
+fn format_mesh_status(status: &zorva_core::MeshDataplaneStatus) -> String {
+    let management_path = match status.management_path {
+        zorva_core::ManagementPathState::NotConfigured => "not configured",
+        zorva_core::ManagementPathState::Active => "active",
+        zorva_core::ManagementPathState::Degraded => "degraded",
+    };
+    let mut output = format!(
+        "Mesh address: {}\nConfigured peers: {}\nGrant rules: {}\nManagement path: {}\nReconciled: {}",
+        status.ipv4_cgnat.as_deref().unwrap_or("(none)"),
+        status.peer_count,
+        status.rule_count,
+        management_path,
+        if status.compliant { "yes" } else { "no" },
+    );
+    for note in &status.notes {
+        let _ = write!(output, "\n{note}");
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3156,5 +3166,30 @@ mod tests {
         pending.state = zorva_core::DeviceState::Stale;
         pending.results.clear();
         assert!(format_checks_list(&pending).contains("score unavailable"));
+    }
+
+    #[test]
+    fn mesh_status_displays_management_path_states() {
+        let mut status = zorva_core::MeshDataplaneStatus {
+            ipv4_cgnat: Some("100.64.0.10".to_owned()),
+            peer_count: 2,
+            rule_count: 1,
+            compliant: true,
+            management_path: zorva_core::ManagementPathState::Active,
+            notes: Vec::new(),
+        };
+        let active = format_mesh_status(&status);
+        assert!(active.contains("Management path: active"));
+        assert!(active.contains("Reconciled: yes"));
+
+        status.compliant = false;
+        status.management_path = zorva_core::ManagementPathState::Degraded;
+        status.notes = vec!["failed: tunnel timeout".to_owned()];
+        let degraded = format_mesh_status(&status);
+        assert!(degraded.contains("Management path: degraded"));
+        assert!(degraded.contains("failed: tunnel timeout"));
+
+        status.management_path = zorva_core::ManagementPathState::NotConfigured;
+        assert!(format_mesh_status(&status).contains("Management path: not configured"));
     }
 }

@@ -429,6 +429,19 @@ pub fn verify_network_map(
     keyring.verify_raw(&map.key_id, &bytes, &map.signature_b64)
 }
 
+/// Observed status of the private management path over `wg-mdm0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManagementPathState {
+    /// No signed private management bootstrap peer is configured.
+    #[default]
+    NotConfigured,
+    /// The private management peer and path are configured and verified.
+    Active,
+    /// A private management peer is configured, but verification or recovery failed.
+    Degraded,
+}
+
 /// Observed `WireGuard` + `nftables` mesh data-plane status.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeshDataplaneStatus {
@@ -444,6 +457,9 @@ pub struct MeshDataplaneStatus {
     /// Whether `wg-mdm0` and `nftables` grant rules are reconciled cleanly.
     #[serde(default)]
     pub compliant: bool,
+    /// Observed state of the private management path.
+    #[serde(default)]
+    pub management_path: ManagementPathState,
     /// Diagnostic messages.
     #[serde(default)]
     pub notes: Vec<String>,
@@ -612,6 +628,27 @@ mod tests {
             grant
                 .posture
                 .matches_at(&status, &BTreeSet::from([disk_id]), now)
+        );
+    }
+
+    #[test]
+    fn management_path_state_defaults_for_legacy_status_json() {
+        let legacy: MeshDataplaneStatus = serde_json::from_str(
+            r#"{"ipv4_cgnat":"100.64.0.10","peer_count":1,"rule_count":2,"compliant":true,"notes":[]}"#,
+        )
+        .expect("parse legacy mesh status");
+        assert_eq!(legacy.management_path, ManagementPathState::NotConfigured);
+        assert_eq!(
+            serde_json::to_string(&ManagementPathState::Active).unwrap(),
+            "\"active\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ManagementPathState::Degraded).unwrap(),
+            "\"degraded\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ManagementPathState::NotConfigured).unwrap(),
+            "\"not-configured\""
         );
     }
 }

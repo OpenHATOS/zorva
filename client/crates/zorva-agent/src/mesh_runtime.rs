@@ -9,16 +9,23 @@ use axum::{
     extract::{ConnectInfo, State},
     http::StatusCode,
 };
-use zorva_core::{EnrollmentState, MeshCertRequest, MeshCertResponse};
-
-use zorva_core::{ClientCertBundle, DeviceId, MeshRegisterRequest, SignedNetworkMap};
-
-use crate::{ServiceState, device_http_client};
-use zorva_core::MeshDataplaneStatus;
-use zorva_mesh::{
-    apply_network_map, magicdns::MeshDnsAnswers, relay::MeshRelay, remove_owned_interface,
-    wireguard_public_key,
+use zorva_core::{
+    ClientCertBundle, DeviceId, EnrollmentState, ManagementPathState, MeshCertRequest,
+    MeshCertResponse, MeshDataplaneStatus, MeshRegisterRequest, NetworkMapPayload,
+    SignedNetworkMap, enrollment::SignedWireGuardBootstrap,
 };
+use zorva_mesh::{
+    ManagementPeerConfig, apply_network_map_with_management, clear_mesh_firewall_chains,
+    magicdns::MeshDnsAnswers, relay::MeshRelay, remove_owned_interface, wireguard_public_key,
+};
+
+use crate::{ServiceState, device_http_client, enrollment_code};
+
+#[derive(Debug, Clone)]
+struct VerifiedMeshConfig {
+    map: NetworkMapPayload,
+    management: Option<ManagementPeerConfig>,
+}
 
 #[derive(Debug)]
 pub(super) struct MeshRuntime {
@@ -28,6 +35,7 @@ pub(super) struct MeshRuntime {
     key: PathBuf,
     stopped: bool,
     status: MeshDataplaneStatus,
+    last_verified: Option<VerifiedMeshConfig>,
     pub(super) dns: std::sync::Arc<MeshDnsAnswers>,
 }
 
@@ -44,6 +52,7 @@ impl MeshRuntime {
             key: state_path.with_extension("mesh.key"),
             stopped: false,
             status: MeshDataplaneStatus::default(),
+            last_verified: None,
             dns: std::sync::Arc::default(),
         }
     }
@@ -85,11 +94,58 @@ pub(super) async fn attach_dns(
     }
 }
 
+fn observed_management_path(
+    inner: &crate::InnerState,
+    mesh_status: &MeshDataplaneStatus,
+) -> (ManagementPathState, Option<String>) {
+    if inner.pending_bootstrap.is_some() {
+        let note = inner
+            .device
+            .status
+            .facts
+            .get("wireguard_bootstrap")
+            .cloned()
+            .unwrap_or_else(|| "pending: private management handoff".to_owned());
+        return (ManagementPathState::Degraded, Some(note));
+    }
+    if inner.management_bootstrap.is_none() {
+        return (ManagementPathState::NotConfigured, None);
+    }
+    let fact = inner
+        .device
+        .status
+        .facts
+        .get("wireguard_bootstrap")
+        .map(String::as_str);
+    if mesh_status.management_path == ManagementPathState::Degraded {
+        return (ManagementPathState::Degraded, None);
+    }
+    if let Some(detail) = fact {
+        if detail.starts_with("ready:") {
+            return (ManagementPathState::Active, None);
+        }
+        return (ManagementPathState::Degraded, Some(detail.to_owned()));
+    }
+    (
+        ManagementPathState::Degraded,
+        Some("private management path has not been verified".to_owned()),
+    )
+}
+
 pub(super) async fn status(state: &ServiceState) -> MeshDataplaneStatus {
-    match &state.mesh {
+    let mut status = match &state.mesh {
         Some(mesh) => mesh.lock().await.status.clone(),
         None => MeshDataplaneStatus::default(),
+    };
+    let inner = state.inner.read().await;
+    let (management_path, detail) = observed_management_path(&inner, &status);
+    status.management_path = management_path;
+    if let Some(note) = detail
+        && !status.notes.iter().any(|existing| existing == &note)
+    {
+        status.notes.push(note);
     }
+    status
 }
 
 pub(super) async fn configuration_state(
@@ -172,6 +228,9 @@ pub(super) async fn refresh(
     if let Err(error) = sync(state, url, device, cert, &mut mesh).await {
         tracing::warn!(%error, "could not reconcile the mesh");
         mesh.status.compliant = false;
+        if state.inner.read().await.management_bootstrap.is_some() {
+            mesh.status.management_path = ManagementPathState::Degraded;
+        }
         mesh.status.notes = vec![error];
     }
 }
@@ -181,34 +240,190 @@ fn management_bootstrap_present(inner: &crate::InnerState) -> bool {
 }
 
 fn allow_mesh_update(inner: &crate::InnerState) -> Result<(), String> {
-    if management_bootstrap_present(inner) {
-        return Err(
-            "mesh update paused: private management peer cannot yet be preserved".to_owned(),
-        );
+    if inner.isolation_active {
+        return Err("mesh update paused while host isolation is active".to_owned());
+    }
+    if inner.pending_bootstrap.is_some() {
+        return Err("mesh update paused while private management handoff is pending".to_owned());
     }
     Ok(())
 }
 
-async fn sync(
+async fn resolve_verified_management_peer(
     state: &ServiceState,
+    signed: &SignedWireGuardBootstrap,
     url: &str,
     device: DeviceId,
-    cert: &ClientCertBundle,
+    wireguard_public_key: &str,
+) -> Result<ManagementPeerConfig, String> {
+    let ring = state.effective_policy_keyring().await;
+    zorva_core::enrollment::verify_wireguard_bootstrap(&ring, signed)
+        .map_err(|err| format!("saved management bootstrap signature is invalid: {err}"))?;
+    let payload = &signed.payload;
+    if payload.device_id != device {
+        return Err("saved management bootstrap names a different device".to_owned());
+    }
+    if payload.private_management_url.trim_end_matches('/') != url.trim_end_matches('/') {
+        return Err("saved management bootstrap origin does not match sync URL".to_owned());
+    }
+    if payload.device_public_key_b64 != wireguard_public_key {
+        return Err("saved management bootstrap names a different WireGuard key".to_owned());
+    }
+    let last_peer = state.inner.read().await.last_management_peer;
+    let pin = crate::resolve_management_pin(&payload.private_management_url, last_peer)
+        .await
+        .map_err(|err| format!("could not resolve private management endpoint: {err:?}"))?;
+    let config = ManagementPeerConfig {
+        server_public_key_b64: payload.server_public_key_b64.clone(),
+        endpoint: payload.endpoint.clone(),
+        device_address: payload.address.clone(),
+        management_endpoints: pin.addresses,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+#[derive(Debug, Clone)]
+struct MeshApplyInput {
+    key: PathBuf,
+    port: u16,
+    map: NetworkMapPayload,
+    management: Option<ManagementPeerConfig>,
+    bootstrap: Option<SignedWireGuardBootstrap>,
+}
+
+trait MeshApplyBackend: Send + Sync {
+    async fn apply(
+        &self,
+        key: &Path,
+        port: u16,
+        map: &NetworkMapPayload,
+        management: Option<&ManagementPeerConfig>,
+    ) -> Result<MeshDataplaneStatus, String>;
+
+    async fn restore_bootstrap(&self, signed: &SignedWireGuardBootstrap) -> Result<(), String>;
+
+    async fn probe_management(&self, origin: &str) -> Result<(), String>;
+}
+
+struct LiveMeshApplyBackend<'a> {
+    state: &'a ServiceState,
+    cert: &'a ClientCertBundle,
+}
+
+impl MeshApplyBackend for LiveMeshApplyBackend<'_> {
+    async fn apply(
+        &self,
+        key: &Path,
+        port: u16,
+        map: &NetworkMapPayload,
+        management: Option<&ManagementPeerConfig>,
+    ) -> Result<MeshDataplaneStatus, String> {
+        let key = key.to_path_buf();
+        let map = map.clone();
+        let management = management.cloned();
+        tokio::task::spawn_blocking(move || {
+            apply_network_map_with_management(&key, port, &map, management.as_ref())
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+
+    async fn restore_bootstrap(&self, signed: &SignedWireGuardBootstrap) -> Result<(), String> {
+        enrollment_code::apply_signed_bootstrap(self.state, signed).await?;
+        tokio::task::spawn_blocking(clear_mesh_firewall_chains)
+            .await
+            .map_err(|err| err.to_string())??;
+        Ok(())
+    }
+
+    async fn probe_management(&self, origin: &str) -> Result<(), String> {
+        enrollment_code::probe_private_endpoint(self.state, self.cert, origin).await
+    }
+}
+
+async fn apply_and_verify_with_rollback<B: MeshApplyBackend>(
+    backend: &B,
     mesh: &mut MeshRuntime,
-) -> Result<(), String> {
-    allow_mesh_update(&*state.inner.read().await)?;
-    let path = mesh.key.clone();
-    let wireguard_public_key = tokio::task::spawn_blocking(move || wireguard_public_key(&path))
-        .await
-        .map_err(|err| err.to_string())??;
-    let http = device_http_client(state, Some(cert))
-        .await
-        .map_err(|err| err.to_string())?;
-    let endpoint = format!("{url}/api/v1/mesh");
+    input: MeshApplyInput,
+    url: &str,
+) -> Result<MeshDataplaneStatus, String> {
+    let apply_result = backend
+        .apply(
+            &input.key,
+            input.port,
+            &input.map,
+            input.management.as_ref(),
+        )
+        .await;
+    let status = match apply_result {
+        Ok(status) => status,
+        Err(error) => {
+            rollback_after_failure(backend, mesh, &input, &error).await;
+            return Err(error);
+        }
+    };
+
+    if input.management.is_some()
+        && let Err(probe_error) = backend.probe_management(url).await
+    {
+        let reason =
+            format!("private management path verification failed after mesh update: {probe_error}");
+        rollback_after_failure(backend, mesh, &input, &reason).await;
+        return Err(reason);
+    }
+
+    mesh.last_verified = Some(VerifiedMeshConfig {
+        map: input.map,
+        management: input.management,
+    });
+    Ok(status)
+}
+
+async fn rollback_after_failure<B: MeshApplyBackend>(
+    backend: &B,
+    mesh: &mut MeshRuntime,
+    input: &MeshApplyInput,
+    reason: &str,
+) {
+    let rollback = if let Some(previous) = mesh.last_verified.clone() {
+        backend
+            .apply(
+                &input.key,
+                input.port,
+                &previous.map,
+                previous.management.as_ref(),
+            )
+            .await
+            .map(|_| ())
+    } else if let Some(signed) = &input.bootstrap {
+        backend.restore_bootstrap(signed).await
+    } else {
+        Ok(())
+    };
+    if let Err(rollback_error) = rollback {
+        tracing::warn!(
+            %reason,
+            %rollback_error,
+            "could not restore previous verified mesh configuration"
+        );
+    } else if input.bootstrap.is_some() || mesh.last_verified.is_some() {
+        tracing::warn!(%reason, "rolled back to previous verified mesh configuration");
+    }
+}
+
+async fn fetch_verified_network_map(
+    state: &ServiceState,
+    http: &reqwest::Client,
+    endpoint: &str,
+    device: DeviceId,
+    wireguard_public_key: &str,
+    mesh_endpoint: SocketAddr,
+) -> Result<SignedNetworkMap, String> {
     let request = MeshRegisterRequest {
         device_id: device,
-        wireguard_pubkey: wireguard_public_key.clone(),
-        endpoints: vec![mesh.endpoint.to_string()],
+        wireguard_pubkey: wireguard_public_key.to_owned(),
+        endpoints: vec![mesh_endpoint.to_string()],
         advertised_subnets: Vec::new(),
         magic_dns_label: None,
     };
@@ -218,7 +433,7 @@ async fn sync(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|err| err.to_string())?;
-    let mut map: SignedNetworkMap = http
+    let map: SignedNetworkMap = http
         .get(format!("{endpoint}/map/{device}"))
         .send()
         .await
@@ -238,6 +453,46 @@ async fn sync(
         .self_node
         .validate()
         .map_err(|err| err.to_string())?;
+    Ok(map)
+}
+
+async fn sync(
+    state: &ServiceState,
+    url: &str,
+    device: DeviceId,
+    cert: &ClientCertBundle,
+    mesh: &mut MeshRuntime,
+) -> Result<(), String> {
+    let saved_bootstrap = {
+        let guard = state.inner.read().await;
+        allow_mesh_update(&guard)?;
+        guard.management_bootstrap.clone()
+    };
+    let path = mesh.key.clone();
+    let wireguard_public_key = tokio::task::spawn_blocking(move || wireguard_public_key(&path))
+        .await
+        .map_err(|err| err.to_string())??;
+    let management_peer = match &saved_bootstrap {
+        Some(signed) => Some(
+            resolve_verified_management_peer(state, signed, url, device, &wireguard_public_key)
+                .await?,
+        ),
+        None => None,
+    };
+
+    let http = device_http_client(state, Some(cert))
+        .await
+        .map_err(|err| err.to_string())?;
+    let endpoint = format!("{url}/api/v1/mesh");
+    let mut map = fetch_verified_network_map(
+        state,
+        &http,
+        &endpoint,
+        device,
+        &wireguard_public_key,
+        mesh.endpoint,
+    )
+    .await?;
 
     let bridge = if let Some(origin) = &mesh.relay_url {
         let relay = crate::management_http_builder(state.management_ca.as_ref())
@@ -261,34 +516,53 @@ async fn sync(
         None
     };
 
-    let current = state.inner.read().await;
-    if current.api_url.as_deref() != Some(url)
-        || current.device.id != device
-        || current.client_cert.is_none()
-        || current.device.enrollment != zorva_core::EnrollmentState::Enrolled
     {
-        return Err("enrollment changed before the mesh map could be applied".to_owned());
+        let current = state.inner.read().await;
+        if current.api_url.as_deref() != Some(url)
+            || current.device.id != device
+            || current.client_cert.is_none()
+            || current.device.enrollment != EnrollmentState::Enrolled
+            || current.management_bootstrap != saved_bootstrap
+        {
+            return Err("enrollment changed before the mesh map could be applied".to_owned());
+        }
+        allow_mesh_update(&current)?;
     }
-    allow_mesh_update(&current)?;
-    let key = mesh.key.clone();
-    let port = mesh.endpoint.port();
+
     let records = std::mem::take(&mut map.payload.dns_records);
-    let applied = tokio::task::spawn_blocking(move || apply_network_map(&key, port, &map.payload))
-        .await
-        .map_err(|err| err.to_string())?;
-    drop(current);
+    let backend = LiveMeshApplyBackend { state, cert };
+    let input = MeshApplyInput {
+        key: mesh.key.clone(),
+        port: mesh.endpoint.port(),
+        map: map.payload,
+        management: management_peer,
+        bootstrap: saved_bootstrap.clone(),
+    };
+    let applied = apply_and_verify_with_rollback(&backend, mesh, input, url).await;
     match applied {
         Ok(status) => {
             mesh.status = status;
             mesh.relay = bridge;
             mesh.dns.replace(&records);
+            if saved_bootstrap.is_some() {
+                let mut guard = state.inner.write().await;
+                if guard.management_bootstrap == saved_bootstrap {
+                    guard
+                        .device
+                        .status
+                        .facts
+                        .insert("wireguard_bootstrap".to_owned(), format!("ready: {url}"));
+                }
+            }
+            Ok(())
         }
         Err(err) => {
-            mesh.dns.replace(&[]);
-            return Err(err);
+            if mesh.last_verified.is_none() {
+                mesh.dns.replace(&[]);
+            }
+            Err(err)
         }
     }
-    Ok(())
 }
 
 pub(super) async fn clear(state: &ServiceState, stop: bool) {
@@ -304,6 +578,7 @@ pub(super) async fn clear(state: &ServiceState, stop: bool) {
     {
         return;
     }
+    mesh.last_verified = None;
     match tokio::task::spawn_blocking(remove_owned_interface).await {
         Ok(Ok(())) => mesh.status = MeshDataplaneStatus::default(),
         Ok(Err(error)) => tracing::warn!(%error, "could not remove mesh interface"),
@@ -315,20 +590,132 @@ pub(super) async fn clear(state: &ServiceState, stop: bool) {
 mod tests {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Mutex};
+    use zorva_core::{CompiledPacketRule, MeshNodeConfig};
+
+    fn sample_map(device: DeviceId, self_ip: Ipv4Addr, peer_ip: Ipv4Addr) -> NetworkMapPayload {
+        NetworkMapPayload {
+            self_node: MeshNodeConfig {
+                device_id: device,
+                ipv4_cgnat: self_ip,
+                ipv6_ula: None,
+                wireguard_pubkey: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
+                endpoints: Vec::new(),
+                advertised_subnets: Vec::new(),
+                magic_dns_label: "ws-01".to_owned(),
+            },
+            peers: vec![MeshNodeConfig {
+                device_id: DeviceId::new(),
+                ipv4_cgnat: peer_ip,
+                ipv6_ula: None,
+                wireguard_pubkey: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".to_owned(),
+                endpoints: vec!["203.0.113.20:51820".to_owned()],
+                advertised_subnets: Vec::new(),
+                magic_dns_label: "gw-01".to_owned(),
+            }],
+            dns_records: Vec::new(),
+            ingress_rules: Vec::new(),
+            packet_rules: vec![CompiledPacketRule {
+                grant_id: "g-1".to_owned(),
+                destination: peer_ip.to_string(),
+                ports: vec!["tcp:443".to_owned()],
+            }],
+            compiled_at: chrono::Utc::now(),
+        }
+    }
+
+    fn sample_management_peer(server_key: &str, endpoint: &str) -> ManagementPeerConfig {
+        ManagementPeerConfig {
+            server_public_key_b64: server_key.to_owned(),
+            endpoint: endpoint.to_owned(),
+            device_address: "100.64.0.2/32".to_owned(),
+            management_endpoints: vec!["100.64.0.1:443".parse().unwrap()],
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeMeshBackend {
+        applied_peers: Mutex<Vec<Option<String>>>,
+        bootstrap_restores: Mutex<usize>,
+        fail_next_probe: Mutex<bool>,
+    }
+
+    impl MeshApplyBackend for Arc<FakeMeshBackend> {
+        fn apply(
+            &self,
+            _key: &Path,
+            _port: u16,
+            map: &NetworkMapPayload,
+            management: Option<&ManagementPeerConfig>,
+        ) -> impl std::future::Future<Output = Result<MeshDataplaneStatus, String>> {
+            self.applied_peers
+                .lock()
+                .unwrap()
+                .push(management.map(|m| m.server_public_key_b64.clone()));
+            std::future::ready(Ok(MeshDataplaneStatus {
+                ipv4_cgnat: Some(map.self_node.ipv4_cgnat.to_string()),
+                peer_count: u32::try_from(map.peers.len() + usize::from(management.is_some()))
+                    .unwrap_or(u32::MAX),
+                rule_count: u32::try_from(map.packet_rules.len()).unwrap_or(u32::MAX),
+                compliant: true,
+                management_path: if management.is_some() {
+                    ManagementPathState::Active
+                } else {
+                    ManagementPathState::NotConfigured
+                },
+                notes: Vec::new(),
+            }))
+        }
+
+        fn restore_bootstrap(
+            &self,
+            _signed: &SignedWireGuardBootstrap,
+        ) -> impl std::future::Future<Output = Result<(), String>> {
+            *self.bootstrap_restores.lock().unwrap() += 1;
+            std::future::ready(Ok(()))
+        }
+
+        fn probe_management(
+            &self,
+            _origin: &str,
+        ) -> impl std::future::Future<Output = Result<(), String>> {
+            let mut fail = self.fail_next_probe.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return std::future::ready(Err("private /readyz unreachable".to_owned()));
+            }
+            std::future::ready(Ok(()))
+        }
+    }
 
     #[tokio::test]
-    async fn bootstrap_blocks_mesh_update() {
+    async fn pending_bootstrap_and_isolation_pause_mesh_updates_while_verified_bootstrap_is_allowed()
+     {
         let state = ServiceState::new(&crate::ServiceConfig::default());
         let mut inner = state.inner.write().await;
         assert!(allow_mesh_update(&inner).is_ok());
+
+        // Verified management bootstrap is now allowed to run mesh updates (preserving the peer).
         inner.management_bootstrap = Some(crate::tests::test_signed_bootstrap(inner.device.id));
+        assert!(allow_mesh_update(&inner).is_ok());
+
+        // Active host isolation pauses mesh updates.
+        inner.isolation_active = true;
         assert!(
             allow_mesh_update(&inner)
                 .unwrap_err()
-                .contains("private management peer")
+                .contains("host isolation")
         );
+        inner.isolation_active = false;
+
+        // Pending (uncompleted) bootstrap handoff still pauses mesh updates.
         inner.pending_bootstrap = inner.management_bootstrap.take();
-        assert!(allow_mesh_update(&inner).is_err());
+        assert!(
+            allow_mesh_update(&inner)
+                .unwrap_err()
+                .contains("handoff is pending")
+        );
         let device = inner.device.id;
         drop(inner);
         let ca = zorva_core::DeviceCa::generate().unwrap();
@@ -342,11 +729,147 @@ mod tests {
         let error = sync(&state, "https://127.0.0.1", device, &cert, &mut mesh)
             .await
             .unwrap_err();
-        assert!(error.contains("private management peer"));
+        assert!(error.contains("handoff is pending"));
         assert!(!mesh.key.exists());
-        let mut inner = state.inner.write().await;
-        inner.pending_bootstrap = None;
-        assert!(allow_mesh_update(&inner).is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_management_probe_rolls_back_to_previous_verified_peer_or_bootstrap() {
+        let device = DeviceId::new();
+        let key_dir =
+            std::env::temp_dir().join(format!("zorva-mesh-rollback-{}", uuid::Uuid::new_v4()));
+        let mut mesh = MeshRuntime::new("127.0.0.1:51820".parse().unwrap(), &key_dir, None);
+        let backend = Arc::new(FakeMeshBackend::default());
+        let bootstrap = crate::tests::test_signed_bootstrap(device);
+
+        let key = mesh.key.clone();
+        // First attempt with no previous mesh config fails probe -> rolls back to bootstrap peer.
+        *backend.fail_next_probe.lock().unwrap() = true;
+        let first_mgmt = sample_management_peer(
+            "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
+            "203.0.113.5:51820",
+        );
+        let err = apply_and_verify_with_rollback(
+            &backend,
+            &mut mesh,
+            MeshApplyInput {
+                key: key.clone(),
+                port: 51820,
+                map: sample_map(
+                    device,
+                    Ipv4Addr::new(100, 64, 0, 2),
+                    Ipv4Addr::new(100, 64, 0, 20),
+                ),
+                management: Some(first_mgmt.clone()),
+                bootstrap: Some(bootstrap.clone()),
+            },
+            "https://100.64.0.1",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("verification failed"));
+        assert_eq!(*backend.bootstrap_restores.lock().unwrap(), 1);
+        assert!(mesh.last_verified.is_none());
+
+        // Second attempt succeeds -> commits last_verified with first_mgmt.
+        let ok_status = apply_and_verify_with_rollback(
+            &backend,
+            &mut mesh,
+            MeshApplyInput {
+                key: key.clone(),
+                port: 51820,
+                map: sample_map(
+                    device,
+                    Ipv4Addr::new(100, 64, 0, 2),
+                    Ipv4Addr::new(100, 64, 0, 20),
+                ),
+                management: Some(first_mgmt.clone()),
+                bootstrap: Some(bootstrap.clone()),
+            },
+            "https://100.64.0.1",
+        )
+        .await
+        .expect("verified apply");
+        assert_eq!(ok_status.management_path, ManagementPathState::Active);
+        assert!(mesh.last_verified.is_some());
+
+        // Replacement management peer fails probe -> rolls back to previous verified first_mgmt!
+        *backend.fail_next_probe.lock().unwrap() = true;
+        let replacement_mgmt = sample_management_peer(
+            "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+            "203.0.113.9:51820",
+        );
+        let err = apply_and_verify_with_rollback(
+            &backend,
+            &mut mesh,
+            MeshApplyInput {
+                key,
+                port: 51820,
+                map: sample_map(
+                    device,
+                    Ipv4Addr::new(100, 64, 0, 2),
+                    Ipv4Addr::new(100, 64, 0, 21),
+                ),
+                management: Some(replacement_mgmt),
+                bootstrap: Some(bootstrap),
+            },
+            "https://100.64.0.1",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("verification failed"));
+        let applied = backend.applied_peers.lock().unwrap();
+        // Last applied key must be the rolled-back first_mgmt key.
+        assert_eq!(
+            applied.last().and_then(|k| k.as_deref()),
+            Some(first_mgmt.server_public_key_b64.as_str())
+        );
+        // last_verified still holds the original verified management peer.
+        assert_eq!(
+            mesh.last_verified
+                .as_ref()
+                .and_then(|v| v.management.as_ref())
+                .map(|m| m.server_public_key_b64.as_str()),
+            Some(first_mgmt.server_public_key_b64.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn local_mesh_status_reports_not_configured_active_and_degraded_management_path() {
+        let state = ServiceState::new(&crate::ServiceConfig::default());
+        assert_eq!(
+            status(&state).await.management_path,
+            ManagementPathState::NotConfigured
+        );
+
+        {
+            let mut inner = state.inner.write().await;
+            inner.management_bootstrap = Some(crate::tests::test_signed_bootstrap(inner.device.id));
+            inner.device.status.facts.insert(
+                "wireguard_bootstrap".to_owned(),
+                "ready: https://100.64.0.1".to_owned(),
+            );
+        }
+        assert_eq!(
+            status(&state).await.management_path,
+            ManagementPathState::Active
+        );
+
+        {
+            let mut inner = state.inner.write().await;
+            inner.device.status.facts.insert(
+                "wireguard_bootstrap".to_owned(),
+                "failed: tunnel timeout".to_owned(),
+            );
+        }
+        let degraded = status(&state).await;
+        assert_eq!(degraded.management_path, ManagementPathState::Degraded);
+        assert!(
+            degraded
+                .notes
+                .iter()
+                .any(|note| note.contains("tunnel timeout"))
+        );
     }
 
     #[tokio::test]
