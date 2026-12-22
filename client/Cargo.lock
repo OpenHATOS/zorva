@@ -5963,6 +5963,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zorva-script"
+version = "0.2.0"
+
+[[package]]
 name = "zruntime"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

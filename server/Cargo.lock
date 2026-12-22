@@ -4175,6 +4175,7 @@ dependencies = [
  "tokio",
  "tokio-vsock",
  "uuid",
+ "zorva-script",
 ]
 
 [[package]]
@@ -4208,6 +4209,10 @@ dependencies = [
  "tracing-subscriber",
  "zorva-core",
 ]
+
+[[package]]
+name = "zorva-script"
+version = "0.2.0"
 
 [[package]]
 name = "zorva-server"

@@ -30,6 +30,7 @@ undocumented_unsafe_blocks = "warn"
 [workspace.dependencies]
 # Internal workspace crates
 zorva-core = { version = "0.2.0", path = "../client/crates/zorva-core" }
+zorva-script = { version = "0.2.0", path = "../client/crates/zorva-script" }
 
 # Async & HTTP
 axum = "0.8"
