@@ -5,15 +5,14 @@ of security problems seriously and thank everyone who sends one.
 
 ## Supported versions
 
-Zorva has no release yet. Until the first release, only the latest commit
-on `main` gets security fixes.
+Security fixes are made to the latest commit on `main`. The support policy
+for published releases has not yet been specified.
 
 | Version | Supported |
 |---------|-----------|
 | `main` (latest commit) | Yes |
+| Published releases | Not yet specified |
 | Earlier commits | No |
-
-This table will change when the first release is published.
 
 ## Report a vulnerability
 

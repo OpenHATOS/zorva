@@ -170,7 +170,10 @@ Keep the private key readable only by root. Systemd passes the credential
 files to the API process.
 
 The RPM installs `zorva-server` and `zorva-relay`. The old executable names
-remain available for existing scripts. Run `sudo systemctl enable --now mdm-api`
+stay available for existing scripts. The RPM does not install or start
+OpenObserve. See [RPM server installations](../telemetry/#rpm-server-installations)
+for the telemetry settings.
+Use `sudo systemctl enable --now mdm-api`
 to start the server. Verify that
 the HTTPS `/readyz` endpoint returns `ready`. Removing the RPM stops the
 API and retains its configuration and PostgreSQL database.
@@ -425,6 +428,10 @@ The second command extracts server keys to a separate private file. Use
 those values to configure the recovered server. Keep the TLS certificate,
 its private key, and the rest of the server configuration in a separate
 backup. Keep the recovered key file private.
+
+The `zorva-server backup` command saves PostgreSQL and the server keys. It does
+not include OpenObserve telemetry data. Use a different procedure for the
+OpenObserve data volume.
 
 ## Verify a Fedora release candidate
 
