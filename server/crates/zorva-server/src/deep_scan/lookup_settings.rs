@@ -77,7 +77,8 @@ pub(crate) struct PutLookupSettingsSchema {
     circl: bool,
     /// Needs a key.
     malware_bazaar: bool,
-    /// New key. Without a value, or with an empty value, the stored key stays.
+    /// New key. Without a value, or with an empty value, the stored key stays. When the source
+    /// is off, the server removes the key.
     malware_bazaar_key: Option<String>,
 }
 
@@ -147,23 +148,24 @@ async fn save(store: &DeviceStore, settings: &StoredLookups) -> Result<(), ApiEr
 impl AppState {
     /// Returns the public sources that are on. The stored settings are read each time.
     ///
+    /// If the key cannot be decrypted, all sources are off. The files then go to the analysis,
+    /// and CIRCL alone does not allow a file.
+    ///
     /// # Errors
     ///
-    /// Returns [`ApiError::Internal`] when the store fails or the key cannot be decrypted.
+    /// Returns [`ApiError::Internal`] when the store fails.
     pub(super) async fn lookup_config(&self) -> Result<LookupConfig, ApiError> {
         let stored = load(&self.store).await?;
-        let bazaar_key = stored
-            .sealed_key
-            .filter(|_| stored.malware_bazaar)
-            .map(|sealed| {
-                open_recovery_key(&self.escrow_master_key, KEY_CONTEXT, &sealed).map_err(|_| {
-                    tracing::error!(
-                        "cannot decrypt the MalwareBazaar key: was the escrow key changed?"
-                    );
-                    ApiError::Internal
-                })
-            })
-            .transpose()?;
+        let sealed = stored.sealed_key.filter(|_| stored.malware_bazaar);
+        let Ok(bazaar_key) = sealed
+            .map(|sealed| open_recovery_key(&self.escrow_master_key, KEY_CONTEXT, &sealed))
+            .transpose()
+        else {
+            tracing::error!(
+                "cannot decrypt the MalwareBazaar key, so the server asks no public source: was the escrow key changed?"
+            );
+            return Ok(LookupConfig::default());
+        };
         Ok(LookupConfig {
             circl: stored.circl,
             bazaar_key,
@@ -239,7 +241,7 @@ pub(crate) async fn put_lookup_settings(
     let new = StoredLookups {
         circl: request.circl,
         malware_bazaar: request.malware_bazaar,
-        sealed_key,
+        sealed_key: sealed_key.filter(|_| request.malware_bazaar),
         updated_by: Some(session.user.email.clone()),
         updated_at: Some(Utc::now()),
     };
@@ -251,7 +253,7 @@ pub(crate) async fn put_lookup_settings(
         text(new.circl),
         text(old.malware_bazaar),
         text(new.malware_bazaar),
-        new_key.is_some()
+        new.sealed_key != old.sealed_key
     );
     admin_auth::require_admin_audit(
         &state.store,

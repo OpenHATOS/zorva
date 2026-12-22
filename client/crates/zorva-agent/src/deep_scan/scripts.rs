@@ -15,7 +15,7 @@ use chrono::{Duration, Utc};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, Semaphore};
 use tower_http::timeout::TimeoutLayer;
-use zorva_core::deep_scan::{ListKind, Sha256Hex, SubmissionSource, VerdictResponse};
+use zorva_core::deep_scan::{ListKind, ListSource, Sha256Hex, SubmissionSource, VerdictResponse};
 use zorva_ipc::scripts::{
     MAX_SCRIPT_BYTES, ScriptAnswer, ScriptCheck, ScriptList, ScriptQuery, ScriptSubmission,
 };
@@ -85,6 +85,9 @@ async fn check(
                     .cloned()
             })
     };
+    // A public source says only that a script is common. That is no reason to start it.
+    let entry = entry
+        .filter(|entry| !(entry.source == ListSource::Lookup && entry.kind == ListKind::Allow));
     // The last known policy applies also while the server is not available.
     let policy = state.inner.read().await.device.spec.deep_scan.clone();
     let policy = policy.unwrap_or_default();

@@ -232,8 +232,9 @@ These rules always apply:
 ## Ask public hash sources
 
 This function is optional, and it is off by default. When you turn it on, the
-server asks public sources about the hash of a file before a device sends the
-file. If a source knows the file, the device does not send it.
+server asks public sources about the hash of a file when a device reports the
+file. If a source knows the file, the device frequently does not send it. The
+server also asks when the policy is `ask_admin`, before you request the file.
 
 | Source | Effect of a hit | Key |
 |---|---|---|
@@ -263,17 +264,27 @@ These rules apply:
 
 - An entry from a public source ends after 30 days. The
   [hash lists](/zorva/admin/hash-lists/) show it as `Public hash source`.
-- An entry of an administrator comes first. A result of your analysis service
-  replaces the entry.
+- An entry of an administrator comes first. The server then does not ask the
+  sources. A result of your analysis service replaces the entry.
+- If you remove an entry, the next report of the file can add it again. To
+  decide for a file, add your own entry.
 - For a file in quarantine, the server ignores an `allow` from a public source.
   A local scan found something in this file.
+- For a script of `zorva-cli run-script`, the server asks only MalwareBazaar. An
+  `allow` entry from a public source is not a clean verdict for a script.
+- If the policy is `ask_admin`, the file stays in the list of waiting files, also
+  when MalwareBazaar knows it.
 - The server does not ask the sources when an administrator submits a file or
   requests a file from a device. The analysis then always occurs.
 - The server waits no more than 5 seconds. If a source that is on does not
   answer, the server makes no `allow` entry, and the device sends the file. The
   server log shows the reason.
+- The server asks about no more than 60 hashes in one hour for each device. An
+  organization has no more than 10,000 entries from public sources. Above these
+  limits, the device sends the file for an analysis.
 - If you turn a source off, its entries stay until they end. You can remove them
-  from the hash lists.
+  from the hash lists. If you turn MalwareBazaar off, the server also removes the
+  key.
 
 A public source can be wrong. An `allow` entry says only that the file is
 common. Attackers also use common programs.

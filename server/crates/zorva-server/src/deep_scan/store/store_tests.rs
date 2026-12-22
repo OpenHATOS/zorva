@@ -54,6 +54,8 @@ scenarios!(
     a_lookup_entry_expires_after_30_days,
     a_result_replaces_a_lookup_entry,
     each_tenant_gets_its_own_lookup_entry,
+    a_late_answer_does_not_change_a_result,
+    lookup_entries_have_their_own_limit,
 );
 
 fn microseconds(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -770,13 +772,34 @@ impl Env {
             kind,
             note: "from a source".into(),
         };
-        add_lookup_entry(&self.store, tenant, sha256, &hit, self.now)
+        let stored = add_lookup_entry(&self.store, tenant, sha256, &hit, self.now).await;
+        assert!(matches!(stored, Ok(_) | Err(ApiError::Conflict(_))));
+    }
+
+    /// Adds the entries of the hashes 1 to `count`.
+    async fn fill_lookups(&self, tenant: Uuid, count: u32) {
+        if let DeviceStore::Postgres(pool) = &self.store {
+            sqlx::query(
+                "INSERT INTO hash_list_entries (tenant_id, sha256, source, kind, expires_at, created_at)
+                 SELECT $1, lpad(to_hex(n), 64, '0'), 'lookup', 'allow', $2, $3 FROM generate_series(1, $4) n",
+            )
+            .bind(tenant)
+            .bind(self.now + Duration::days(30))
+            .bind(self.now)
+            .bind(i32::try_from(count).unwrap())
+            .execute(pool)
             .await
             .unwrap();
+        } else {
+            for n in 1..=count {
+                self.looked_up(tenant, &hash(n.into()), ListKind::Allow)
+                    .await;
+            }
+        }
     }
 
     async fn lookup_kind(&self, tenant: Uuid, sha256: &Sha256Hex) -> Option<ListKind> {
-        lookup_kind(&self.store, tenant, sha256, self.now)
+        entry_kind(&self.store, tenant, sha256, ListSource::Lookup, self.now)
             .await
             .unwrap()
     }
@@ -796,7 +819,9 @@ async fn a_lookup_entry_expires_after_30_days(env: Env) {
         (end - Duration::seconds(1), Some(ListKind::Allow)),
         (end, None),
     ] {
-        let found = lookup_kind(&env.store, tenant, &hash(1), at).await.unwrap();
+        let found = entry_kind(&env.store, tenant, &hash(1), ListSource::Lookup, at)
+            .await
+            .unwrap();
         assert_eq!(found, kind);
     }
     // An entry of an administrator is not an answer of a source.
@@ -826,12 +851,47 @@ async fn a_result_replaces_a_lookup_entry(env: Env) {
             "{kind:?} {verdict:?}"
         );
         // An administrator decides for each verdict.
-        env.looked_up(tenant, &hash(1), Deny).await;
         env.change(tenant, &hash(1), Verdict::Suspicious)
             .await
             .unwrap();
         assert_eq!(env.lookup_kind(tenant, &hash(1)).await, None);
     }
+}
+
+/// The answer of a source can come after the report.
+async fn a_late_answer_does_not_change_a_result(env: Env) {
+    let tenant = env.tenant().await;
+    env.analysed(tenant, &hash(1), Verdict::Clean).await;
+    env.looked_up(tenant, &hash(1), ListKind::Deny).await;
+    assert_eq!(env.lookup_kind(tenant, &hash(1)).await, None);
+}
+
+/// Devices must not fill the list, because administrators and reports need it.
+async fn lookup_entries_have_their_own_limit(env: Env) {
+    let tenant = env.tenant().await;
+    env.fill_lookups(tenant, 10_000).await;
+    let new = hash(20_000);
+    env.looked_up(tenant, &new, ListKind::Deny).await;
+    assert_eq!(env.lookup_kind(tenant, &new).await, None);
+    // An entry that is in the list can change.
+    env.looked_up(tenant, &hash(1), ListKind::Deny).await;
+    assert_eq!(
+        env.lookup_kind(tenant, &hash(1)).await,
+        Some(ListKind::Deny)
+    );
+    // Expired entries make room.
+    let later = env.now + Duration::days(31);
+    let hit = Hit {
+        kind: ListKind::Deny,
+        note: String::new(),
+    };
+    add_lookup_entry(&env.store, tenant, &new, &hit, later)
+        .await
+        .unwrap();
+    let found = entry_kind(&env.store, tenant, &new, ListSource::Lookup, later)
+        .await
+        .unwrap();
+    assert_eq!(found, Some(ListKind::Deny));
 }
 
 async fn each_tenant_gets_its_own_lookup_entry(env: Env) {

@@ -71,8 +71,8 @@ Zorva encrypts the file on your device. Only the analysis system of your
 organization can read it.
 
 Your administrator can also turn on public hash sources. Then the hash of the
-file goes to CIRCL hashlookup or MalwareBazaar before an upload. The file, its
-path and the name of your device do not go there.
+file goes to CIRCL hashlookup or MalwareBazaar, also when your device does not
+send the file. The file, its path and the name of your device do not go there.
 
 Your administrator can also get an opinion from AI. Then a part of the analysis
 report goes to an outside service. The file itself does not go there. The part

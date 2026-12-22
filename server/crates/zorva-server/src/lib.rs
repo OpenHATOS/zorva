@@ -226,6 +226,7 @@ pub struct AppState {
     browser_telemetry: Arc<telemetry::browser::BrowserTelemetryState>,
     deep_scan: Option<Arc<deep_scan::config::DeepScanConfig>>,
     lookup_addresses: Arc<deep_scan::lookup::Addresses>,
+    lookup_limits: Arc<deep_scan::lookup::DeviceLimits>,
     command_hub: Arc<commands::CommandStreamHub>,
 }
 
@@ -492,6 +493,7 @@ impl AppState {
             browser_telemetry: Arc::default(),
             deep_scan: None,
             lookup_addresses: Arc::default(),
+            lookup_limits: Arc::default(),
             command_hub: Arc::default(),
         }
     }
@@ -555,6 +557,7 @@ impl AppState {
             browser_telemetry: Arc::default(),
             deep_scan: None,
             lookup_addresses: Arc::default(),
+            lookup_limits: Arc::default(),
             command_hub: Arc::default(),
         })
     }

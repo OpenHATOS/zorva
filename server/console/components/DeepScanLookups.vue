@@ -48,8 +48,9 @@ onMounted(load)
   <section aria-labelledby="deep-scan-lookups-title">
     <h3 id="deep-scan-lookups-title">Public hash sources</h3>
     <p>
-      Before a device sends a file, the server can ask public sources about the hash of the file. If a source knows the
-      file, no upload is necessary. The hashes of files from all organizations on this server then go to that source.
+      When a device reports a file, the server can ask public sources about the hash of the file. This also occurs when
+      the device waits for a request before it sends the file. If a source knows the file, an upload is frequently not
+      necessary. The hashes of files from all organizations on this server then go to that source.
       The file, the device and the path do not.
     </p>
     <form v-if="current" @submit.prevent="save">
@@ -58,9 +59,12 @@ onMounted(load)
         <label class="check"><input v-model="form.circl" type="checkbox"> CIRCL hashlookup (known files)</label>
         <label class="check"><input v-model="form.malware_bazaar" type="checkbox"> MalwareBazaar (malware)</label>
         <label>MalwareBazaar key
-          <input v-model="key" type="password" autocomplete="new-password" :required="form.malware_bazaar && !current.has_key" :placeholder="current.has_key ? 'Stored. Leave empty to keep it.' : ''">
+          <input v-model="key" type="password" autocomplete="new-password" :required="form.malware_bazaar && !current.has_key" :disabled="!form.malware_bazaar" :placeholder="current.has_key ? 'Stored. Leave empty to keep it.' : ''">
         </label>
-        <p class="muted">The key is free at abuse.ch. Commercial use can need a subscription.</p>
+        <p class="muted">
+          The key is free at abuse.ch. Commercial use can need a subscription. If you turn MalwareBazaar off, the server
+          removes the key.
+        </p>
         <div><button type="submit">{{ busy ? 'Saving…' : 'Save hash sources' }}</button></div>
       </fieldset>
     </form>

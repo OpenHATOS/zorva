@@ -25,8 +25,8 @@ use crate::{ApiError, DeviceStore};
 const MAX_DOWNLOADS: usize = 20;
 
 pub(crate) use lists::{
-    ListedEntry, VerdictChange, VerdictOverride, add_lookup_entry, delete_entry, list_document,
-    list_entries, list_version, lookup_kind, override_verdict, put_entry,
+    ListedEntry, VerdictChange, VerdictOverride, add_lookup_entry, delete_entry, entry_kind,
+    list_document, list_entries, list_version, override_verdict, put_entry,
 };
 pub(crate) use memory::DeepScanMemory;
 pub(crate) use requests::{

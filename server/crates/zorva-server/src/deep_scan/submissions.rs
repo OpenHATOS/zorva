@@ -14,8 +14,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use uuid::Uuid;
 use zorva_core::deep_scan::{
-    DeepScanError, DeviceSubmission, DeviceUploaded, ListKind, PRESIGN_TTL_SECS, Sha256Hex,
-    SubmissionRequest, SubmissionResponse, SubmissionSource, UploadedResponse, Verdict,
+    DeepScanError, DeviceSubmission, DeviceUploaded, ListKind, ListSource, PRESIGN_TTL_SECS,
+    Sha256Hex, SubmissionRequest, SubmissionResponse, SubmissionSource, UploadedResponse, Verdict,
     VerdictResponse,
 };
 use zorva_core::{AdminSessionInfo, DeviceId};
@@ -213,8 +213,10 @@ async fn submit(
         ));
     }
     let now = Utc::now();
-    if matches!(submitter, Submitter::Device(_))
-        && let Some(verdict) = public_verdict(state, tenant, request, now).await?
+    if let Submitter::Device(device) = submitter
+        && let Some(verdict) = public_verdict(state, tenant, *device, request, now).await?
+        // Without an upload, the file stays in the list for the administrator.
+        && request.encrypted_object().is_some()
     {
         return Ok(SubmissionResponse::Known {
             submission_id: Uuid::new_v4(),
@@ -268,11 +270,13 @@ fn verdict_from(kind: ListKind) -> Verdict {
 
 /// Returns what a public source knows about a file, if that is sufficient without an analysis.
 ///
-/// A result of the tenant and a request of an administrator come first. An `allow` of a public
-/// source does not remove the result of a local scan, so it has no effect for the quarantine.
+/// A result of the tenant, and an entry or a request of an administrator, come first. An `allow`
+/// of a public source says only that a file is common. It does not remove the result of a local
+/// scan, and it is not sufficient to start a script.
 async fn public_verdict(
     state: &AppState,
     tenant: Uuid,
+    device: DeviceId,
     request: &SubmissionRequest,
     now: DateTime<Utc>,
 ) -> Result<Option<Verdict>, ApiError> {
@@ -281,21 +285,36 @@ async fn public_verdict(
         .await?
         .is_some()
         || store::is_requested(&state.store, tenant, sha256).await?
+        || store::entry_kind(&state.store, tenant, sha256, ListSource::Admin, now)
+            .await?
+            .is_some()
     {
         return Ok(None);
     }
-    let allow_permitted = request.source != SubmissionSource::Quarantine;
-    let stored = store::lookup_kind(&state.store, tenant, sha256, now).await?;
+    let allow_permitted = !matches!(
+        request.source,
+        SubmissionSource::Quarantine | SubmissionSource::Script
+    );
+    let stored = store::entry_kind(&state.store, tenant, sha256, ListSource::Lookup, now).await?;
     if let Some(kind) = stored.filter(|kind| allow_permitted || *kind == ListKind::Deny) {
         return Ok(Some(verdict_from(kind)));
     }
     let config = state.lookup_config().await?;
+    if !config.is_on() {
+        return Ok(None);
+    }
+    if !state.lookup_limits.take(device, now) {
+        tracing::warn!(%tenant, %device, "too many hashes from one device, so the server asks no public source");
+        return Ok(None);
+    }
     let addresses = &state.lookup_addresses;
     let Some(hit) = lookup(addresses, &config, sha256, allow_permitted).await else {
         return Ok(None);
     };
     match store::add_lookup_entry(&state.store, tenant, sha256, &hit, now).await {
-        Ok(()) => Ok(Some(verdict_from(hit.kind))),
+        Ok(true) => Ok(Some(verdict_from(hit.kind))),
+        // The result of an analysis came during the question.
+        Ok(false) => Ok(None),
         // Without an entry, `run-script` finds no verdict. The analysis gives one.
         Err(ApiError::Conflict(reason)) => {
             tracing::warn!(%tenant, %sha256, reason, "cannot store the answer of a public source");
@@ -399,31 +418,43 @@ pub(crate) async fn verdict_for_device(
         .map_err(|error: DeepScanError| ApiError::BadRequest(error.to_string()))?;
     require_device_tls_identity(&state.store, query.device_id, peer).await?;
     let tenant = device_tenant(&state, query.device_id).await?;
-    verdict_of(&state, tenant, &sha256).await.map(Json)
+    if let Some(answer) = verdict_of(&state, tenant, &sha256).await? {
+        return Ok(Json(answer));
+    }
+    // A clean verdict would start a script. That a public source knows it is not sufficient.
+    let now = Utc::now();
+    let entry = |source| store::entry_kind(&state.store, tenant, &sha256, source, now);
+    let known = entry(ListSource::Lookup).await? == Some(ListKind::Deny);
+    // An entry of an administrator comes first.
+    if !known || entry(ListSource::Admin).await?.is_some() {
+        return Err(no_verdict());
+    }
+    Ok(Json(VerdictResponse {
+        verdict: Verdict::Malicious,
+        report_id: NO_REPORT,
+        downloads: Vec::new(),
+    }))
 }
 
-/// Returns the verdict of a tenant for a hash, with the downloads of a script.
+pub(super) fn no_verdict() -> ApiError {
+    ApiError::NotFound("no verdict for this hash".to_owned())
+}
+
+/// Returns the verdict from the analyses of a tenant for a hash, with the downloads of a script.
 pub(super) async fn verdict_of(
     state: &AppState,
     tenant: Uuid,
     sha256: &Sha256Hex,
-) -> Result<VerdictResponse, ApiError> {
+) -> Result<Option<VerdictResponse>, ApiError> {
     let Some((report_id, verdict)) = store::latest_verdict(&state.store, tenant, sha256).await?
     else {
-        let kind = store::lookup_kind(&state.store, tenant, sha256, Utc::now())
-            .await?
-            .ok_or_else(|| ApiError::NotFound("no verdict for this hash".to_owned()))?;
-        return Ok(VerdictResponse {
-            verdict: verdict_from(kind),
-            report_id: NO_REPORT,
-            downloads: Vec::new(),
-        });
+        return Ok(None);
     };
-    Ok(VerdictResponse {
+    Ok(Some(VerdictResponse {
         verdict,
         report_id,
         downloads: store::script_downloads(&state.store, tenant, sha256).await?,
-    })
+    }))
 }
 
 /// Accepts a deep scan submission from an administrator (Admin or Owner).

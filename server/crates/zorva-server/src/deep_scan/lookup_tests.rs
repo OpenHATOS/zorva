@@ -2,10 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{Method, Request, StatusCode, header};
+use axum::{Extension, Router};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt as _;
@@ -13,11 +13,12 @@ use zorva_core::{AdminRole, DeviceId};
 
 use super::config::DeepScanConfig;
 use super::lookup::Addresses;
+use super::lookup_settings::get_lookup_settings;
 use super::presign::{Addressing, S3Target};
 use super::store;
-use crate::tenancy::DEFAULT_TENANT_ID;
+use crate::tenancy::{DEFAULT_TENANT_ID, TenantContext};
 use crate::tests::{create_test_admin_session, enroll_test_peer};
-use crate::{AppState, DeviceStore, build_router, tls};
+use crate::{ApiError, AppState, DeviceStore, build_router, tls};
 
 const ADMIN: &str = "/api/v1/admin/deep-scan";
 const KEY: &str = "TOP-SECRET-KEY";
@@ -223,18 +224,14 @@ async fn hit_scenario(server: Server) {
     for (first, verdict, kind) in [('a', "clean", "allow"), ('d', "malicious", "deny")] {
         let sha256 = hash(first);
         let before = server.questions();
-        for source in ["script", "unknown_executable"] {
-            let answer = server.submit(&sha256, source).await;
+        for _ in 0..2 {
+            let answer = server.submit(&sha256, "unknown_executable").await;
             assert_eq!(answer["status"], "known", "{answer}");
             assert_eq!(answer["verdict"], verdict);
             assert_eq!(answer["report_id"], uuid::Uuid::nil().to_string());
         }
         // The second submission uses the entry.
         assert_eq!(server.questions(), before + 2);
-        // `run-script` reads the verdict after the submission.
-        let (status, answer) = server.verdict(&sha256).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(answer["verdict"], verdict);
         let (_, lists) = server.admin(Method::GET, "lists", None).await;
         let entry = lists["entries"]
             .as_array()
@@ -249,6 +246,98 @@ async fn hit_scenario(server: Server) {
     let answer = server.submit(&unknown, "unknown_executable").await;
     assert_eq!(answer["status"], "upload");
     assert_eq!(server.verdict(&unknown).await.0, StatusCode::NOT_FOUND);
+}
+
+/// "Known" does not mean "safe": a distribution can contain an attack script.
+#[tokio::test]
+async fn a_script_gets_no_clean_verdict_from_a_source() {
+    let server = Server::new().await;
+    server.turn_on().await;
+    let script = hash('a');
+    // Also with an entry from before.
+    server.submit(&script, "unknown_executable").await;
+    assert_eq!(server.submit(&script, "script").await["status"], "upload");
+    assert_eq!(server.verdict(&script).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        server.submit(&hash('a'), "script").await["status"],
+        "upload"
+    );
+
+    let malware = hash('d');
+    assert_eq!(
+        server.submit(&malware, "script").await["verdict"],
+        "malicious"
+    );
+    let (status, answer) = server.verdict(&malware).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["verdict"], "malicious");
+}
+
+/// The console asks for the verdict before it sends a file.
+#[tokio::test]
+async fn an_entry_of_a_source_does_not_stop_an_analysis_from_the_console() {
+    let server = Server::new().await;
+    server.turn_on().await;
+    for first in ['a', 'd'] {
+        let sha256 = hash(first);
+        server.submit(&sha256, "unknown_executable").await;
+        let path = format!("verdicts/{sha256}");
+        let (status, _) = server.admin(Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn an_entry_of_an_administrator_stops_the_questions() {
+    let server = Server::new().await;
+    server.turn_on().await;
+    for kind in ["allow", "deny"] {
+        let sha256 = hash('a');
+        let path = format!("lists/{sha256}");
+        let (status, answer) = server
+            .admin(Method::PUT, &path, Some(json!({ "kind": kind })))
+            .await;
+        assert!(status.is_success(), "{answer}");
+        let answer = server.submit(&sha256, "unknown_executable").await;
+        assert_eq!(answer["status"], "upload");
+    }
+    assert_eq!(server.questions(), 0);
+
+    // An administrator permits a file that a source calls malware.
+    let sha256 = hash('d');
+    server.submit(&sha256, "script").await;
+    let path = format!("lists/{sha256}");
+    server
+        .admin(Method::PUT, &path, Some(json!({ "kind": "allow" })))
+        .await;
+    assert_eq!(server.verdict(&sha256).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn one_device_cannot_use_all_questions() {
+    let server = Server::new().await;
+    server.turn_on().await;
+    for _ in 0..60 {
+        let answer = server.submit(&hash('a'), "unknown_executable").await;
+        assert_eq!(answer["status"], "known");
+    }
+    let before = server.questions();
+    // The file goes to the analysis as without lookups.
+    let answer = server.submit(&hash('d'), "unknown_executable").await;
+    assert_eq!(answer["status"], "upload");
+    assert_eq!(server.questions(), before);
+}
+
+#[tokio::test]
+async fn a_key_that_cannot_be_decrypted_does_not_stop_submissions() {
+    let mut server = Server::new().await;
+    server.turn_on().await;
+    server.state.escrow_master_key = [9; 32];
+    server.app = build_router(server.state.clone(), &[]);
+    // CIRCL alone must not allow a file while the other source is on.
+    let answer = server.submit(&hash('a'), "unknown_executable").await;
+    assert_eq!(answer["status"], "upload");
+    assert_eq!(server.questions(), 0);
 }
 
 /// A local scan found something in a file of the quarantine.
@@ -290,10 +379,13 @@ async fn a_request_of_an_administrator_uses_no_lookup() {
         server.submit(&requested, "quarantine").await["status"],
         "upload"
     );
-    assert_eq!(
-        server.submit(&waiting, "quarantine").await["status"],
-        "known"
-    );
+    // The entry blocks the file, but an administrator can still request it.
+    let answer = server.submit_body(&hash_only(&waiting)).await;
+    assert_eq!(answer["status"], "pending_admin");
+    let new = hash('d');
+    let answer = server.submit_body(&hash_only(&new)).await;
+    assert_eq!(answer["status"], "pending_admin");
+    assert_eq!(server.verdict(&new).await.1["verdict"], "malicious");
 
     // An administrator who uploads a file wants an analysis.
     let before = server.questions();
@@ -314,7 +406,8 @@ async fn a_source_that_is_off_gets_no_question_and_its_entries_stay() {
     let (_, settings) = server
         .admin(Method::PUT, "settings/lookups", Some(off))
         .await;
-    assert_eq!(settings["has_key"], true);
+    // Without the source, the server does not need the key.
+    assert_eq!(settings["has_key"], false);
     let before = server.questions();
     assert_eq!(server.submit(&known, "script").await["status"], "known");
     assert_eq!(
@@ -396,4 +489,12 @@ async fn only_an_owner_changes_lookups() {
             assert_eq!(status, StatusCode::FORBIDDEN);
         }
     }
+    // An Owner of a different organization.
+    let tenant = TenantContext {
+        tenant_id: uuid::Uuid::new_v4(),
+        role: AdminRole::Owner,
+        ..TenantContext::default()
+    };
+    let result = get_lookup_settings(State(server.state.clone()), Extension(tenant)).await;
+    assert!(matches!(result, Err(ApiError::Forbidden(_))));
 }

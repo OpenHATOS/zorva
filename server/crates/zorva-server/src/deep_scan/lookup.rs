@@ -3,11 +3,15 @@
 //! Only the SHA-256 of a file leaves the server. The sources do not get the name of the
 //! organization, the device or the path.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use zorva_core::DeviceId;
 use zorva_core::deep_scan::{ListKind, Sha256Hex};
 
 const CIRCL_URL: &str = "https://hashlookup.circl.lu";
@@ -16,6 +20,27 @@ const BAZAAR_URL: &str = "https://mb-api.abuse.ch/api/v1/";
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 /// An entry of CIRCL has approximately 10 KB, and of `MalwareBazaar` up to 100 KB.
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+/// Hashes of one device in one hour that go to the sources. All devices of all organizations
+/// use the same key, so one device must not use all of its questions.
+const MAX_HASHES_PER_HOUR: u32 = 60;
+
+/// Counts the hashes of each device. The server process holds the numbers.
+#[derive(Debug, Default)]
+pub(crate) struct DeviceLimits {
+    /// Start of the hour and the number of hashes.
+    devices: Mutex<HashMap<DeviceId, (DateTime<Utc>, u32)>>,
+}
+
+impl DeviceLimits {
+    /// Counts one hash. Returns `false` when the device is at its limit.
+    pub(crate) fn take(&self, device: DeviceId, now: DateTime<Utc>) -> bool {
+        let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
+        devices.retain(|_, (start, _)| now - *start < TimeDelta::hours(1));
+        let (_, count) = devices.entry(device).or_insert((now, 0));
+        *count += 1;
+        *count <= MAX_HASHES_PER_HOUR
+    }
+}
 
 /// Sources that an owner turned on. It has no `Debug`, because it holds the key.
 #[derive(Clone, Default)]
@@ -24,6 +49,12 @@ pub(crate) struct LookupConfig {
     pub circl: bool,
     /// Key for `MalwareBazaar`. Without a key, the server does not ask it.
     pub bazaar_key: Option<String>,
+}
+
+impl LookupConfig {
+    pub(crate) fn is_on(&self) -> bool {
+        self.circl || self.bazaar_key.is_some()
+    }
 }
 
 /// What a public source knows about a file.
@@ -314,6 +345,18 @@ mod tests {
         (200, json!({ "query_status": "hash_not_found" }))
     }
 
+    #[test]
+    fn the_limit_of_a_device_ends_after_one_hour() {
+        let (limits, now) = (DeviceLimits::default(), Utc::now());
+        let (one, two) = (DeviceId::new(), DeviceId::new());
+        for _ in 0..60 {
+            assert!(limits.take(one, now));
+        }
+        assert!(!limits.take(one, now + TimeDelta::minutes(59)));
+        assert!(limits.take(two, now));
+        assert!(limits.take(one, now + TimeDelta::hours(1)));
+    }
+
     #[tokio::test]
     async fn only_the_hash_leaves_the_server() {
         let f = Fixture::new((200, known(100, None)), not_found()).await;
@@ -369,7 +412,8 @@ mod tests {
         let mut bazaar = malware();
         bazaar["data"][0]["sha256_hash"] = "b".repeat(64).into();
         let f = Fixture::new((200, circl), (200, bazaar)).await;
-        assert_eq!(f.ask(true, true, true).await, None);
+        assert_eq!(f.ask(true, false, true).await, None);
+        assert_eq!(f.ask(false, true, true).await, None);
     }
 
     #[tokio::test]

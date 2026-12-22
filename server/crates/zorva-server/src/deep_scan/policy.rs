@@ -12,7 +12,7 @@ use zorva_core::deep_scan::{
 use zorva_core::{AdminSessionInfo, DeviceSpec};
 
 use super::MIB;
-use super::submissions::{VerdictResponseSchema, parse_body, verdict_of};
+use super::submissions::{VerdictResponseSchema, no_verdict, parse_body, verdict_of};
 use crate::tenancy::TenantContext;
 use crate::{ApiError, AppState};
 
@@ -78,8 +78,9 @@ pub(crate) async fn verdict_for_admin(
         .parse()
         .map_err(|error: DeepScanError| ApiError::BadRequest(error.to_string()))?;
     verdict_of(&state, tenant.tenant_id, &sha256)
-        .await
+        .await?
         .map(Json)
+        .ok_or_else(no_verdict)
 }
 
 /// Refuses values that have no useful effect on a device.

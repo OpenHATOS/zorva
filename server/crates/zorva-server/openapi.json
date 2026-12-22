@@ -4117,7 +4117,7 @@
             "type": "boolean"
           },
           "malware_bazaar_key": {
-            "description": "New key. Without a value, or with an empty value, the stored key stays.",
+            "description": "New key. Without a value, or with an empty value, the stored key stays. When the source\nis off, the server removes the key.",
             "type": [
               "string",
               "null"

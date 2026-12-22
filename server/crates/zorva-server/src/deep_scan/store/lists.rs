@@ -23,6 +23,9 @@ use crate::{ApiError, DeviceStore};
 const ANALYSIS_ALLOW_DAYS: i64 = 7;
 /// Days that an entry from a public source is valid.
 const LOOKUP_DAYS: i64 = 30;
+/// Limit for the entries from public sources. The devices cause them, so the other entries need
+/// their own space in the list.
+const MAX_LOOKUP_ENTRIES: usize = 10_000;
 
 /// A list entry with its origin, for administrators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -296,6 +299,36 @@ impl ListsMemory {
         );
         Ok(())
     }
+}
+
+fn lookups_full() -> ApiError {
+    ApiError::Conflict(format!(
+        "the hash list has {MAX_LOOKUP_ENTRIES} entries from public sources"
+    ))
+}
+
+/// Refuses a new entry above the limit for public sources. The caller has the lock.
+async fn require_lookup_space(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    let others: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hash_list_entries
+         WHERE tenant_id = $1 AND source = $2 AND sha256 <> $3 AND expires_at > $4",
+    )
+    .bind(tenant)
+    .bind(text(&ListSource::Lookup)?)
+    .bind(sha256.as_str())
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?;
+    if usize::try_from(others).unwrap_or(usize::MAX) >= MAX_LOOKUP_ENTRIES {
+        return Err(lookups_full());
+    }
+    Ok(())
 }
 
 /// Locks the list of a tenant until the end of the transaction.
@@ -770,11 +803,12 @@ pub(crate) async fn override_verdict(
     }
 }
 
-/// Stores what a public source knows about a hash.
+/// Stores what a public source knows about a hash. Returns `false` when the tenant has a result
+/// of an analysis, because that result comes first.
 ///
 /// # Errors
 ///
-/// Returns [`ApiError::Conflict`] when the list is full and [`ApiError::Internal`] when the
+/// Returns [`ApiError::Conflict`] when there is no space for the entry and [`ApiError::Internal`] when the
 /// store fails.
 pub(crate) async fn add_lookup_entry(
     store: &DeviceStore,
@@ -782,7 +816,7 @@ pub(crate) async fn add_lookup_entry(
     sha256: &Sha256Hex,
     hit: &Hit,
     now: DateTime<Utc>,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let entry = HashListEntry {
         sha256: sha256.clone(),
         kind: hit.kind,
@@ -794,27 +828,46 @@ pub(crate) async fn add_lookup_entry(
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|e| db(&e))?;
             lock_list(&mut tx, tenant).await?;
+            if latest_verdict_in(&mut *tx, tenant, sha256.as_str())
+                .await?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            require_lookup_space(&mut tx, tenant, sha256, now).await?;
             put_in(&mut tx, tenant, &entry, None, now).await?;
             tx.commit().await.map_err(|e| db(&e))?;
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            if guard.deep_scan.latest_verdict(tenant, sha256).is_some() {
+                return Ok(false);
+            }
             let lists = guard.deep_scan.lists.tenants.entry(tenant).or_default();
+            let others = lists.entries.iter().filter(|((hash, source), listed)| {
+                *source == ListSource::Lookup
+                    && hash != sha256.as_str()
+                    && is_live(&listed.entry, now)
+            });
+            if others.count() >= MAX_LOOKUP_ENTRIES {
+                return Err(lookups_full());
+            }
             lists.put(&entry, None, now)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Returns the effect of a live entry from a public source.
+/// Returns the effect of the live entry of a hash from one source.
 ///
 /// # Errors
 ///
 /// Returns [`ApiError::Internal`] when the store fails.
-pub(crate) async fn lookup_kind(
+pub(crate) async fn entry_kind(
     store: &DeviceStore,
     tenant: Uuid,
     sha256: &Sha256Hex,
+    source: ListSource,
     now: DateTime<Utc>,
 ) -> Result<Option<ListKind>, ApiError> {
     let entry = match store {
@@ -824,14 +877,14 @@ pub(crate) async fn lookup_kind(
         )
         .bind(tenant)
         .bind(sha256.as_str())
-        .bind(text(&ListSource::Lookup)?)
+        .bind(text(&source)?)
         .fetch_optional(pool)
         .await
         .map_err(|e| db(&e))?
         .map(|row| entry_from_row(&row))
         .transpose()?,
         DeviceStore::Memory(mem) => {
-            let key = (sha256.as_str().to_owned(), ListSource::Lookup);
+            let key = (sha256.as_str().to_owned(), source);
             let guard = mem.read().await;
             let lists = guard.deep_scan.lists.tenants.get(&tenant);
             lists
