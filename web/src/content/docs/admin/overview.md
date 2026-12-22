@@ -1087,6 +1087,31 @@ sudo zorva-cli protect usb --recover
 For the standalone protection service, use the equivalent `eep-cli usb`
 command with the same options, or use the USB policy controls in `eep-gui`.
 
+To opt in to verified read-only write protection for removable USB mass-storage
+block devices on Fedora, preview and then confirm `read_only` mode with
+`--enforce`:
+
+```sh
+sudo zorva-cli protect usb --mode read_only --enforce --preview
+sudo zorva-cli protect usb --mode read_only --enforce \
+  --confirm-snapshot <SNAPSHOT_ID> --recovery ssh
+```
+
+Because USBGuard has no read-only target, Zorva writes a Zorva-owned pre-mount
+`udev` rule at `/etc/udev/rules.d/75-zorva-usb-readonly.rules` (ordered before
+`80-udisks2.rules`), runs `blockdev --setro` on attached USB whole disks and
+partitions, and verifies kernel `ro=1` status plus `/proc/self/mounts`.
+Supported paths are standard USB mass-storage class (`08`) kernel block devices
+and their partitions. Unsupported paths, including MTP/PTP imaging devices
+(class `06`), unclassified USB interfaces, SCSI generic pass-through (`sg*`)
+nodes, and devices already mounted read-write, are never reported as protected;
+status reports `degraded` with the uncovered path. Running
+`sudo zorva-cli protect usb --recover` removes only the Zorva-owned udev rule
+whose digest matches Zorva's journal and leaves administrator rules untouched.
+To run the bounded Fedora 45 QEMU virtual USB mass-storage write-verification
+test, use `scripts/test-fedora45-usb-readonly-vm.sh` with a local Fedora 45
+guest image.
+
 ## Apply a signed threat feed
 
 Set `ZORVA_PROTECTION_FEED_PUBLIC_KEY` in the agent's systemd service drop-in

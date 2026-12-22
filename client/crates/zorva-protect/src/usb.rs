@@ -193,8 +193,8 @@ pub fn normalize_policy(
             pid.to_ascii_lowercase()
         ));
     }
-    if update.enforce && mode != "allowlist" {
-        return Err("USBGuard enforcement currently supports allowlist mode only".to_owned());
+    if update.enforce && mode != "allowlist" && mode != "read_only" {
+        return Err("USB enforcement supports allowlist and read_only modes only".to_owned());
     }
     let confirm_snapshot_id = update
         .confirm_snapshot_id

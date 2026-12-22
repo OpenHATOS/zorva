@@ -90,7 +90,7 @@ pub enum Message {
     UsbModeChanged(String),
     /// Edit the USB allowlist.
     UsbAllowlistChanged(String),
-    /// Toggle opt-in `USBGuard` allowlist enforcement.
+    /// Toggle opt-in USB allowlist or read-only enforcement.
     UsbEnforceToggled,
     /// Edit the declared local recovery method.
     UsbRecoveryMethodChanged(String),
@@ -693,7 +693,7 @@ impl AppModel {
     fn view_usb_controls(&self) -> Element<'_, Message> {
         column![
             text(if self.usb_form.enforce {
-                "USB policy (USBGuard allowlist enforcement requires preview confirmation)"
+                "USB policy (enforcing allowlist or read_only requires preview confirmation)"
             } else {
                 "USB reporting policy (decisions are not enforced)"
             }),
