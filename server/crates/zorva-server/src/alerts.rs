@@ -55,6 +55,7 @@ pub(crate) struct MemoryAlertsState {
 pub(crate) async fn list_deliveries(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<AlertDeliveryRecord>>, ApiError> {
     match &state.store {
         DeviceStore::Memory(mem) => {
@@ -65,13 +66,17 @@ pub(crate) async fn list_deliveries(
                     .deliveries
                     .iter()
                     .rev()
+                    .filter(|d| {
+                        guard.tenancy.alert_delivery_tenant(&d.delivery_id) == tenant.tenant_id
+                    })
                     .take(1000)
                     .cloned()
                     .collect(),
             ))
         }
         DeviceStore::Postgres(pool) => {
-            let rows = sqlx::query("SELECT delivery_id, channel_id, dedup_key, status, attempts FROM alert_deliveries ORDER BY delivered_at DESC, delivery_id DESC LIMIT 1000")
+            let rows = sqlx::query("SELECT delivery_id, channel_id, dedup_key, status, attempts FROM alert_deliveries WHERE tenant_id = $1 ORDER BY delivered_at DESC, delivery_id DESC LIMIT 1000")
+                .bind(tenant.tenant_id)
                 .fetch_all(pool).await.map_err(|_| ApiError::Internal)?;
             let deliveries = rows
                 .into_iter()
@@ -105,8 +110,9 @@ pub(crate) async fn list_deliveries(
 pub(crate) async fn list_channels(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<AlertChannelView>>, ApiError> {
-    let channels = load_all_channels(&state.store).await?;
+    let channels = load_tenant_channels(&state.store, tenant.tenant_id).await?;
     Ok(Json(channels.into_iter().map(|c| c.view).collect()))
 }
 
@@ -129,6 +135,7 @@ pub(crate) async fn list_channels(
 pub(crate) async fn create_channel(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(req): Json<CreateAlertChannelRequest>,
 ) -> Result<(StatusCode, Json<AlertChannelView>), ApiError> {
     if req.name.trim().is_empty() || req.target.trim().is_empty() {
@@ -175,9 +182,10 @@ pub(crate) async fn create_channel(
     match &state.store {
         DeviceStore::Postgres(pool) => {
             sqlx::query(
-                "INSERT INTO alert_channels (channel_id, name, kind, target, recipient, sealed_secret, event_filters, daily_digest, quiet_start_hour, quiet_end_hour, dedup_window_secs, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                "INSERT INTO alert_channels (channel_id, tenant_id, name, kind, target, recipient, sealed_secret, event_filters, daily_digest, quiet_start_hour, quiet_end_hour, dedup_window_secs, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(&view.channel_id)
+            .bind(tenant.tenant_id)
             .bind(&view.name)
             .bind(kind_as_str(view.kind))
             .bind(&view.target)
@@ -196,6 +204,10 @@ pub(crate) async fn create_channel(
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            guard
+                .tenancy
+                .alert_channel_tenants
+                .insert(view.channel_id.clone(), tenant.tenant_id);
             guard.alerts.channels.insert(
                 view.channel_id.clone(),
                 StoredAlertChannel {
@@ -445,7 +457,15 @@ pub(crate) async fn dispatch_alert_detailed(
     payload: &AlertPayload,
     force_individual: bool,
 ) -> Result<(usize, bool, bool), String> {
-    let channels = load_all_channels(store)
+    let target_tenant = if let Some(dev_id) = payload.device_id {
+        crate::tenancy::resolve_device_tenant(store, dev_id)
+            .await
+            .map_err(|_| "failed to resolve device tenant".to_owned())?
+            .unwrap_or(crate::tenancy::DEFAULT_TENANT_ID)
+    } else {
+        crate::tenancy::DEFAULT_TENANT_ID
+    };
+    let channels = load_tenant_channels(store, target_tenant)
         .await
         .map_err(|_| "failed to load alert channels".to_owned())?;
     let now = Utc::now();
@@ -540,12 +560,16 @@ pub(crate) async fn dispatch_alert_detailed(
                     );
                 }
                 guard.alerts.deliveries.push(AlertDeliveryRecord {
-                    delivery_id,
+                    delivery_id: delivery_id.clone(),
                     channel_id: ch.view.channel_id.clone(),
                     dedup_key: payload.dedup_key.clone(),
                     status: status.to_owned(),
                     attempts,
                 });
+                guard
+                    .tenancy
+                    .alert_delivery_tenants
+                    .insert(delivery_id.clone(), target_tenant);
                 let excess = guard.alerts.deliveries.len().saturating_sub(1000);
                 guard.alerts.deliveries.drain(..excess);
             }
@@ -555,8 +579,8 @@ pub(crate) async fn dispatch_alert_detailed(
                 let event_kind = event_kind
                     .as_str()
                     .ok_or_else(|| "invalid alert event kind".to_owned())?;
-                sqlx::query("INSERT INTO alert_deliveries (delivery_id, channel_id, dedup_key, event_kind, status, attempts, delivered_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
-                    .bind(delivery_id).bind(&ch.view.channel_id).bind(&payload.dedup_key)
+                sqlx::query("INSERT INTO alert_deliveries (delivery_id, tenant_id, channel_id, dedup_key, event_kind, status, attempts, delivered_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+                    .bind(delivery_id).bind(target_tenant).bind(&ch.view.channel_id).bind(&payload.dedup_key)
                     .bind(event_kind).bind(status).bind(i16::from(attempts)).bind(recorded_at)
                     .execute(pool).await.map_err(|_| "failed to record alert delivery".to_owned())?;
             }
@@ -694,6 +718,71 @@ async fn expect_smtp_code(
         return Err(format!("unexpected SMTP reply (expected {prefix}): {line}"));
     }
     Err(format!("SMTP connection closed before {prefix}"))
+}
+
+pub(crate) async fn load_tenant_channels(
+    store: &DeviceStore,
+    tenant_id: Uuid,
+) -> Result<Vec<StoredAlertChannel>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT channel_id, name, kind, target, recipient, sealed_secret, event_filters, daily_digest, quiet_start_hour, quiet_end_hour, dedup_window_secs, enabled, created_at FROM alert_channels WHERE tenant_id = $1 ORDER BY created_at DESC",
+            )
+            .bind(tenant_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<StoredAlertChannel, ApiError> {
+                    let kind_str: String = r.try_get("kind").map_err(|_| ApiError::Internal)?;
+                    let sealed_secret: Option<String> =
+                        r.try_get("sealed_secret").map_err(|_| ApiError::Internal)?;
+                    let filters: sqlx::types::Json<Vec<AlertEventKind>> =
+                        r.try_get("event_filters").map_err(|_| ApiError::Internal)?;
+                    let qs: Option<i16> = r
+                        .try_get("quiet_start_hour")
+                        .map_err(|_| ApiError::Internal)?;
+                    let qe: Option<i16> = r
+                        .try_get("quiet_end_hour")
+                        .map_err(|_| ApiError::Internal)?;
+                    let dedup_i32: i32 = r
+                        .try_get("dedup_window_secs")
+                        .map_err(|_| ApiError::Internal)?;
+                    Ok(StoredAlertChannel {
+                        view: AlertChannelView {
+                            channel_id: r.try_get("channel_id").map_err(|_| ApiError::Internal)?,
+                            name: r.try_get("name").map_err(|_| ApiError::Internal)?,
+                            kind: str_to_kind(&kind_str),
+                            target: r.try_get("target").map_err(|_| ApiError::Internal)?,
+                            recipient: r.try_get("recipient").map_err(|_| ApiError::Internal)?,
+                            has_secret: sealed_secret.is_some(),
+                            event_filters: filters.0,
+                            daily_digest: r
+                                .try_get("daily_digest")
+                                .map_err(|_| ApiError::Internal)?,
+                            quiet_start_hour: qs.and_then(|v| u8::try_from(v).ok()),
+                            quiet_end_hour: qe.and_then(|v| u8::try_from(v).ok()),
+                            dedup_window_secs: i64::from(dedup_i32),
+                            enabled: r.try_get("enabled").map_err(|_| ApiError::Internal)?,
+                            created_at: r.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                        },
+                        sealed_secret,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(guard
+                .alerts
+                .channels
+                .iter()
+                .filter(|(cid, _)| guard.tenancy.alert_channel_tenant(cid) == tenant_id)
+                .map(|(_, c)| c.clone())
+                .collect())
+        }
+    }
 }
 
 pub(crate) async fn load_all_channels(

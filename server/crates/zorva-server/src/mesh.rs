@@ -470,8 +470,8 @@ async fn register_postgres_node(
         reserved,
     )?;
     sqlx::query(
-        "INSERT INTO mesh_nodes (device_id, ipv4_cgnat, ipv6_ula, wireguard_pubkey, magic_dns_label, config, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, now()) ON CONFLICT (device_id) DO UPDATE SET
+        "INSERT INTO mesh_nodes (device_id, tenant_id, ipv4_cgnat, ipv6_ula, wireguard_pubkey, magic_dns_label, config, updated_at)
+         VALUES ($1, COALESCE((SELECT tenant_id FROM devices WHERE id = $1), $7), $2, $3, $4, $5, $6, now()) ON CONFLICT (device_id) DO UPDATE SET
          wireguard_pubkey = EXCLUDED.wireguard_pubkey, magic_dns_label = EXCLUDED.magic_dns_label,
          config = EXCLUDED.config, updated_at = EXCLUDED.updated_at",
     )
@@ -481,6 +481,7 @@ async fn register_postgres_node(
     .bind(&node.wireguard_pubkey)
     .bind(&node.magic_dns_label)
     .bind(sqlx::types::Json(&node))
+    .bind(crate::tenancy::DEFAULT_TENANT_ID)
     .execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
     tx.commit().await.map_err(|_| ApiError::Internal)?;
     Ok(node)
@@ -511,12 +512,43 @@ pub(crate) async fn get_network_map(
     let payload = match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
+            let device_tenant = guard.tenancy.device_tenant(device_id);
+            let scoped_mesh = MemoryMeshState {
+                nodes: guard
+                    .mesh
+                    .nodes
+                    .iter()
+                    .filter(|(id, _)| guard.tenancy.device_tenant(**id) == device_tenant)
+                    .map(|(id, node)| (*id, node.clone()))
+                    .collect(),
+                approved_subnets: guard
+                    .mesh
+                    .approved_subnets
+                    .iter()
+                    .filter(|(id, _)| guard.tenancy.device_tenant(**id) == device_tenant)
+                    .map(|(id, subnets)| (*id, subnets.clone()))
+                    .collect(),
+                resources: guard
+                    .mesh
+                    .resources
+                    .iter()
+                    .filter(|(rid, _)| guard.tenancy.mesh_resource_tenant(rid) == device_tenant)
+                    .map(|(rid, res)| (rid.clone(), res.clone()))
+                    .collect(),
+                grants: guard
+                    .mesh
+                    .grants
+                    .iter()
+                    .filter(|(gid, _)| guard.tenancy.mesh_grant_tenant(gid) == device_tenant)
+                    .map(|(gid, grant)| (gid.clone(), grant.clone()))
+                    .collect(),
+                certs: Vec::new(),
+            };
             let (status, groups, excepted) = memory_posture(&guard, device_id, now)?;
             let mut payload =
-                compile_network_map(&guard.mesh, device_id, &status, &groups, &excepted, now)?;
-            let inbound = inbound_grants(&guard.mesh, device_id, now);
-            for node in guard
-                .mesh
+                compile_network_map(&scoped_mesh, device_id, &status, &groups, &excepted, now)?;
+            let inbound = inbound_grants(&scoped_mesh, device_id, now);
+            for node in scoped_mesh
                 .nodes
                 .values()
                 .filter(|node| node.device_id != device_id)
@@ -802,21 +834,32 @@ async fn compile_postgres_network_map(
     device_id: DeviceId,
     now: chrono::DateTime<Utc>,
 ) -> Result<NetworkMapPayload, ApiError> {
+    let device_tenant: uuid::Uuid =
+        sqlx::query_scalar("SELECT tenant_id FROM devices WHERE id = $1")
+            .bind(device_id.as_uuid())
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
     let nodes: Vec<sqlx::types::Json<MeshNodeConfig>> = sqlx::query_scalar(
-        "SELECT m.config FROM mesh_nodes m JOIN devices d ON d.id = m.device_id WHERE d.enrollment = $1",
-    ).bind(crate::serialize_enum(&zorva_core::EnrollmentState::Enrolled)?)
-        .fetch_all(pool).await.map_err(|_| ApiError::Internal)?;
+        "SELECT m.config FROM mesh_nodes m JOIN devices d ON d.id = m.device_id WHERE d.enrollment = $1 AND m.tenant_id = $2",
+    )
+    .bind(crate::serialize_enum(&zorva_core::EnrollmentState::Enrolled)?)
+    .bind(device_tenant)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| ApiError::Internal)?;
     let mesh = MemoryMeshState {
         nodes: nodes
             .into_iter()
             .map(|node| (node.device_id, node.0))
             .collect(),
-        resources: postgres_resources(pool)
+        resources: postgres_resources_for_tenant(pool, device_tenant)
             .await?
             .into_iter()
             .map(|resource| (resource.resource_id.clone(), resource))
             .collect(),
-        grants: postgres_grants(pool)
+        grants: postgres_grants_for_tenant(pool, device_tenant)
             .await?
             .into_iter()
             .map(|grant| (grant.grant_id.clone(), grant))
@@ -943,18 +986,29 @@ async fn postgres_posture(
 pub(crate) async fn list_mesh_nodes(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<MeshNodeConfig>>, ApiError> {
     match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            Ok(Json(guard.mesh.nodes.values().cloned().collect()))
+            Ok(Json(
+                guard
+                    .mesh
+                    .nodes
+                    .iter()
+                    .filter(|(id, _)| guard.tenancy.device_tenant(**id) == tenant.tenant_id)
+                    .map(|(_, node)| node.clone())
+                    .collect(),
+            ))
         }
         DeviceStore::Postgres(pool) => {
-            let rows: Vec<sqlx::types::Json<MeshNodeConfig>> =
-                sqlx::query_scalar("SELECT config FROM mesh_nodes ORDER BY magic_dns_label")
-                    .fetch_all(pool)
-                    .await
-                    .map_err(|_| ApiError::Internal)?;
+            let rows: Vec<sqlx::types::Json<MeshNodeConfig>> = sqlx::query_scalar(
+                "SELECT config FROM mesh_nodes WHERE tenant_id = $1 ORDER BY magic_dns_label",
+            )
+            .bind(tenant.tenant_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
             Ok(Json(rows.into_iter().map(|row| row.0).collect()))
         }
     }
@@ -1014,21 +1068,31 @@ pub(crate) async fn approve_mesh_subnets(
     Ok(Json(updated))
 }
 
-async fn postgres_resources(pool: &sqlx::PgPool) -> Result<Vec<PrivateResource>, ApiError> {
-    let rows: Vec<sqlx::types::Json<PrivateResource>> =
-        sqlx::query_scalar("SELECT to_jsonb(r) FROM private_resources r ORDER BY resource_id")
-            .fetch_all(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
+async fn postgres_resources_for_tenant(
+    pool: &sqlx::PgPool,
+    tenant_id: uuid::Uuid,
+) -> Result<Vec<PrivateResource>, ApiError> {
+    let rows: Vec<sqlx::types::Json<PrivateResource>> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('resource_id', resource_id, 'name', name, 'kind', kind, 'target', target, 'dns_alias', dns_alias) FROM private_resources WHERE tenant_id = $1 ORDER BY resource_id",
+    )
+    .bind(tenant_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| ApiError::Internal)?;
     Ok(rows.into_iter().map(|row| row.0).collect())
 }
 
-async fn postgres_grants(pool: &sqlx::PgPool) -> Result<Vec<AccessGrant>, ApiError> {
-    let rows: Vec<sqlx::types::Json<AccessGrant>> =
-        sqlx::query_scalar("SELECT definition FROM access_grants ORDER BY grant_id")
-            .fetch_all(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
+async fn postgres_grants_for_tenant(
+    pool: &sqlx::PgPool,
+    tenant_id: uuid::Uuid,
+) -> Result<Vec<AccessGrant>, ApiError> {
+    let rows: Vec<sqlx::types::Json<AccessGrant>> = sqlx::query_scalar(
+        "SELECT definition FROM access_grants WHERE tenant_id = $1 ORDER BY grant_id",
+    )
+    .bind(tenant_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| ApiError::Internal)?;
     Ok(rows.into_iter().map(|row| row.0).collect())
 }
 
@@ -1041,13 +1105,24 @@ async fn postgres_grants(pool: &sqlx::PgPool) -> Result<Vec<AccessGrant>, ApiErr
 pub(crate) async fn list_resources(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<PrivateResource>>, ApiError> {
     match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            Ok(Json(guard.mesh.resources.values().cloned().collect()))
+            Ok(Json(
+                guard
+                    .mesh
+                    .resources
+                    .iter()
+                    .filter(|(rid, _)| guard.tenancy.mesh_resource_tenant(rid) == tenant.tenant_id)
+                    .map(|(_, res)| res.clone())
+                    .collect(),
+            ))
         }
-        DeviceStore::Postgres(pool) => Ok(Json(postgres_resources(pool).await?)),
+        DeviceStore::Postgres(pool) => Ok(Json(
+            postgres_resources_for_tenant(pool, tenant.tenant_id).await?,
+        )),
     }
 }
 
@@ -1063,6 +1138,7 @@ pub(crate) async fn list_resources(
 pub(crate) async fn upsert_resource(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(res): Json<PrivateResource>,
 ) -> Result<(StatusCode, Json<PrivateResource>), ApiError> {
     if res.resource_id.trim().is_empty() || res.name.trim().is_empty() {
@@ -1070,12 +1146,31 @@ pub(crate) async fn upsert_resource(
             "resource_id and name must not be empty".to_owned(),
         ));
     }
+    if let Some(owner) =
+        crate::tenancy::resolve_mesh_resource_tenant(&state.store, &res.resource_id).await?
+        && owner != tenant.tenant_id
+    {
+        return Err(crate::tenancy::cross_tenant_forbidden());
+    }
+    if res.kind == PrivateResourceKind::Node
+        && let Ok(target_uuid) = uuid::Uuid::parse_str(res.target.trim())
+        && let Some(owner) =
+            crate::tenancy::resolve_device_tenant(&state.store, DeviceId::from_uuid(target_uuid))
+                .await?
+        && owner != tenant.tenant_id
+    {
+        return Err(crate::tenancy::cross_tenant_forbidden());
+    }
     if res.kind == PrivateResourceKind::SubnetCidr {
         zorva_core::parse_mesh_cidr(&res.target)
             .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     }
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
+        guard
+            .tenancy
+            .mesh_resource_tenants
+            .insert(res.resource_id.clone(), tenant.tenant_id);
         guard
             .mesh
             .resources
@@ -1086,10 +1181,10 @@ pub(crate) async fn upsert_resource(
             PrivateResourceKind::SubnetCidr => "subnet_cidr",
             PrivateResourceKind::DnsAlias => "dns_alias",
         };
-        sqlx::query("INSERT INTO private_resources (resource_id, name, kind, target, dns_alias)
-            VALUES ($1, $2, $3, $4, $5) ON CONFLICT (resource_id) DO UPDATE SET
+        sqlx::query("INSERT INTO private_resources (resource_id, tenant_id, name, kind, target, dns_alias)
+            VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (resource_id) DO UPDATE SET
             name = EXCLUDED.name, kind = EXCLUDED.kind, target = EXCLUDED.target, dns_alias = EXCLUDED.dns_alias")
-            .bind(&res.resource_id).bind(&res.name).bind(kind).bind(&res.target).bind(&res.dns_alias)
+            .bind(&res.resource_id).bind(tenant.tenant_id).bind(&res.name).bind(kind).bind(&res.target).bind(&res.dns_alias)
             .execute(pool).await.map_err(|_| ApiError::Internal)?;
     }
     fleet::record_fleet_audit(
@@ -1152,13 +1247,24 @@ pub(crate) async fn delete_resource(
 pub(crate) async fn list_grants(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<AccessGrant>>, ApiError> {
     match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            Ok(Json(guard.mesh.grants.values().cloned().collect()))
+            Ok(Json(
+                guard
+                    .mesh
+                    .grants
+                    .iter()
+                    .filter(|(gid, _)| guard.tenancy.mesh_grant_tenant(gid) == tenant.tenant_id)
+                    .map(|(_, g)| g.clone())
+                    .collect(),
+            ))
         }
-        DeviceStore::Postgres(pool) => Ok(Json(postgres_grants(pool).await?)),
+        DeviceStore::Postgres(pool) => Ok(Json(
+            postgres_grants_for_tenant(pool, tenant.tenant_id).await?,
+        )),
     }
 }
 
@@ -1174,22 +1280,41 @@ pub(crate) async fn list_grants(
 pub(crate) async fn upsert_grant(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(grant): Json<AccessGrant>,
 ) -> Result<(StatusCode, Json<AccessGrant>), ApiError> {
     grant
         .validate()
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    if let Some(owner) =
+        crate::tenancy::resolve_mesh_grant_tenant(&state.store, &grant.grant_id).await?
+        && owner != tenant.tenant_id
+    {
+        return Err(crate::tenancy::cross_tenant_forbidden());
+    }
+    for res_id in &grant.destination_resources {
+        if let Some(owner) =
+            crate::tenancy::resolve_mesh_resource_tenant(&state.store, res_id).await?
+            && owner != tenant.tenant_id
+        {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
+    }
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
+        guard
+            .tenancy
+            .mesh_grant_tenants
+            .insert(grant.grant_id.clone(), tenant.tenant_id);
         guard
             .mesh
             .grants
             .insert(grant.grant_id.clone(), grant.clone());
     } else if let DeviceStore::Postgres(pool) = &state.store {
-        sqlx::query("INSERT INTO access_grants (grant_id, name, definition, expires_at)
-            VALUES ($1, $2, $3, $4) ON CONFLICT (grant_id) DO UPDATE SET
+        sqlx::query("INSERT INTO access_grants (grant_id, tenant_id, name, definition, expires_at)
+            VALUES ($1, $2, $3, $4, $5) ON CONFLICT (grant_id) DO UPDATE SET
             name = EXCLUDED.name, definition = EXCLUDED.definition, expires_at = EXCLUDED.expires_at")
-            .bind(&grant.grant_id).bind(&grant.name).bind(sqlx::types::Json(&grant)).bind(grant.expires_at)
+            .bind(&grant.grant_id).bind(tenant.tenant_id).bind(&grant.name).bind(sqlx::types::Json(&grant)).bind(grant.expires_at)
             .execute(pool).await.map_err(|_| ApiError::Internal)?;
     }
     fleet::record_fleet_audit(
@@ -1344,13 +1469,14 @@ pub(crate) async fn issue_mesh_cert(
             .ok_or_else(|| ApiError::NotFound(format!("mesh node {} not found", req.device_id)))?;
             let (cert_id, response) = sign_mesh_cert(&state.device_ca, &req, &fqdn, &label)?;
             sqlx::query(
-                "INSERT INTO mesh_certificates (cert_id, device_id, expires_at, certificate)
-                 VALUES ($1, $2, $3, $4)",
+                "INSERT INTO mesh_certificates (cert_id, tenant_id, device_id, expires_at, certificate)
+                 VALUES ($1, COALESCE((SELECT tenant_id FROM devices WHERE id = $2), $5), $2, $3, $4)",
             )
             .bind(cert_id)
             .bind(req.device_id.as_uuid())
             .bind(response.expires_at)
             .bind(sqlx::types::Json(&response))
+            .bind(crate::tenancy::DEFAULT_TENANT_ID)
             .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -1410,16 +1536,26 @@ fn sign_mesh_cert(
 pub(crate) async fn list_mesh_certs(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<MeshCertResponse>>, ApiError> {
     match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            Ok(Json(guard.mesh.certs.clone()))
+            Ok(Json(
+                guard
+                    .mesh
+                    .certs
+                    .iter()
+                    .filter(|cert| guard.tenancy.device_tenant(cert.device_id) == tenant.tenant_id)
+                    .cloned()
+                    .collect(),
+            ))
         }
         DeviceStore::Postgres(pool) => {
             let rows: Vec<sqlx::types::Json<MeshCertResponse>> = sqlx::query_scalar(
-                "SELECT certificate FROM mesh_certificates ORDER BY expires_at, cert_id",
+                "SELECT certificate FROM mesh_certificates WHERE tenant_id = $1 ORDER BY expires_at, cert_id",
             )
+            .bind(tenant.tenant_id)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -1817,9 +1953,13 @@ mod tests {
             csrf_token: String::new(),
             expires_at: now + chrono::Duration::minutes(5),
         };
-        let Json(nodes) = list_mesh_nodes(State(state.clone()), Extension(session.clone()))
-            .await
-            .expect("registered nodes");
+        let Json(nodes) = list_mesh_nodes(
+            State(state.clone()),
+            Extension(session.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
+        )
+        .await
+        .expect("registered nodes");
         assert!(nodes.contains(&renamed));
         assert!(nodes.contains(&second_node));
         assert_postgres_mesh_certificate(&state, &session, &renamed, &second_node).await;
@@ -1847,6 +1987,7 @@ mod tests {
         let (_, Json(saved_resource)) = upsert_resource(
             State(state.clone()),
             Extension(session.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
             Json(resource.clone()),
         )
         .await
@@ -1855,19 +1996,20 @@ mod tests {
         let (_, Json(saved_grant)) = upsert_grant(
             State(state.clone()),
             Extension(session.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
             Json(grant.clone()),
         )
         .await
         .expect("store grant");
         assert_eq!(saved_grant, grant);
         assert!(
-            postgres_resources(pool)
+            postgres_resources_for_tenant(pool, crate::tenancy::DEFAULT_TENANT_ID)
                 .await
                 .expect("list resources")
                 .contains(&resource)
         );
         assert!(
-            postgres_grants(pool)
+            postgres_grants_for_tenant(pool, crate::tenancy::DEFAULT_TENANT_ID)
                 .await
                 .expect("list grants")
                 .contains(&grant)
@@ -2093,9 +2235,13 @@ mod tests {
             issued.fqdn,
             format!("{}.mesh.internal", node.magic_dns_label)
         );
-        let Json(certs) = list_mesh_certs(State(state.clone()), Extension(session.clone()))
-            .await
-            .expect("list issued certificates");
+        let Json(certs) = list_mesh_certs(
+            State(state.clone()),
+            Extension(session.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
+        )
+        .await
+        .expect("list issued certificates");
         assert!(certs.contains(&issued));
     }
 

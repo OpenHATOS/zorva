@@ -3,6 +3,17 @@
     <header class="topbar">
       <NuxtLink to="/" class="brand">Zorva</NuxtLink>
       <div class="topbar-actions">
+        <select
+          v-if="tenants.length > 1"
+          class="tenant-select"
+          aria-label="Active organization"
+          :value="activeTenantId ?? ''"
+          @change="onTenantChange"
+        >
+          <option v-for="t in tenants" :key="t.id" :value="t.id">
+            {{ t.display_name }}
+          </option>
+        </select>
         <NuxtLink to="/settings" class="nav-link">Settings</NuxtLink>
         <span v-if="apiBase" class="api-badge">API: {{ apiBase }}</span>
       </div>
@@ -14,7 +25,16 @@
 </template>
 
 <script setup lang="ts">
-const { baseUrl: apiBase } = useMdmApi()
+const { baseUrl: apiBase, tenants, activeTenantId, selectTenant } = useMdmApi()
+
+async function onTenantChange(event: Event) {
+  const target = event.target as HTMLSelectElement | null
+  if (!target?.value) return
+  await selectTenant(target.value)
+  if (import.meta.client) {
+    window.location.reload()
+  }
+}
 </script>
 
 <style>
@@ -59,6 +79,15 @@ body {
   display: flex;
   align-items: center;
   gap: 1rem;
+}
+
+.tenant-select {
+  background: #1f2937;
+  color: #f9fafb;
+  border: 1px solid #374151;
+  border-radius: 0.375rem;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.85rem;
 }
 
 .nav-link {

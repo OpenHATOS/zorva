@@ -199,6 +199,7 @@ pub(crate) struct StoredPasskey {
 #[derive(Debug, Clone)]
 pub(crate) struct StoredSession {
     pub user_id: Uuid,
+    pub tenant_id: Uuid,
     pub csrf_token: String,
     pub expires_at: DateTime<Utc>,
 }
@@ -364,6 +365,10 @@ pub(crate) async fn complete_bootstrap(
             tok.used_at = Some(now);
             guard.admin_auth.users.insert(user.id, user.clone());
             guard
+                .tenancy
+                .memberships
+                .insert((crate::tenancy::DEFAULT_TENANT_ID, user.id), user.role);
+            guard
                 .admin_auth
                 .users_by_email
                 .insert(email.clone(), user.id);
@@ -411,6 +416,16 @@ pub(crate) async fn complete_bootstrap(
             .bind(user.id)
             .bind(&user.email)
             .bind(&user.display_name)
+            .bind(user.role.as_str())
+            .bind(user.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            sqlx::query(
+                "INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id, user_id) DO NOTHING",
+            )
+            .bind(crate::tenancy::DEFAULT_TENANT_ID)
+            .bind(user.id)
             .bind(user.role.as_str())
             .bind(user.created_at)
             .execute(&mut *tx)
@@ -1069,6 +1084,10 @@ async fn upsert_oidc_admin(
             };
             guard.admin_auth.users.insert(user.id, user.clone());
             guard
+                .tenancy
+                .memberships
+                .insert((crate::tenancy::DEFAULT_TENANT_ID, user.id), user.role);
+            guard
                 .admin_auth
                 .users_by_email
                 .insert(email.to_owned(), user.id);
@@ -1371,13 +1390,24 @@ fn role_change_audit(actor: &str, updated: &AdminUser) -> AdminAuditEvent {
               (status = 500, description = "Store failure")))]
 pub(crate) async fn list_admin_audit(
     State(state): State<AppState>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<AdminAuditEvent>>, ApiError> {
     let events = match &state.store {
-        DeviceStore::Memory(mem) => mem.read().await.admin_auth.audit_events.clone(),
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard
+                .admin_auth
+                .audit_events
+                .iter()
+                .filter(|ev| guard.tenancy.admin_audit_tenant(&ev.event_id) == tenant.tenant_id)
+                .cloned()
+                .collect()
+        }
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
-                "SELECT event_id, actor, action, outcome, detail, occurred_at FROM admin_audit_events ORDER BY occurred_at DESC LIMIT 200",
+                "SELECT event_id, actor, action, outcome, detail, occurred_at FROM admin_audit_events WHERE tenant_id = $1 ORDER BY occurred_at DESC LIMIT 200",
             )
+            .bind(tenant.tenant_id)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -1497,7 +1527,7 @@ async fn advance_postgres_counter(
     Ok(())
 }
 
-/// Axum middleware enforcing an authenticated admin session, RBAC role check, and CSRF header.
+/// Axum middleware enforcing an authenticated admin session, tenant isolation, RBAC role check, and CSRF header.
 pub(crate) async fn require_admin_session(
     State(state): State<AppState>,
     mut req: Request,
@@ -1506,9 +1536,25 @@ pub(crate) async fn require_admin_session(
     let raw_token = extract_session_token(req.headers())
         .ok_or_else(|| ApiError::Unauthorized("missing admin session cookie".to_owned()))?;
     let token_hash = hash_token_hex(&raw_token);
-    let session = load_and_extend_session(&state.store, &token_hash)
+    let (session, session_tenant_id) = load_and_extend_session(&state.store, &token_hash)
         .await?
         .ok_or_else(|| ApiError::Unauthorized("invalid or expired admin session".to_owned()))?;
+
+    let tenant_ctx = crate::tenancy::resolve_operator_tenant_context(
+        &state.store,
+        &session.user,
+        session_tenant_id,
+        req.headers(),
+    )
+    .await?;
+
+    crate::tenancy::enforce_path_tenant_boundary(
+        &state.store,
+        tenant_ctx.tenant_id,
+        req.method(),
+        req.uri().path(),
+    )
+    .await?;
 
     let is_mutation = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if is_mutation {
@@ -1519,8 +1565,9 @@ pub(crate) async fn require_admin_session(
                     | "/api/v1/auth/passkey/register/start"
                     | "/api/v1/auth/passkey/register/finish"
                     | "/api/v1/telemetry/browser"
+                    | "/api/v1/tenants/select"
             );
-        if !self_service && !session.user.role.can_mutate() {
+        if !self_service && !tenant_ctx.role.can_mutate() {
             return Err(ApiError::Forbidden(
                 "viewer role cannot perform state-changing actions".to_owned(),
             ));
@@ -1538,6 +1585,7 @@ pub(crate) async fn require_admin_session(
     }
 
     req.extensions_mut().insert(session);
+    req.extensions_mut().insert(tenant_ctx);
     Ok(next.run(req).await)
 }
 
@@ -1608,25 +1656,53 @@ async fn issue_session_response(
     match store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            let initial_tenant = guard
+                .tenancy
+                .memberships
+                .keys()
+                .find(|(tid, uid)| *uid == user.id && *tid == crate::tenancy::DEFAULT_TENANT_ID)
+                .or_else(|| {
+                    guard
+                        .tenancy
+                        .memberships
+                        .keys()
+                        .find(|(_, uid)| *uid == user.id)
+                })
+                .map_or(crate::tenancy::DEFAULT_TENANT_ID, |(tid, _)| *tid);
             guard.admin_auth.sessions.insert(
                 token_hash,
                 StoredSession {
                     user_id: user.id,
+                    tenant_id: initial_tenant,
                     csrf_token: csrf_token.clone(),
                     expires_at,
                 },
             );
             if let Some(event) = audit {
+                guard
+                    .tenancy
+                    .admin_audit_tenants
+                    .insert(event.event_id.clone(), initial_tenant);
                 guard.admin_auth.audit_events.push(event);
             }
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            let initial_tenant: Uuid = sqlx::query_scalar(
+                "SELECT tenant_id FROM tenant_memberships WHERE user_id = $1 ORDER BY (tenant_id = $2) DESC, created_at ASC LIMIT 1",
+            )
+            .bind(user.id)
+            .bind(crate::tenancy::DEFAULT_TENANT_ID)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .unwrap_or(crate::tenancy::DEFAULT_TENANT_ID);
             sqlx::query(
-                "INSERT INTO admin_sessions (session_token_hash, user_id, csrf_token, expires_at, created_at) VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO admin_sessions (session_token_hash, user_id, tenant_id, csrf_token, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(&token_hash)
             .bind(user.id)
+            .bind(initial_tenant)
             .bind(&csrf_token)
             .bind(expires_at)
             .bind(Utc::now())
@@ -1634,8 +1710,8 @@ async fn issue_session_response(
             .await
             .map_err(|_| ApiError::Internal)?;
             if let Some(event) = audit {
-                sqlx::query("INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)")
-                    .bind(&event.event_id).bind(&event.actor).bind(&event.action).bind(&event.outcome)
+                sqlx::query("INSERT INTO admin_audit_events (event_id, tenant_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+                    .bind(&event.event_id).bind(initial_tenant).bind(&event.actor).bind(&event.action).bind(&event.outcome)
                     .bind(&event.detail).bind(event.occurred_at).execute(&mut *tx).await.map_err(|_| ApiError::Internal)?;
             }
             tx.commit().await.map_err(|_| ApiError::Internal)?;
@@ -1820,7 +1896,7 @@ mod login_audit_tests {
 async fn load_and_extend_session(
     store: &DeviceStore,
     token_hash: &str,
-) -> Result<Option<AdminSessionInfo>, ApiError> {
+) -> Result<Option<(AdminSessionInfo, Uuid)>, ApiError> {
     let now = Utc::now();
     let new_expiry = now + ChronoDuration::minutes(SESSION_IDLE_MINUTES);
     match store {
@@ -1835,19 +1911,23 @@ async fn load_and_extend_session(
             }
             sess.expires_at = new_expiry;
             let uid = sess.user_id;
+            let tenant_id = sess.tenant_id;
             let csrf = sess.csrf_token.clone();
             let Some(user) = guard.admin_auth.users.get(&uid).cloned() else {
                 return Ok(None);
             };
-            Ok(Some(AdminSessionInfo {
-                user,
-                csrf_token: csrf,
-                expires_at: new_expiry,
-            }))
+            Ok(Some((
+                AdminSessionInfo {
+                    user,
+                    csrf_token: csrf,
+                    expires_at: new_expiry,
+                },
+                tenant_id,
+            )))
         }
         DeviceStore::Postgres(pool) => {
             let row = sqlx::query(
-                "UPDATE admin_sessions AS s SET expires_at = $3 FROM admin_users AS u WHERE s.user_id = u.id AND s.session_token_hash = $1 AND s.expires_at > $2 RETURNING s.csrf_token, u.id, u.email, u.display_name, u.role, u.created_at",
+                "UPDATE admin_sessions AS s SET expires_at = $3 FROM admin_users AS u WHERE s.user_id = u.id AND s.session_token_hash = $1 AND s.expires_at > $2 RETURNING s.csrf_token, s.tenant_id, u.id, u.email, u.display_name, u.role, u.created_at",
             )
             .bind(token_hash)
             .bind(now)
@@ -1859,21 +1939,29 @@ async fn load_and_extend_session(
                 return Ok(None);
             };
             let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
-            Ok(Some(AdminSessionInfo {
-                user: AdminUser {
-                    id: row.try_get("id").map_err(|_| ApiError::Internal)?,
-                    email: row.try_get("email").map_err(|_| ApiError::Internal)?,
-                    display_name: row
-                        .try_get("display_name")
-                        .map_err(|_| ApiError::Internal)?,
-                    role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
-                    created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+            let tenant_id: Uuid = row.try_get("tenant_id").map_err(|_| ApiError::Internal)?;
+            Ok(Some((
+                AdminSessionInfo {
+                    user: AdminUser {
+                        id: row.try_get("id").map_err(|_| ApiError::Internal)?,
+                        email: row.try_get("email").map_err(|_| ApiError::Internal)?,
+                        display_name: row
+                            .try_get("display_name")
+                            .map_err(|_| ApiError::Internal)?,
+                        role: AdminRole::from_str_name(&role_str).unwrap_or(AdminRole::Viewer),
+                        created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                    },
+                    csrf_token: row.try_get("csrf_token").map_err(|_| ApiError::Internal)?,
+                    expires_at: new_expiry,
                 },
-                csrf_token: row.try_get("csrf_token").map_err(|_| ApiError::Internal)?,
-                expires_at: new_expiry,
-            }))
+                tenant_id,
+            )))
         }
     }
+}
+
+pub(crate) fn extract_session_token_header(headers: &HeaderMap) -> Option<String> {
+    extract_session_token(headers)
 }
 
 fn extract_session_token(headers: &HeaderMap) -> Option<String> {
