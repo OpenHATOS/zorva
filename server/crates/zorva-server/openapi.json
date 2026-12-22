@@ -402,6 +402,12 @@
       },
       "AnalysisServiceStatusSchema": {
         "properties": {
+          "ai_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "backend": {
             "type": "string"
           },
@@ -444,7 +450,8 @@
           "smt_exposure",
           "dynamic_runs_enabled",
           "capacity",
-          "running"
+          "running",
+          "ai_models"
         ],
         "type": "object"
       },

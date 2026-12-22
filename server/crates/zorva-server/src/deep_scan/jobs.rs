@@ -455,6 +455,8 @@ pub(crate) async fn report_analysis_service_status(
         || status.cpu_set.as_deref().is_some_and(too_long)
         || status.smt_exposure.len() > 16
         || status.smt_exposure.iter().any(|item| too_long(item))
+        || status.ai_models.len() > 4
+        || status.ai_models.iter().any(|item| too_long(item))
     {
         return Err(ApiError::BadRequest("status field is too long".to_owned()));
     }
@@ -979,7 +981,7 @@ mod tests {
             "POST",
             "/api/v1/analysis/status",
             Some(peer(FINGERPRINT)),
-            Some(status),
+            Some(status.clone()),
         )
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -987,6 +989,21 @@ mod tests {
         let row = listed.iter().find(|row| row.service_id == service).unwrap();
         assert!(row.last_seen.is_some());
         assert_eq!(row.status.as_ref().unwrap().backend, "firecracker");
+        // An older service does not know the field for AI.
+        assert_eq!(row.status.as_ref().unwrap().ai_models, Vec::<String>::new());
+        for models in [vec!["a".to_owned(); 5], vec!["a".repeat(129)]] {
+            let mut status = status.clone();
+            status["ai_models"] = models.into();
+            let response = call(
+                &app,
+                "POST",
+                "/api/v1/analysis/status",
+                Some(peer(FINGERPRINT)),
+                Some(status),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]
@@ -1046,6 +1063,7 @@ mod tests {
             dynamic_runs_enabled: false,
             capacity: 0,
             running: 0,
+            ai_models: vec!["a".into()],
         };
         assert_eq!(
             schema_keys("AnalysisServiceStatusSchema"),

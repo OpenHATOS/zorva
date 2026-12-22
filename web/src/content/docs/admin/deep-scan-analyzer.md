@@ -117,6 +117,7 @@ The service refuses a configuration file with an unknown key.
 | `signatures.dir` | Directory of the signature files. | `signatures` in the state directory |
 | `signatures.update_hours` | Time between two signature updates. | `24` |
 | `signatures.yara_urls` | Addresses of YARA rule files. | None |
+| `ai` | Optional section. Refer to [Get an opinion from AI](#get-an-opinion-from-ai). | AI is off |
 
 ## Isolate the CPUs
 
@@ -321,6 +322,74 @@ rejects the sample and deletes it from the object store. It does the same when
 it cannot decrypt the sample, or when the object store does not have it. The
 submitter can then upload the file again.
 
+## Get an opinion from AI
+
+This function is optional, and it is off by default. The analysis operates
+fully without it.
+
+If you turn it on, the service sends a part of each report to
+[OpenRouter](https://openrouter.ai/), a commercial service. One model gives a
+verdict, and a second model writes a short explanation. OpenRouter charges your
+account for each report.
+
+:::caution
+Data about each sample leaves your organization. Do not turn this function on
+if your rules do not permit it.
+:::
+
+The service sends:
+
+- the verdict of the rules, and the names of the rules and signatures that
+  matched, with the messages of the detections
+- the file type, the capabilities, and the hosts in a script
+- the behavior in the VM: programs with their options, changed files with their
+  hashes, connections, DNS names, and web addresses without user name, password
+  and query
+
+The service does not send the sample, the strings in it, the text of a script,
+the output of the tools, or the device, the path and the user of the submission.
+A path or a web address in the behavior can contain a private name.
+
+1. Make an API key at OpenRouter. Set a credit limit for the key.
+2. Write the key into a file that only `root` can read:
+
+   ```sh
+   sudo install -m 600 /dev/null /etc/zorva-analyzer/openrouter.key
+   sudoedit /etc/zorva-analyzer/openrouter.key
+   ```
+
+3. Add this section to `/etc/zorva-analyzer/config.toml`:
+
+   ```toml
+   [ai]
+   openrouter_api_key_file = "/etc/zorva-analyzer/openrouter.key"
+   ```
+
+4. Restart the service: `sudo systemctl restart zorva-analyzer`.
+5. In the console, make sure that the settings of deep scan show `AI: on` for the
+   service.
+
+To turn the function off, remove the section and restart the service.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `ai.openrouter_api_key_file` | File with the API key. Other accounts must not have access to it. | Required |
+| `ai.classifier_model` | Model for the verdict. It must operate with the OpenRouter Decisions API. | `typesafe/jev-1.13` |
+| `ai.explainer_model` | Model for the explanation. It must support structured output. | `deepseek/deepseek-v4.1-flash` |
+| `ai.deny_provider_data_collection` | `true` uses only providers that do not collect the data. | `true` |
+| `ai.base_url` | Address of the API. It must use HTTPS, except for a service on the same host. | `https://openrouter.ai/api/v1` |
+
+The verdict of the rules has priority. AI can only change `clean` to
+`suspicious`, and only with a confidence of 70 percent or more. It does not do
+this for a sample with a trusted signature. The report shows both verdicts and
+the rule `ai.verdict`.
+
+A file can contain text that tries to change the opinion. Do not use the opinion
+as the only reason to permit a file.
+
+If OpenRouter does not answer in 60 seconds or refuses a request, the job
+finishes without the opinion, and the report shows the reason.
+
 ## See the status
 
 The service sends its status to the server each 30 seconds. Send
@@ -333,6 +402,7 @@ The service sends its status to the server each 30 seconds. Send
 | `cpu_set` | Value of `sandbox.cpus`. |
 | `cpu_set_isolated` | `true` when no other process can use a core of the VMs. |
 | `smt_exposure` | CPU weaknesses that the kernel reports for this host. |
+| `ai_models` | AI models that get a part of each report. The list is empty when AI is off. |
 | `dynamic_runs_enabled` | `true` when the service can start samples. If it is `false`, install the dynamic image or [isolate the CPUs](#isolate-the-cpus). |
 
 A service that cannot run jobs tries again after one minute. The delay doubles

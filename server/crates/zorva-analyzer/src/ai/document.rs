@@ -326,7 +326,7 @@ mod tests {
         })));
         assert!(sent.to_string().len() <= MAX_DOCUMENT_BYTES);
         assert_eq!(sent["shortened"], true);
-        assert!(!sent["dynamic"]["processes"].as_array().unwrap().is_empty());
+        assert_ne!(sent["dynamic"]["processes"], json!([]));
         assert_eq!(document(&full())["shortened"], false);
         // A list in an entry can also be too long.
         let finding = json!({ "rule": "a", "severity": "high", "path": "a", "line": 1,

@@ -751,6 +751,9 @@ pub struct AnalysisServiceStatus {
     pub capacity: u32,
     /// Runs currently active.
     pub running: u32,
+    /// AI models that get a part of each report. Empty when AI is off.
+    #[serde(default)]
+    pub ai_models: Vec<String>,
 }
 
 /// Request from an analysis service to enrol with a one-time code.

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { Decrypter, generateIdentity, identityToRecipient } from 'age-encryption'
-import { canRequestAgain, encryptFor, errorText, hostNames, policySummary, reportSections, requestText, sha256Hex, submitFile } from '../utils/deepScan.ts'
+import { aiOpinion, canRequestAgain, encryptFor, errorText, hostNames, policySummary, reportSections, requestText, serviceStatus, sha256Hex, submitFile } from '../utils/deepScan.ts'
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const CONTENT = new TextEncoder().encode('a strange program')
@@ -202,6 +202,39 @@ test('the report has a section for each finding and hides empty ones', () => {
   assert.deepEqual(lines['Connections'], ['192.0.2.1 port 443 (process 7)'])
   assert.deepEqual(lines['HTTP requests'], ['GET http://example.test/x: no answer'])
   assert.equal(lines['ClamAV'], undefined)
+})
+
+test('the opinion of AI is separate from the result of the rules', () => {
+  const report = {
+    verdict: 'suspicious', rule_verdict: 'clean', ai_verdict: 'malicious',
+    details: { ai: {
+      classifier_model: 'a/classifier', explainer_model: 'b/explainer', verdict: 'malicious', confidence_percent: 91,
+      behaviors: ['persistence', 'download_and_start'], explanation: '<b>Adds</b> a cron entry.', techniques: ['T1053.003'], error: null,
+    } },
+  }
+  assert.deepEqual(aiOpinion(report), {
+    verdict: 'malicious (confidence 91 %)', behaviors: 'persistence, download and start', techniques: 'T1053.003',
+    explanation: '<b>Adds</b> a cron entry.', models: 'a/classifier, b/explainer', error: '',
+  })
+  assert.equal(aiOpinion({ details: { reasons: [] } }), null)
+  assert.equal(aiOpinion({ details: null }), null)
+  const failed = aiOpinion({ details: { ai: { error: 'the model refused the question', verdict: null } } })
+  assert.equal(failed.verdict, 'none')
+  assert.equal(failed.error, 'the model refused the question')
+})
+
+test('the status of an analysis service shows where data goes', () => {
+  const status = {
+    backend: 'firecracker', backend_version: '1.19.0', cpu_set: '36-39', cpu_set_isolated: true, smt_exposure: [],
+    dynamic_runs_enabled: true, capacity: 2, running: 1, ai_models: ['a/classifier', 'b/explainer'],
+  }
+  assert.deepEqual(serviceStatus(status), [
+    'Backend: firecracker 1.19.0', 'Runs: 1 of 2', 'Starts samples: yes',
+    'AI: on. A part of each report goes to the provider of a/classifier and b/explainer',
+  ])
+  assert.deepEqual(serviceStatus({ ...status, ai_models: undefined, dynamic_runs_enabled: false }).slice(2), ['Starts samples: no', 'AI: off'])
+  assert.deepEqual(serviceStatus({ ...status, backend: 'unavailable', backend_version: 'no KVM' }), ['Cannot run jobs: no KVM'])
+  assert.deepEqual(serviceStatus(null), ['No status yet'])
 })
 
 test('an unknown report format does not break the page', () => {

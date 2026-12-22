@@ -22,7 +22,9 @@ use crate::sandbox::{
     isolate_cpu_set, remove_stale_runs,
 };
 use crate::signatures::{SignatureTools, Signatures};
-use crate::worker::{Worker, WorkerTimes, report_while, static_status, unavailable_status};
+use crate::worker::{
+    Worker, WorkerTimes, ai_models, report_while, static_status, unavailable_status,
+};
 
 /// Time between two checks for old signatures. It is also the delay after a
 /// failed update.
@@ -131,6 +133,7 @@ pub async fn serve(
     }
     let sandbox = config.sandbox.clone();
     let capacity = sandbox.max_parallel_runs;
+    let models = ai_models(config.ai.as_ref());
     let version = ready.version;
     tracing::info!(
         image = ready.image_version,
@@ -145,6 +148,7 @@ pub async fn serve(
             let host = host_state(&sandbox, &paths);
             AnalysisServiceStatus {
                 dynamic_runs_enabled: has_dynamic_image && dynamic_gate(&sandbox, &host).is_ok(),
+                ai_models: models.clone(),
                 ..static_status("firecracker", &version, &host)
             }
         }),
