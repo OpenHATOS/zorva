@@ -437,9 +437,11 @@ pub(crate) async fn search_logs(
     axum::extract::Path(id): axum::extract::Path<String>,
     payload: Result<axum::Json<LogSearch>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<LogPage>, crate::ApiError> {
-    if !session.user.role.can_mutate() {
+    if session.user.role == zorva_core::AdminRole::Viewer
+        || !crate::rbac::role_allows(session.user.role, crate::rbac::ActionGroup::ReadTriageData)
+    {
         return Err(crate::ApiError::Forbidden(
-            "admin or owner role required".into(),
+            "triage analyst or administrator role required".into(),
         ));
     }
     let axum::Json(input) =
