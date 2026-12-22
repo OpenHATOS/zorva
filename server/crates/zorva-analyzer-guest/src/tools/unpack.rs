@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest as _, Sha256};
 
 use super::filetype::{UNKNOWN_MIME, mime_types};
-use super::{ToolCommand, ToolContext, truncate};
+use super::{DirLimit, ToolCommand, ToolContext, truncate};
 use crate::results::{BinaryFormat, FileTypeResult, Limit, UnpackedFile};
 
 /// Limits for all files of one sample.
@@ -157,7 +157,8 @@ impl Unpacker<'_> {
                 return;
             }
             // A partial extraction is useful, so the files decide the result.
-            let command = unpack_command(tool, source, &dir, self.remaining_bytes());
+            let command = unpack_command(tool, source, &dir, self.remaining_bytes())
+                .dir_limit(self.dir_limit(source, &dir));
             context.run(&command, &[0, 1, 2]);
             let found = match regular_files(&dir) {
                 Ok(found) => found,
@@ -173,6 +174,19 @@ impl Unpacker<'_> {
         }
         if is_container(mime) {
             context.error("unpack", &format!("no tool could unpack {mime}"));
+        }
+    }
+
+    /// Limit while the tool writes. `add` applies the exact limits later. The
+    /// tool can write a temporary copy of its input, and directories count.
+    fn dir_limit(&self, source: &Path, dir: &Path) -> DirLimit {
+        let source_bytes = std::fs::metadata(source).map_or(0, |metadata| metadata.len());
+        let files = u64::try_from(self.files.len()).unwrap_or(u64::MAX);
+        let max_files = u64::from(self.limits.max_files).saturating_sub(files);
+        DirLimit {
+            dir: dir.to_path_buf(),
+            max_bytes: self.remaining_bytes().saturating_add(source_bytes),
+            max_files: max_files.saturating_mul(2).saturating_add(16),
         }
     }
 
@@ -268,7 +282,7 @@ fn unpack_command(
     dir: &Path,
     max_file_bytes: u64,
 ) -> ToolCommand {
-    // `prlimit` stops a decompression bomb while the tool writes it.
+    // `prlimit` stops one large file. `Unpacker::dir_limit` stops many files.
     let command = ToolCommand::new("prlimit", &[])
         .label(tool)
         .arg(format!("--fsize={max_file_bytes}"));
@@ -461,6 +475,30 @@ mod tests {
         assert_eq!(limit_kinds(&result), [Limit::MaxFiles]);
         assert!(!dir.0.join("unpacked/0/c").exists());
         assert!(!dir.0.join("unpacked/0/d").exists());
+    }
+
+    #[test]
+    fn an_unpacker_has_a_limit_for_all_its_files() {
+        let dir = TempDir::new();
+        let sample = dir.0.join("sample");
+        std::fs::write(&sample, b"outer archive").unwrap();
+        let mut runner = FakeRunner::new(|_| {
+            Ok(ToolOutput {
+                dir_limit: Some(Limit::MaxBytes),
+                ..ToolOutput::default()
+            })
+        });
+        let mut context = ToolContext {
+            runner: &mut runner,
+            result: StaticRunResult::default(),
+        };
+        let root = dir.0.join("unpacked");
+        unpack(&mut context, &sample, Some(&gzip()), &root, LIMITS);
+        assert_eq!(limit_kinds(&context.result)[0], Limit::MaxBytes);
+        let limit = runner.commands[0].dir_limit.as_ref().unwrap();
+        assert_eq!(limit.dir, root.join("0"));
+        assert!(limit.max_bytes >= LIMITS.max_bytes);
+        assert!(limit.max_bytes <= LIMITS.max_bytes + 1000);
     }
 
     #[test]

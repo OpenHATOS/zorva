@@ -246,6 +246,44 @@ impl Identity {
         loaded
     }
 
+    /// Makes sure that `state_dir` is, or can become, a writable directory. The
+    /// check leaves no files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError`] when the path is not a directory or a file
+    /// cannot be written.
+    pub fn check_destination(state_dir: &Path) -> Result<(), IdentityError> {
+        let mut existing = state_dir;
+        loop {
+            match fs::symlink_metadata(existing) {
+                Ok(metadata) => {
+                    // A parent directory can be a link, the state directory not.
+                    let is_dir = metadata.is_dir() || (existing != state_dir && existing.is_dir());
+                    if !is_dir {
+                        return Err(IdentityError::InvalidDirectory(existing.to_path_buf()));
+                    }
+                    break;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    existing = match existing.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => parent,
+                        _ => Path::new("."),
+                    };
+                }
+                Err(error) => return Err(io_error(existing, error)),
+            }
+        }
+        let probe = existing.join(format!(".zorva-analyzer-{}", std::process::id()));
+        write_file_new(&probe, b"")?;
+        fs::remove_file(&probe).map_err(|error| io_error(&probe, error))
+    }
+
     /// Loads and validates the identity in `state_dir`.
     ///
     /// # Errors

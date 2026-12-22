@@ -82,6 +82,8 @@ pub async fn enroll(
     let origin = validate_server_origin(server)?;
     let generated = GeneratedIdentity::generate()?;
     let client = build_http_client(config)?;
+    // The code works only one time, so find local problems before its use.
+    Identity::check_destination(state_dir)?;
     let request = AnalyzerEnrollRequest {
         code: code.to_owned(),
         name: service_name(),

@@ -39,15 +39,20 @@ pub struct StaticRunResult {
 
 impl StaticRunResult {
     /// Removes the largest optional sections until the JSON has at most
-    /// `max_bytes` bytes. Detections are the last to be shortened.
+    /// `max_bytes` bytes. Detections are the last to be shortened, and one entry
+    /// of each kind stays, so the verdict does not change to `clean`.
     pub fn limit_size(&mut self, max_bytes: usize) {
         if self.fits(max_bytes) {
             return;
         }
-        self.limits.push(LimitHit {
-            limit: Limit::ResultSize,
-            subject: "result".to_owned(),
-        });
+        // The first entries stay when the list becomes shorter.
+        self.limits.insert(
+            0,
+            LimitHit {
+                limit: Limit::ResultSize,
+                subject: "result".to_owned(),
+            },
+        );
         let steps: [fn(&mut Self); 6] = [
             |result| result.floss = None,
             |result| result.shellcheck.clear(),
@@ -68,6 +73,31 @@ impl StaticRunResult {
             if self.fits(max_bytes) {
                 return;
             }
+        }
+        while !self.fits(max_bytes) {
+            let longest = [
+                self.unpacked.len(),
+                self.signatures.len(),
+                self.tool_errors.len(),
+                self.limits.len(),
+                self.yara_hits.len(),
+                self.clamav_hits.len(),
+                self.script_findings.len(),
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or_default();
+            if longest <= 1 {
+                return;
+            }
+            let keep = longest / 2;
+            self.unpacked.truncate(keep);
+            self.signatures.truncate(keep);
+            self.tool_errors.truncate(keep);
+            self.limits.truncate(keep);
+            self.yara_hits.truncate(keep);
+            self.clamav_hits.truncate(keep);
+            self.script_findings.truncate(keep);
         }
     }
 
@@ -280,6 +310,40 @@ pub struct ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_result_with_large_nested_data_fits_and_keeps_a_detection() {
+        let mut result = StaticRunResult {
+            script_findings: vec![
+                ScriptFinding {
+                    rule: ScriptRule::DownloadExecute,
+                    severity: Severity::Suspicious,
+                    path: "p".repeat(200),
+                    line: 1,
+                    hosts: vec!["h".repeat(200); 20],
+                };
+                100
+            ],
+            limits: vec![
+                LimitHit {
+                    limit: Limit::MaxDepth,
+                    subject: "s".repeat(200),
+                };
+                1000
+            ],
+            ..StaticRunResult::default()
+        };
+        result.limit_size(20_000);
+        assert!(serde_json::to_vec(&result).unwrap().len() <= 20_000);
+        assert_eq!(result.script_findings[0].hosts.len(), 20);
+        assert!(result.limits.iter().any(|hit| hit.limit == Limit::MaxDepth));
+        assert!(
+            result
+                .limits
+                .iter()
+                .any(|hit| hit.limit == Limit::ResultSize)
+        );
+    }
 
     #[test]
     fn a_large_result_drops_strings_before_detections() {

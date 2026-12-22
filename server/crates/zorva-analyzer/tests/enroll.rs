@@ -260,3 +260,16 @@ async fn enroll_uses_the_server_override_and_does_not_save_a_bad_response() {
     assert!(matches!(error, EnrollError::InvalidResponse(_)));
     assert!(!state_dir.exists());
 }
+
+#[tokio::test]
+async fn enroll_checks_the_state_directory_before_it_sends_the_code() {
+    let root = TempDir::new("preflight");
+    let file = root.path().join("file");
+    std::fs::write(&file, b"not a directory").unwrap();
+    for state_dir in [file.clone(), file.join("state")] {
+        // No server listens on this port, so a request gives an HTTP error.
+        let config = config_for(&state_dir, "http://127.0.0.1:9");
+        let error = enroll(&config, None, "code").await.unwrap_err();
+        assert!(matches!(error, EnrollError::Identity(_)), "{error:?}");
+    }
+}

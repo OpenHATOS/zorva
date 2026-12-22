@@ -415,6 +415,12 @@ fn extract_release_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), I
         }
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
+            // The iterator would decompress the data to skip it.
+            if entry.header().size().ok() != Some(0) {
+                return Err(ImageError::Archive(
+                    "archive directory entry contains data".to_owned(),
+                ));
+            }
             continue;
         }
         if !entry_type.is_file() {
@@ -729,6 +735,17 @@ mod tests {
             );
             assert!(!dir.0.join("vmlinux").exists());
         }
+    }
+
+    #[test]
+    fn archive_directory_with_data_is_rejected() {
+        let dir = unit_dir("directory-data");
+        let archive = dir.0.join("archive.tar.gz");
+        write_archive(&archive, |builder| {
+            append(builder, tar::EntryType::Directory, "dir", b"hidden data");
+        });
+        let error = extract_release_archive(&archive, &dir.0).unwrap_err();
+        assert!(error.to_string().contains("directory"), "{error}");
     }
 
     #[test]

@@ -174,6 +174,12 @@ fn incomplete_reasons(result: &StaticRunResult, context: RunContext<'_>) -> Vec<
             "the YARA scan did not finish".to_owned(),
         );
     }
+    if failed("scripts") {
+        unknown(
+            "run.scan_incomplete",
+            "the script rules did not check all scripts".to_owned(),
+        );
+    }
     match &result.file_type {
         None => unknown(
             "run.unsupported_type",

@@ -53,7 +53,8 @@ pub enum HostMessage {
         /// Run parameters.
         request: RunRequest,
     },
-    /// Stops the guest agent.
+    /// Stops the guest agent. The agent reads it only between runs. To stop a
+    /// run, the host stops the VM.
     Shutdown,
 }
 

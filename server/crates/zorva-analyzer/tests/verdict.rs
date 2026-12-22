@@ -427,3 +427,14 @@ fn report_for_a_clean_or_failed_run_names_the_reason() {
         "Unknown: the analysis failed: the guest did not start"
     );
 }
+
+#[test]
+fn verdict_is_not_clean_when_the_script_rules_did_not_finish() {
+    let mut result = with_type("text/x-shellscript", BinaryFormat::Other);
+    assert_eq!(verdict(&result, HOST).0, Verdict::Clean);
+    result.tool_errors = vec![error("scripts")];
+    assert_eq!(
+        verdict(&result, HOST),
+        (Verdict::Unknown, "run.scan_incomplete".to_owned())
+    );
+}

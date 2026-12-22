@@ -114,6 +114,7 @@ verified manifest, signature, kernel and rootfs files to mode `0444`.
 
 ## Local verification check
 
-Set `ZORVA_TEST_IMAGE_BUILD=1` and run the ignored test
-`static_image_build_script_builds_and_verifies` in `zorva-analyzer`. The
-check needs podman, network access and a built guest agent binary.
+Set `ZORVA_TEST_IMAGE_BUILD=1`, set `ZORVA_TEST_GUEST_AGENT_BIN` to the path of
+the built guest agent binary, and run the ignored test
+`static_image_build_script_builds_and_verifies` in `zorva-analyzer`. The check
+needs podman and network access.

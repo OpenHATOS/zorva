@@ -11,6 +11,7 @@ pub mod unpack;
 
 use std::ffi::OsString;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -27,6 +28,7 @@ pub const MAX_STRING_CHARS: usize = 200;
 const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const DIR_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// One tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,50 @@ pub struct ToolCommand {
     pub label: &'static str,
     /// Arguments.
     pub args: Vec<OsString>,
+    /// Limit for the directory in which the tool writes.
+    pub dir_limit: Option<DirLimit>,
+}
+
+/// Limit for the content of a directory while a tool writes in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirLimit {
+    /// Directory.
+    pub dir: PathBuf,
+    /// Maximum total size in bytes.
+    pub max_bytes: u64,
+    /// Maximum number of files and directories.
+    pub max_files: u64,
+}
+
+impl DirLimit {
+    /// Returns the limit that the directory exceeds. Files can disappear during
+    /// the check, so an error for one entry is not important.
+    fn reached(&self) -> Option<Limit> {
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut dirs = vec![self.dir.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                files += 1;
+                if metadata.is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    // A sparse file uses less space than its length.
+                    bytes += metadata.len().min(metadata.blocks() * 512);
+                }
+                if files > self.max_files {
+                    return Some(Limit::MaxFiles);
+                }
+                if bytes > self.max_bytes {
+                    return Some(Limit::MaxBytes);
+                }
+            }
+        }
+        None
+    }
 }
 
 impl ToolCommand {
@@ -47,6 +93,7 @@ impl ToolCommand {
             program,
             label: program,
             args: args.iter().map(OsString::from).collect(),
+            dir_limit: None,
         }
     }
 
@@ -54,6 +101,13 @@ impl ToolCommand {
     #[must_use]
     pub fn label(mut self, label: &'static str) -> Self {
         self.label = label;
+        self
+    }
+
+    /// Stops the tool when the directory reaches `limit`.
+    #[must_use]
+    pub fn dir_limit(mut self, limit: DirLimit) -> Self {
+        self.dir_limit = Some(limit);
         self
     }
 
@@ -76,6 +130,8 @@ pub struct ToolOutput {
     pub stderr: Vec<u8>,
     /// The tool reached its time limit.
     pub timed_out: bool,
+    /// The tool reached the limit of its output directory.
+    pub dir_limit: Option<Limit>,
 }
 
 /// Starts tools. Tests replace it, so they do not need the tools.
@@ -123,6 +179,8 @@ impl ToolRunner for SystemRunner {
             .map(|pipe| read_limited(pipe, MAX_STDERR_BYTES));
         let deadline = Instant::now() + self.timeout;
         let mut timed_out = false;
+        let mut dir_limit = None;
+        let mut next_check = Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -131,6 +189,18 @@ impl ToolRunner for SystemRunner {
                 timed_out = true;
                 let _ = kill_process_group(group, Signal::KILL);
                 break child.wait()?;
+            }
+            if let Some(limit) = &command.dir_limit
+                && Instant::now() >= next_check
+            {
+                let started = Instant::now();
+                dir_limit = limit.reached();
+                if dir_limit.is_some() {
+                    let _ = kill_process_group(group, Signal::KILL);
+                    break child.wait()?;
+                }
+                // A large directory must not use all the time for the checks.
+                next_check = Instant::now() + DIR_CHECK_INTERVAL.max(started.elapsed() * 4);
             }
             std::thread::sleep(POLL_INTERVAL);
         };
@@ -146,6 +216,7 @@ impl ToolRunner for SystemRunner {
             stdout: collect(stdout),
             stderr: collect(stderr),
             timed_out,
+            dir_limit,
         })
     }
 }
@@ -186,6 +257,10 @@ impl ToolContext<'_> {
         };
         if output.timed_out {
             self.limit(Limit::ToolTimeout, command.label);
+            return None;
+        }
+        if let Some(limit) = output.dir_limit {
+            self.limit(limit, command.label);
             return None;
         }
         if output.code.is_some_and(|code| accepted.contains(&code)) {
@@ -377,6 +452,36 @@ mod tests {
         let result = runner(&dir, Duration::from_secs(20)).run(&command).unwrap();
         assert_eq!(result.stdout, b"done\n");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_tool_that_fills_its_directory_is_stopped() {
+        for (script, max_bytes, max_files, limit) in [
+            (
+                "i=0; while :; do i=$((i+1)); head -c 4096 /dev/zero > out/$i; done",
+                100_000,
+                u64::MAX,
+                Limit::MaxBytes,
+            ),
+            (
+                "i=0; while :; do i=$((i+1)); : > out/$i; done",
+                u64::MAX,
+                50,
+                Limit::MaxFiles,
+            ),
+        ] {
+            let dir = TempDir::new();
+            let out = dir.0.join("out");
+            std::fs::create_dir(&out).unwrap();
+            let command = ToolCommand::new("sh", &["-c", script]).dir_limit(DirLimit {
+                dir: out,
+                max_bytes,
+                max_files,
+            });
+            let result = runner(&dir, Duration::from_secs(5)).run(&command).unwrap();
+            assert_eq!(result.dir_limit, Some(limit));
+            assert!(!result.timed_out);
+        }
     }
 
     #[test]
