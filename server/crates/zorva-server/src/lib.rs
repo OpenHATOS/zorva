@@ -216,6 +216,7 @@ pub struct AppState {
     telemetry_ingest: Arc<telemetry::ingest::IngestState>,
     browser_telemetry: Arc<telemetry::browser::BrowserTelemetryState>,
     deep_scan: Option<Arc<deep_scan::config::DeepScanConfig>>,
+    command_hub: Arc<commands::CommandStreamHub>,
 }
 
 /// Settings for the enrollment-only public listener and `WireGuard` bootstrap.
@@ -476,6 +477,7 @@ impl AppState {
             telemetry_ingest: Arc::default(),
             browser_telemetry: Arc::default(),
             deep_scan: None,
+            command_hub: Arc::default(),
         }
     }
 
@@ -533,6 +535,7 @@ impl AppState {
             telemetry_ingest: Arc::default(),
             browser_telemetry: Arc::default(),
             deep_scan: None,
+            command_hub: Arc::default(),
         })
     }
 
@@ -859,6 +862,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         )
         .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
+        .route(
+            "/api/v1/devices/{id}/commands/{cmd_id}/ack",
+            post(commands::ack_device_command),
+        )
         .route(
             "/api/v1/devices/{id}/commands/{cmd_id}/result",
             post(commands::report_command_result),
@@ -1201,7 +1208,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             admin_auth::require_admin_session,
         ));
 
-    Router::new()
+    let timed_router = Router::new()
         .merge(device_router)
         .merge(auth_router)
         .merge(admin_router)
@@ -1210,8 +1217,19 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             Duration::from_secs(30),
         ))
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+        .layer(CompressionLayer::new());
+
+    // Long-lived mTLS command stream stays outside the 30s request timeout and
+    // response compression layers so frames flush immediately without buffering.
+    let stream_router = Router::new().route(
+        "/api/v1/devices/{id}/commands/stream",
+        get(commands::stream_device_commands),
+    );
+
+    Router::new()
+        .merge(timed_router)
+        .merge(stream_router)
         .layer(cors)
-        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
