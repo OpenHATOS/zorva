@@ -250,6 +250,7 @@ mod tests {
             Some(UploadOutcome::Sent)
         );
     }
+    use super::super::fs_private;
     use axum::{
         Router,
         body::Bytes,
@@ -258,7 +259,6 @@ mod tests {
         routing::{any, post},
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::os::unix::fs::PermissionsExt as _;
     use std::{
         net::SocketAddr,
         sync::{
@@ -571,7 +571,7 @@ mod tests {
         // Exercise capture, durable spool, mTLS delivery, and acknowledgement
         // together against the client-authenticated loopback server.
         let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(dir.path());
         let spool =
             crate::telemetry::spool::Spool::open(dir.path(), 1_000_000, &entry.scope).unwrap();
         let captured = crate::telemetry::capture::capture_metrics(&state, &spool, &mut Sample)
@@ -655,7 +655,7 @@ mod tests {
         // The server has received the request, but cancellation must drop the
         // pending response future and leave the batch in the local spool.
         let directory = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(directory.path());
         let spool = Arc::new(
             super::super::spool::Spool::open(directory.path(), 100, &entry.scope).unwrap(),
         );

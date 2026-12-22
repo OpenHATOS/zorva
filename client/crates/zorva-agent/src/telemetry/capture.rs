@@ -38,7 +38,10 @@ pub(super) fn current_metrics(
     if guard.device.enrollment != EnrollmentState::Enrolled
         || guard.active_bundle.is_none()
         || guard.last_sync.is_none()
-        || !matches!(guard.device.platform, Platform::Fedora | Platform::Hatos)
+        || !matches!(
+            guard.device.platform,
+            Platform::Fedora | Platform::Hatos | Platform::Windows
+        )
     {
         return None;
     }
@@ -106,9 +109,14 @@ async fn capture_with_policy<S: HostSource>(
     }
 
     let sample = source.sample();
+    let os_type = if guard.device.platform == Platform::Windows {
+        "windows"
+    } else {
+        "linux"
+    };
     let resource = agent_resource(
         &guard.device.hostname,
-        "linux",
+        os_type,
         &guard.device.status.os_version,
         env!("CARGO_PKG_VERSION"),
     );
@@ -205,10 +213,10 @@ pub async fn run_metrics<S: HostSource, F: FnOnce() -> S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telemetry::fs_private;
     use crate::telemetry::metrics::{HostSample, NetSample};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::{
-        os::unix::fs::PermissionsExt as _,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -293,7 +301,7 @@ mod tests {
             .unwrap()
         };
         let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(dir.path());
         let spool = Arc::new(Spool::open(dir.path(), 64 * 1024 * 1024, &scope).unwrap());
         (dir, state, spool, scope)
     }
@@ -484,7 +492,7 @@ mod tests {
     #[tokio::test]
     async fn restart_restores_verified_linux_policy_and_preserves_queued_telemetry() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(dir.path());
         let signing = PolicySigningKey::generate("restart-policy").unwrap();
         let config = crate::ServiceConfig {
             state_path: Some(dir.path().join("state.json")),
@@ -580,6 +588,7 @@ mod tests {
         runtime.shutdown().await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn agent_rejects_symlinked_telemetry_parent_without_touching_target() {
         let root = tempfile::tempdir().unwrap();
@@ -604,8 +613,10 @@ mod tests {
         assert!(!target_spool.join(".lock").exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn agent_rejects_a_state_directory_writable_by_other_users() {
+        use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let config = crate::ServiceConfig {

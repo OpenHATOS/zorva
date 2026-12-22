@@ -173,15 +173,15 @@ impl Drop for Lifecycle {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fs_private;
     use super::*;
     use crate::telemetry::spool::{Signal, SpoolScope};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn fixture() -> (tempfile::TempDir, PathBuf, SpoolScope) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(dir.path());
         let path = dir.path().join("spool");
         let scope = SpoolScope::new(
             zorva_core::DeviceId::from_uuid(uuid::Uuid::from_u128(1)),

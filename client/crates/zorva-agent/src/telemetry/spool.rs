@@ -1,11 +1,11 @@
 //! Persistent, bounded telemetry queue used by the agent runtime.
 
+use super::fs_private;
 use axum::body::Bytes;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,13 +206,10 @@ pub struct Spool {
 }
 
 fn nofollow_read(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(path)
+    fs_private::open_nofollow_read(path)
 }
 fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    fs_private::sync_dir(path)
 }
 #[cfg(test)]
 fn crash_at(phase: &str) {
@@ -263,29 +260,11 @@ fn cleanup(directory: &Path, state: &Manifest) -> io::Result<()> {
 }
 
 fn lock_private_directory(directory: &Path) -> io::Result<File> {
-    let meta = fs::symlink_metadata(directory)?;
-    if !meta.file_type().is_dir()
-        || meta.permissions().mode() & 0o077 != 0
-        || meta.uid() != nix::unistd::geteuid().as_raw()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "spool directory is not private and owned by this user",
-        ));
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(directory.join(".lock"))?;
-    lock.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
-        std::fs::TryLockError::Error(error) => error,
-    })?;
-    Ok(lock)
+    fs_private::check_private_dir(
+        directory,
+        "spool directory is not private and owned by this user",
+    )?;
+    fs_private::open_private_lock(&directory.join(".lock"))
 }
 
 impl Spool {
@@ -331,10 +310,7 @@ impl Spool {
     /// # Errors
     /// Returns an error for unsafe permissions, contention, corrupt data, or I/O failure.
     pub fn open(directory: &Path, max_bytes: u64, scope: &SpoolScope) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)?;
+        fs_private::create_private_dir_all(directory)?;
         let lock = lock_private_directory(directory)?;
         let manifest_path = directory.join(MANIFEST);
         let mut state = match nofollow_read(&manifest_path) {
@@ -769,7 +745,7 @@ mod tests {
     }
     fn private_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(dir.path());
         dir
     }
     #[test]
@@ -1033,14 +1009,19 @@ mod tests {
         fs::write(dir.path().join(MANIFEST), b"corrupt").unwrap();
         let other = dir.path().join("administrator-data");
         fs::write(&other, b"preserve").unwrap();
-        let outside = tempfile::NamedTempFile::new().unwrap();
-        std::os::unix::fs::symlink(
-            outside.path(),
-            dir.path().join("00000000000000000002-logs.pb.gz"),
-        )
-        .unwrap();
+        #[cfg(unix)]
+        let outside = {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            std::os::unix::fs::symlink(
+                outside.path(),
+                dir.path().join("00000000000000000002-logs.pb.gz"),
+            )
+            .unwrap();
+            outside
+        };
         retry_contention(|| Spool::purge(dir.path())).unwrap();
         assert_eq!(fs::read(other).unwrap(), b"preserve");
+        #[cfg(unix)]
         assert!(outside.path().exists());
         assert!(!dir.path().join(MANIFEST).exists());
         assert!(!dir.path().join("00000000000000000001-logs.pb.gz").exists());
@@ -1124,8 +1105,10 @@ mod tests {
         assert_eq!(reopened.oldest().unwrap().unwrap().body.as_ref(), b"metric");
         assert!(!dir.path().join("00000000000000000001-logs.pb.gz").exists());
     }
+    #[cfg(unix)]
     #[test]
     fn rejects_public_directory_and_symlink_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = private_dir();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(open(dir.path(), 10).is_err());

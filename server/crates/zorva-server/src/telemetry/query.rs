@@ -166,9 +166,11 @@ fn summary_sql(metric: &Metric, device: DeviceId) -> String {
         }
         "system.paging.usage" => " AND \"system_paging_state\" = 'used'",
         "system.filesystem.usage" => {
-            " AND \"system_filesystem_mountpoint\" = '/' AND \"system_filesystem_state\" = 'used'"
+            " AND (\"system_filesystem_mountpoint\" = '/' OR \"system_filesystem_mountpoint\" = 'C:\\') AND \"system_filesystem_state\" = 'used'"
         }
-        "system.filesystem.utilization" => " AND \"system_filesystem_mountpoint\" = '/'",
+        "system.filesystem.utilization" => {
+            " AND (\"system_filesystem_mountpoint\" = '/' OR \"system_filesystem_mountpoint\" = 'C:\\')"
+        }
         _ => "",
     };
     format!(
