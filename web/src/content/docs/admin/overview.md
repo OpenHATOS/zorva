@@ -585,8 +585,9 @@ service environment to the device’s reachable UDP address and port,
 such as `192.0.2.20:51820`. Restart the service. On a successful HTTPS
 sync, the agent registers its public key, verifies the signed map, and
 configures `wg-mdm0`. The private key remains in the agent’s state directory.
-Use `zorva-cli net status` to see the local mesh address, configured peers, and
-grant rules. Add `--json` for structured output. The status reports applied
+Use `zorva-cli net status` to see the local mesh address, configured peers,
+grant rules, and private management path status (`active`, `degraded`, or
+`not configured`). Add `--json` for structured output. The status reports applied
 configuration. Test a private service to verify its connectivity.
 
 When the protection DNS filter is enabled, it answers `mesh.internal`
@@ -1341,14 +1342,19 @@ These checks do not cover unmanaged peers and are not atomic with peer setup, so
 concurrent changes can still conflict. Do not rely
 on public bootstrap for multiple devices until
 the server has a shared, collision-safe allocation and recovery mechanism.
-The agent pauses mesh updates for a device with a saved or pending management
-bootstrap. The mesh status explains why. This prevents a mesh update from
-replacing the management peer until the agent can preserve and verify that path.
+When a device has a verified management bootstrap, the agent preserves the
+signed management peer, its host route, and an exact TCP grant rule for the
+private management endpoint during mesh map updates. Before the agent commits a
+map update or a replacement management peer, it checks the private `/readyz`
+endpoint over the mesh interface. If the check fails, the agent restores the
+last verified configuration and reports a `degraded` management path in
+`zorva-cli net status`. Mesh map updates stay paused while host isolation is
+active or while an initial bootstrap handoff is pending.
 On normal agent shutdown, the existing bootstrap interface stays present. Before
 sync, the agent tries to recreate a missing interface from the verified bootstrap
-and existing private key. It does not replace existing routes or change an
-existing interface. Recovery pauses while host isolation is active. Check the
-`wireguard_bootstrap` fact if recovery fails; the agent retries on a later sync.
+and existing private key without modifying existing routes or `nftables` host
+isolation chains. Check the `wireguard_bootstrap` fact or `zorva-cli net status`
+if recovery fails; the agent retries on a later sync.
 
 When `ZORVA_WIREGUARD_INTERFACE` is set, the server adds the enrollment peer to
 that interface before the code is consumed. A failure returns an error and the

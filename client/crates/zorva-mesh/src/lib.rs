@@ -5,12 +5,15 @@ pub mod magicdns;
 pub mod relay;
 pub mod windows;
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use zorva_core::{
-    CompiledPacketRule, MeshIngressRule, MeshNodeConfig, NetworkMapPayload, parse_mesh_cidr,
+    CompiledPacketRule, ManagementPathState, MeshDataplaneStatus, MeshIngressRule, MeshNodeConfig,
+    NetworkMapPayload, parse_mesh_cidr,
 };
 
 /// Default Linux kernel `WireGuard` interface managed by `mdm-serviced`.
@@ -27,10 +30,125 @@ fn clear_mesh_chains() -> String {
     script
 }
 
-use zorva_core::MeshDataplaneStatus;
-
 const OWNER: &str = "zorva-managed-mesh";
 const NETWORK_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Verified private management peer preserved across mesh map updates and firewall grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagementPeerConfig {
+    /// Server `WireGuard` public key, Base64 encoded.
+    pub server_public_key_b64: String,
+    /// Server UDP endpoint, for example `203.0.113.5:51820`.
+    pub endpoint: String,
+    /// Expected device tunnel IPv4 CIDR, for example `100.64.0.2/32`.
+    pub device_address: String,
+    /// Verified private management HTTPS endpoints (`ip:port`) permitted in `nftables` `grants`.
+    pub management_endpoints: Vec<SocketAddr>,
+}
+
+impl ManagementPeerConfig {
+    /// Validates the management peer key, endpoint, device address, and private HTTPS endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if any field is empty, malformed, or unsafe to render.
+    pub fn validate(&self) -> Result<(), String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let key_bytes = STANDARD
+            .decode(self.server_public_key_b64.as_bytes())
+            .map_err(|_| "invalid management peer WireGuard public key".to_owned())?;
+        if key_bytes.len() != 32 {
+            return Err("management peer WireGuard public key must decode to 32 bytes".to_owned());
+        }
+        if self.endpoint.is_empty()
+            || self
+                .endpoint
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+            || self.endpoint.rsplit_once(':').is_none_or(|(host, port)| {
+                host.is_empty() || port.parse::<u16>().is_err_and(|_| true) || port == "0"
+            })
+        {
+            return Err("invalid management peer WireGuard endpoint".to_owned());
+        }
+        let (addr, prefix) = parse_mesh_cidr(&self.device_address)
+            .map_err(|err| format!("invalid management device address: {err}"))?;
+        if !addr.is_ipv4() || prefix != 32 {
+            return Err("management device address must be an IPv4 /32 CIDR".to_owned());
+        }
+        if self.management_endpoints.is_empty() {
+            return Err("at least one verified private management endpoint is required".to_owned());
+        }
+        for endpoint in &self.management_endpoints {
+            if endpoint.port() == 0 || endpoint.ip().is_unspecified() {
+                return Err(format!("invalid private management endpoint '{endpoint}'"));
+            }
+        }
+        Ok(())
+    }
+
+    fn allowed_host_cidrs(&self) -> Vec<String> {
+        let mut cidrs = BTreeSet::new();
+        for endpoint in &self.management_endpoints {
+            match endpoint.ip() {
+                IpAddr::V4(v4) => {
+                    cidrs.insert(format!("{v4}/32"));
+                }
+                IpAddr::V6(v6) => {
+                    cidrs.insert(format!("{v6}/128"));
+                }
+            }
+        }
+        cidrs.into_iter().collect()
+    }
+}
+
+fn cidr_contains_ip(cidr: &str, ip: IpAddr) -> Result<bool, String> {
+    let (net_ip, prefix) = parse_mesh_cidr(cidr).map_err(|err| err.to_string())?;
+    match (net_ip, ip) {
+        (IpAddr::V4(net), IpAddr::V4(addr)) => {
+            let mask = if prefix == 0 {
+                0_u32
+            } else {
+                !0_u32 << (32 - prefix)
+            };
+            Ok((u32::from(net) & mask) == (u32::from(addr) & mask))
+        }
+        (IpAddr::V6(net), IpAddr::V6(addr)) => {
+            let mask = if prefix == 0 {
+                0_u128
+            } else {
+                !0_u128 << (128 - prefix)
+            };
+            Ok((u128::from(net) & mask) == (u128::from(addr) & mask))
+        }
+        _ => Ok(false),
+    }
+}
+
+fn peer_conflicts_with_management(
+    peer: &MeshNodeConfig,
+    management: &ManagementPeerConfig,
+) -> Result<bool, String> {
+    if peer.wireguard_pubkey == management.server_public_key_b64 {
+        return Ok(false);
+    }
+    for endpoint in &management.management_endpoints {
+        let target = endpoint.ip();
+        if IpAddr::V4(peer.ipv4_cgnat) == target {
+            return Ok(true);
+        }
+        if peer.ipv6_ula.is_some_and(|v6| IpAddr::V6(v6) == target) {
+            return Ok(true);
+        }
+        for subnet in &peer.advertised_subnets {
+            if cidr_contains_ip(subnet, target)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// Trait abstracting `WireGuard` (`wg-mdm0`) and `nftables` grant rule application.
 pub trait MeshDataplaneExecutor: Send + Sync {
@@ -83,14 +201,59 @@ fn apply_config(tool: &str, args: &[&str], config: &str) -> Result<(), String> {
 ///
 /// Returns an error if any peer configuration is invalid.
 pub fn render_wireguard_peers(peers: &[MeshNodeConfig]) -> Result<String, String> {
+    render_wireguard_peers_with_management(peers, None)
+}
+
+/// Renders `wg-mdm0` peer configuration while preserving a verified private management peer.
+///
+/// Rejects any non-management peer whose overlay address or advertised subnet covers a
+/// verified private management IP so mesh updates cannot hijack management traffic.
+///
+/// # Errors
+///
+/// Returns an error if any peer or management configuration is invalid or conflicting.
+pub fn render_wireguard_peers_with_management(
+    peers: &[MeshNodeConfig],
+    management: Option<&ManagementPeerConfig>,
+) -> Result<String, String> {
+    if let Some(mgmt) = management {
+        mgmt.validate()?;
+    }
+    let mgmt_cidrs = management.map_or_default(ManagementPeerConfig::allowed_host_cidrs);
+    let mut mgmt_merged = false;
     let mut out = String::from("# Managed by OpenHATOS MDM — wg-mdm0\n");
+
     for peer in peers {
         peer.validate().map_err(|err| err.to_string())?;
+        if let Some(mgmt) = management
+            && peer_conflicts_with_management(peer, mgmt)?
+        {
+            return Err(format!(
+                "mesh peer '{}' overlaps with a verified private management endpoint",
+                peer.device_id
+            ));
+        }
+
         let mut allowed = vec![format!("{}/32", peer.ipv4_cgnat)];
         if let Some(v6) = peer.ipv6_ula {
             allowed.push(format!("{v6}/128"));
         }
         allowed.extend(peer.advertised_subnets.iter().cloned());
+
+        let mut endpoint = peer.endpoints.first().cloned();
+        if let Some(mgmt) = management
+            && peer.wireguard_pubkey == mgmt.server_public_key_b64
+        {
+            mgmt_merged = true;
+            for cidr in &mgmt_cidrs {
+                if !allowed.contains(cidr) {
+                    allowed.push(cidr.clone());
+                }
+            }
+            if endpoint.is_none() {
+                endpoint = Some(mgmt.endpoint.clone());
+            }
+        }
 
         let _ = write!(
             out,
@@ -98,11 +261,24 @@ pub fn render_wireguard_peers(peers: &[MeshNodeConfig]) -> Result<String, String
             peer.wireguard_pubkey,
             allowed.join(", ")
         );
-        if let Some(ep) = peer.endpoints.first() {
+        if let Some(ep) = endpoint {
             let _ = writeln!(out, "Endpoint = {ep}");
         }
         let _ = writeln!(out, "PersistentKeepalive = 25");
     }
+
+    if let Some(mgmt) = management
+        && !mgmt_merged
+    {
+        let _ = write!(
+            out,
+            "\n[Peer]\nPublicKey = {}\nAllowedIPs = {}\nEndpoint = {}\nPersistentKeepalive = 25\n",
+            mgmt.server_public_key_b64,
+            mgmt_cidrs.join(", "),
+            mgmt.endpoint
+        );
+    }
+
     Ok(out)
 }
 
@@ -300,11 +476,42 @@ pub fn render_nftables_grants(
     rules: &[CompiledPacketRule],
     ingress: &[MeshIngressRule],
 ) -> Result<String, String> {
+    render_nftables_grants_with_management(rules, ingress, None)
+}
+
+/// Renders IPv4 and IPv6 mesh grant filters while permitting only the verified private
+/// management endpoint(s) without disturbing protection or isolation chains.
+///
+/// # Errors
+///
+/// Returns an error if a destination, port rule, or management endpoint is invalid.
+pub fn render_nftables_grants_with_management(
+    rules: &[CompiledPacketRule],
+    ingress: &[MeshIngressRule],
+    management: Option<&ManagementPeerConfig>,
+) -> Result<String, String> {
+    if let Some(mgmt) = management {
+        mgmt.validate()?;
+    }
     let mut out = clear_mesh_chains();
     let _ = write!(
         out,
         "table inet {MESH_NFT_TABLE} {{\n  chain output_wg {{\n    type filter hook output priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" ct direction reply ct state established,related accept\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n  }}\n  chain input_wg {{\n    type filter hook input priority 0; policy accept;\n    iifname \"{MESH_INTERFACE_NAME}\" ct direction reply ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" jump ingress\n  }}\n  chain forward_wg {{\n    type filter hook forward priority 0; policy accept;\n    oifname \"{MESH_INTERFACE_NAME}\" jump grants\n    iifname \"{MESH_INTERFACE_NAME}\" ct state established,related accept\n    iifname \"{MESH_INTERFACE_NAME}\" drop\n  }}\n  chain grants {{\n"
     );
+    if let Some(mgmt) = management {
+        for endpoint in &mgmt.management_endpoints {
+            let (family, prefix) = match endpoint.ip() {
+                IpAddr::V4(_) => ("ip", 32),
+                IpAddr::V6(_) => ("ip6", 128),
+            };
+            let _ = writeln!(
+                out,
+                "    {family} daddr {}/{prefix} tcp dport {} accept",
+                endpoint.ip(),
+                endpoint.port()
+            );
+        }
+    }
     for rule in rules {
         let (address, prefix) = rule.destination.parse::<std::net::IpAddr>().map_or_else(
             |_| parse_mesh_cidr(&rule.destination).map_err(|err| err.to_string()),
@@ -352,21 +559,59 @@ pub fn reconcile_mesh_dataplane(
     exec: &dyn MeshDataplaneExecutor,
     map: &NetworkMapPayload,
 ) -> MeshDataplaneStatus {
-    let result = apply_map(exec, map);
+    reconcile_mesh_dataplane_with_management(exec, map, None)
+}
+
+/// Reconciles `wg-mdm0` peers and `nftables` grant rules while preserving an optional
+/// verified private management peer and management endpoint firewall rule.
+#[must_use]
+pub fn reconcile_mesh_dataplane_with_management(
+    exec: &dyn MeshDataplaneExecutor,
+    map: &NetworkMapPayload,
+    management: Option<&ManagementPeerConfig>,
+) -> MeshDataplaneStatus {
+    let result = apply_map_with_management(exec, map, management);
+    let extra_management_peer = usize::from(management.is_some_and(|mgmt| {
+        !map.peers
+            .iter()
+            .any(|peer| peer.wireguard_pubkey == mgmt.server_public_key_b64)
+    }));
+    let management_path = match (management, result.is_ok()) {
+        (None, _) => ManagementPathState::NotConfigured,
+        (Some(_), true) => ManagementPathState::Active,
+        (Some(_), false) => ManagementPathState::Degraded,
+    };
 
     MeshDataplaneStatus {
         ipv4_cgnat: Some(map.self_node.ipv4_cgnat.to_string()),
-        peer_count: u32::try_from(map.peers.len()).unwrap_or(u32::MAX),
+        peer_count: u32::try_from(map.peers.len() + extra_management_peer).unwrap_or(u32::MAX),
         rule_count: u32::try_from(map.packet_rules.len()).unwrap_or(u32::MAX),
         compliant: result.is_ok(),
+        management_path,
         notes: result.err().into_iter().collect(),
     }
 }
 
-fn apply_map(exec: &dyn MeshDataplaneExecutor, map: &NetworkMapPayload) -> Result<(), String> {
-    let wg = render_wireguard_peers(&map.peers)?;
-    let grants = render_nftables_grants(&map.packet_rules, &map.ingress_rules)?;
-    exec.apply_nftables(&render_nftables_grants(&[], &[])?)?;
+fn apply_map_with_management(
+    exec: &dyn MeshDataplaneExecutor,
+    map: &NetworkMapPayload,
+    management: Option<&ManagementPeerConfig>,
+) -> Result<(), String> {
+    if let Some(mgmt) = management {
+        mgmt.validate()?;
+        let self_cidr = format!("{}/32", map.self_node.ipv4_cgnat);
+        if self_cidr != mgmt.device_address {
+            return Err(format!(
+                "mesh map address {self_cidr} does not match bootstrap address {}",
+                mgmt.device_address
+            ));
+        }
+    }
+    let wg = render_wireguard_peers_with_management(&map.peers, management)?;
+    let transition = render_nftables_grants_with_management(&[], &[], management)?;
+    let grants =
+        render_nftables_grants_with_management(&map.packet_rules, &map.ingress_rules, management)?;
+    exec.apply_nftables(&transition)?;
     exec.apply_wireguard(MESH_INTERFACE_NAME, &wg)?;
     exec.apply_nftables(&grants)
 }
@@ -453,16 +698,55 @@ pub fn apply_network_map(
     port: u16,
     map: &NetworkMapPayload,
 ) -> Result<MeshDataplaneStatus, String> {
-    let created = ensure_owned_interface()?;
-    finish_configuration(created, configure(key, port, map), remove_owned_interface)
+    apply_network_map_with_management(key, port, map, None)
 }
 
+/// Creates or updates the agent-owned interface and applies a verified network map while
+/// preserving an optional verified private management peer, its host routes, and its
+/// firewall grant rule.
+///
+/// # Errors
+/// Returns an error if interface ownership or configuration fails.
+pub fn apply_network_map_with_management(
+    key: &Path,
+    port: u16,
+    map: &NetworkMapPayload,
+    management: Option<&ManagementPeerConfig>,
+) -> Result<MeshDataplaneStatus, String> {
+    let created = ensure_owned_interface()?;
+    finish_configuration(
+        created,
+        configure_with_management(key, port, map, management),
+        remove_owned_interface,
+    )
+}
+
+/// Clears only the mesh `nftables` chains (`output_wg`, `input_wg`, `forward_wg`,
+/// `grants`, `ingress`) without removing `wg-mdm0` or altering host isolation chains.
+///
+/// # Errors
+/// Returns an error if `nft` rejects the cleanup script.
+pub fn clear_mesh_firewall_chains() -> Result<(), String> {
+    SystemMeshDataplaneExecutor.apply_nftables(&clear_mesh_chains())
+}
+
+#[cfg(test)]
 fn configure(
     key: &Path,
     port: u16,
     map: &NetworkMapPayload,
 ) -> Result<MeshDataplaneStatus, String> {
-    let status = reconcile_mesh_dataplane(&SystemMeshDataplaneExecutor, map);
+    configure_with_management(key, port, map, None)
+}
+
+fn configure_with_management(
+    key: &Path,
+    port: u16,
+    map: &NetworkMapPayload,
+    management: Option<&ManagementPeerConfig>,
+) -> Result<MeshDataplaneStatus, String> {
+    let status =
+        reconcile_mesh_dataplane_with_management(&SystemMeshDataplaneExecutor, map, management);
     if !status.compliant {
         return Err(status.notes.join("; "));
     }
@@ -525,14 +809,23 @@ fn configure(
             "nodad",
         ])?;
     }
+    let mut routes = BTreeSet::new();
     for peer in &map.peers {
-        add_route(&format!("{}/32", peer.ipv4_cgnat))?;
+        routes.insert(format!("{}/32", peer.ipv4_cgnat));
         if let Some(ipv6) = peer.ipv6_ula {
-            add_route(&format!("{ipv6}/128"))?;
+            routes.insert(format!("{ipv6}/128"));
         }
         for subnet in &peer.advertised_subnets {
-            add_route(subnet)?;
+            routes.insert(subnet.clone());
         }
+    }
+    if let Some(mgmt) = management {
+        for cidr in mgmt.allowed_host_cidrs() {
+            routes.insert(cidr);
+        }
+    }
+    for destination in routes {
+        add_route(&destination)?;
     }
     Ok(status)
 }
@@ -1032,5 +1325,190 @@ mod tests {
                 .any(|args| args.contains(&"fd7a::/32".to_owned()))
         );
         assert!(commands.iter().any(|args| args.contains(&"up".to_owned())));
+    }
+
+    fn fixture_management_peer() -> ManagementPeerConfig {
+        ManagementPeerConfig {
+            server_public_key_b64: "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=".to_owned(),
+            endpoint: "203.0.113.5:51820".to_owned(),
+            device_address: "100.64.0.10/32".to_owned(),
+            management_endpoints: vec!["100.64.0.1:443".parse().unwrap()],
+        }
+    }
+
+    #[test]
+    fn preserves_management_peer_and_exact_firewall_grant_across_mesh_updates() {
+        let map = fixture_map();
+        let mgmt = fixture_management_peer();
+        let exec = MockMeshExec::default();
+        let status = reconcile_mesh_dataplane_with_management(&exec, &map, Some(&mgmt));
+        assert!(status.compliant, "{:?}", status.notes);
+        assert_eq!(status.management_path, ManagementPathState::Active);
+        assert_eq!(status.peer_count, 2);
+
+        let wg = &exec.wg_confs.lock().expect("lock")[0];
+        assert!(wg.contains(&mgmt.server_public_key_b64));
+        assert!(wg.contains("AllowedIPs = 100.64.0.1/32"));
+        assert!(wg.contains("Endpoint = 203.0.113.5:51820"));
+        assert!(wg.contains(&map.peers[0].wireguard_pubkey));
+
+        let nft_runs = exec.nft_rules.lock().expect("lock");
+        assert_eq!(nft_runs.len(), 2);
+        // Even the fail-closed transition ruleset preserves the private management endpoint.
+        assert!(nft_runs[0].contains("ip daddr 100.64.0.1/32 tcp dport 443 accept"));
+        assert!(!nft_runs[0].contains("100.64.0.20"));
+        // Final grants ruleset permits management endpoint + mesh grant, without touching isolation chains.
+        assert!(nft_runs[1].contains("ip daddr 100.64.0.1/32 tcp dport 443 accept"));
+        assert!(nft_runs[1].contains("ip daddr 100.64.0.20/32 tcp dport 5432 accept"));
+        assert!(!nft_runs[1].contains("destroy chain inet zorva output\n"));
+        assert!(!nft_runs[1].contains("destroy chain inet zorva input\n"));
+    }
+
+    #[test]
+    fn merges_management_peer_when_same_public_key_is_in_mesh_map() {
+        let mut map = fixture_map();
+        let mgmt = fixture_management_peer();
+        map.peers[0]
+            .wireguard_pubkey
+            .clone_from(&mgmt.server_public_key_b64);
+        let exec = MockMeshExec::default();
+        let status = reconcile_mesh_dataplane_with_management(&exec, &map, Some(&mgmt));
+        assert!(status.compliant, "{:?}", status.notes);
+        assert_eq!(status.peer_count, 1);
+        let wg = &exec.wg_confs.lock().expect("lock")[0];
+        assert_eq!(wg.matches("[Peer]").count(), 1);
+        assert!(wg.contains("100.64.0.1/32"));
+        assert!(wg.contains("100.64.0.20/32"));
+    }
+
+    #[test]
+    fn rejects_mesh_peer_overlapping_management_endpoint_or_bootstrap_address_mismatch() {
+        let exec = MockMeshExec::default();
+        let mgmt = fixture_management_peer();
+
+        // Direct IP collision with management server.
+        let mut direct_conflict = fixture_map();
+        direct_conflict.peers[0].ipv4_cgnat = Ipv4Addr::new(100, 64, 0, 1);
+        let status = reconcile_mesh_dataplane_with_management(&exec, &direct_conflict, Some(&mgmt));
+        assert!(!status.compliant);
+        assert_eq!(status.management_path, ManagementPathState::Degraded);
+        assert!(exec.wg_confs.lock().expect("lock").is_empty());
+
+        // Advertised subnet covering management IP.
+        let mut subnet_conflict = fixture_map();
+        subnet_conflict.peers[0].advertised_subnets = vec!["100.64.0.0/24".to_owned()];
+        let status = reconcile_mesh_dataplane_with_management(&exec, &subnet_conflict, Some(&mgmt));
+        assert!(!status.compliant);
+        assert_eq!(status.management_path, ManagementPathState::Degraded);
+
+        // Self address mismatch with bootstrap address.
+        let mut self_mismatch = fixture_map();
+        self_mismatch.self_node.ipv4_cgnat = Ipv4Addr::new(100, 64, 0, 99);
+        let status = reconcile_mesh_dataplane_with_management(&exec, &self_mismatch, Some(&mgmt));
+        assert!(!status.compliant);
+        assert_eq!(status.management_path, ManagementPathState::Degraded);
+        assert!(exec.wg_confs.lock().expect("lock").is_empty());
+        assert!(exec.nft_rules.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn dataplane_timeout_or_error_marks_management_path_degraded() {
+        struct FailingExec;
+        impl MeshDataplaneExecutor for FailingExec {
+            fn apply_wireguard(&self, _interface: &str, _conf: &str) -> Result<(), String> {
+                Err("wg timed out".to_owned())
+            }
+            fn apply_nftables(&self, _ruleset: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let map = fixture_map();
+        let mgmt = fixture_management_peer();
+        let status = reconcile_mesh_dataplane_with_management(&FailingExec, &map, Some(&mgmt));
+        assert!(!status.compliant);
+        assert_eq!(status.management_path, ManagementPathState::Degraded);
+        assert!(status.notes.iter().any(|note| note.contains("timed out")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires disposable Linux user, mount, and network namespaces with namespace-local sysfs, ip, wg, and nft"]
+    fn preserves_management_peer_grants_and_isolation_in_namespace() {
+        use zorva_protect::network::nftables::{FirewallTable, IsolationMode, render_ruleset};
+
+        let parent = std::env::var_os("ZORVA_TEST_PARENT_NETNS").expect("parent netns");
+        assert_ne!(
+            std::path::PathBuf::from(parent),
+            std::fs::read_link("/proc/self/ns/net").unwrap()
+        );
+        let dir = std::env::temp_dir().join(format!("zorva-mgmt-mesh-{}", DeviceId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let key = dir.join("mesh.key");
+        std::fs::write(&key, run(Command::new("wg").arg("genkey")).unwrap()).unwrap();
+
+        let mgmt = fixture_management_peer();
+        // Install restricted host isolation first (priority -10).
+        let isolation_rules = render_ruleset(
+            FirewallTable::Zorva,
+            &[],
+            &[],
+            IsolationMode::Restricted(&mgmt.management_endpoints),
+            None,
+        );
+        SystemMeshDataplaneExecutor
+            .apply_nftables(&isolation_rules)
+            .expect("install restricted isolation");
+
+        // Apply initial bootstrap peer, then apply a mesh map with management preserved.
+        apply_bootstrap_peer(
+            &key,
+            &mgmt.device_address,
+            &mgmt.server_public_key_b64,
+            &mgmt.endpoint,
+        )
+        .expect("apply bootstrap peer");
+
+        let map = fixture_map();
+        let status = apply_network_map_with_management(&key, 51820, &map, Some(&mgmt))
+            .expect("apply mesh map preserving management peer");
+        assert!(status.compliant);
+        assert_eq!(status.management_path, ManagementPathState::Active);
+
+        // Both the management peer and the mesh peer exist on wg-mdm0.
+        let peers = String::from_utf8(
+            run(Command::new("wg").args(["show", MESH_INTERFACE_NAME, "peers"])).unwrap(),
+        )
+        .unwrap();
+        assert!(peers.contains(&mgmt.server_public_key_b64));
+        assert!(peers.contains(&map.peers[0].wireguard_pubkey));
+
+        // Explicit /32 host route for the management IP is installed on wg-mdm0.
+        let routes = String::from_utf8(
+            run(Command::new("ip").args(["route", "show", "dev", MESH_INTERFACE_NAME])).unwrap(),
+        )
+        .unwrap();
+        assert!(routes.contains("100.64.0.1"));
+
+        // Both restricted isolation chains and mesh grants (permitting management endpoint) exist.
+        let table = String::from_utf8(
+            run(Command::new("nft").args(["list", "table", "inet", MESH_NFT_TABLE])).unwrap(),
+        )
+        .unwrap();
+        assert!(table.contains("chain output {"));
+        assert!(table.contains("chain input {"));
+        assert!(table.contains("ip daddr 100.64.0.1 tcp dport 443 accept"));
+
+        // Rollback path: clearing mesh firewall chains keeps wg-mdm0 and isolation chains intact.
+        clear_mesh_firewall_chains().expect("clear mesh firewall chains");
+        let after_clear = String::from_utf8(
+            run(Command::new("nft").args(["list", "table", "inet", MESH_NFT_TABLE])).unwrap(),
+        )
+        .unwrap();
+        assert!(after_clear.contains("chain output {"));
+        assert!(!after_clear.contains("chain grants {"));
+        assert_eq!(interface_alias().unwrap().trim(), OWNER);
+
+        let _ = remove_owned_interface();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
