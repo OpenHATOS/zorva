@@ -1,6 +1,8 @@
 //! The `zorva-analyzer run` command.
 
 use std::error::Error;
+use std::fs::{File, TryLockError};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,6 +64,7 @@ pub async fn serve(
 ) -> Result<(), Box<dyn Error>> {
     let state_dir = &config.server.state_dir;
     let paths = HostPaths::default();
+    let _lock = lock_state_dir(state_dir)?;
     // An earlier process can leave plaintext and VMs. Their removal must not
     // depend on a step that can fail.
     remove_stale_runs(&state_dir.join(JAIL_DIR), &paths.cgroup_root)?;
@@ -140,6 +143,21 @@ pub async fn serve(
     .await;
     updates.abort();
     Ok(())
+}
+
+/// Makes sure that only one service uses the state directory. The lock ends when the file closes.
+fn lock_state_dir(state_dir: &Path) -> Result<File, String> {
+    let path = state_dir.join("lock");
+    let file = File::create(&path)
+        .map_err(|error| format!("cannot access {}: {error}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(format!(
+            "another process uses the state directory {}",
+            state_dir.display()
+        )),
+        Err(TryLockError::Error(error)) => Err(format!("cannot lock {}: {error}", path.display())),
+    }
 }
 
 /// Parts that a host needs to run jobs.
