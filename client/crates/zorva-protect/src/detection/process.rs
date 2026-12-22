@@ -31,8 +31,210 @@ use crate::store::Store;
 const MAX_ACTIVE_PROCESSES: usize = 8_192;
 const MAX_EXITED_PROCESSES: usize = 1_024;
 const MAX_HASH_CACHE_ENTRIES: usize = 2_048;
+const MAX_MEMFD_RECORDS: usize = 2_048;
+const MEMFD_CORRELATION_WINDOW_SECS: i64 = 60;
 const MAX_LINEAGE_DEPTH: usize = 8;
 const MAX_HASH_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const AT_EMPTY_PATH: u64 = 0x1000;
+
+const PTRACE_POKETEXT: i64 = 4;
+const PTRACE_POKEDATA: i64 = 5;
+const PTRACE_SETREGS: i64 = 13;
+const PTRACE_ATTACH: i64 = 16;
+const PTRACE_SETREGSET: i64 = 0x4205;
+const PTRACE_SEIZE: i64 = 0x4206;
+
+const DEFAULT_DEBUGGER_ALLOWLIST: &[&str] = &[
+    "gdb",
+    "gdbserver",
+    "lldb",
+    "lldb-server",
+    "strace",
+    "ltrace",
+    "valgrind",
+    "perf",
+    "rr",
+    "delve",
+    "dlv",
+    "rust-gdb",
+    "systemd-coredump",
+];
+
+/// Configurable allowlist of legitimate debuggers and JIT runtimes exempt from
+/// process-injection or fileless-execution false positives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InjectionAllowlist {
+    extra_entries: Vec<String>,
+}
+
+impl InjectionAllowlist {
+    /// Builds an allowlist combining the default Linux debuggers with administrator entries.
+    ///
+    /// Entries may be process basenames (for example `java`, `gdb`, `my-jit`) or absolute
+    /// executable paths (for example `/usr/bin/my-debugger`).
+    #[must_use]
+    pub fn with_extra(entries: &[String]) -> Self {
+        let extra_entries = entries
+            .iter()
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        Self { extra_entries }
+    }
+
+    fn matches_extra(&self, node: &ProcessNode) -> bool {
+        let exe = node.exe.as_deref().unwrap_or("");
+        let base = normalized_name(node);
+        let comm = node.comm.to_ascii_lowercase();
+        self.extra_entries.iter().any(|entry| {
+            if entry.starts_with('/') {
+                exe == entry
+            } else {
+                let lower = entry.to_ascii_lowercase();
+                base == lower || comm == lower
+            }
+        })
+    }
+
+    /// Returns `true` if `node` is an allowlisted debugger or runtime permitted to use
+    /// `ptrace` or `process_vm_writev`.
+    #[must_use]
+    pub fn is_debugger_allowed(&self, node: &ProcessNode) -> bool {
+        matches_any(node, DEFAULT_DEBUGGER_ALLOWLIST) || self.matches_extra(node)
+    }
+
+    /// Returns `true` if `node` is explicitly allowlisted for memory-resident / JIT execution.
+    #[must_use]
+    pub fn is_fileless_allowed(&self, node: &ProcessNode) -> bool {
+        self.matches_extra(node)
+    }
+}
+
+/// Bounded correlation table tracking recent `memfd_create` invocations per `PID` to
+/// detect `memfd_create` + `execveat` fileless execution chains.
+#[derive(Debug, Default)]
+pub struct SyscallCorrelationState {
+    recent_memfd: HashMap<u32, i64>,
+    memfd_order: VecDeque<u32>,
+}
+
+impl SyscallCorrelationState {
+    /// Records a `memfd_create` call for `pid` at Unix timestamp `now_unix`.
+    pub fn record_memfd_create(&mut self, pid: u32, now_unix: i64) {
+        if !self.recent_memfd.contains_key(&pid) {
+            if self.memfd_order.len() >= MAX_MEMFD_RECORDS
+                && let Some(evicted) = self.memfd_order.pop_front()
+            {
+                let _ = self.recent_memfd.remove(&evicted);
+            }
+            self.memfd_order.push_back(pid);
+        }
+        self.recent_memfd.insert(pid, now_unix);
+    }
+
+    /// Clears state associated with an exited `PID`.
+    pub fn on_exit(&mut self, pid: u32) {
+        if self.recent_memfd.remove(&pid).is_some() {
+            self.memfd_order.retain(|old| *old != pid);
+        }
+    }
+
+    /// Returns `true` if `pid` or one of its ancestors called `memfd_create` within the
+    /// correlation window.
+    #[must_use]
+    pub fn has_recent_memfd(&self, ctx: &ProcessContext, now_unix: i64) -> bool {
+        let is_fresh = |pid: u32| {
+            self.recent_memfd
+                .get(&pid)
+                .is_some_and(|ts| now_unix.saturating_sub(*ts) <= MEMFD_CORRELATION_WINDOW_SECS)
+        };
+        is_fresh(ctx.process.pid) || ctx.ancestors.iter().any(|anc| is_fresh(anc.pid))
+    }
+
+    /// Evaluates an `execveat` syscall for fileless `memfd_create` + `execveat` execution.
+    #[must_use]
+    pub fn evaluate_execveat(
+        &self,
+        fd: i64,
+        flags: u64,
+        ctx: &ProcessContext,
+        allowlist: &InjectionAllowlist,
+        now_unix: i64,
+    ) -> Option<(&'static str, AlertSeverity, String)> {
+        if allowlist.is_fileless_allowed(&ctx.process) {
+            return None;
+        }
+        let empty_path = (flags & AT_EMPTY_PATH) != 0;
+        let recent_memfd = self.has_recent_memfd(ctx, now_unix);
+        if fd >= 0 && (recent_memfd || empty_path) {
+            return Some((
+                "fileless_memfd_execveat",
+                AlertSeverity::Critical,
+                format!(
+                    "Fileless memfd_create + execveat execution detected (fd={fd}, flags=0x{flags:x}): {}",
+                    ctx.lineage
+                ),
+            ));
+        }
+        None
+    }
+
+    /// Evaluates a `ptrace` syscall for unauthorized process attachment or code injection.
+    #[must_use]
+    pub fn evaluate_ptrace(
+        request: i64,
+        target_pid: u32,
+        ctx: &ProcessContext,
+        allowlist: &InjectionAllowlist,
+    ) -> Option<(&'static str, AlertSeverity, String)> {
+        if target_pid == 0 || target_pid == ctx.process.pid {
+            return None;
+        }
+        if allowlist.is_debugger_allowed(&ctx.process) {
+            return None;
+        }
+        let (severity, op) = match request {
+            PTRACE_POKETEXT => (AlertSeverity::Critical, "PTRACE_POKETEXT"),
+            PTRACE_POKEDATA => (AlertSeverity::Critical, "PTRACE_POKEDATA"),
+            PTRACE_SETREGS => (AlertSeverity::Critical, "PTRACE_SETREGS"),
+            PTRACE_SETREGSET => (AlertSeverity::Critical, "PTRACE_SETREGSET"),
+            PTRACE_ATTACH => (AlertSeverity::High, "PTRACE_ATTACH"),
+            PTRACE_SEIZE => (AlertSeverity::High, "PTRACE_SEIZE"),
+            _ => return None,
+        };
+        Some((
+            "ptrace_process_injection",
+            severity,
+            format!(
+                "Suspicious ptrace ({op}) targeting PID {target_pid}: {}",
+                ctx.lineage
+            ),
+        ))
+    }
+
+    /// Evaluates a `process_vm_writev` syscall for cross-process memory injection.
+    #[must_use]
+    pub fn evaluate_process_vm_writev(
+        target_pid: u32,
+        ctx: &ProcessContext,
+        allowlist: &InjectionAllowlist,
+    ) -> Option<(&'static str, AlertSeverity, String)> {
+        if target_pid == 0 || target_pid == ctx.process.pid {
+            return None;
+        }
+        if allowlist.is_debugger_allowed(&ctx.process) {
+            return None;
+        }
+        Some((
+            "process_vm_writev_injection",
+            AlertSeverity::Critical,
+            format!(
+                "Cross-process memory write (process_vm_writev) targeting PID {target_pid}: {}",
+                ctx.lineage
+            ),
+        ))
+    }
+}
 
 const BROWSER_NAMES: &[&str] = &[
     "firefox",
@@ -91,6 +293,46 @@ pub enum TraceEvent {
         pid: u32,
         /// Task `comm`.
         comm: String,
+    },
+    /// Process created an anonymous in-memory file descriptor (`sys_enter_memfd_create`).
+    MemfdCreate {
+        /// Calling `PID`.
+        pid: u32,
+        /// Task `comm` from the trace header, if present.
+        comm: Option<String>,
+        /// Raw `flags` argument passed to `memfd_create`.
+        flags: u64,
+    },
+    /// Process invoked `execveat` (`sys_enter_execveat`).
+    Execveat {
+        /// Calling `PID`.
+        pid: u32,
+        /// Task `comm` from the trace header, if present.
+        comm: Option<String>,
+        /// Directory or file descriptor passed to `execveat`.
+        fd: i64,
+        /// Raw `flags` argument (such as `AT_EMPTY_PATH = 0x1000`).
+        flags: u64,
+    },
+    /// Process invoked `ptrace` (`sys_enter_ptrace`).
+    Ptrace {
+        /// Calling `PID`.
+        pid: u32,
+        /// Task `comm` from the trace header, if present.
+        comm: Option<String>,
+        /// Raw `request` code (for example `PTRACE_ATTACH`, `PTRACE_POKETEXT`).
+        request: i64,
+        /// Target `PID` being traced or modified.
+        target_pid: u32,
+    },
+    /// Process invoked `process_vm_writev` (`sys_enter_process_vm_writev`).
+    ProcessVmWritev {
+        /// Calling `PID`.
+        pid: u32,
+        /// Task `comm` from the trace header, if present.
+        comm: Option<String>,
+        /// Target `PID` whose address space is being written.
+        target_pid: u32,
     },
 }
 
@@ -580,7 +822,92 @@ pub fn parse_trace_line(line: &str) -> Option<TraceEvent> {
         return Some(TraceEvent::Exit { pid, comm });
     }
 
+    if let Some((_, body)) = line.split_once("sys_enter_memfd_create:") {
+        let pid = header_pid(line)?;
+        let flags = extract_syscall_arg(body, "flags:")
+            .and_then(parse_u64_radix)
+            .unwrap_or(0);
+        return Some(TraceEvent::MemfdCreate {
+            pid,
+            comm: header_comm(line),
+            flags,
+        });
+    }
+
+    if let Some((_, body)) = line.split_once("sys_enter_execveat:") {
+        let pid = header_pid(line)?;
+        let fd = extract_syscall_arg(body, "fd:").and_then(parse_i64_radix)?;
+        let flags = extract_syscall_arg(body, "flags:")
+            .and_then(parse_u64_radix)
+            .unwrap_or(0);
+        return Some(TraceEvent::Execveat {
+            pid,
+            comm: header_comm(line),
+            fd,
+            flags,
+        });
+    }
+
+    if let Some((_, body)) = line.split_once("sys_enter_ptrace:") {
+        let pid = header_pid(line)?;
+        let request = extract_syscall_arg(body, "request:").and_then(parse_i64_radix)?;
+        let target_pid = extract_syscall_arg(body, "pid:")
+            .and_then(parse_u64_radix)
+            .and_then(|v| u32::try_from(v).ok())?;
+        return Some(TraceEvent::Ptrace {
+            pid,
+            comm: header_comm(line),
+            request,
+            target_pid,
+        });
+    }
+
+    if let Some((_, body)) = line.split_once("sys_enter_process_vm_writev:") {
+        let pid = header_pid(line)?;
+        let target_pid = extract_syscall_arg(body, "pid:")
+            .and_then(parse_u64_radix)
+            .and_then(|v| u32::try_from(v).ok())?;
+        return Some(TraceEvent::ProcessVmWritev {
+            pid,
+            comm: header_comm(line),
+            target_pid,
+        });
+    }
+
     None
+}
+
+fn header_pid(line: &str) -> Option<u32> {
+    let prefix = line.split('[').next()?.trim();
+    let (_, pid_part) = prefix.rsplit_once('-')?;
+    pid_part.parse::<u32>().ok()
+}
+
+fn extract_syscall_arg<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let idx = body.find(key)?;
+    let rest = body.get(idx + key.len()..)?.trim_start();
+    let token = rest
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ')')
+        .next()?;
+    (!token.is_empty()).then_some(token)
+}
+
+fn parse_u64_radix(raw: &str) -> Option<u64> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        raw.parse::<u64>().ok()
+    }
+}
+
+fn parse_i64_radix(raw: &str) -> Option<i64> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+            .ok()
+            .and_then(|v| i64::try_from(v).ok())
+    } else {
+        raw.parse::<i64>().ok()
+    }
 }
 
 fn header_comm(line: &str) -> Option<String> {
@@ -653,6 +980,22 @@ fn matches_any(node: &ProcessNode, candidates: &[&str]) -> bool {
     candidates
         .iter()
         .any(|target| name == *target || comm_lower == *target)
+}
+
+/// Evaluates a correlated [`ProcessContext`] against behavioral process-chain rules,
+/// respecting an optional [`InjectionAllowlist`].
+#[must_use]
+pub fn detect_suspicious_chain_with_allowlist(
+    ctx: &ProcessContext,
+    allowlist: &InjectionAllowlist,
+) -> Option<(&'static str, AlertSeverity, String)> {
+    let (rule, severity, summary) = detect_suspicious_chain(ctx)?;
+    if matches!(rule, "memfd_execution" | "unlinked_executable")
+        && allowlist.is_fileless_allowed(&ctx.process)
+    {
+        return None;
+    }
+    Some((rule, severity, summary))
 }
 
 /// Evaluates a correlated [`ProcessContext`] against behavioral process-chain rules.
@@ -776,13 +1119,24 @@ impl ProcessMonitorHandle {
 }
 
 #[cfg(target_os = "linux")]
+const SYSCALL_TRACEPOINTS: &[&str] = &[
+    "events/syscalls/sys_enter_memfd_create/enable",
+    "events/syscalls/sys_enter_execveat/enable",
+    "events/syscalls/sys_enter_ptrace/enable",
+    "events/syscalls/sys_enter_process_vm_writev/enable",
+];
+
+#[cfg(target_os = "linux")]
 fn disable_trace_instance(instance_dir: &Path) {
     let _ = std::fs::write(instance_dir.join("tracing_on"), "0");
     for tp in [
         "events/sched/sched_process_exec/enable",
         "events/sched/sched_process_fork/enable",
         "events/sched/sched_process_exit/enable",
-    ] {
+    ]
+    .into_iter()
+    .chain(SYSCALL_TRACEPOINTS.iter().copied())
+    {
         let _ = std::fs::write(instance_dir.join(tp), "0");
     }
 }
@@ -798,6 +1152,15 @@ fn initialize_trace_instance(instance_dir: &Path) -> Result<File, String> {
     ] {
         std::fs::write(instance_dir.join(tp), "1")
             .map_err(|error| format!("failed to enable tracepoint {tp}: {error}"))?;
+    }
+    for tp in SYSCALL_TRACEPOINTS {
+        if let Err(error) = std::fs::write(instance_dir.join(tp), "1") {
+            warn!(
+                tracepoint = tp,
+                %error,
+                "syscall tracepoint unavailable; fileless/injection coverage degraded"
+            );
+        }
     }
     std::fs::write(instance_dir.join("tracing_on"), "1")
         .map_err(|error| format!("failed to enable tracing_on: {error}"))?;
@@ -831,17 +1194,24 @@ pub async fn spawn_process_monitor(
     store: Store,
     cache: Arc<RwLock<ProcessLineageCache>>,
 ) -> Result<ProcessMonitorHandle, String> {
-    spawn_process_monitor_with_activity(store, cache, Arc::new(AtomicBool::new(false))).await
+    spawn_process_monitor_with_activity(
+        store,
+        cache,
+        Arc::new(AtomicBool::new(false)),
+        InjectionAllowlist::default(),
+    )
+    .await
 }
 
 pub(crate) async fn spawn_process_monitor_with_activity(
     store: Store,
     cache: Arc<RwLock<ProcessLineageCache>>,
     active: Arc<AtomicBool>,
+    allowlist: InjectionAllowlist,
 ) -> Result<ProcessMonitorHandle, String> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (store, cache, active);
+        let _ = (store, cache, active, allowlist);
         Err("kernel process tracepoints are only supported on Linux".to_owned())
     }
 
@@ -885,7 +1255,7 @@ pub(crate) async fn spawn_process_monitor_with_activity(
             .name("eep-proc-monitor".to_owned())
             .spawn(move || {
                 let _activity = MonitorActivity(active_bg, instance_bg, activity_stop);
-                run_trace_loop(pipe_file, &store, &cache, &stop_bg, &rt_handle);
+                run_trace_loop(pipe_file, &store, &cache, &allowlist, &stop_bg, &rt_handle);
             }) {
             Ok(thread) => thread,
             Err(error) => {
@@ -921,10 +1291,85 @@ impl Drop for MonitorActivity {
 }
 
 #[cfg(target_os = "linux")]
+fn process_trace_event(
+    ev: TraceEvent,
+    guard: &mut ProcessLineageCache,
+    correlation: &mut SyscallCorrelationState,
+    allowlist: &InjectionAllowlist,
+) -> Option<(ProcessContext, &'static str, AlertSeverity, String)> {
+    let now_unix = Timestamp::now().as_second();
+    match ev {
+        TraceEvent::Fork {
+            parent_pid,
+            child_pid,
+            child_comm,
+        } => {
+            guard.on_fork(parent_pid, child_pid, child_comm);
+            None
+        }
+        TraceEvent::Exec {
+            pid,
+            filename,
+            comm,
+        } => {
+            let ctx = guard.on_exec(pid, Some(&filename), comm.as_deref());
+            detect_suspicious_chain_with_allowlist(&ctx, allowlist)
+                .map(|(rule, sev, summary)| (ctx, rule, sev, summary))
+        }
+        TraceEvent::Exit { pid, .. } => {
+            guard.on_exit(pid);
+            correlation.on_exit(pid);
+            None
+        }
+        TraceEvent::MemfdCreate { pid, .. } => {
+            correlation.record_memfd_create(pid, now_unix);
+            None
+        }
+        TraceEvent::Execveat {
+            pid,
+            comm,
+            fd,
+            flags,
+        } => {
+            let ctx = guard
+                .build_context(pid)
+                .unwrap_or_else(|| guard.on_exec(pid, None, comm.as_deref()));
+            correlation
+                .evaluate_execveat(fd, flags, &ctx, allowlist, now_unix)
+                .map(|(rule, sev, summary)| (ctx, rule, sev, summary))
+        }
+        TraceEvent::Ptrace {
+            pid,
+            comm,
+            request,
+            target_pid,
+        } => {
+            let ctx = guard
+                .build_context(pid)
+                .unwrap_or_else(|| guard.on_exec(pid, None, comm.as_deref()));
+            SyscallCorrelationState::evaluate_ptrace(request, target_pid, &ctx, allowlist)
+                .map(|(rule, sev, summary)| (ctx, rule, sev, summary))
+        }
+        TraceEvent::ProcessVmWritev {
+            pid,
+            comm,
+            target_pid,
+        } => {
+            let ctx = guard
+                .build_context(pid)
+                .unwrap_or_else(|| guard.on_exec(pid, None, comm.as_deref()));
+            SyscallCorrelationState::evaluate_process_vm_writev(target_pid, &ctx, allowlist)
+                .map(|(rule, sev, summary)| (ctx, rule, sev, summary))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_trace_loop(
     pipe_file: File,
     store: &Store,
     cache: &Arc<RwLock<ProcessLineageCache>>,
+    allowlist: &InjectionAllowlist,
     stop_bg: &AtomicBool,
     rt_handle: &tokio::runtime::Handle,
 ) {
@@ -932,6 +1377,7 @@ fn run_trace_loop(
 
     let mut reader = BufReader::new(pipe_file);
     let mut raw_line = Vec::new();
+    let mut correlation = SyscallCorrelationState::default();
     while !stop_bg.load(Ordering::Relaxed) {
         match reader.read_until(b'\n', &mut raw_line) {
             Ok(0) => break,
@@ -941,32 +1387,12 @@ fn run_trace_loop(
                 let Some(ev) = parse_trace_line(&line) else {
                     continue;
                 };
-                let ctx_opt = rt_handle.block_on(async {
+                let alert = rt_handle.block_on(async {
                     let mut guard = cache.write().await;
-                    match ev {
-                        TraceEvent::Fork {
-                            parent_pid,
-                            child_pid,
-                            child_comm,
-                        } => {
-                            guard.on_fork(parent_pid, child_pid, child_comm);
-                            None
-                        }
-                        TraceEvent::Exec {
-                            pid,
-                            filename,
-                            comm,
-                        } => Some(guard.on_exec(pid, Some(&filename), comm.as_deref())),
-                        TraceEvent::Exit { pid, .. } => {
-                            guard.on_exit(pid);
-                            None
-                        }
-                    }
+                    process_trace_event(ev, &mut guard, &mut correlation, allowlist)
                 });
 
-                if let Some(ctx) = ctx_opt
-                    && let Some((rule, severity, summary)) = detect_suspicious_chain(&ctx)
-                {
+                if let Some((ctx, rule, severity, summary)) = alert {
                     let target = ctx
                         .process
                         .exe
@@ -1097,7 +1523,14 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let _activity = MonitorActivity(active_bg, instance_path, Arc::clone(&stop));
-            run_trace_loop(file, &store, &cache, &stop, &runtime);
+            run_trace_loop(
+                file,
+                &store,
+                &cache,
+                &InjectionAllowlist::default(),
+                &stop,
+                &runtime,
+            );
         })
         .await
         .unwrap();
@@ -1118,7 +1551,14 @@ mod tests {
         let stop_bg = Arc::clone(&stop);
         let runtime = tokio::runtime::Handle::current();
         let reader_task = tokio::task::spawn_blocking(move || {
-            run_trace_loop(file, &store, &cache_bg, &stop_bg, &runtime);
+            run_trace_loop(
+                file,
+                &store,
+                &cache_bg,
+                &InjectionAllowlist::default(),
+                &stop_bg,
+                &runtime,
+            );
         });
 
         writer.write_all(b"parent-1 [000] d..1. 1.0: sched_process_fork: comm=parent pid=1 child_comm=child ").unwrap();
@@ -1566,6 +2006,138 @@ mod tests {
                 .exe
                 .as_deref()
                 .is_some_and(|e| e.ends_with("powershell.exe"))
+        );
+    }
+
+    #[test]
+    fn parses_fileless_and_injection_syscall_trace_lines() {
+        let memfd = "          loader-4321  [001] ..... 123.456: sys_enter_memfd_create: uname_ptr: 0x55a1, flags: 0x00000001";
+        assert_eq!(
+            parse_trace_line(memfd),
+            Some(TraceEvent::MemfdCreate {
+                pid: 4321,
+                comm: Some("loader".to_owned()),
+                flags: 1,
+            })
+        );
+
+        let execveat = "          loader-4321  [001] ..... 123.457: sys_enter_execveat: fd: 3, filename: 0x55a2, argv: 0x7ff0, envp: 0x7ff1, flags: 0x1000";
+        assert_eq!(
+            parse_trace_line(execveat),
+            Some(TraceEvent::Execveat {
+                pid: 4321,
+                comm: Some("loader".to_owned()),
+                fd: 3,
+                flags: 0x1000,
+            })
+        );
+
+        let ptrace = "         injector-5555  [002] ..... 123.458: sys_enter_ptrace: request: 0x00000004, pid: 1234, addr: 0x0, data: 0x0";
+        assert_eq!(
+            parse_trace_line(ptrace),
+            Some(TraceEvent::Ptrace {
+                pid: 5555,
+                comm: Some("injector".to_owned()),
+                request: PTRACE_POKETEXT,
+                target_pid: 1234,
+            })
+        );
+
+        let vm_write = "         injector-5555  [002] ..... 123.459: sys_enter_process_vm_writev: pid: 1234, lvec: 0x1, liovcnt: 1, rvec: 0x2, riovcnt: 1, flags: 0";
+        assert_eq!(
+            parse_trace_line(vm_write),
+            Some(TraceEvent::ProcessVmWritev {
+                pid: 5555,
+                comm: Some("injector".to_owned()),
+                target_pid: 1234,
+            })
+        );
+    }
+
+    #[test]
+    fn correlates_memfd_execveat_and_injection_while_respecting_allowlist() {
+        let mut correlation = SyscallCorrelationState::default();
+        let allowlist = InjectionAllowlist::with_extra(&[
+            "java".to_owned(),
+            "/opt/custom/jit-runner".to_owned(),
+        ]);
+        let now = 1_700_000_000_i64;
+
+        let loader_ctx = ProcessContext {
+            process: node(4321, 1000, "loader", Some("/tmp/loader"), None),
+            ancestors: vec![node(1000, 1, "bash", Some("/usr/bin/bash"), None)],
+            lineage: "bash (1000) -> loader (4321)".to_owned(),
+            lineage_complete: None,
+        };
+        correlation.record_memfd_create(4321, now);
+        let fileless = correlation
+            .evaluate_execveat(3, AT_EMPTY_PATH, &loader_ctx, &allowlist, now + 2)
+            .expect("memfd_create + execveat must alert");
+        assert_eq!(fileless.0, "fileless_memfd_execveat");
+        assert_eq!(fileless.1, AlertSeverity::Critical);
+        assert!(fileless.2.contains("bash (1000) -> loader (4321)"));
+
+        // Allowlisted custom JIT runtime does not trigger false-positive fileless alert.
+        let jit_ctx = ProcessContext {
+            process: node(6000, 1, "jit-runner", Some("/opt/custom/jit-runner"), None),
+            ancestors: vec![],
+            lineage: "jit-runner (6000)".to_owned(),
+            lineage_complete: None,
+        };
+        correlation.record_memfd_create(6000, now);
+        assert!(
+            correlation
+                .evaluate_execveat(4, AT_EMPTY_PATH, &jit_ctx, &allowlist, now + 1)
+                .is_none()
+        );
+
+        // Unauthorized ptrace and process_vm_writev alert with High / Critical severity.
+        let attach =
+            SyscallCorrelationState::evaluate_ptrace(PTRACE_ATTACH, 9001, &loader_ctx, &allowlist)
+                .expect("unauthorized ptrace attach alerts");
+        assert_eq!(attach.0, "ptrace_process_injection");
+        assert_eq!(attach.1, AlertSeverity::High);
+
+        let poke = SyscallCorrelationState::evaluate_ptrace(
+            PTRACE_POKETEXT,
+            9001,
+            &loader_ctx,
+            &allowlist,
+        )
+        .expect("unauthorized ptrace poketext alerts");
+        assert_eq!(poke.1, AlertSeverity::Critical);
+
+        let vmw =
+            SyscallCorrelationState::evaluate_process_vm_writev(9001, &loader_ctx, &allowlist)
+                .expect("unauthorized process_vm_writev alerts");
+        assert_eq!(vmw.0, "process_vm_writev_injection");
+        assert_eq!(vmw.1, AlertSeverity::Critical);
+
+        // Legitimate debuggers (gdb, strace) and allowlisted JVM do not trigger injection alerts.
+        let gdb_ctx = ProcessContext {
+            process: node(7000, 1000, "gdb", Some("/usr/bin/gdb"), None),
+            ancestors: vec![],
+            lineage: "gdb (7000)".to_owned(),
+            lineage_complete: None,
+        };
+        assert!(
+            SyscallCorrelationState::evaluate_ptrace(PTRACE_ATTACH, 9001, &gdb_ctx, &allowlist)
+                .is_none()
+        );
+        assert!(
+            SyscallCorrelationState::evaluate_process_vm_writev(9001, &gdb_ctx, &allowlist)
+                .is_none()
+        );
+
+        let jvm_ctx = ProcessContext {
+            process: node(7001, 1000, "java", Some("/usr/bin/java"), None),
+            ancestors: vec![],
+            lineage: "java (7001)".to_owned(),
+            lineage_complete: None,
+        };
+        assert!(
+            SyscallCorrelationState::evaluate_process_vm_writev(9001, &jvm_ctx, &allowlist)
+                .is_none()
         );
     }
 }

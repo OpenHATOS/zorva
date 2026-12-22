@@ -741,11 +741,26 @@ activity. The process record includes `executable_unlinked` when known.
 The monitor also reports executions with a `memfd:` or `/memfd:` executable
 path as critical unless it can confirm the executable still has filesystem links.
 This path-based signal is not proof that an execution is malicious.
-The monitor uses scheduler tracepoints; it does not currently monitor
-`memfd_create`, `execveat`, `ptrace`, or `process_vm_writev` syscalls. An active
-process monitor therefore does not establish coverage for memory injection or
-every fileless execution. Issue [#13](https://github.com/OpenHATOS/zorva/issues/13)
-tracks that work.
+The monitor also enables kernel syscall tracepoints for `memfd_create`,
+`execveat`, `ptrace`, and `process_vm_writev` when the running kernel exposes
+them in `tracefs`. Correlated `memfd_create` followed by `execveat`
+(`AT_EMPTY_PATH` or open file descriptor) raises a critical
+`fileless_memfd_execveat` alert with parent process lineage. Unauthorized
+cross-process `ptrace` attachment or memory writes (`PTRACE_ATTACH`,
+`PTRACE_SEIZE`, `PTRACE_POKETEXT`, `PTRACE_POKEDATA`, `PTRACE_SETREGS`,
+`PTRACE_SETREGSET`) and `process_vm_writev` calls raise high or critical
+injection alerts (`ptrace_process_injection` and
+`process_vm_writev_injection`). Standard Linux debuggers (`gdb`, `gdbserver`,
+`lldb`, `lldb-server`, `strace`, `ltrace`, `valgrind`, `perf`, `rr`, `delve`,
+`dlv`, `rust-gdb`, `systemd-coredump`) are allowlisted by default so debugging
+does not cause false alerts. Add extra debugger or JIT runtime names or
+absolute paths with `ZORVA_PROTECTION_INJECTION_ALLOWLIST` (comma-separated, or
+`EEP_INJECTION_ALLOWLIST` for the standalone service). If a kernel build does
+not expose one of the syscall tracepoints, the monitor logs a warning and keeps
+scheduler tracepoint coverage active. Run
+`scripts/test-fedora45-fileless-vm.sh` against a local Fedora 45 VM image to
+verify `memfd_create` + `execveat` alerting and debugger allowlisting end to
+end.
 
 ### Enable Btrfs rollback
 
