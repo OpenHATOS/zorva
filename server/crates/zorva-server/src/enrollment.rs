@@ -92,8 +92,9 @@ pub(crate) struct MemoryEnrollmentState {
 pub(crate) async fn list_enrollment_codes(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<EnrollmentCodeView>>, ApiError> {
-    let mut list = load_all_codes(&state.store).await?;
+    let mut list = load_tenant_codes(&state.store, tenant.tenant_id).await?;
     list.sort_by_key(|a| std::cmp::Reverse(a.view.created_at));
     Ok(Json(list.into_iter().map(|c| c.view).collect()))
 }
@@ -115,11 +116,28 @@ pub(crate) async fn list_enrollment_codes(
         (status = 500, description = "Database failure")
     )
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validates tenant pack, builds signed enrollment bundle, persists code, and audits"
+)]
 pub(crate) async fn create_enrollment_code(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(req): Json<CreateEnrollmentCodeRequest>,
 ) -> Result<(StatusCode, Json<EnrollmentCodeView>), ApiError> {
+    if let Some(pack_id) = req.default_pack_id.as_deref() {
+        let Some((owner, builtin)) =
+            crate::tenancy::resolve_pack_tenant(&state.store, pack_id).await?
+        else {
+            return Err(ApiError::NotFound(format!(
+                "check pack '{pack_id}' not found"
+            )));
+        };
+        if !builtin && owner != tenant.tenant_id {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
+    }
     let max_uses = req.max_uses.unwrap_or(1);
     if max_uses == 0 {
         return Err(ApiError::BadRequest(
@@ -175,9 +193,10 @@ pub(crate) async fn create_enrollment_code(
     match &state.store {
         DeviceStore::Postgres(pool) => {
             sqlx::query(
-                "INSERT INTO enrollment_codes (code_id, code_hash, max_uses, used_count, default_pack_id, created_by, created_at, expires_at, revoked_at) VALUES ($1, $2, $3, 0, $4, $5, $6, $7, NULL)",
+                "INSERT INTO enrollment_codes (code_id, tenant_id, code_hash, max_uses, used_count, default_pack_id, created_by, created_at, expires_at, revoked_at) VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, NULL)",
             )
             .bind(&code_id)
+            .bind(tenant.tenant_id)
             .bind(&code_hash)
             .bind(i32::try_from(view.max_uses).unwrap_or(1))
             .bind(&view.default_pack_id)
@@ -192,6 +211,10 @@ pub(crate) async fn create_enrollment_code(
             let mut guard = mem.write().await;
             let mut stored_view = view.clone();
             stored_view.compact_code = None;
+            guard
+                .tenancy
+                .enrollment_code_tenants
+                .insert(code_id.clone(), tenant.tenant_id);
             guard.enrollment.codes.insert(
                 code_id,
                 StoredEnrollmentCode {
@@ -644,6 +667,10 @@ pub(crate) fn csr_identity_sha256(csr: &zorva_core::DeviceCsr) -> Result<String,
 /// Recover a Windows identity without replacing the device record or changing its policy.
 /// A lost response or expired certificate still requires an available code. Claim the code
 /// and replace the previous certificates under the same lock or transaction.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies Windows identity, code tenant ownership, and certificate rotation in both stores"
+)]
 async fn recover_windows_identity(
     store: &DeviceStore,
     device_id: zorva_core::DeviceId,
@@ -672,11 +699,22 @@ async fn recover_windows_identity(
             if !matches {
                 return Ok(false);
             }
+            let device_tenant = guard.tenancy.device_tenant(device_id);
+            let code_id = guard
+                .enrollment
+                .codes
+                .values()
+                .find(|c| c.code_hash == hash)
+                .map(|c| c.view.code_id.clone())
+                .ok_or_else(|| ApiError::Unauthorized("invalid enrollment code".to_owned()))?;
+            let code_tenant = guard.tenancy.enrollment_code_tenant(&code_id);
+            if code_tenant != device_tenant {
+                return Err(crate::tenancy::cross_tenant_forbidden());
+            }
             let code = guard
                 .enrollment
                 .codes
-                .values_mut()
-                .find(|c| c.code_hash == hash)
+                .get_mut(&code_id)
                 .ok_or_else(|| ApiError::Unauthorized("invalid enrollment code".to_owned()))?;
             check_code_availability(
                 code.view.revoked_at,
@@ -710,8 +748,8 @@ async fn recover_windows_identity(
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
-            let found = sqlx::query(
-                "SELECT d.id FROM devices d JOIN device_certificates c ON d.id = c.device_id
+            let found: Option<Uuid> = sqlx::query_scalar(
+                "SELECT d.tenant_id FROM devices d JOIN device_certificates c ON d.id = c.device_id
                 WHERE d.id = $1 AND d.enrollment = $2 AND d.platform = $3 AND c.identity_sha256 = $4
                 AND c.revoked_at IS NULL FOR UPDATE OF d, c",
             )
@@ -722,10 +760,14 @@ async fn recover_windows_identity(
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
-            if found.is_none() {
+            let Some(device_tenant) = found else {
                 return Ok(false);
+            };
+            let (default_pack_id, code_tenant) = claim_postgres_code(&mut tx, &hash, now).await?;
+            if code_tenant != device_tenant {
+                return Err(crate::tenancy::cross_tenant_forbidden());
             }
-            if claim_postgres_code(&mut tx, &hash, now).await?.is_some() {
+            if default_pack_id.is_some() {
                 return Err(pack_conflict());
             }
             verify_review(Some(*issued), None)?;
@@ -747,6 +789,7 @@ async fn recover_windows_identity(
 
 /// The parts of an enrollment code that decide whether it can be used.
 struct CodeTerms {
+    tenant_id: Uuid,
     max_uses: u32,
     used_count: u32,
     expires_at: chrono::DateTime<Utc>,
@@ -765,7 +808,9 @@ async fn load_code_terms(store: &DeviceStore, token: &str) -> Result<CodeTerms, 
                 .values()
                 .find(|code| code.code_hash == hash)
                 .ok_or_else(|| ApiError::Unauthorized("invalid enrollment code".to_owned()))?;
+            let tenant_id = guard.tenancy.enrollment_code_tenant(&code.view.code_id);
             Ok(CodeTerms {
+                tenant_id,
                 max_uses: code.view.max_uses,
                 used_count: code.view.used_count,
                 expires_at: code.view.expires_at,
@@ -775,7 +820,7 @@ async fn load_code_terms(store: &DeviceStore, token: &str) -> Result<CodeTerms, 
         }
         DeviceStore::Postgres(pool) => {
             let row = sqlx::query(
-                "SELECT max_uses, used_count, expires_at, revoked_at, default_pack_id FROM enrollment_codes WHERE code_hash = $1",
+                "SELECT tenant_id, max_uses, used_count, expires_at, revoked_at, default_pack_id FROM enrollment_codes WHERE code_hash = $1",
             )
             .bind(&hash)
             .fetch_optional(pool)
@@ -785,6 +830,7 @@ async fn load_code_terms(store: &DeviceStore, token: &str) -> Result<CodeTerms, 
             let max: i32 = row.try_get("max_uses").map_err(|_| ApiError::Internal)?;
             let used: i32 = row.try_get("used_count").map_err(|_| ApiError::Internal)?;
             Ok(CodeTerms {
+                tenant_id: row.try_get("tenant_id").map_err(|_| ApiError::Internal)?,
                 max_uses: u32::try_from(max).map_err(|_| ApiError::Internal)?,
                 used_count: u32::try_from(used).map_err(|_| ApiError::Internal)?,
                 expires_at: row.try_get("expires_at").map_err(|_| ApiError::Internal)?,
@@ -800,8 +846,17 @@ async fn load_code_terms(store: &DeviceStore, token: &str) -> Result<CodeTerms, 
 /// Builds the pack view for a preview. Check titles come from the catalog when it has them.
 async fn preview_pack(
     store: &DeviceStore,
+    code_tenant_id: Uuid,
     pack_id: &str,
 ) -> Result<zorva_core::EnrollmentPreviewPack, ApiError> {
+    let Some((owner, builtin)) = crate::tenancy::resolve_pack_tenant(store, pack_id).await? else {
+        return Err(ApiError::NotFound(format!(
+            "check pack '{pack_id}' not found"
+        )));
+    };
+    if !builtin && owner != code_tenant_id {
+        return Err(crate::tenancy::cross_tenant_forbidden());
+    }
     let (pack, catalog) = match store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
@@ -884,7 +939,7 @@ pub(crate) async fn enroll_preview(
         Utc::now(),
     )?;
     let default_pack = match terms.default_pack_id.as_deref() {
-        Some(pack_id) => Some(preview_pack(&state.store, pack_id).await?),
+        Some(pack_id) => Some(preview_pack(&state.store, terms.tenant_id, pack_id).await?),
         None => None,
     };
     Ok(Json(zorva_core::EnrollmentPreview {
@@ -1103,6 +1158,7 @@ async fn redeem_code(
                 now,
             )?;
             let code_id = code.view.code_id.clone();
+            let code_tenant_id = guard.tenancy.enrollment_code_tenant(&code_id);
             if guard.devices.contains_key(&record.id) {
                 return Err(ApiError::Forbidden(
                     "device ID already registered".to_owned(),
@@ -1112,12 +1168,13 @@ async fn redeem_code(
                 verify_review(cert, None)?;
             }
             if let Some(pack_id) = &code.view.default_pack_id {
-                let pack = &guard
-                    .packs
-                    .packs
-                    .get(pack_id)
-                    .ok_or_else(|| ApiError::NotFound(format!("check pack '{pack_id}' not found")))?
-                    .pack;
+                let pack_entry = guard.packs.packs.get(pack_id).ok_or_else(|| {
+                    ApiError::NotFound(format!("check pack '{pack_id}' not found"))
+                })?;
+                if !pack_entry.builtin && guard.tenancy.pack_tenant(pack_id) != code_tenant_id {
+                    return Err(crate::tenancy::cross_tenant_forbidden());
+                }
+                let pack = &pack_entry.pack;
                 let resolved_checks = crate::packs::resolve_checks(pack, &[], &BTreeMap::new())?;
                 verify_review(cert, Some(&resolved_checks))?;
                 record.spec.checks.clone_from(&resolved_checks);
@@ -1134,6 +1191,10 @@ async fn redeem_code(
                 };
                 guard.packs.assignments.insert(record.id, assignment);
             }
+            guard
+                .tenancy
+                .device_tenants
+                .insert(record.id, code_tenant_id);
             guard.devices.insert(
                 record.id,
                 StoredDevice {
@@ -1180,8 +1241,8 @@ async fn redeem_postgres_code(
 ) -> Result<(), ApiError> {
     let now = record.status.last_seen;
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
-    let pack_id = claim_postgres_code(&mut tx, hash, now).await?;
-    insert_postgres_device(&mut tx, record).await?;
+    let (pack_id, code_tenant_id) = claim_postgres_code(&mut tx, hash, now).await?;
+    insert_postgres_device_for_tenant(&mut tx, record, code_tenant_id).await?;
     if let Some(pack_id) = pack_id {
         let assignment = crate::packs::assign_postgres_pack_on(
             &mut tx,
@@ -1230,12 +1291,21 @@ async fn insert_postgres_device(
     connection: &mut sqlx::PgConnection,
     record: &DeviceRecord,
 ) -> Result<(), ApiError> {
+    insert_postgres_device_for_tenant(connection, record, crate::tenancy::DEFAULT_TENANT_ID).await
+}
+
+async fn insert_postgres_device_for_tenant(
+    connection: &mut sqlx::PgConnection,
+    record: &DeviceRecord,
+    tenant_id: uuid::Uuid,
+) -> Result<(), ApiError> {
     let now = record.status.last_seen;
     let inserted = sqlx::query(
-        "INSERT INTO devices (id, hostname, platform, form_factor, enrollment, spec, status, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO devices (id, tenant_id, hostname, platform, form_factor, enrollment, spec, status, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING",
     )
     .bind(record.id.as_uuid())
+    .bind(tenant_id)
     .bind(&record.hostname)
     .bind(crate::serialize_enum(&record.platform)?)
     .bind(crate::serialize_enum(&record.form_factor)?)
@@ -1258,9 +1328,9 @@ async fn claim_postgres_code(
     connection: &mut sqlx::PgConnection,
     hash: &str,
     now: chrono::DateTime<Utc>,
-) -> Result<Option<String>, ApiError> {
+) -> Result<(Option<String>, uuid::Uuid), ApiError> {
     let row = sqlx::query(
-        "SELECT code_id, max_uses, used_count, default_pack_id, expires_at, revoked_at
+        "SELECT code_id, tenant_id, max_uses, used_count, default_pack_id, expires_at, revoked_at
          FROM enrollment_codes WHERE code_hash = $1 FOR UPDATE",
     )
     .bind(hash)
@@ -1278,13 +1348,16 @@ async fn claim_postgres_code(
         now,
     )?;
     let id: String = row.try_get("code_id").map_err(|_| ApiError::Internal)?;
+    let tenant_id: uuid::Uuid = row.try_get("tenant_id").map_err(|_| ApiError::Internal)?;
     sqlx::query("UPDATE enrollment_codes SET used_count = used_count + 1 WHERE code_id = $1")
         .bind(id)
         .execute(connection)
         .await
         .map_err(|_| ApiError::Internal)?;
-    row.try_get("default_pack_id")
-        .map_err(|_| ApiError::Internal)
+    let pack_id: Option<String> = row
+        .try_get("default_pack_id")
+        .map_err(|_| ApiError::Internal)?;
+    Ok((pack_id, tenant_id))
 }
 
 fn build_enrolled_device_record(
@@ -1327,6 +1400,57 @@ fn build_enrolled_device_record(
     }
 }
 
+async fn load_tenant_codes(
+    store: &DeviceStore,
+    tenant_id: uuid::Uuid,
+) -> Result<Vec<StoredEnrollmentCode>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT code_id, code_hash, max_uses, used_count, default_pack_id, created_by, created_at, expires_at, revoked_at FROM enrollment_codes WHERE tenant_id = $1",
+            )
+            .bind(tenant_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<StoredEnrollmentCode, ApiError> {
+                    let max_i32: i32 = r.try_get("max_uses").map_err(|_| ApiError::Internal)?;
+                    let used_i32: i32 = r.try_get("used_count").map_err(|_| ApiError::Internal)?;
+                    Ok(StoredEnrollmentCode {
+                        code_hash: r.try_get("code_hash").map_err(|_| ApiError::Internal)?,
+                        view: EnrollmentCodeView {
+                            code_id: r.try_get("code_id").map_err(|_| ApiError::Internal)?,
+                            max_uses: u32::try_from(max_i32).unwrap_or(1),
+                            used_count: u32::try_from(used_i32).unwrap_or(0),
+                            default_pack_id: r
+                                .try_get("default_pack_id")
+                                .map_err(|_| ApiError::Internal)?,
+                            created_by: r.try_get("created_by").map_err(|_| ApiError::Internal)?,
+                            created_at: r.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                            expires_at: r.try_get("expires_at").map_err(|_| ApiError::Internal)?,
+                            revoked_at: r.try_get("revoked_at").map_err(|_| ApiError::Internal)?,
+                            compact_code: None,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(guard
+                .enrollment
+                .codes
+                .iter()
+                .filter(|(id, _)| guard.tenancy.enrollment_code_tenant(id) == tenant_id)
+                .map(|(_, c)| c.clone())
+                .collect())
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(dead_code, reason = "helper for code inspection tests")]
 async fn load_all_codes(store: &DeviceStore) -> Result<Vec<StoredEnrollmentCode>, ApiError> {
     match store {
         DeviceStore::Postgres(pool) => {

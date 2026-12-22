@@ -255,7 +255,8 @@ async fn enqueue_postgres(
         .ok_or(ApiError::Internal)?;
     let signed = sign(u64::try_from(sequence).map_err(|_| ApiError::Internal)?)?;
     sqlx::query(
-        "INSERT INTO device_commands (command_id, device_id, sequence, envelope, lifecycle, updated_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO device_commands (command_id, device_id, tenant_id, sequence, envelope, lifecycle, updated_at)
+         VALUES ($1, $2, COALESCE((SELECT tenant_id FROM devices WHERE id = $2), $7), $3, $4, $5, $6)",
     )
     .bind(&signed.payload.command_id)
     .bind(device_id.as_uuid())
@@ -263,6 +264,7 @@ async fn enqueue_postgres(
     .bind(sqlx::types::Json(&signed))
     .bind(lifecycle_as_str(signed.lifecycle))
     .bind(signed.updated_at)
+    .bind(crate::tenancy::DEFAULT_TENANT_ID)
     .execute(&mut *tx)
     .await
     .map_err(|err| {

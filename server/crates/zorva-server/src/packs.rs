@@ -210,16 +210,28 @@ fn validate_check_params(
 ))]
 pub(crate) async fn list_packs(
     State(state): State<AppState>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<StoredCheckPack>>, ApiError> {
     match &state.store {
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            Ok(Json(guard.packs.packs.values().cloned().collect()))
+            Ok(Json(
+                guard
+                    .packs
+                    .packs
+                    .iter()
+                    .filter(|(id, p)| {
+                        p.builtin || guard.tenancy.pack_tenant(id) == tenant.tenant_id
+                    })
+                    .map(|(_, p)| p.clone())
+                    .collect(),
+            ))
         }
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
-                "SELECT id, name, description, version, builtin, entries_json FROM check_packs ORDER BY builtin DESC, id ASC",
+                "SELECT id, name, description, version, builtin, entries_json FROM check_packs WHERE builtin = TRUE OR tenant_id = $1 ORDER BY builtin DESC, id ASC",
             )
+            .bind(tenant.tenant_id)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -295,9 +307,10 @@ pub(crate) async fn get_pack(
 pub(crate) async fn create_pack(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(req): Json<UpsertCheckPackRequest>,
 ) -> Result<(StatusCode, Json<StoredCheckPack>), ApiError> {
-    if !session.user.role.can_mutate() {
+    if !tenant.role.can_mutate() {
         return Err(ApiError::Forbidden(
             "admin or owner role required".to_owned(),
         ));
@@ -305,6 +318,14 @@ pub(crate) async fn create_pack(
     let id = req.id.trim().to_owned();
     if id.is_empty() {
         return Err(ApiError::Unprocessable("id must not be empty".to_owned()));
+    }
+    if let Some(base_id) = req.copy_from.as_deref()
+        && let Some((owner, builtin)) =
+            crate::tenancy::resolve_pack_tenant(&state.store, base_id).await?
+        && !builtin
+        && owner != tenant.tenant_id
+    {
+        return Err(crate::tenancy::cross_tenant_forbidden());
     }
     let stored = match &state.store {
         DeviceStore::Memory(mem) => {
@@ -343,10 +364,16 @@ pub(crate) async fn create_pack(
                 },
                 builtin: false,
             };
+            guard
+                .tenancy
+                .pack_tenants
+                .insert(id.clone(), tenant.tenant_id);
             guard.packs.packs.insert(id.clone(), pack.clone());
             pack
         }
-        DeviceStore::Postgres(pool) => create_postgres_pack(&state, pool, &id, req).await?,
+        DeviceStore::Postgres(pool) => {
+            create_postgres_pack(&state, pool, tenant.tenant_id, &id, req).await?
+        }
     };
 
     admin_auth::record_admin_audit(
@@ -363,6 +390,7 @@ pub(crate) async fn create_pack(
 async fn create_postgres_pack(
     state: &AppState,
     pool: &sqlx::PgPool,
+    tenant_id: uuid::Uuid,
     id: &str,
     req: UpsertCheckPackRequest,
 ) -> Result<StoredCheckPack, ApiError> {
@@ -379,9 +407,10 @@ async fn create_postgres_pack(
         req.entries
     };
     sqlx::query(
-        "INSERT INTO check_packs (id, name, description, version, builtin, entries_json) VALUES ($1, $2, $3, $4, FALSE, $5)",
+        "INSERT INTO check_packs (id, tenant_id, name, description, version, builtin, entries_json) VALUES ($1, $2, $3, $4, $5, FALSE, $6)",
     )
     .bind(id)
+    .bind(tenant_id)
     .bind(&req.name)
     .bind(&req.description)
     .bind(&req.version)
@@ -902,8 +931,8 @@ pub(crate) async fn assign_postgres_pack_on(
     set_assignment_window(&mut spec, request.maintenance_window_utc.as_deref());
     save_device_spec(connection, device_id, spec).await?;
     sqlx::query(
-        "INSERT INTO device_assignments (device_id, pack_id, pack_version, overrides_json, maintenance_window_utc, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO device_assignments (device_id, tenant_id, pack_id, pack_version, overrides_json, maintenance_window_utc, updated_at)
+         VALUES ($1, COALESCE((SELECT tenant_id FROM devices WHERE id = $1), $7), $2, $3, $4, $5, $6)
          ON CONFLICT (device_id) DO UPDATE SET pack_id = EXCLUDED.pack_id,
            pack_version = EXCLUDED.pack_version, overrides_json = EXCLUDED.overrides_json,
            maintenance_window_utc = EXCLUDED.maintenance_window_utc, updated_at = EXCLUDED.updated_at",
@@ -914,6 +943,7 @@ pub(crate) async fn assign_postgres_pack_on(
     .bind(sqlx::types::Json(&request.overrides))
     .bind(&request.maintenance_window_utc)
     .bind(now)
+    .bind(crate::tenancy::DEFAULT_TENANT_ID)
     .execute(&mut *connection)
     .await
     .map_err(|_| ApiError::Internal)?;
@@ -1240,6 +1270,7 @@ mod tests {
         let result = crate::fleet::upsert_group(
             State(state.clone()),
             Extension(session.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
             Json(group),
         )
         .await;
@@ -1325,6 +1356,7 @@ mod tests {
         let (status, Json(created)) = create_pack(
             State(state.clone()),
             Extension(session.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
             Json(request.clone()),
         )
         .await
@@ -2167,10 +2199,13 @@ mod windows_assignment_tests {
             },
         );
 
-        let Json(preview) =
-            crate::fleet::preview_group_assignment(State(state.clone()), Path(group_id.clone()))
-                .await
-                .unwrap();
+        let Json(preview) = crate::fleet::preview_group_assignment(
+            State(state.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
+            Path(group_id.clone()),
+        )
+        .await
+        .unwrap();
         assert_eq!(preview.members.len(), 2);
         let pro_row = preview
             .members

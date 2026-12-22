@@ -378,6 +378,18 @@ export interface AdminSessionInfo {
   expires_at: string
 }
 
+export interface TenantMembershipSummary {
+  id: string
+  slug: string
+  display_name: string
+  role: AdminRole
+}
+
+export interface TenantListResponse {
+  active_tenant_id: string
+  tenants: TenantMembershipSummary[]
+}
+
 export interface BootstrapCompleteRequest {
   token: string
   email: string

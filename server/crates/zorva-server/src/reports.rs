@@ -1,4 +1,4 @@
-use crate::{ApiError, AppState, checks_store::build_compliance_report_input};
+use crate::{ApiError, AppState};
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -43,9 +43,12 @@ fn default_format() -> String {
 pub(crate) async fn export_compliance_report(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Query(query): Query<ComplianceExportQuery>,
 ) -> Result<Response, ApiError> {
-    let (input, _) = build_compliance_report_input(&state).await?;
+    let (input, _) =
+        crate::checks_store::build_compliance_report_input_for_tenant(&state, tenant.tenant_id)
+            .await?;
     match query.format.trim().to_ascii_lowercase().as_str() {
         "csv" => {
             let body = render_compliance_csv(&input);
@@ -100,8 +103,11 @@ pub(crate) async fn export_compliance_report(
 pub(crate) async fn get_insurance_questionnaire(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<InsuranceQuestionResult>>, ApiError> {
-    let (input, _) = build_compliance_report_input(&state).await?;
+    let (input, _) =
+        crate::checks_store::build_compliance_report_input_for_tenant(&state, tenant.tenant_id)
+            .await?;
     Ok(Json(evaluate_insurance_questionnaire(&input.devices)))
 }
 

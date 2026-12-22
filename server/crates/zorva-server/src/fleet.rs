@@ -153,6 +153,15 @@ pub(crate) async fn effective_policy_without_exceptions(
     let refs: Vec<&DeviceGroup> = groups.iter().collect();
     let (pack, overrides) = resolve_group_and_device_assignment(&refs, None, &[]);
     let resolved = if let Some(pack_id) = pack {
+        let device_tenant = crate::tenancy::resolve_device_tenant(store, device_id)
+            .await?
+            .unwrap_or(crate::tenancy::DEFAULT_TENANT_ID);
+        if let Some((owner, builtin)) = crate::tenancy::resolve_pack_tenant(store, &pack_id).await?
+            && !builtin
+            && owner != device_tenant
+        {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
         Some(packs::resolve_pack_checks_for_store(store, &pack_id, &overrides).await?)
     } else {
         None
@@ -257,11 +266,19 @@ pub(crate) fn memory_policy_without_exceptions(
 )]
 pub(crate) async fn preview_group_assignment(
     State(state): State<AppState>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Path(group_id): Path<String>,
 ) -> Result<Json<GroupAssignmentPreview>, ApiError> {
     let (pack_id, overrides, members) = load_group_for_preview(&state.store, &group_id).await?;
     let checks = match &pack_id {
         Some(pack_id) => {
+            if let Some((owner, builtin)) =
+                crate::tenancy::resolve_pack_tenant(&state.store, pack_id).await?
+                && !builtin
+                && owner != tenant.tenant_id
+            {
+                return Err(crate::tenancy::cross_tenant_forbidden());
+            }
             packs::resolve_pack_checks_for_store(&state.store, pack_id, &overrides).await?
         }
         None => Vec::new(),
@@ -368,6 +385,7 @@ pub(crate) async fn device_group_ids(
 pub(crate) async fn upsert_group(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(req): Json<UpsertGroupRequest>,
 ) -> Result<(StatusCode, Json<DeviceGroup>), ApiError> {
     crate::packs::validate_telemetry_policy(&req.spec)?;
@@ -375,6 +393,27 @@ pub(crate) async fn upsert_group(
         return Err(ApiError::BadRequest(
             "group name cannot be empty".to_owned(),
         ));
+    }
+    if let Some(pack_id) = req.pack_id.as_deref() {
+        let Some((owner, builtin)) =
+            crate::tenancy::resolve_pack_tenant(&state.store, pack_id).await?
+        else {
+            return Err(ApiError::NotFound(format!(
+                "check pack '{pack_id}' not found"
+            )));
+        };
+        if !builtin && owner != tenant.tenant_id {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
+    }
+    for dev_id in &req.device_ids {
+        let Some(owner) = crate::tenancy::resolve_device_tenant(&state.store, *dev_id).await?
+        else {
+            return Err(ApiError::NotFound(format!("device {dev_id} not found")));
+        };
+        if owner != tenant.tenant_id {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
     }
     let now = Utc::now();
     let group_id = Uuid::new_v4().to_string();
@@ -396,9 +435,10 @@ pub(crate) async fn upsert_group(
     match &state.store {
         DeviceStore::Postgres(pool) => {
             sqlx::query(
-                "INSERT INTO device_groups (group_id, name, priority, tags, spec, pack_id, pack_version, check_overrides, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                "INSERT INTO device_groups (group_id, tenant_id, name, priority, tags, spec, pack_id, pack_version, check_overrides, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(&group.group_id)
+            .bind(tenant.tenant_id)
             .bind(&group.name)
             .bind(group.priority)
             .bind(sqlx::types::Json(&group.tags))
@@ -412,9 +452,10 @@ pub(crate) async fn upsert_group(
             .map_err(|_| ApiError::Internal)?;
             for dev_id in &group.device_ids {
                 sqlx::query(
-                    "INSERT INTO device_group_members (group_id, device_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    "INSERT INTO device_group_members (group_id, tenant_id, device_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
                 )
                 .bind(&group.group_id)
+                .bind(tenant.tenant_id)
                 .bind(dev_id.as_uuid())
                 .execute(pool)
                 .await
@@ -423,6 +464,10 @@ pub(crate) async fn upsert_group(
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            guard
+                .tenancy
+                .group_tenants
+                .insert(group_id.clone(), tenant.tenant_id);
             guard.fleet.groups.insert(group_id, group.clone());
         }
     }
@@ -461,12 +506,14 @@ pub(crate) async fn upsert_group(
 pub(crate) async fn list_groups(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<DeviceGroup>>, ApiError> {
     let mut groups = match &state.store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
-                "SELECT group_id, name, priority, tags, spec, pack_id, pack_version, check_overrides, created_at FROM device_groups ORDER BY priority ASC, name ASC",
+                "SELECT group_id, name, priority, tags, spec, pack_id, pack_version, check_overrides, created_at FROM device_groups WHERE tenant_id = $1 ORDER BY priority ASC, name ASC",
             )
+            .bind(tenant.tenant_id)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -474,8 +521,9 @@ pub(crate) async fn list_groups(
             for row in rows {
                 let gid: String = row.try_get("group_id").map_err(|_| ApiError::Internal)?;
                 let member_rows =
-                    sqlx::query("SELECT device_id FROM device_group_members WHERE group_id = $1")
+                    sqlx::query("SELECT device_id FROM device_group_members WHERE group_id = $1 AND tenant_id = $2")
                         .bind(&gid)
+                        .bind(tenant.tenant_id)
                         .fetch_all(pool)
                         .await
                         .map_err(|_| ApiError::Internal)?;
@@ -514,7 +562,13 @@ pub(crate) async fn list_groups(
         }
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            guard.fleet.groups.values().cloned().collect()
+            guard
+                .fleet
+                .groups
+                .iter()
+                .filter(|(gid, _)| guard.tenancy.group_tenant(gid) == tenant.tenant_id)
+                .map(|(_, g)| g.clone())
+                .collect()
         }
     };
     groups.sort_by(|a, b| {
@@ -597,12 +651,18 @@ pub(crate) async fn delete_group(
 pub(crate) async fn create_rollout(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(req): Json<CreateRolloutRequest>,
 ) -> Result<(StatusCode, Json<RolloutRing>), ApiError> {
     if req.name.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "rollout name cannot be empty".to_owned(),
         ));
+    }
+    if let Some(owner) = crate::tenancy::resolve_group_tenant(&state.store, &req.group_id).await?
+        && owner != tenant.tenant_id
+    {
+        return Err(crate::tenancy::cross_tenant_forbidden());
     }
     let threshold = req.failure_threshold_percent.clamp(1, 100);
     let now = Utc::now();
@@ -623,9 +683,10 @@ pub(crate) async fn create_rollout(
     match &state.store {
         DeviceStore::Postgres(pool) => {
             sqlx::query(
-                "INSERT INTO rollout_rings (rollout_id, name, group_id, pack_id, from_pack_version, to_pack_version, stage, failure_threshold_percent, evaluated_count, failed_count, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, 0, $9)",
+                "INSERT INTO rollout_rings (rollout_id, tenant_id, name, group_id, pack_id, from_pack_version, to_pack_version, stage, failure_threshold_percent, evaluated_count, failed_count, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, $10)",
             )
             .bind(&ring.rollout_id)
+            .bind(tenant.tenant_id)
             .bind(&ring.name)
             .bind(&ring.group_id)
             .bind(&ring.pack_id)
@@ -640,6 +701,10 @@ pub(crate) async fn create_rollout(
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            guard
+                .tenancy
+                .rollout_tenants
+                .insert(ring.rollout_id.clone(), tenant.tenant_id);
             guard
                 .fleet
                 .rollouts
@@ -676,12 +741,14 @@ pub(crate) async fn create_rollout(
 pub(crate) async fn list_rollouts(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<RolloutRing>>, ApiError> {
     let list = match &state.store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
-                "SELECT rollout_id, name, group_id, pack_id, from_pack_version, to_pack_version, stage, failure_threshold_percent, evaluated_count, failed_count, updated_at FROM rollout_rings ORDER BY updated_at DESC",
+                "SELECT rollout_id, name, group_id, pack_id, from_pack_version, to_pack_version, stage, failure_threshold_percent, evaluated_count, failed_count, updated_at FROM rollout_rings WHERE tenant_id = $1 ORDER BY updated_at DESC",
             )
+            .bind(tenant.tenant_id)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -691,7 +758,13 @@ pub(crate) async fn list_rollouts(
         }
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            guard.fleet.rollouts.values().cloned().collect()
+            guard
+                .fleet
+                .rollouts
+                .iter()
+                .filter(|(rid, _)| guard.tenancy.rollout_tenant(rid) == tenant.tenant_id)
+                .map(|(_, r)| r.clone())
+                .collect()
         }
     };
     Ok(Json(list))
@@ -907,12 +980,14 @@ fn evaluate_rollout(
 pub(crate) async fn list_audit_events(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<FleetAuditEvent>>, ApiError> {
     let list = match &state.store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
-                "SELECT event_id, device_id, category, actor, summary, occurred_at FROM audit_events ORDER BY occurred_at DESC LIMIT 200",
+                "SELECT event_id, device_id, category, actor, summary, occurred_at FROM audit_events WHERE tenant_id = $1 ORDER BY occurred_at DESC LIMIT 200",
             )
+            .bind(tenant.tenant_id)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -933,7 +1008,13 @@ pub(crate) async fn list_audit_events(
         }
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            let mut events = guard.fleet.audit_events.clone();
+            let mut events: Vec<FleetAuditEvent> = guard
+                .fleet
+                .audit_events
+                .iter()
+                .filter(|ev| guard.tenancy.fleet_audit_tenant(&ev.event_id) == tenant.tenant_id)
+                .cloned()
+                .collect();
             events.reverse();
             events
         }
@@ -961,6 +1042,7 @@ pub(crate) async fn list_audit_events(
 pub(crate) async fn create_audit_sink(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(req): Json<CreateAuditSinkRequest>,
 ) -> Result<(StatusCode, Json<AuditSinkConfig>), ApiError> {
     if req.target_url.trim().is_empty() {
@@ -982,9 +1064,10 @@ pub(crate) async fn create_audit_sink(
     match &state.store {
         DeviceStore::Postgres(pool) => {
             sqlx::query(
-                "INSERT INTO audit_sinks (sink_id, kind, target_url, enabled, created_at) VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO audit_sinks (sink_id, tenant_id, kind, target_url, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(&sink.sink_id)
+            .bind(tenant.tenant_id)
             .bind(if sink.kind == AuditSinkKind::Rfc5425Syslog {
                 "rfc5425_syslog"
             } else {
@@ -999,6 +1082,10 @@ pub(crate) async fn create_audit_sink(
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            guard
+                .tenancy
+                .audit_sink_tenants
+                .insert(sink.sink_id.clone(), tenant.tenant_id);
             guard
                 .fleet
                 .audit_sinks
@@ -1035,12 +1122,14 @@ pub(crate) async fn create_audit_sink(
 pub(crate) async fn list_audit_sinks(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<AuditSinkConfig>>, ApiError> {
     let list = match &state.store {
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query(
-                "SELECT sink_id, kind, target_url, enabled, created_at FROM audit_sinks ORDER BY created_at DESC",
+                "SELECT sink_id, kind, target_url, enabled, created_at FROM audit_sinks WHERE tenant_id = $1 ORDER BY created_at DESC",
             )
+            .bind(tenant.tenant_id)
             .fetch_all(pool)
             .await
             .map_err(|_| ApiError::Internal)?;
@@ -1063,7 +1152,13 @@ pub(crate) async fn list_audit_sinks(
         }
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
-            guard.fleet.audit_sinks.values().cloned().collect()
+            guard
+                .fleet
+                .audit_sinks
+                .iter()
+                .filter(|(sid, _)| guard.tenancy.audit_sink_tenant(sid) == tenant.tenant_id)
+                .map(|(_, s)| s.clone())
+                .collect()
         }
     };
     Ok(Json(list))
@@ -1111,11 +1206,15 @@ pub(crate) async fn list_groups_for_device(
         }
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
+            let device_tenant = guard.tenancy.device_tenant(device_id);
             Ok(guard
                 .fleet
                 .groups
                 .values()
-                .filter(|g| g.device_ids.contains(&device_id))
+                .filter(|g| {
+                    guard.tenancy.group_tenant(&g.group_id) == device_tenant
+                        && g.device_ids.contains(&device_id)
+                })
                 .cloned()
                 .collect())
         }

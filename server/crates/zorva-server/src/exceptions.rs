@@ -35,8 +35,9 @@ pub(crate) struct MemoryExceptionsState {
 pub(crate) async fn list_exceptions(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<CheckException>>, ApiError> {
-    let mut list = load_all_exceptions(&state.store).await?;
+    let mut list = load_tenant_exceptions(&state.store, tenant.tenant_id).await?;
     list.sort_by_key(|e| e.expires_at);
     Ok(Json(list))
 }
@@ -61,11 +62,28 @@ pub(crate) async fn list_exceptions(
 pub(crate) async fn create_exception(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Json(req): Json<CreateExceptionRequest>,
 ) -> Result<(StatusCode, Json<CheckException>), ApiError> {
     let now = Utc::now();
     if let Err(msg) = validate_exception_request(&req, now) {
         return Err(ApiError::BadRequest(msg));
+    }
+    if req.scope_kind == ExceptionScope::Device
+        && let Some(raw) = req.scope_target_id.as_deref()
+        && let Ok(uuid) = Uuid::parse_str(raw.trim())
+        && let Some(owner) =
+            crate::tenancy::resolve_device_tenant(&state.store, DeviceId::from_uuid(uuid)).await?
+        && owner != tenant.tenant_id
+    {
+        return Err(crate::tenancy::cross_tenant_forbidden());
+    }
+    if req.scope_kind == ExceptionScope::Group
+        && let Some(raw) = req.scope_target_id.as_deref()
+        && let Some(owner) = crate::tenancy::resolve_group_tenant(&state.store, raw.trim()).await?
+        && owner != tenant.tenant_id
+    {
+        return Err(crate::tenancy::cross_tenant_forbidden());
     }
 
     let exception = CheckException {
@@ -82,9 +100,10 @@ pub(crate) async fn create_exception(
     match &state.store {
         DeviceStore::Postgres(pool) => {
             sqlx::query(
-                "INSERT INTO check_exceptions (exception_id, check_id, scope_kind, scope_target_id, reason, created_by, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                "INSERT INTO check_exceptions (exception_id, tenant_id, check_id, scope_kind, scope_target_id, reason, created_by, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             )
             .bind(&exception.exception_id)
+            .bind(tenant.tenant_id)
             .bind(exception.check_id.as_str())
             .bind(scope_as_str(exception.scope_kind))
             .bind(&exception.scope_target_id)
@@ -98,6 +117,10 @@ pub(crate) async fn create_exception(
         }
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
+            guard
+                .tenancy
+                .exception_tenants
+                .insert(exception.exception_id.clone(), tenant.tenant_id);
             guard
                 .exceptions
                 .exceptions
@@ -223,9 +246,63 @@ pub(crate) async fn active_excepted_map_for_device(
 pub(crate) async fn get_expiring_exceptions(
     State(state): State<AppState>,
     Extension(_session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
 ) -> Result<Json<Vec<CheckException>>, ApiError> {
-    let list = list_expiring_exceptions(&state.store, 7, Utc::now()).await?;
+    let now = Utc::now();
+    let horizon = now + ChronoDuration::days(7);
+    let list = load_tenant_exceptions(&state.store, tenant.tenant_id)
+        .await?
+        .into_iter()
+        .filter(|e| e.expires_at > now && e.expires_at <= horizon)
+        .collect();
     Ok(Json(list))
+}
+
+pub(crate) async fn load_tenant_exceptions(
+    store: &DeviceStore,
+    tenant_id: Uuid,
+) -> Result<Vec<CheckException>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT exception_id, check_id, scope_kind, scope_target_id, reason, created_by, created_at, expires_at FROM check_exceptions WHERE tenant_id = $1",
+            )
+            .bind(tenant_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter()
+                .map(|r| -> Result<CheckException, ApiError> {
+                    let cid_str: String = r.try_get("check_id").map_err(|_| ApiError::Internal)?;
+                    let check_id = CheckId::parse(&cid_str).map_err(|_| ApiError::Internal)?;
+                    let scope_str: String =
+                        r.try_get("scope_kind").map_err(|_| ApiError::Internal)?;
+                    Ok(CheckException {
+                        exception_id: r.try_get("exception_id").map_err(|_| ApiError::Internal)?,
+                        check_id,
+                        scope_kind: str_to_scope(&scope_str),
+                        scope_target_id: r
+                            .try_get("scope_target_id")
+                            .map_err(|_| ApiError::Internal)?,
+                        reason: r.try_get("reason").map_err(|_| ApiError::Internal)?,
+                        created_by: r.try_get("created_by").map_err(|_| ApiError::Internal)?,
+                        created_at: r.try_get("created_at").map_err(|_| ApiError::Internal)?,
+                        expires_at: r.try_get("expires_at").map_err(|_| ApiError::Internal)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            Ok(guard
+                .exceptions
+                .exceptions
+                .iter()
+                .filter(|(id, _)| guard.tenancy.exception_tenant(id) == tenant_id)
+                .map(|(_, e)| e.clone())
+                .collect())
+        }
+    }
 }
 
 /// Returns active exceptions expiring within `within_days` days from `now` (e.g., 7-day warning).
@@ -233,6 +310,7 @@ pub(crate) async fn get_expiring_exceptions(
 /// # Errors
 ///
 /// Returns [`ApiError`] if database lookup fails.
+#[cfg(test)]
 pub(crate) async fn list_expiring_exceptions(
     store: &DeviceStore,
     within_days: i64,

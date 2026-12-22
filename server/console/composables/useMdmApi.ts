@@ -38,6 +38,8 @@ import type {
   RolloutRing,
   SignedRemoteCommand,
   StoredCheckPack,
+  TenantListResponse,
+  TenantMembershipSummary,
   LogPage,
   LogSearchQuery,
   TelemetryPolicy,
@@ -53,16 +55,51 @@ export function useMdmApi() {
   const baseUrl = String(config.public.apiBase).replace(/\/$/, '')
   const csrfToken = useState<string | null>('mdm_csrf_token', () => null)
   const session = useState<AdminSessionInfo | null>('mdm_session', () => null)
+  const tenants = useState<TenantMembershipSummary[]>('mdm_tenants', () => [])
+  const activeTenantId = useState<string | null>('mdm_active_tenant_id', () => null)
 
   function updateSessionCsrf(info: AdminSessionInfo | null) {
     csrfToken.value = info?.csrf_token ?? null
     session.value = info
+    if (!info) {
+      tenants.value = []
+      activeTenantId.value = null
+    }
+  }
+
+  async function refreshTenants(): Promise<TenantListResponse | null> {
+    try {
+      const res = await apiFetch<TenantListResponse>('/api/v1/tenants')
+      tenants.value = res.tenants
+      activeTenantId.value = res.active_tenant_id
+      return res
+    } catch {
+      return null
+    }
+  }
+
+  async function selectTenant(tenantId: string): Promise<TenantMembershipSummary> {
+    const selected = await apiFetch<TenantMembershipSummary>('/api/v1/tenants/select', {
+      method: 'POST',
+      body: { tenant_id: tenantId },
+    })
+    activeTenantId.value = selected.id
+    return selected
   }
 
   async function apiFetch<T>(path: string, init: Record<string, unknown> = {}): Promise<T> {
     const method = String(init.method ?? 'GET').toUpperCase()
     const headers: Record<string, string> = {
       ...(init.headers as Record<string, string> | undefined),
+    }
+    if (
+      activeTenantId.value
+      && path !== '/api/v1/auth/me'
+      && path !== '/api/v1/tenants'
+      && path !== '/api/v1/tenants/select'
+      && !('X-Zorva-Tenant-Id' in headers)
+    ) {
+      headers['X-Zorva-Tenant-Id'] = activeTenantId.value
     }
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && csrfToken.value) {
       headers['X-CSRF-Token'] = csrfToken.value
@@ -78,6 +115,7 @@ export function useMdmApi() {
     try {
       const info = await apiFetch<AdminSessionInfo>('/api/v1/auth/me')
       updateSessionCsrf(info)
+      await refreshTenants()
       return info
     } catch (error) {
       updateSessionCsrf(null)
@@ -474,5 +512,9 @@ export function useMdmApi() {
     deleteMeshGrant,
     listMeshCerts,
     checkHealth,
+    tenants,
+    activeTenantId,
+    refreshTenants,
+    selectTenant,
   }
 }

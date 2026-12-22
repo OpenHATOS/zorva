@@ -27,6 +27,7 @@ mod packs;
 mod protection_events;
 mod reports;
 mod telemetry;
+pub mod tenancy;
 mod tls;
 mod webhook_outbox;
 mod webhooks;
@@ -192,6 +193,7 @@ struct MemoryStore {
     mesh: mesh::MemoryMeshState,
     device_reports: HashMap<DeviceId, Vec<device_reports::MemoryDeviceReport>>,
     browser_telemetry: telemetry::browser::BrowserTelemetryMemory,
+    tenancy: tenancy::MemoryTenancyState,
 }
 
 #[derive(Debug, Clone)]
@@ -834,6 +836,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             header::AUTHORIZATION,
             header::HeaderName::from_static("x-enrollment-token"),
             header::HeaderName::from_static("x-csrf-token"),
+            header::HeaderName::from_static("x-zorva-tenant-id"),
         ]);
 
     let device_router = Router::new()
@@ -1207,6 +1210,18 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             axum::routing::delete(mesh::delete_grant),
         )
         .route("/api/v1/mesh/certs", get(mesh::list_mesh_certs))
+        .route(
+            "/api/v1/tenants",
+            get(tenancy::list_operator_tenants).post(tenancy::create_tenant),
+        )
+        .route(
+            "/api/v1/tenants/select",
+            post(tenancy::select_session_tenant),
+        )
+        .route(
+            "/api/v1/tenants/{id}/members",
+            post(tenancy::upsert_tenant_member),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin_auth::require_admin_session,
@@ -1824,9 +1839,10 @@ async fn get_policy_keys(State(state): State<AppState>) -> Json<PolicyKeysRespon
 )]
 async fn list_devices(
     State(state): State<AppState>,
+    Extension(tenant): Extension<tenancy::TenantContext>,
     Query(query): Query<DevicesQuery>,
 ) -> Result<Json<DeviceListResponse>, ApiError> {
-    let mut devices = raw_devices(&state.store).await?;
+    let mut devices = raw_devices_for_tenant(&state.store, tenant.tenant_id).await?;
     if query.needs_security_patches {
         devices.retain(|d| d.status.package_summary.security_updates_count > 0);
     }
@@ -1867,6 +1883,38 @@ async fn list_devices(
     });
 
     Ok(Json(DeviceListResponse { devices }))
+}
+
+pub(crate) async fn raw_devices_for_tenant(
+    store: &DeviceStore,
+    tenant_id: Uuid,
+) -> Result<Vec<DeviceRecord>, ApiError> {
+    Ok(match store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT id, hostname, platform, form_factor, enrollment, spec, status FROM devices WHERE tenant_id = $1",
+            )
+            .bind(tenant_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to list tenant devices from PostgreSQL");
+                ApiError::Internal
+            })?;
+            rows.into_iter()
+                .map(|row| row_to_device_record(&row))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard
+                .devices
+                .iter()
+                .filter(|(id, _)| guard.tenancy.device_tenant(**id) == tenant_id)
+                .map(|(_, stored)| stored.record.clone())
+                .collect()
+        }
+    })
 }
 
 pub(crate) async fn raw_devices(store: &DeviceStore) -> Result<Vec<DeviceRecord>, ApiError> {
@@ -3626,16 +3674,18 @@ pub(crate) async fn store_postgres_device_cert(
     identity_sha256: Option<&str>,
 ) -> Result<(), ApiError> {
     sqlx::query(
-                "INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after, tpm_backed, identity_sha256) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(&cert.serial_hex)
-            .bind(device_id.as_uuid())
-            .bind(&cert.fingerprint_sha256)
-            .bind(cert.not_before)
-            .bind(cert.not_after)
-            .bind(tpm_backed)
-            .bind(identity_sha256)
-            .execute(connection)
+        "INSERT INTO device_certificates (serial_hex, device_id, tenant_id, fingerprint_sha256, not_before, not_after, tpm_backed, identity_sha256)
+         VALUES ($1, $2, COALESCE((SELECT tenant_id FROM devices WHERE id = $2), $8), $3, $4, $5, $6, $7)",
+    )
+    .bind(&cert.serial_hex)
+    .bind(device_id.as_uuid())
+    .bind(&cert.fingerprint_sha256)
+    .bind(cert.not_before)
+    .bind(cert.not_after)
+    .bind(tpm_backed)
+    .bind(identity_sha256)
+    .bind(tenancy::DEFAULT_TENANT_ID)
+    .execute(connection)
             .await
             .map_err(|_| ApiError::Internal)?;
     Ok(())
@@ -3929,6 +3979,7 @@ mod tests {
             .unwrap();
         let Json(list) = list_devices(
             State(state.clone()),
+            Extension(tenancy::TenantContext::default()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -3982,6 +4033,7 @@ mod tests {
             .unwrap();
         let Json(list) = list_devices(
             State(state),
+            Extension(tenancy::TenantContext::default()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -4037,6 +4089,7 @@ mod tests {
             .unwrap();
         let Json(list) = list_devices(
             State(state.clone()),
+            Extension(tenancy::TenantContext::default()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -4070,6 +4123,7 @@ mod tests {
             .unwrap();
         let Json(list) = list_devices(
             State(state.clone()),
+            Extension(tenancy::TenantContext::default()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -8930,6 +8984,7 @@ mod tests {
                 hash_token_hex(&raw_token),
                 admin_auth::StoredSession {
                     user_id: uid,
+                    tenant_id: tenancy::DEFAULT_TENANT_ID,
                     csrf_token: csrf.clone(),
                     expires_at: Utc::now() + ChronoDuration::minutes(30),
                 },
@@ -8938,6 +8993,9 @@ mod tests {
             sqlx::query("INSERT INTO admin_users (id, email, display_name, role, created_at) VALUES ($1, $2, 'Test Admin', $3, now())")
                 .bind(uid).bind(format!("{uid}@test.local")).bind(role.as_str())
                 .execute(pool).await.expect("insert test admin");
+            sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at) VALUES ($1, $2, $3, now()) ON CONFLICT (tenant_id, user_id) DO NOTHING")
+                .bind(tenancy::DEFAULT_TENANT_ID).bind(uid).bind(role.as_str())
+                .execute(pool).await.expect("insert test admin membership");
             sqlx::query("INSERT INTO admin_sessions (session_token_hash, user_id, csrf_token, expires_at, created_at) VALUES ($1, $2, $3, now() + interval '30 minutes', now())")
                 .bind(hash_token_hex(&raw_token)).bind(uid).bind(&csrf)
                 .execute(pool).await.expect("insert test admin session");
