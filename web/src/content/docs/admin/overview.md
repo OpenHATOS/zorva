@@ -941,13 +941,20 @@ agent log for the error. On Linux, scans use open file descriptors and require
 targets as `nonutf8-hex:` followed by the hex-encoded absolute path bytes.
 Existing such files appear as added on the first scan after this upgrade.
 
-Package installations and updates can change monitored files and generate FIM
-alerts. The monitor does not suppress alerts for `dnf` or `rpm` transactions.
-Review the alert against the package operation to determine whether the change
-was expected. After it records the events, the agent replaces the baseline with
-the new snapshot; it does not wait for approval. The monitor compares snapshots,
-so a change that is reversed before a scan can be missed. It is not a complete
-record of every file operation.
+Package installations and updates can change monitored files. When a local RPM
+evidence producer writes signed-off per-file before-and-after records into the
+restricted `<data_dir>/fim-rpm-evidence` spool for a completed transaction, the
+monitor matches each changed file against exact path, action, digest, mode, and
+ownership evidence. Matched changes are recorded as low-severity
+`fim.rpm_evidence` audit events and stored in the local `fim_accepted_changes`
+table, and each evidence record is consumed once in the same SQLite transaction
+as the baseline update. The monitor never suppresses alerts for the whole device
+or for an entire transaction: files without matching evidence, changes from
+failed or incomplete transactions, and changes when the evidence spool is
+unavailable still raise high-severity `fim` alerts. After it records the events,
+the agent replaces the baseline with the new snapshot; it does not wait for
+approval. The monitor compares snapshots, so a change that is reversed before a
+scan can be missed. It is not a complete record of every file operation.
 
 The standalone service uses `EEP_FIM_PATHS` and
 `EEP_FIM_INTERVAL_SECS`.

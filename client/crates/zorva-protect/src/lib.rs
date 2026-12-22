@@ -11,6 +11,7 @@ pub mod detection;
 pub mod feed_store;
 pub mod feeds;
 pub mod fim;
+pub mod fim_rpm;
 pub mod network;
 pub mod recovery;
 pub mod scanner;
@@ -2136,9 +2137,17 @@ fn start_fim_monitor(
     let roots = config.fim_paths.clone();
     let interval = std::time::Duration::from_secs(config.fim_interval_secs.max(1));
     let store = state.store.clone();
+    let evidence_spool_dir = Some(config.data_dir.join("fim-rpm-evidence"));
     let rx = shutdown_rx.clone();
     bg_tasks.push(tokio::spawn(async move {
-        detection::fim::run_fim_monitor(store, roots, interval, rx).await;
+        detection::fim::run_fim_monitor_with_evidence_dir(
+            store,
+            roots,
+            evidence_spool_dir,
+            interval,
+            rx,
+        )
+        .await;
     }));
 }
 
