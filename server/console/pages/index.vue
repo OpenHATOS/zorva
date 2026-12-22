@@ -117,6 +117,23 @@
             <div v-if="device.status.protection_summary?.quarantined_count">
               <small class="muted">{{ device.status.protection_summary.quarantined_count }} in quarantine</small>
             </div>
+            <div v-if="highTelemetryUsage(device.id)">
+              <NuxtLink
+                :to="`/devices/${device.id}#device-health-title`"
+                class="badge sev-important warning-link"
+                title="Disk or memory use is 85% or higher"
+              >
+                Warning: disk/memory ≥ 85%
+              </NuxtLink>
+            </div>
+            <div v-if="telemetryWaiting(device)">
+              <NuxtLink
+                :to="`/devices/${device.id}#device-health-title`"
+                class="warning-note"
+              >
+                Telemetry waiting: {{ waitingMiB(device) }} MiB
+              </NuxtLink>
+            </div>
           </td>
           <td>
             <div>{{ device.status.os_version }}</div>
@@ -149,8 +166,8 @@
 </template>
 
 <script setup lang="ts">
-import type { TelemetryPolicy } from '~/types/mdm'
-const { baseUrl, listDevices, getFleetCompliance, getTelemetryStoreStatus, updateTelemetryPolicy, session } = useMdmApi()
+import type { DeviceRecord, TelemetryPolicy, TelemetrySummary } from '~/types/mdm'
+const { baseUrl, listDevices, getFleetCompliance, getTelemetryStoreStatus, getTelemetrySummary, updateTelemetryPolicy, session } = useMdmApi()
 const securityOnlyFilter = ref(false)
 const { data: devices, pending, error, refresh } = await useAsyncData('devices', () => listDevices(false))
 const { data: compliance } = await useAsyncData('fleet-compliance', () => getFleetCompliance())
@@ -160,6 +177,34 @@ const selectedIds = ref<string[]>([])
 const savingTelemetry = ref(false)
 const telemetryMessage = ref('')
 const failedTelemetry = ref<{ id: string; name: string }[]>([])
+
+const telemetrySummaries = reactive<Record<string, TelemetrySummary | null>>({})
+let telemetryRequest = 0
+watch(devices, (list) => {
+  const request = ++telemetryRequest
+  for (const key of Object.keys(telemetrySummaries)) delete telemetrySummaries[key]
+  if (!list || import.meta.server) return
+  for (const device of list) {
+    if (!device.status.telemetry) continue
+    void getTelemetrySummary(device.id)
+      .then((summary) => { if (request === telemetryRequest) telemetrySummaries[device.id] = summary })
+      .catch(() => { if (request === telemetryRequest) telemetrySummaries[device.id] = null })
+  }
+}, { immediate: true })
+
+function highTelemetryUsage(id: string) {
+  const values = telemetrySummaries[id]?.values
+  const memory = values?.['system.memory.utilization']?.value
+  const disk = values?.['system.filesystem.utilization']?.value
+  return (typeof memory === 'number' && memory >= 0.85) || (typeof disk === 'number' && disk >= 0.85)
+}
+function telemetryWaiting(device: DeviceRecord) {
+  return (device.status.telemetry?.spool_bytes ?? 0) > 16 * 1024 * 1024
+}
+function waitingMiB(device: DeviceRecord) {
+  const value = (device.status.telemetry?.spool_bytes ?? 0) / (1024 * 1024)
+  return value.toFixed(1).replace(/\.0$/, '')
+}
 
 const allDevices = computed(() => devices.value ?? [])
 const totalDevices = computed(() => allDevices.value.length)
@@ -308,6 +353,18 @@ async function saveBulkTelemetry(policy: TelemetryPolicy | null) {
 
 .muted {
   color: #6b7280;
+}
+
+.warning-link {
+  text-decoration: none;
+  margin-top: 0.35rem;
+}
+
+.warning-note {
+  display: block;
+  margin-top: 0.35rem;
+  color: #9a3412;
+  font-size: 0.85rem;
 }
 
 .badge {

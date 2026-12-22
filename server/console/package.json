@@ -7,8 +7,10 @@
     "dev": "nuxt dev",
     "build": "nuxt build",
     "generate": "nuxt generate",
-    "test:assignment": "node --test tests/assignment.test.mjs",
-    "test:windows": "node --test tests/windowsFleet.test.mjs",
+  "test": "node --test tests/*.test.mjs",
+  "test:assignment": "node --test tests/assignment.test.mjs",
+  "test:windows": "node --test tests/windowsFleet.test.mjs",
+  "test:browser-telemetry": "node --test tests/browserTelemetry.test.mjs",
     "preview": "nuxt preview",
     "postinstall": "nuxt prepare"
   },

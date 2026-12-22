@@ -201,6 +201,21 @@ impl O2Client {
         let response = req.body(body).send().await.map_err(|_| O2Error::Request)?;
         self.response(response).await
     }
+    pub(crate) async fn ingest_browser(&self, body: Vec<u8>) -> Result<(), O2Error> {
+        let url = self.url(&["api", "default", "v1", "logs"])?;
+        let response = self
+            .http
+            .post(url)
+            .basic_auth(&self.config.user, Some(&self.config.password))
+            .header(header::CONTENT_TYPE, "application/x-protobuf")
+            .header("stream-name", "browser_telemetry")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| O2Error::Request)?;
+        self.response(response).await.map(|_| ())
+    }
+
     pub(crate) async fn search(
         &self,
         signal: &'static str,

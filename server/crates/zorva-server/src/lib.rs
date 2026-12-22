@@ -189,6 +189,7 @@ struct MemoryStore {
     enrollment: enrollment::MemoryEnrollmentState,
     mesh: mesh::MemoryMeshState,
     device_reports: HashMap<DeviceId, Vec<device_reports::MemoryDeviceReport>>,
+    browser_telemetry: telemetry::browser::BrowserTelemetryMemory,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +211,7 @@ pub struct AppState {
     public_enroll: Option<Arc<PublicEnrollConfig>>,
     telemetry: Option<Arc<telemetry::o2::O2Client>>,
     telemetry_ingest: Arc<telemetry::ingest::IngestState>,
+    browser_telemetry: Arc<telemetry::browser::BrowserTelemetryState>,
     deep_scan: Option<Arc<deep_scan::config::DeepScanConfig>>,
 }
 
@@ -468,6 +470,7 @@ impl AppState {
             public_enroll: None,
             telemetry: None,
             telemetry_ingest: Arc::default(),
+            browser_telemetry: Arc::default(),
             deep_scan: None,
         }
     }
@@ -523,6 +526,7 @@ impl AppState {
             public_enroll: None,
             telemetry: None,
             telemetry_ingest: Arc::default(),
+            browser_telemetry: Arc::default(),
             deep_scan: None,
         })
     }
@@ -897,6 +901,18 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
     let admin_router = Router::new()
         .route("/api/v1/auth/me", get(admin_auth::get_me))
         .route("/api/v1/telemetry/status", get(telemetry_status))
+        .route(
+            "/api/v1/telemetry/browser",
+            post(telemetry::browser::ingest),
+        )
+        .route(
+            "/api/v1/telemetry/browser/settings",
+            get(telemetry::browser::get_settings).put(telemetry::browser::update_settings),
+        )
+        .route(
+            "/api/v1/telemetry/browser/events",
+            get(telemetry::browser::list_events),
+        )
         .route(
             "/api/v1/protection/webhook-dead-letters",
             get(webhook_outbox::list_dead),
@@ -1316,6 +1332,7 @@ fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
         ("/setup", "setup/index.html"),
         ("/fleet", "fleet/index.html"),
         ("/mesh", "mesh/index.html"),
+        ("/settings", "settings/index.html"),
         ("/devices/{id}", "200.html"),
     ] {
         let page = ServeFile::new(directory.join(file));
@@ -1491,6 +1508,10 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     telemetry::query::metric_series,
     telemetry::log_search::search_logs,
     telemetry::policy::update,
+    telemetry::browser::get_settings,
+    telemetry::browser::update_settings,
+    telemetry::browser::ingest,
+    telemetry::browser::list_events,
     admin_auth::logout,
     admin_auth::list_admin_users,
     admin_auth::update_admin_role,

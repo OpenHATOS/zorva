@@ -15,7 +15,7 @@ period and the result of the store's HTTP health check.
 
 The server accepts device metrics and logs over the management connection.
 Supported Fedora and Hatos agents can collect metrics and system journal logs.
-Older agents possibly do not collect logs. Console log search is not complete.
+Older agents possibly do not collect logs.
 
 The ingest endpoints require a current device certificate and an effective
 policy that enables the signal. The server replaces device identity fields
@@ -76,6 +76,11 @@ change the CPU, memory and disk charts. **No data yet** means that the server
 has not received telemetry for the device. A separate message shows when the
 server cannot read the telemetry store.
 
+The **Managed Fleet** device list shows a warning link when a device reports
+disk or memory use at 85% or more. It also shows **Telemetry waiting: N MiB**
+when the device has more than 16 MiB in its spool. The warning links to the
+device Health section.
+
 An Owner, Admin or Viewer can use the authenticated device metrics API.
 `GET /api/v1/devices/{id}/telemetry/summary` returns the latest values and
 the server's last receipt time. The summary uses the used memory and swap
@@ -121,3 +126,36 @@ OpenObserve image. Podman Compose can use the shell to start the probe. The prob
 checks the store's local `/healthz` endpoint. The server status endpoint also
 reports whether the store is reachable from the server. BusyBox is a separate
 GPL-2.0 program; its [source is available from BusyBox](https://busybox.net/source.html).
+
+### Browser telemetry
+
+Browser telemetry for the administrator console is off by default. An Owner
+or Admin can enable it in **Settings**. The setting is stored on the server.
+The console then sends uncaught exceptions, unhandled rejections, console
+errors, failed API requests, asset load failures, and basic RUM timings to
+the Zorva server. The server stores them in the private OpenObserve store.
+This is self-hosted only. It does not use a third-party RUM or SaaS service.
+
+The console scrubs the payload before it sends it. It does not send cookies,
+CSRF tokens, passwords, passkeys, enrolment codes, form values, search text,
+response bodies, DOM text, query strings, URL path IDs or source file contents.
+Stack traces contain sanitized file, function and line frames only. The server
+also validates the payload and enforces event, stack, body size and rate limits.
+
+Only Owner and Admin users can see the setting controls, change the setting or
+view recent console errors in **Settings**. A Viewer can read the setting
+through the authenticated API but cannot change it or view browser telemetry
+events. If the telemetry store is unavailable, the console keeps working.
+
+### Search device logs
+
+Open a device and find **Logs**. Only Owner and Admin users can see this section.
+Each log search is recorded in the audit log.
+
+Set the search text, priority, system unit and time range. Select **Search**.
+The time range can be at most 7 days. A result page has at most 500 records.
+Select **Load more** to get the next page. New or late records can change
+the later pages.
+The server rejects a Viewer or an unauthenticated request. If the telemetry
+store is unavailable, the console shows an error and other console functions
+stay available.

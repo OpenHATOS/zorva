@@ -13,7 +13,8 @@ The metrics also include the device name, operating system and agent version.
 
 Use `zorva telemetry` to see the policy settings and the collector state.
 When the agent has this data, the output shows the last upload, queue size and
-queue limit.
+queue limit. The Zorva desktop status page shows the same telemetry settings,
+last upload and queue data.
 Add `--json` for machine-readable output. The local agent must be active.
 
 Use `zorva telemetry metrics` to get your device's current metrics.
@@ -31,7 +32,7 @@ The agent truncates each log message to 8 KiB. It drops entries whose JSON
 representation is more than 1 MiB.
 
 A log policy does not show that the collector is active. Check the reported
-collector status. Older agents possibly do not collect logs. Console log search
-is not complete.
+collector status. Older agents possibly do not collect logs. An administrator
+can search these logs in the console.
 
 The `zorva-cli` command also accepts the same telemetry and status commands.

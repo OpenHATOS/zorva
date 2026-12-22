@@ -1,3 +1,4 @@
+import type { BrowserTelemetryEvent } from '~/utils/browserTelemetry'
 import type {
   AccessGrant,
   AdminSessionInfo,
@@ -5,6 +6,8 @@ import type {
   AssignmentPreview,
   GroupAssignmentPreview,
   BootstrapCompleteRequest,
+  BrowserTelemetryEventsResponse,
+  BrowserTelemetrySettings,
   CheckDefinition,
   CheckException,
   CreateAlertChannelRequest,
@@ -35,6 +38,8 @@ import type {
   RolloutRing,
   SignedRemoteCommand,
   StoredCheckPack,
+  LogPage,
+  LogSearchQuery,
   TelemetryPolicy,
   TelemetryStoreStatus,
   TelemetrySummary,
@@ -142,6 +147,39 @@ export function useMdmApi() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(policy),
     })
+  }
+
+  async function searchDeviceLogs(id: string, query: LogSearchQuery): Promise<LogPage> {
+    return apiFetch<LogPage>(`/api/v1/devices/${encodeURIComponent(id)}/logs/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(query),
+    })
+  }
+
+  async function getBrowserTelemetrySettings(): Promise<BrowserTelemetrySettings> {
+    return apiFetch<BrowserTelemetrySettings>('/api/v1/telemetry/browser/settings')
+  }
+
+  async function updateBrowserTelemetrySettings(enabled: boolean): Promise<BrowserTelemetrySettings> {
+    return apiFetch<BrowserTelemetrySettings>('/api/v1/telemetry/browser/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    })
+  }
+
+  async function sendBrowserTelemetry(events: BrowserTelemetryEvent[]): Promise<{ accepted: number }> {
+    return apiFetch<{ accepted: number }>('/api/v1/telemetry/browser', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ events }),
+    })
+  }
+
+  async function getBrowserTelemetryEvents(limit = 50): Promise<BrowserTelemetryEventsResponse> {
+    const query = new URLSearchParams({ limit: String(limit) })
+    return apiFetch<BrowserTelemetryEventsResponse>(`/api/v1/telemetry/browser/events?${query}`)
   }
 
   async function getDeviceProtectionEvents(id: string): Promise<ProtectionEvent[]> {
@@ -387,6 +425,11 @@ export function useMdmApi() {
     getTelemetrySummary,
     getTelemetrySeries,
     updateTelemetryPolicy,
+    searchDeviceLogs,
+    getBrowserTelemetrySettings,
+    updateBrowserTelemetrySettings,
+    sendBrowserTelemetry,
+    getBrowserTelemetryEvents,
     getDevicePackages,
     getDeviceProtectionEvents,
     getDeviceFlatpaks,

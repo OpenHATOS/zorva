@@ -1,5 +1,6 @@
 //! Private `OpenObserve` integration for telemetry storage.
 
+pub(crate) mod browser;
 pub(crate) mod ingest;
 pub(crate) mod policy;
 pub(crate) mod query;

@@ -2,7 +2,10 @@
   <div class="shell">
     <header class="topbar">
       <NuxtLink to="/" class="brand">Zorva</NuxtLink>
-      <span v-if="apiBase" class="api-badge">API: {{ apiBase }}</span>
+      <div class="topbar-actions">
+        <NuxtLink to="/settings" class="nav-link">Settings</NuxtLink>
+        <span v-if="apiBase" class="api-badge">API: {{ apiBase }}</span>
+      </div>
     </header>
     <main class="content">
       <NuxtPage />
@@ -50,6 +53,22 @@ body {
 .api-badge {
   font-size: 0.85rem;
   color: #9ca3af;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.nav-link {
+  color: #f9fafb;
+  text-decoration: none;
+  font-size: 0.9rem;
+}
+
+.nav-link:hover {
+  text-decoration: underline;
 }
 
 .content {

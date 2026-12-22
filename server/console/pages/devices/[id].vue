@@ -55,6 +55,8 @@
 
       <DeviceHealth :device-id="device.id" />
 
+      <DeviceLogs v-if="canSearchLogs" :device-id="device.id" />
+
       <div class="card" aria-labelledby="telemetry-settings-title">
         <h2 id="telemetry-settings-title">Telemetry settings</h2>
         <TelemetrySettings
@@ -484,6 +486,7 @@ const { data: device, pending, error } = await useAsyncData(
 )
 const { data: telemetryStore, error: telemetryStoreError } = await useLazyAsyncData('telemetry-store-status', getTelemetryStoreStatus)
 const canEditTelemetry = computed(() => session.value?.user.role === 'owner' || session.value?.user.role === 'admin')
+const canSearchLogs = computed(() => session.value?.user.role === 'owner' || session.value?.user.role === 'admin')
 const savingTelemetry = ref(false)
 const telemetryMessage = ref('')
 const telemetryFailed = ref(false)
