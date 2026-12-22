@@ -2,14 +2,19 @@
 
 use std::time::Duration;
 
+use zorva_analyzer::network::NetworkRecord;
+use zorva_analyzer::report::dynamic_report;
 use zorva_analyzer::report::{RunInfo, build_report};
-use zorva_analyzer::verdict::{RunContext, failed_run, score_static};
+use zorva_analyzer::verdict::{DynamicOutcome, RunContext, failed_run, score, score_static};
+use zorva_analyzer_guest::dynamic::results::{
+    Connection, DynamicRunResult, Persistence, PersistenceKind, ProcessEvent, SampleExit, Tracer,
+};
 use zorva_analyzer_guest::results::{
     BinaryFormat, CapaResult, Capability, FileTypeResult, FlossResult, Limit, LimitHit,
     ScriptFinding, ScriptRule, Severity, ShellCheckFinding, SignatureCheck, SignatureKind,
     StaticRunResult, ToolError, UnpackedFile, YaraHit,
 };
-use zorva_core::deep_scan::{StaticReport, Verdict};
+use zorva_core::deep_scan::{NetworkProfile, ReportLimit, ReportRequest, StaticReport, Verdict};
 
 const HOST: RunContext<'static> = RunContext {
     yara_expected: true,
@@ -372,6 +377,7 @@ fn report_has_all_guest_fields_in_the_shared_type() {
         image_version: "v1".to_owned(),
         duration: Duration::from_millis(1500),
         notes: vec!["note".to_owned()],
+        dynamic: None,
     };
     let report = build_report(&score_static(&result, HOST), Some(&result), &info);
     assert_eq!(report.verdict, Verdict::Malicious);
@@ -531,4 +537,281 @@ fn report_has_no_control_characters() {
     let json = serde_json::to_string(&report).unwrap();
     assert!(!json.contains("\\u0000"), "{json}");
     assert!(json.contains("bad\u{fffd}host"), "{json}");
+}
+
+fn dynamic() -> DynamicRunResult {
+    DynamicRunResult {
+        tracer: Tracer::Bpftrace,
+        exit: SampleExit::Code(0),
+        ..DynamicRunResult::default()
+    }
+}
+
+fn persistence(kind: PersistenceKind) -> DynamicRunResult {
+    DynamicRunResult {
+        persistence: vec![Persistence {
+            kind,
+            path: "/x".to_owned(),
+        }],
+        ..dynamic()
+    }
+}
+
+fn dynamic_verdict(
+    result: &StaticRunResult,
+    outcome: &DynamicOutcome<'_>,
+) -> (Verdict, Option<String>) {
+    let trace = score(result, RunContext::default(), outcome);
+    let first = trace.reasons.first().map(|reason| reason.rule_id.clone());
+    (trace.verdict, first)
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "one table with all the rules")]
+fn dynamic_rules_have_stable_identifiers() {
+    let mut with_address = elf();
+    with_address.floss = Some(FlossResult {
+        decoded_strings: vec!["http://198.51.100.7:8080/x".to_owned()],
+        ..FlossResult::default()
+    });
+    let connect = |address: &str| DynamicRunResult {
+        connections: vec![Connection {
+            pid: 1,
+            address: address.parse().unwrap(),
+            port: 8080,
+        }],
+        ..dynamic()
+    };
+    let cases = [
+        (dynamic(), Verdict::Clean, None),
+        (
+            DynamicRunResult {
+                exit: SampleExit::Code(1),
+                ..dynamic()
+            },
+            Verdict::Clean,
+            None,
+        ),
+        (
+            persistence(PersistenceKind::Preload),
+            Verdict::Malicious,
+            Some("dynamic.preload"),
+        ),
+        (
+            DynamicRunResult {
+                encrypted_documents: 10,
+                ..dynamic()
+            },
+            Verdict::Malicious,
+            Some("dynamic.encrypts_files"),
+        ),
+        (
+            // A program can compress or encrypt a few files.
+            DynamicRunResult {
+                encrypted_documents: 9,
+                ..dynamic()
+            },
+            Verdict::Clean,
+            None,
+        ),
+        (
+            persistence(PersistenceKind::Cron),
+            Verdict::Suspicious,
+            Some("dynamic.persistence"),
+        ),
+        (
+            persistence(PersistenceKind::ShellProfile),
+            Verdict::Clean,
+            None,
+        ),
+        (
+            connect("198.51.100.7"),
+            Verdict::Suspicious,
+            Some("dynamic.known_address"),
+        ),
+        // The text of this address is a part of the known address.
+        (connect("198.51.100.70"), Verdict::Clean, None),
+        (connect("8.51.100.7"), Verdict::Clean, None),
+        (
+            DynamicRunResult {
+                exit: SampleExit::Signal(11),
+                ..dynamic()
+            },
+            Verdict::Suspicious,
+            Some("dynamic.stopped_early"),
+        ),
+        (
+            DynamicRunResult {
+                exit: SampleExit::TimeLimit,
+                ..dynamic()
+            },
+            Verdict::Unknown,
+            Some("dynamic.incomplete"),
+        ),
+        (
+            DynamicRunResult {
+                tracer: Tracer::None,
+                ..dynamic()
+            },
+            Verdict::Unknown,
+            Some("dynamic.incomplete"),
+        ),
+        (
+            DynamicRunResult {
+                limits: vec![LimitHit {
+                    limit: Limit::MaxFiles,
+                    subject: "scan".to_owned(),
+                }],
+                ..dynamic()
+            },
+            Verdict::Unknown,
+            Some("dynamic.incomplete"),
+        ),
+        (
+            DynamicRunResult {
+                tool_errors: vec![error("scan")],
+                ..dynamic()
+            },
+            Verdict::Unknown,
+            Some("dynamic.incomplete"),
+        ),
+        (
+            DynamicRunResult {
+                exit: SampleExit::NotStarted("no interpreter".to_owned()),
+                ..dynamic()
+            },
+            Verdict::Unknown,
+            Some("dynamic.not_run"),
+        ),
+    ];
+    for (result, verdict, rule) in cases {
+        let network = NetworkRecord::default();
+        let actual = dynamic_verdict(&with_address, &DynamicOutcome::Ran(&result, &network));
+        assert_eq!(actual, (verdict, rule.map(str::to_owned)), "{result:?}");
+    }
+}
+
+#[test]
+fn dynamic_run_that_is_missing_or_cut_is_never_clean() {
+    assert_eq!(
+        dynamic_verdict(&elf(), &DynamicOutcome::NotRun("no isolation".to_owned())),
+        (Verdict::Unknown, Some("dynamic.not_run".to_owned()))
+    );
+    assert_eq!(
+        dynamic_verdict(&elf(), &DynamicOutcome::Stopped("no result".to_owned())),
+        (
+            Verdict::Suspicious,
+            Some("dynamic.stopped_early".to_owned())
+        )
+    );
+    assert_eq!(
+        dynamic_verdict(&elf(), &DynamicOutcome::NotNeeded).0,
+        Verdict::Clean
+    );
+    // `strace` failed, but `bpftrace` recorded the run.
+    let result = DynamicRunResult {
+        tracer: Tracer::Strace,
+        tool_errors: vec![error("bpftrace")],
+        ..dynamic()
+    };
+    let network = NetworkRecord::default();
+    assert_eq!(
+        dynamic_verdict(&elf(), &DynamicOutcome::Ran(&result, &network)).0,
+        Verdict::Clean
+    );
+    let network = NetworkRecord {
+        limits: vec![ReportLimit {
+            limit: "capture_bytes".to_owned(),
+            subject: "network.pcap".to_owned(),
+        }],
+        ..NetworkRecord::default()
+    };
+    assert_eq!(
+        dynamic_verdict(&elf(), &DynamicOutcome::Ran(&dynamic(), &network)),
+        (Verdict::Unknown, Some("dynamic.incomplete".to_owned()))
+    );
+}
+
+#[test]
+fn dynamic_rules_obey_a_trusted_signature() {
+    let mut package = with_type("application/x-rpm", BinaryFormat::Other);
+    package.unpacked = vec![unpacked()];
+    package.signatures = vec![trusted_rpm()];
+    let network = NetworkRecord::default();
+    for (result, verdict) in [
+        (persistence(PersistenceKind::SystemdUnit), Verdict::Clean),
+        (persistence(PersistenceKind::Preload), Verdict::Malicious),
+    ] {
+        let outcome = DynamicOutcome::Ran(&result, &network);
+        assert_eq!(dynamic_verdict(&package, &outcome).0, verdict);
+    }
+    let outcome = DynamicOutcome::NotRun(String::new());
+    assert_eq!(dynamic_verdict(&package, &outcome).0, Verdict::Unknown);
+}
+
+#[test]
+fn dynamic_report_fits_with_the_static_report() {
+    let mut result = persistence(PersistenceKind::Cron);
+    result.exit = SampleExit::Signal(9);
+    for index in 0..20_000 {
+        result.processes.push(ProcessEvent {
+            pid: index,
+            parent_pid: 1,
+            uid: 1000,
+            argv: vec!["x".repeat(190)],
+        });
+    }
+    let network = NetworkRecord {
+        dns_names: vec!["c2.example.com".to_owned(); 1000],
+        requests: vec![
+            ReportRequest {
+                method: "GET".to_owned(),
+                url: "u".repeat(2000),
+                status: Some(200),
+                size: 5,
+                sha256: None,
+            };
+            1000
+        ],
+        limits: Vec::new(),
+    };
+    let report = dynamic_report(
+        &result,
+        &network,
+        "7",
+        Duration::from_secs(3),
+        NetworkProfile::Proxied,
+    );
+    assert_eq!(report.exit, "signal 9");
+    assert_eq!(report.network_profile, "proxied");
+    assert_eq!(report.tracer, "bpftrace");
+    assert_eq!(report.persistence[0].kind, "cron");
+    assert_eq!(report.dns_names[0], "c2.example.com");
+    assert!(
+        report
+            .limits
+            .iter()
+            .any(|limit| limit.limit == "result_size")
+    );
+
+    let info = RunInfo {
+        dynamic: Some(report),
+        ..RunInfo::default()
+    };
+    // The report has no space for the second list, also without a dynamic run.
+    for (strings, kept) in [(2_000, true), (10_000, false)] {
+        let mut large = elf();
+        large.floss = Some(FlossResult {
+            static_strings: vec!["y".repeat(190); strings],
+            ..FlossResult::default()
+        });
+        let report = build_report(&score_static(&large, HOST), Some(&large), &info);
+        assert!(serde_json::to_vec(&report).unwrap().len() < 1000 * 1024);
+        let details: StaticReport = serde_json::from_value(report.details).unwrap();
+        assert_eq!(details.floss.is_some(), kept, "{strings}");
+        assert!(details.file_type.is_some());
+        let dynamic = details.dynamic.unwrap();
+        assert_ne!(dynamic.processes, []);
+        assert_eq!(dynamic.requests.len(), 300);
+    }
 }

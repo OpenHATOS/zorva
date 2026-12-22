@@ -1,7 +1,10 @@
 //! Processing of one analysis job.
 
+mod dynamic_run;
 mod static_run;
+mod vm;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +20,8 @@ use crate::config::Config;
 use crate::fetch::{FetchError, ObjectClient, reject_and_delete};
 use crate::identity::Identity;
 use crate::images::{ImageError, ImageStore};
+use crate::network::NetworkError;
+use crate::sandbox::jailer::Slots;
 use crate::sandbox::{SandboxBackend, SandboxError};
 use crate::signatures::{SignatureError, Signatures};
 
@@ -37,6 +42,9 @@ pub enum PipelineError {
     /// The VM failed.
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
+    /// The network of the run failed.
+    #[error("run network: {0}")]
+    Network(#[from] NetworkError),
     /// The guest agent reported a failure.
     #[error("the guest failed: {0}")]
     Guest(String),
@@ -96,7 +104,7 @@ pub(crate) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stop| *stop).await;
 }
 
-/// Static analysis of samples.
+/// Static and dynamic analysis of samples.
 pub struct StaticPipeline {
     config: Config,
     api: Arc<dyn AnalyzerApi>,
@@ -105,7 +113,19 @@ pub struct StaticPipeline {
     images: ImageStore,
     signatures: Arc<Signatures>,
     backend: Arc<dyn SandboxBackend>,
+    dynamic: DynamicSettings,
+    /// UIDs of the network helpers. They must differ from the VM monitors.
+    helper_slots: Arc<Slots>,
     lease_interval: Duration,
+}
+
+/// Settings for dynamic runs.
+#[derive(Clone)]
+pub struct DynamicSettings {
+    /// Decides if the host can start samples, or gives the reason.
+    pub gate: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    /// Program with the `network-helper` command.
+    pub helper: PathBuf,
 }
 
 /// Parts of a [`StaticPipeline`].
@@ -124,6 +144,8 @@ pub struct PipelineParts {
     pub signatures: Arc<Signatures>,
     /// VM monitor.
     pub backend: Arc<dyn SandboxBackend>,
+    /// Settings for dynamic runs.
+    pub dynamic: DynamicSettings,
 }
 
 impl StaticPipeline {
@@ -138,8 +160,12 @@ impl StaticPipeline {
             images,
             signatures,
             backend,
+            dynamic,
         } = parts;
+        let sandbox = &config.sandbox;
+        let runs = sandbox.max_parallel_runs;
         Self {
+            helper_slots: Slots::new(sandbox.uid_base + runs, runs),
             config,
             api,
             objects,
@@ -147,6 +173,7 @@ impl StaticPipeline {
             images,
             signatures,
             backend,
+            dynamic,
             lease_interval: LEASE_INTERVAL,
         }
     }

@@ -1,4 +1,4 @@
-//! Dynamic runs in real VMs without a network.
+//! Dynamic runs in real VMs.
 //!
 //! The variables are the same as for `kvm_static`. The image directory must
 //! also have the dynamic image.
@@ -6,21 +6,20 @@
 mod common;
 #[path = "common/origin.rs"]
 mod origin;
+#[path = "common/vm.rs"]
+mod vm;
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::TestServer;
 use uuid::Uuid;
+use vm::{env, helper, test_backend};
 use zorva_analyzer::images::{ImageName, verify_image};
 use zorva_analyzer::network::{NetworkResult, RunNetwork};
-use zorva_analyzer::sandbox::{
-    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, RunSpec,
-    SandboxBackend as _, detect_backend,
-};
+use zorva_analyzer::sandbox::{FirecrackerBackend, RunSpec, SandboxBackend as _};
 use zorva_analyzer_guest::dynamic::results::{
     DynamicRunResult, PersistenceKind, SampleExit, SampleKind, Tracer,
 };
@@ -28,25 +27,6 @@ use zorva_analyzer_guest::protocol::{
     AGENT_PORT, DynamicRequest, GuestMessage, HostMessage, read_message, write_message,
 };
 use zorva_core::deep_scan::NetworkProfile;
-
-const FAKE_JAILER: &str = r#"#!/bin/sh
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --id) id=$2 ;;
-    --exec-file) exec=$2 ;;
-    --chroot-base-dir) base=$2 ;;
-    --netns) enter="nsenter --net=$2" ;;
-    --) shift; break ;;
-  esac
-  shift
-done
-cd "$base/${exec##*/}/$id/root" || exit 1
-exec $enter "$exec" --id "$id" "$@"
-"#;
-
-fn env(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")))
-}
 
 struct Host {
     backend: FirecrackerBackend,
@@ -57,27 +37,8 @@ struct Host {
 impl Host {
     async fn new(server: &TestServer) -> Self {
         let dir = server.state_dir().to_path_buf();
-        let uid = fs::metadata(&dir).unwrap().uid();
-        let binaries = detect_backend(&server.config.sandbox, &HostPaths::default())
-            .await
-            .unwrap();
-        let mut options = BackendOptions {
-            jail_base: dir.join("jail"),
-            cgroup_root: PathBuf::from("/sys/fs/cgroup"),
-            uid_base: server.config.sandbox.uid_base,
-            slots: 1,
-        };
-        let mut jailer = binaries.jailer.clone();
-        // A user namespace has a root user that cannot make device files.
-        if uid != 0 || std::env::var_os("ZORVA_TEST_FAKE_JAILER").is_some() {
-            jailer = dir.join("jailer");
-            fs::write(&jailer, FAKE_JAILER).unwrap();
-            fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).unwrap();
-            options.cgroup_root = dir.join("cgroup");
-            options.uid_base = uid;
-        }
-        let backend =
-            FirecrackerBackend::new(FirecrackerBinaries { jailer, ..binaries }, options).unwrap();
+        let mut sandbox = server.config.sandbox.clone();
+        let (backend, ..) = test_backend(&dir, &mut sandbox, 1).await;
         let key = fs::read(env("ZORVA_TEST_IMAGE_KEY")).unwrap();
         let images = env("ZORVA_TEST_ANALYZER_IMAGE");
         let image = verify_image(&images, ImageName::Dynamic, &key).unwrap();
@@ -105,9 +66,8 @@ impl Host {
         profile: NetworkProfile,
         script: &str,
     ) -> (DynamicRunResult, NetworkResult) {
-        let program = Path::new(env!("CARGO_BIN_EXE_zorva-analyzer"));
         let dir = self.dir.join(format!("network-{}", Uuid::new_v4()));
-        let network = RunNetwork::start(program, profile, &dir, 4321)
+        let network = RunNetwork::start(&helper(), profile, &dir, 4321)
             .await
             .unwrap();
         let result = self
