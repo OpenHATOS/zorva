@@ -231,6 +231,37 @@ export function reportSections(details: unknown): ReportSection[] {
   return sections.filter(section => section.lines.length)
 }
 
+export interface AiOpinion {
+  verdict: string
+  behaviors: string
+  techniques: string
+  explanation: string
+  models: string
+  problem: string
+}
+
+/**
+ * Returns the opinion of AI, or `null` when the analysis service does not use AI.
+ *
+ * A sample can have an effect on the text. Show it as text only.
+ */
+export function aiOpinion(report: { details: unknown }): AiOpinion | null {
+  const value = part(report.details).ai
+  if (typeof value !== 'object' || value === null) return null
+  const ai = part(value)
+  const confidence = typeof ai.confidence_percent === 'number' ? ` (confidence ${ai.confidence_percent} %)` : ''
+  return {
+    verdict: typeof ai.verdict === 'string' ? `${ai.verdict}${confidence}` : 'none',
+    behaviors: texts(ai.behaviors).map(name => name.replaceAll('_', ' ')).join(', '),
+    techniques: texts(ai.techniques).join(', '),
+    explanation: typeof ai.explanation === 'string' ? ai.explanation : '',
+    models: [ai.classifier_model, ai.explainer_model].filter(name => typeof name === 'string').join(', '),
+    problem: typeof ai.error === 'string'
+      ? `${ai.verdict || ai.explanation ? 'A part of the opinion is missing' : 'AI was not available'}: ${ai.error}.`
+      : '',
+  }
+}
+
 const limit = (item: Item) => `${text(item.limit)}: ${text(item.subject)}`
 const toolError = (item: Item) => `${text(item.tool)}: ${text(item.message)}`
 
@@ -344,9 +375,32 @@ export interface HashLists {
   entries: HashListEntry[]
 }
 
+export interface AnalysisServiceStatus {
+  backend: string
+  backend_version: string
+  dynamic_runs_enabled: boolean
+  capacity: number
+  running: number
+  ai_models?: string[]
+}
+
+/** Describes the state of an analysis service in short lines. */
+export function serviceStatus(status: AnalysisServiceStatus | null | undefined): string[] {
+  if (!status) return ['No status yet']
+  if (status.backend === 'unavailable') return [`Cannot run jobs: ${status.backend_version}`]
+  const models = status.ai_models ?? []
+  return [
+    `Backend: ${status.backend} ${status.backend_version}`,
+    `Runs: ${status.running} of ${status.capacity}`,
+    `Starts samples: ${status.dynamic_runs_enabled ? 'yes' : 'no'}`,
+    models.length ? `AI: on. A part of each report goes to the provider of ${models.join(' and ')}` : 'AI: off',
+  ]
+}
+
 export interface AnalysisServiceSummary {
   service_id: string
   name: string
+  status?: AnalysisServiceStatus | null
   last_seen: string | null
   revoked_at: string | null
   created_at: string

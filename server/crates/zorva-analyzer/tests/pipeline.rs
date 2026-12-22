@@ -15,6 +15,8 @@ use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::watch;
+use zorva_analyzer::ai::Ai;
+use zorva_analyzer::config::AiConfig;
 use zorva_analyzer::images::ImageName;
 use zorva_analyzer::images::{ImageStore, VerifiedImage};
 use zorva_analyzer::pipeline::{
@@ -284,6 +286,37 @@ fn clean_elf() -> StaticRunResult {
 
 fn finish(result: StaticRunResult) -> Guest {
     Guest::Finish(Box::new(result))
+}
+
+#[tokio::test]
+async fn a_job_finishes_when_the_ai_provider_is_not_available() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut fixture = Fixture::new(finish(StaticRunResult {
+        clamav_hits: vec!["Eicar-Test-Signature".to_owned()],
+        ..clean_elf()
+    }))
+    .await;
+    let key = fixture.server.state_dir().join("ai.key");
+    fs::write(&key, "sk-test").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let ai = Ai::new(&AiConfig {
+        api_key_file: key,
+        classifier_model: "a".to_owned(),
+        explainer_model: "b".to_owned(),
+        deny_data_collection: true,
+        // Nothing listens on this port.
+        base_url: "http://127.0.0.1:1".to_owned(),
+    });
+    fixture.pipeline = fixture.pipeline.with_ai(Some(ai.unwrap()));
+    let job = fixture.server.add_sample(b"sample bytes", |_| {});
+    assert_eq!(
+        fixture.run(&job).await,
+        JobOutcome::Reported(Verdict::Malicious)
+    );
+    let report = fixture.server.calls("report")[0].clone();
+    assert_eq!(report["ai_verdict"], serde_json::Value::Null);
+    let error = report["details"]["ai"]["error"].as_str().unwrap();
+    assert!(error.contains("connect"), "{error}");
 }
 
 #[tokio::test]

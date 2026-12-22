@@ -488,6 +488,7 @@ mod tests {
             dynamic_runs_enabled: true,
             capacity: 1,
             running: 0,
+            ai_models: vec!["a".into()],
         };
         update_status(&store, record.service_id, &status, now)
             .await

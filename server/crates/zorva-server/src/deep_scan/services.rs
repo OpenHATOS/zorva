@@ -71,6 +71,7 @@ pub(crate) struct AnalysisServiceStatusSchema {
     dynamic_runs_enabled: bool,
     capacity: u32,
     running: u32,
+    ai_models: Vec<String>,
 }
 
 #[derive(utoipa::ToSchema)]

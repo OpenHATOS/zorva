@@ -9,8 +9,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::{TestServer, job_for};
 use tokio::sync::watch;
+use zorva_analyzer::config::AiConfig;
 use zorva_analyzer::pipeline::{JobOutcome, JobRunner};
 use zorva_analyzer::sandbox::HostState;
+use zorva_analyzer::worker::ai_models;
 use zorva_analyzer::worker::{Worker, WorkerTimes, static_status};
 use zorva_core::deep_scan::{AnalysisJob, AnalysisServiceStatus};
 
@@ -178,10 +180,25 @@ async fn status_reports_backend_and_side_channels() {
             dynamic_runs_enabled: false,
             capacity: 2,
             running: 1,
+            ai_models: Vec::new(),
         }
     );
     let count = statuses().len();
     eventually("the next status", || statuses().len() > count).await;
+}
+
+#[test]
+fn the_service_status_names_the_ai_models() {
+    assert_eq!(ai_models(None), [] as [&str; 0]);
+    let config = AiConfig {
+        api_key_file: "/k".into(),
+        classifier_model: "a/classifier".to_owned(),
+        explainer_model: "x".repeat(200),
+        deny_data_collection: true,
+        base_url: "https://a.example".to_owned(),
+    };
+    let models = ai_models(Some(&config));
+    assert_eq!(models, ["a/classifier".to_owned(), "x".repeat(128)]);
 }
 
 #[test]

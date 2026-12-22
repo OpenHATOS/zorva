@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use zorva_analyzer_guest::protocol::ProtocolError;
 use zorva_core::deep_scan::{AnalysisJob, LEASE_SECS, Verdict};
 
+use crate::ai::Ai;
 use crate::artifacts::ArtifactError;
 use crate::client::{AnalyzerApi, ApiError};
 use crate::config::Config;
@@ -114,6 +115,7 @@ pub struct StaticPipeline {
     signatures: Arc<Signatures>,
     backend: Arc<dyn SandboxBackend>,
     dynamic: DynamicSettings,
+    ai: Option<Ai>,
     /// UIDs of the network helpers. They must differ from the VM monitors.
     helper_slots: Arc<Slots>,
     lease_interval: Duration,
@@ -174,8 +176,16 @@ impl StaticPipeline {
             signatures,
             backend,
             dynamic,
+            ai: None,
             lease_interval: LEASE_INTERVAL,
         }
+    }
+
+    /// Uses AI models for an opinion about each report.
+    #[must_use]
+    pub fn with_ai(mut self, ai: Option<Ai>) -> Self {
+        self.ai = ai;
+        self
     }
 
     /// Changes the time between two lease extensions.

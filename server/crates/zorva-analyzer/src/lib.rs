@@ -4,6 +4,7 @@
 //! the static tools in a virtual machine without a network. The host code does
 //! not parse the sample.
 
+pub mod ai;
 pub mod artifacts;
 pub mod client;
 pub mod config;

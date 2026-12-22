@@ -83,3 +83,8 @@ the script, its hash and its address. The address has no user name, password or
 query. Zorva records each upload in the local event log before it sends the
 script. If the line does not show `scripts of run-script`, the script stays on
 your computer.
+
+Your administrator can also get an opinion from AI. Then a part of the analysis
+report goes to an outside service. The script itself does not go there. The part
+has, for example, the programs that started and the servers that they contacted.
+Refer to [Get an opinion from AI](/zorva/admin/deep-scan-analyzer/#get-an-opinion-from-ai).

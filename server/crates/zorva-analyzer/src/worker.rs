@@ -9,6 +9,7 @@ use tokio::task::JoinSet;
 use zorva_core::deep_scan::AnalysisServiceStatus;
 
 use crate::client::AnalyzerApi;
+use crate::config::AiConfig;
 use crate::pipeline::{JobRunner, stopped};
 use crate::sandbox::HostState;
 
@@ -186,7 +187,16 @@ pub fn static_status(backend: &str, version: &str, host: &HostState) -> Analysis
         dynamic_runs_enabled: false,
         capacity: 0,
         running: 0,
+        ai_models: Vec::new(),
     }
+}
+
+/// Returns the names of the AI models for the status.
+#[must_use]
+pub fn ai_models(config: Option<&AiConfig>) -> Vec<String> {
+    config.map_or_else(Vec::new, |ai| {
+        vec![limit(&ai.classifier_model), limit(&ai.explainer_model)]
+    })
 }
 
 /// Makes the status of a service that cannot run VMs.

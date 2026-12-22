@@ -143,6 +143,9 @@ onMounted(load)
           <strong>{{ service.name }}</strong> — last contact {{ localTime(service.last_seen) }}
           <span v-if="service.revoked_at"> — revoked {{ localTime(service.revoked_at) }}</span>
           <button v-else type="button" :disabled="busy" @click="revoke(service)">Revoke</button>
+          <ul v-if="!service.revoked_at" class="muted">
+            <li v-for="line in serviceStatus(service.status)" :key="line">{{ line }}</li>
+          </ul>
         </li>
       </ul>
       <button type="button" :disabled="busy" @click="createCode">Create an enrolment code</button>

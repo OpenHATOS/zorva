@@ -51,6 +51,24 @@
       <div v-if="job.report" class="card" aria-labelledby="report-title">
         <h2 id="report-title">Report</h2>
         <p>{{ job.report.summary }}</p>
+        <p v-if="job.report.ai_verdict && job.report.verdict !== job.report.rule_verdict">
+          The rules gave the verdict {{ job.report.rule_verdict }}. The opinion of AI changed it to {{ job.report.verdict }}.
+        </p>
+        <section v-if="opinion" aria-labelledby="ai-title">
+          <h3 id="ai-title">Written by AI</h3>
+          <p class="muted">
+            This opinion can be wrong, and the file can try to change it. It cannot make a verdict less strict.
+          </p>
+          <p v-if="opinion.problem" role="status">{{ opinion.problem }}</p>
+          <p v-if="opinion.explanation" class="ai-text">{{ opinion.explanation }}</p>
+          <dl>
+            <dt>Verdict of AI</dt><dd>{{ opinion.verdict }}</dd>
+            <dt>Verdict of the rules</dt><dd>{{ job.report.rule_verdict }}</dd>
+            <template v-if="opinion.behaviors"><dt>Behavior</dt><dd>{{ opinion.behaviors }}</dd></template>
+            <template v-if="opinion.techniques"><dt>MITRE ATT&amp;CK</dt><dd>{{ opinion.techniques }}</dd></template>
+            <dt>Models</dt><dd>{{ opinion.models }}</dd>
+          </dl>
+        </section>
         <p class="muted">The report contains text from the file. Do not open the addresses in it.</p>
         <details v-for="(section, index) in sections" :key="section.title" :open="index < 3">
           <summary>{{ section.title }} ({{ section.lines.length }})</summary>
@@ -90,6 +108,7 @@ const busy = ref(false)
 const failed = ref(false)
 const message = ref('')
 const canEdit = computed(() => ['owner', 'admin', 'global_admin'].includes(api.role.value ?? ''))
+const opinion = computed(() => job.value?.report ? aiOpinion(job.value.report) : null)
 const sections = computed(() => reportSections(job.value?.report?.details))
 
 async function load() {
@@ -134,6 +153,7 @@ onBeforeUnmount(() => clearInterval(timer))
 
 <style scoped>
 .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; padding: 1.5rem; margin-bottom: 1.5rem; }
+.ai-text { white-space: pre-wrap; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.5rem 1rem; margin: 0; }
 dt { font-weight: 600; }
 dd { margin: 0; }

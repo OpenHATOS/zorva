@@ -10,6 +10,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use zorva_core::deep_scan::AnalysisServiceStatus;
 
+use crate::ai::Ai;
 use crate::client::{AnalyzerApi, ApiClient};
 use crate::config::Config;
 use crate::fetch::{ObjectClient, RunDir};
@@ -21,7 +22,9 @@ use crate::sandbox::{
     isolate_cpu_set, remove_stale_runs,
 };
 use crate::signatures::{SignatureTools, Signatures};
-use crate::worker::{Worker, WorkerTimes, report_while, static_status, unavailable_status};
+use crate::worker::{
+    Worker, WorkerTimes, ai_models, report_while, static_status, unavailable_status,
+};
 
 /// Time between two checks for old signatures. It is also the delay after a
 /// failed update.
@@ -62,6 +65,16 @@ pub async fn serve(
     config: Config,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn Error>> {
+    // A wrong API key file is an error of the configuration, so the service does not start.
+    let ai = config.ai.as_ref().map(Ai::new).transpose()?;
+    if let Some(settings) = &config.ai {
+        tracing::warn!(
+            classifier = %settings.classifier_model,
+            explainer = %settings.explainer_model,
+            address = %settings.base_url,
+            "AI is on: a part of each report goes to the AI provider"
+        );
+    }
     let state_dir = &config.server.state_dir;
     let paths = HostPaths::default();
     let _lock = lock_state_dir(state_dir)?;
@@ -113,12 +126,14 @@ pub async fn serve(
             helper: std::env::current_exe()?,
         },
         config: config.clone(),
-    });
+    })
+    .with_ai(ai);
     if let Err(reason) = dynamic_gate(&config.sandbox, &host_state(&config.sandbox, &paths)) {
         tracing::warn!("{reason}");
     }
     let sandbox = config.sandbox.clone();
     let capacity = sandbox.max_parallel_runs;
+    let models = ai_models(config.ai.as_ref());
     let version = ready.version;
     tracing::info!(
         image = ready.image_version,
@@ -133,6 +148,7 @@ pub async fn serve(
             let host = host_state(&sandbox, &paths);
             AnalysisServiceStatus {
                 dynamic_runs_enabled: has_dynamic_image && dynamic_gate(&sandbox, &host).is_ok(),
+                ai_models: models.clone(),
                 ..static_status("firecracker", &version, &host)
             }
         }),
