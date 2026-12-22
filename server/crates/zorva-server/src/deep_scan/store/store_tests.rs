@@ -565,3 +565,49 @@ async fn entry_50001_is_refused(env: Env) {
     // An expired entry makes room.
     put(env.now + Duration::hours(2)).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_two_changes_at_the_same_time_cannot_exceed_the_limit() {
+    let env = Env::postgres().await;
+    let DeviceStore::Postgres(pool) = env.store.clone() else {
+        panic!("expected PostgreSQL");
+    };
+    let tenant = env.tenant().await;
+    env.put(tenant, &entry(&hash(1), ListKind::Deny, ListSource::Admin))
+        .await;
+    let insert = "INSERT INTO hash_list_entries (tenant_id, sha256, source, kind, created_at)
+         SELECT $1, lpad(to_hex(n), 64, '0'), 'admin', 'deny', now() FROM generate_series($2, $3) n";
+    let count = i32::try_from(MAX_HASH_LIST_ENTRIES).unwrap();
+    sqlx::query(insert)
+        .bind(tenant)
+        .bind(2)
+        .bind(count - 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // The first change has the lock and adds the last entry.
+    let mut first = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hash_list_versions WHERE tenant_id = $1 FOR UPDATE")
+        .bind(tenant)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    sqlx::query(insert)
+        .bind(tenant)
+        .bind(count)
+        .bind(count)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    let store = env.store.clone();
+    let second = tokio::spawn(async move {
+        let sha256 = hash(u128::try_from(MAX_HASH_LIST_ENTRIES).unwrap() + 1);
+        let entry = entry(&sha256, ListKind::Deny, ListSource::Admin);
+        put_entry(&store, tenant, &entry, "admin@example.org", Utc::now()).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    first.commit().await.unwrap();
+    assert!(matches!(second.await.unwrap(), Err(ApiError::Conflict(_))));
+}
