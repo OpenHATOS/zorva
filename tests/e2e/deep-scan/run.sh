@@ -237,11 +237,12 @@ ANALYZER_PID=$!
 wait_for "the analysis service is ready" 180 grep -q 'the service is ready' "$RUN_DIR/analyzer.log"
 
 step "Start the Fedora 45 VM"
+# Without the folder, `find` fails and the script ends without a message.
+mkdir -p "$CACHE_DIR"
 BASE_IMAGE="${FEDORA_BASE_IMAGE:-$(find "$CACHE_DIR" -maxdepth 1 -name 'Fedora-Cloud-Base-Generic-45*.x86_64.qcow2' 2>/dev/null | head -n 1)}"
 if [[ -z "$BASE_IMAGE" ]]; then
     source_url="https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/"
     file="$(curl -fsSL "$source_url" | grep -oE 'Fedora-Cloud-Base-Generic-45-[0-9.]+\.x86_64\.qcow2' | head -n 1)"
-    mkdir -p "$CACHE_DIR"
     curl -fsSL "$source_url$file" -o "$CACHE_DIR/$file.part"
     mv "$CACHE_DIR/$file.part" "$CACHE_DIR/$file"
     BASE_IMAGE="$CACHE_DIR/$file"
