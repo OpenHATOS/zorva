@@ -222,7 +222,7 @@ async fn pipeline_reports_the_result_and_uploads_encrypted_artifacts() {
     let (spec, sample, _) = fixture.backend.runs.lock().unwrap()[0].clone();
     assert_eq!(sample, b"sample bytes");
     assert_eq!(spec.sample_size, 12);
-    assert_eq!(spec.network_profile, NetworkProfile::None);
+    assert_eq!(spec.network, None);
     let request = fixture.backend.requests.lock().unwrap()[0].clone();
     assert_eq!(request.sample_size, 12);
     assert_eq!(request.interpreter.as_deref(), Some("bash"));

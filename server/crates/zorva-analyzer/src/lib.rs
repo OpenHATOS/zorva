@@ -11,6 +11,7 @@ pub mod enroll;
 pub mod fetch;
 pub mod identity;
 pub mod images;
+pub mod network;
 pub mod pipeline;
 pub mod report;
 pub mod run_cmd;

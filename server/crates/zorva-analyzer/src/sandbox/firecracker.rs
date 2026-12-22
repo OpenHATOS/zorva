@@ -13,7 +13,6 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixListener;
 use tokio::process::Command;
 use uuid::Uuid;
-use zorva_core::deep_scan::NetworkProfile;
 
 use super::host::parse_cpu_list;
 use super::jailer::{
@@ -39,6 +38,8 @@ const LOG_FILE: &str = "firecracker.log";
 const BOOT_ARGS: &str = "init=/sbin/zorva-init console=ttyS0 reboot=k panic=1 pci=off";
 /// Guest context ID. Each VM has its own socket, so all VMs can use one ID.
 const GUEST_CID: u32 = 3;
+/// Each VM has its own network namespace, so all VMs can use one address.
+const GUEST_MAC: &str = "06:00:0a:4d:00:02";
 const MAX_VCPUS: u32 = 32;
 /// Linux limit for the path of a Unix socket, without the final zero byte.
 const MAX_SOCKET_PATH: usize = 107;
@@ -163,12 +164,8 @@ fn socket_path(paths: &JailPaths, port: u32) -> PathBuf {
 ///
 /// # Errors
 ///
-/// Returns [`SandboxError`] when the network profile is not `none` or a value
-/// is not valid.
+/// Returns [`SandboxError`] when a value is not valid.
 pub fn firecracker_config(spec: &RunSpec) -> Result<Value, SandboxError> {
-    if spec.network_profile != NetworkProfile::None {
-        return Err(SandboxError::UnsupportedProfile(spec.network_profile));
-    }
     if !(1..=MAX_VCPUS).contains(&spec.vcpus) {
         return Err(SandboxError::InvalidSpec(format!(
             "the vCPU count {} is not between 1 and {MAX_VCPUS}",
@@ -200,7 +197,7 @@ pub fn firecracker_config(spec: &RunSpec) -> Result<Value, SandboxError> {
         drives.push(drive("signatures", SIGNATURES_FILE, true));
     }
     drives.push(drive("scratch", SCRATCH_FILE, false));
-    Ok(json!({
+    let mut config = json!({
         "boot-source": {
             "kernel_image_path": KERNEL_FILE,
             "boot_args": BOOT_ARGS,
@@ -218,7 +215,15 @@ pub fn firecracker_config(spec: &RunSpec) -> Result<Value, SandboxError> {
             "log_path": LOG_FILE,
             "level": "Warning",
         },
-    }))
+    });
+    if let Some(network) = &spec.network {
+        config["network-interfaces"] = json!([{
+            "iface_id": "eth0",
+            "guest_mac": GUEST_MAC,
+            "host_dev_name": network.tap,
+        }]);
+    }
+    Ok(config)
 }
 
 #[async_trait]

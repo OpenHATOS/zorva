@@ -10,7 +10,7 @@ use zorva_analyzer_guest::protocol::{
     AGENT_PORT, GuestMessage, HostMessage, RunRequest, read_message, write_message,
 };
 use zorva_analyzer_guest::results::StaticRunResult;
-use zorva_core::deep_scan::{AnalysisJob, AnalysisReport, NetworkProfile, Verdict};
+use zorva_core::deep_scan::{AnalysisJob, AnalysisReport, Verdict};
 
 use super::{PipelineError, StaticPipeline};
 use crate::artifacts::{Artifact, MAX_ARTIFACT_BYTES, upload};
@@ -65,7 +65,7 @@ impl StaticPipeline {
             memory_mib: sandbox.vm_memory_mib,
             cpu_set: sandbox.cpus.clone(),
             // The network profile of the job is for dynamic runs.
-            network_profile: NetworkProfile::None,
+            network: None,
             vsock_port: AGENT_PORT,
             image: image.clone(),
         };

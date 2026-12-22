@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use zorva_analyzer::config::DEFAULT_CONFIG_PATH;
 use zorva_analyzer::images::ImageName;
+use zorva_analyzer::network::helper::HelperOptions;
 use zorva_analyzer::signatures::{SignatureTools, Signatures};
 use zorva_analyzer::{Config, Identity, enroll};
 
@@ -52,6 +53,9 @@ enum Command {
         #[command(subcommand)]
         command: SignaturesCommand,
     },
+    /// Give network services to one analysis VM. The service starts this command.
+    #[command(hide = true)]
+    NetworkHelper(HelperOptions),
 }
 
 #[derive(Debug, Subcommand)]
@@ -79,14 +83,22 @@ enum SignaturesCommand {
     Update,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
-    match execute(Cli::parse()).await {
+    let cli = Cli::parse();
+    let result = if let Command::NetworkHelper(options) = &cli.command {
+        // The helper removes its privileges before it starts a thread.
+        zorva_analyzer::network::helper::run(options).map_err(Into::into)
+    } else {
+        tokio::runtime::Runtime::new()
+            .map_err(Into::into)
+            .and_then(|runtime| runtime.block_on(execute(cli)))
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -107,6 +119,7 @@ async fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("Age recipient: {}", identity.age_recipient());
             Ok(())
         }
+        Command::NetworkHelper(_) => Err("this command runs without the service".into()),
         Command::Run => zorva_analyzer::run_cmd::run(config()?).await,
         Command::Images {
             command:

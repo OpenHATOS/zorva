@@ -126,6 +126,9 @@ pub fn jailer_args(
     option("--chroot-base-dir", base.into());
     option("--cgroup-version", "2".into());
     option("--parent-cgroup", PARENT_CGROUP.into());
+    if let Some(network) = &spec.network {
+        option("--netns", network.namespace.clone().into());
+    }
     for cgroup in cgroups {
         option("--cgroup", cgroup.into());
     }

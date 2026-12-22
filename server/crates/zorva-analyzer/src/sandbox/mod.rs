@@ -19,7 +19,7 @@ use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
 use uuid::Uuid;
-use zorva_core::deep_scan::{NetworkProfile, Sha256Hex};
+use zorva_core::deep_scan::Sha256Hex;
 
 use crate::images::VerifiedImage;
 use jailer::SlotGuard;
@@ -42,9 +42,6 @@ const CGROUP_REMOVE_DELAY: Duration = Duration::from_millis(20);
 /// Sandbox error.
 #[derive(Debug, Error)]
 pub enum SandboxError {
-    /// The backend cannot run the network profile.
-    #[error("the sandbox does not support the network profile {0:?}")]
-    UnsupportedProfile(NetworkProfile),
     /// A value in the run specification is not valid.
     #[error("invalid run specification: {0}")]
     InvalidSpec(String),
@@ -81,6 +78,15 @@ pub struct PreparedImage {
     pub manifest_sha256: Sha256Hex,
 }
 
+/// Network of one VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAttachment {
+    /// Path of the network namespace.
+    pub namespace: PathBuf,
+    /// Name of the tap device in the namespace.
+    pub tap: String,
+}
+
 /// Parameters of one VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSpec {
@@ -102,8 +108,8 @@ pub struct RunSpec {
     pub memory_mib: u32,
     /// Host CPUs for the VM, for example `36-39`.
     pub cpu_set: Option<String>,
-    /// Network profile.
-    pub network_profile: NetworkProfile,
+    /// Network of the run. `None` gives a VM without a network device.
+    pub network: Option<NetworkAttachment>,
     /// Vsock port on which the host listens for the guest agent.
     pub vsock_port: u32,
 }

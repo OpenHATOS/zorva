@@ -12,15 +12,16 @@ use uuid::Uuid;
 use zorva_analyzer::config::{Config, SandboxConfig};
 use zorva_analyzer::images::{ImageName, verify_image};
 use zorva_analyzer::sandbox::firecracker::firecracker_config;
+use zorva_analyzer::sandbox::jailer::{JailPaths, jailer_args};
 use zorva_analyzer::sandbox::{
-    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, HostState, PreparedImage,
-    RunOutcome, RunSpec, SandboxBackend as _, SandboxError, detect_backend, dynamic_gate,
-    host_state, isolate_cpu_set, remove_stale_runs,
+    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, HostState,
+    NetworkAttachment, PreparedImage, RunOutcome, RunSpec, SandboxBackend as _, SandboxError,
+    detect_backend, dynamic_gate, host_state, isolate_cpu_set, remove_stale_runs,
 };
 use zorva_analyzer_guest::protocol::{
     AGENT_PORT, GuestMessage, HostMessage, RunRequest, read_message, write_message,
 };
-use zorva_core::deep_scan::{NetworkProfile, Sha256Hex};
+use zorva_core::deep_scan::Sha256Hex;
 
 /// Does the file work of `jailer` that is possible without root.
 const FAKE_JAILER: &str = r#"#!/bin/sh
@@ -113,7 +114,7 @@ impl Fixture {
             vcpus: 2,
             memory_mib: 1024,
             cpu_set: Some("2-3".to_owned()),
-            network_profile: NetworkProfile::None,
+            network: None,
             vsock_port: AGENT_PORT,
         }
     }
@@ -194,19 +195,9 @@ fn sandbox_config_has_no_network_and_only_a_writable_scratch_disk() {
 }
 
 #[tokio::test]
-async fn sandbox_start_rejects_other_network_profiles_and_bad_values() {
+async fn sandbox_start_rejects_bad_values() {
     let fixture = Fixture::new();
     let backend = fixture.backend();
-    for profile in [NetworkProfile::Simulated, NetworkProfile::Proxied] {
-        let spec = RunSpec {
-            network_profile: profile,
-            ..fixture.spec()
-        };
-        assert!(matches!(
-            backend.start(spec).await,
-            Err(SandboxError::UnsupportedProfile(rejected)) if rejected == profile
-        ));
-    }
     for spec in [
         RunSpec {
             vcpus: 0,
@@ -453,6 +444,36 @@ fn sandbox_host_state_needs_a_valid_partition_with_all_siblings() {
     assert!(!host_state(&config, &paths).cpu_set_isolated);
     // CPU 3 shares a core with CPU 2, but it is not in the set.
     assert!(!host_state(&sandbox_config("cpus = \"2\""), &paths).cpu_set_isolated);
+}
+
+#[test]
+fn a_run_with_a_network_has_one_device_in_its_namespace() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec();
+    let arguments = |spec: &RunSpec| -> Vec<String> {
+        let paths = JailPaths::new(Path::new("/jails"), "firecracker", spec.run_id);
+        jailer_args(spec, &paths, Path::new("/jails"), Path::new("/fc"), 90_000)
+            .into_iter()
+            .map(|argument| argument.into_string().unwrap())
+            .collect()
+    };
+    let config = firecracker_config(&spec).unwrap();
+    assert!(config.get("network-interfaces").is_none());
+    assert!(!arguments(&spec).contains(&"--netns".to_owned()));
+
+    spec.network = Some(NetworkAttachment {
+        namespace: PathBuf::from("/proc/7/fd/3"),
+        tap: "tap0".to_owned(),
+    });
+    let config = firecracker_config(&spec).unwrap();
+    let devices = config["network-interfaces"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["host_dev_name"], "tap0");
+    let arguments = arguments(&spec);
+    let option = arguments.iter().position(|a| a == "--netns").unwrap();
+    let end = arguments.iter().position(|a| a == "--").unwrap();
+    assert!(option < end);
+    assert_eq!(arguments[option + 1], "/proc/7/fd/3");
 }
 
 #[test]
