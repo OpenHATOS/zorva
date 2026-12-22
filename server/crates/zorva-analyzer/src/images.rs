@@ -179,8 +179,12 @@ pub fn verify_image(dir: &Path, public_key: &[u8]) -> Result<VerifiedImage, Imag
     }
 
     for path in [&manifest_path, &signature_path, &kernel_path, &rootfs_path] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o444))
-            .map_err(|error| image_io(path, error))?;
+        match fs::set_permissions(path, fs::Permissions::from_mode(0o444)) {
+            // The systemd unit makes all directories read-only, except the
+            // state directory. The sandbox copies a file that it cannot share.
+            Err(error) if error.kind() == io::ErrorKind::ReadOnlyFilesystem => {}
+            result => result.map_err(|error| image_io(path, error))?,
+        }
     }
 
     let manifest_digest = sha256_hex(&manifest_bytes);
