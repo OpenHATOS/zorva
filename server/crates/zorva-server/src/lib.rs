@@ -8982,6 +8982,9 @@ mod tests {
             sqlx::query("INSERT INTO admin_users (id, email, display_name, role, created_at) VALUES ($1, $2, 'Test Admin', $3, now())")
                 .bind(uid).bind(format!("{uid}@test.local")).bind(role.as_str())
                 .execute(pool).await.expect("insert test admin");
+            sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at) VALUES ($1, $2, $3, now()) ON CONFLICT (tenant_id, user_id) DO NOTHING")
+                .bind(tenancy::DEFAULT_TENANT_ID).bind(uid).bind(role.as_str())
+                .execute(pool).await.expect("insert test admin membership");
             sqlx::query("INSERT INTO admin_sessions (session_token_hash, user_id, csrf_token, expires_at, created_at) VALUES ($1, $2, $3, now() + interval '30 minutes', now())")
                 .bind(hash_token_hex(&raw_token)).bind(uid).bind(&csrf)
                 .execute(pool).await.expect("insert test admin session");

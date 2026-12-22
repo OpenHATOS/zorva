@@ -909,6 +909,18 @@ pub(crate) async fn create_tenant(
             }
             sqlx::query(
                 "INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (tenant_id, user_id) DO NOTHING",
+            )
+            .bind(tenant.tenant_id)
+            .bind(session.user.id)
+            .bind(tenant.role.as_str())
+            .bind(record.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            sqlx::query(
+                "INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at)
                  VALUES ($1, $2, 'owner', $3)
                  ON CONFLICT (tenant_id, user_id) DO NOTHING",
             )
