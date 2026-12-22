@@ -14,8 +14,8 @@ use zorva_core::deep_scan::{
 
 use super::{
     BeginOutcome, Decision, JobDetail, JobState, JobSummary, StoredReport, SubmissionInfo,
-    Submitter, UploadState, conflict_not_leased, decide_submission, profile_for, unknown_report,
-    upload_expiry,
+    Submitter, UploadState, conflict_not_leased, decide_submission, profile_for, rejected_report,
+    unknown_report, upload_expiry,
 };
 use crate::ApiError;
 
@@ -255,11 +255,12 @@ pub(super) async fn mark_uploaded(
     Ok(job_id)
 }
 
-/// Marks a job failed and stores a report with the verdict `unknown`.
+/// Marks a job failed and stores its report.
 async fn finish_failed(
     tx: &mut Transaction<'_, Postgres>,
     job_id: Uuid,
-    failure: &JobFailure,
+    reason: &str,
+    report: &AnalysisReport,
     now: DateTime<Utc>,
 ) -> Result<(), ApiError> {
     let row = sqlx::query(
@@ -267,14 +268,13 @@ async fn finish_failed(
          WHERE job_id = $1 RETURNING sha256",
     )
     .bind(job_id)
-    .bind(&failure.reason)
+    .bind(reason)
     .bind(now)
     .fetch_one(&mut **tx)
     .await
     .map_err(|e| db(&e))?;
     let sha256: String = row.try_get("sha256").map_err(|e| db(&e))?;
-    let report = unknown_report(failure);
-    insert_report(tx, job_id, &sha256, &report, now).await?;
+    insert_report(tx, job_id, &sha256, report, now).await?;
     Ok(())
 }
 
@@ -326,7 +326,8 @@ pub(super) async fn lease_job(
         finish_failed(
             &mut tx,
             row.try_get("job_id").map_err(|e| db(&e))?,
-            &failure,
+            &failure.reason,
+            &unknown_report(&failure),
             now,
         )
         .await?;
@@ -493,7 +494,8 @@ pub(super) async fn fail_job(
     let mut tx = pool.begin().await.map_err(|e| db(&e))?;
     let (_, attempts) = lock_live_lease(&mut tx, job_id, service_id, now).await?;
     let state = if attempts >= MAX_ATTEMPTS {
-        finish_failed(&mut tx, job_id, failure, now).await?;
+        let report = unknown_report(failure);
+        finish_failed(&mut tx, job_id, &failure.reason, &report, now).await?;
         JobState::Failed
     } else {
         sqlx::query(
@@ -510,6 +512,25 @@ pub(super) async fn fail_job(
     };
     tx.commit().await.map_err(|e| db(&e))?;
     Ok(state)
+}
+
+pub(super) async fn reject_job(
+    pool: &PgPool,
+    job_id: Uuid,
+    service_id: Uuid,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<Sha256Hex, ApiError> {
+    let mut tx = pool.begin().await.map_err(|e| db(&e))?;
+    let (sha256, _) = lock_live_lease(&mut tx, job_id, service_id, now).await?;
+    finish_failed(&mut tx, job_id, reason, &rejected_report(reason), now).await?;
+    sqlx::query("UPDATE analysis_samples SET upload_state = 'deleted' WHERE sha256 = $1")
+        .bind(&sha256)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db(&e))?;
+    tx.commit().await.map_err(|e| db(&e))?;
+    sha(&sha256)
 }
 
 /// Joins a job with its first submission and report, then appends a literal tail.
@@ -629,6 +650,7 @@ mod tests {
     /// Runs the lease and failure sequence of the memory tests on PostgreSQL.
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+    #[expect(clippy::too_many_lines, reason = "one sequence on one database")]
     async fn lease_and_failure_sequence_on_postgres() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("ZORVA_TEST_DATABASE_URL");
         let pool = PgPool::connect(&url).await.unwrap();
@@ -705,5 +727,38 @@ mod tests {
         let detail = get_job(&pool, "default", job_id).await.unwrap().unwrap();
         assert_eq!(detail.last_error.as_deref(), Some("vm did not boot"));
         assert!(detail.report.is_some());
+
+        // A rejected sample can be uploaded again.
+        let sha256 = Sha256Hex::from_str(&Uuid::new_v4().simple().to_string().repeat(2)).unwrap();
+        let req = SubmissionRequest {
+            sha256: sha256.clone(),
+            ..req
+        };
+        let mut jobs = Vec::new();
+        for _ in 0..2 {
+            let BeginOutcome::NeedsUpload { submission_id } =
+                begin_submission(&pool, "default", &admin, &req, now)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected an upload request");
+            };
+            let job_id = mark_uploaded(&pool, submission_id, &admin, None, now)
+                .await
+                .unwrap();
+            lease_job(&pool, service, now).await.unwrap().unwrap();
+            let rejected = reject_job(&pool, job_id, service, "hash mismatch", now)
+                .await
+                .unwrap();
+            assert_eq!(rejected, sha256);
+            let detail = get_job(&pool, "default", job_id).await.unwrap().unwrap();
+            assert_eq!(detail.summary.state, JobState::Failed);
+            assert_eq!(
+                detail.report.unwrap().report.summary,
+                "Sample rejected: hash mismatch"
+            );
+            jobs.push(job_id);
+        }
+        assert_ne!(jobs[0], jobs[1]);
     }
 }

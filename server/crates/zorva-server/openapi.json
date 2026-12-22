@@ -3805,6 +3805,19 @@
         ],
         "type": "object"
       },
+      "RejectSampleRequestSchema": {
+        "properties": {
+          "reason": {
+            "description": "At most 512 characters.",
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
       "RelayTicketSchema": {
         "properties": {
           "expires_at": {
@@ -7718,6 +7731,75 @@
           }
         ],
         "summary": "Records a failed attempt. The job is queued again until it runs out of attempts.",
+        "tags": [
+          "deep_scan::jobs"
+        ]
+      }
+    },
+    "/api/v1/analysis/jobs/{id}/reject-sample": {
+      "post": {
+        "description": "The job fails without a retry and gets a report with the verdict `unknown`.\nThe response is a presigned `DELETE` request for the sample object.\n\n# Errors\n\nReturns [`ApiError::Conflict`] when the service does not hold a live lease.",
+        "operationId": "reject_analysis_job_sample",
+        "parameters": [
+          {
+            "description": "Job UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RejectSampleRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresignedRequestSchema"
+                }
+              }
+            },
+            "description": "Presigned DELETE request for the sample, valid for 15 minutes"
+          },
+          "400": {
+            "description": "Invalid job UUID or reason"
+          },
+          "401": {
+            "description": "No client certificate"
+          },
+          "403": {
+            "description": "The certificate is not an active analysis service"
+          },
+          "409": {
+            "description": "The service holds no live lease for this job"
+          },
+          "413": {
+            "description": "Request body is larger than 64 KiB"
+          },
+          "422": {
+            "description": "Deep scan is not configured on this server"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "analysis_service_certificate": []
+          }
+        ],
+        "summary": "Rejects a sample whose plaintext does not match its job.",
         "tags": [
           "deep_scan::jobs"
         ]

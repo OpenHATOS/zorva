@@ -1988,6 +1988,10 @@ const ROUTES: &[(&str, RouteZone)] = &[
     ),
     ("/api/v1/analysis/jobs/{id}/report", RouteZone::Device),
     ("/api/v1/analysis/jobs/{id}/fail", RouteZone::Device),
+    (
+        "/api/v1/analysis/jobs/{id}/reject-sample",
+        RouteZone::Device,
+    ),
     ("/api/v1/analysis/status", RouteZone::Device),
     ("/api/v1/admin/deep-scan/recipients", RouteZone::Admin),
     ("/api/v1/admin/deep-scan/services", RouteZone::Admin),

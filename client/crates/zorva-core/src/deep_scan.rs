@@ -99,6 +99,9 @@ pub enum SubmissionSource {
     Manual,
 }
 
+/// Maximum length of [`RejectSampleRequest::reason`] in characters.
+pub const MAX_REJECT_REASON_CHARS: usize = 512;
+
 /// Network profile of an analysis run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -317,6 +320,13 @@ pub struct AnalysisReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobFailure {
     /// Human-readable failure reason.
+    pub reason: String,
+}
+
+/// Request to reject a sample whose plaintext does not match its job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectSampleRequest {
+    /// Human-readable reason, at most [`MAX_REJECT_REASON_CHARS`] characters.
     pub reason: String,
 }
 

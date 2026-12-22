@@ -1,11 +1,13 @@
 //! Zorva deep scan analysis service.
 //!
-//! The crate has the configuration, the identity files, the enrolment client,
-//! the signed guest images and the sandbox backend. Later tasks add the queue
-//! worker and the static analysis pipeline.
+//! The service leases jobs from the Zorva server, decrypts each sample and runs
+//! the static tools in a virtual machine without a network. The host code does
+//! not parse the sample.
 
+pub mod client;
 pub mod config;
 pub mod enroll;
+pub mod fetch;
 pub mod identity;
 pub mod images;
 pub mod sandbox;
