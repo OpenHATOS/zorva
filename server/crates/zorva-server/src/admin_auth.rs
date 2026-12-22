@@ -145,6 +145,10 @@ pub struct OidcConfig {
     pub userinfo_url: String,
     /// Registered callback URI.
     pub redirect_uri: String,
+    /// Expected ID-token `iss` claim (defaults to the origin of `auth_url` when `None`).
+    pub issuer: Option<String>,
+    /// Optional explicit JWKS URL (discovered via `/.well-known/openid-configuration` when `None`).
+    pub jwks_url: Option<String>,
 }
 
 impl OidcConfig {
@@ -158,16 +162,45 @@ impl OidcConfig {
             token_url: std::env::var("MDM_OIDC_TOKEN_URL").ok()?,
             userinfo_url: std::env::var("MDM_OIDC_USERINFO_URL").ok()?,
             redirect_uri: std::env::var("MDM_OIDC_REDIRECT_URI").ok()?,
+            issuer: std::env::var("MDM_OIDC_ISSUER")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+            jwks_url: std::env::var("MDM_OIDC_JWKS_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
         })
     }
 
+    /// Returns the configured issuer URL (or the scheme+authority origin of `auth_url`).
+    pub(crate) fn effective_issuer(&self) -> Result<String, ApiError> {
+        if let Some(ref iss) = self.issuer {
+            let trimmed = iss.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "OIDC issuer must not be empty".to_owned(),
+                ));
+            }
+            return Ok(trimmed.to_owned());
+        }
+        let parsed = reqwest::Url::parse(&self.auth_url)
+            .map_err(|_| ApiError::BadRequest("invalid OIDC authorization URL".to_owned()))?;
+        Ok(parsed.origin().ascii_serialization())
+    }
+
     fn validate_endpoints(&self) -> Result<(), ApiError> {
-        for endpoint in [
+        let mut endpoints: Vec<&str> = vec![
             &self.auth_url,
             &self.token_url,
             &self.userinfo_url,
             &self.redirect_uri,
-        ] {
+        ];
+        if let Some(ref issuer) = self.issuer {
+            endpoints.push(issuer);
+        }
+        if let Some(ref jwks) = self.jwks_url {
+            endpoints.push(jwks);
+        }
+        for endpoint in endpoints {
             let url = reqwest::Url::parse(endpoint)
                 .map_err(|_| ApiError::BadRequest("invalid OIDC endpoint URL".to_owned()))?;
             let loopback = url.host_str().is_some_and(|host| {
@@ -215,6 +248,7 @@ pub(crate) struct StoredChallenge {
     pub challenge_b64: String,
     pub user_id: Option<Uuid>,
     pub expires_at: DateTime<Utc>,
+    pub binding_link_id: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -225,7 +259,9 @@ pub(crate) struct AdminAuthMemory {
     pub sessions: HashMap<String, StoredSession>,
     pub bootstrap_tokens: HashMap<String, StoredBootstrapToken>,
     pub challenges: HashMap<String, StoredChallenge>,
-    pub oidc_states: HashMap<String, (DateTime<Utc>, String)>,
+    pub oidc_states: HashMap<String, crate::oidc_binding::StoredOidcState>,
+    pub oidc_identities: HashMap<(String, String), crate::oidc_binding::StoredOidcIdentity>,
+    pub oidc_pending_links: HashMap<String, crate::oidc_binding::PendingOidcLink>,
     pub audit_events: Vec<AdminAuditEvent>,
     pub sealed_audit: Vec<crate::audit_integrity::SealedAuditEntry>,
 }
@@ -497,6 +533,14 @@ async fn create_challenge(
     state: &AppState,
     user_id: Option<Uuid>,
 ) -> Result<PasskeyChallengeResponse, ApiError> {
+    create_bound_challenge(state, user_id, None).await
+}
+
+pub(crate) async fn create_bound_challenge(
+    state: &AppState,
+    user_id: Option<Uuid>,
+    binding_link_id: Option<String>,
+) -> Result<PasskeyChallengeResponse, ApiError> {
     let challenge_id = Uuid::new_v4().to_string();
     let challenge_b64 = generate_random_b64(32);
     let expires_at = Utc::now() + ChronoDuration::minutes(5);
@@ -514,6 +558,7 @@ async fn create_challenge(
                     challenge_b64: challenge_b64.clone(),
                     user_id,
                     expires_at,
+                    binding_link_id,
                 },
             );
         }
@@ -522,8 +567,8 @@ async fn create_challenge(
                 .execute(pool)
                 .await
                 .map_err(|_| ApiError::Internal)?;
-            sqlx::query("INSERT INTO admin_auth_challenges (challenge_id, challenge_b64, user_id, expires_at) VALUES ($1, $2, $3, $4)")
-                .bind(&challenge_id).bind(&challenge_b64).bind(user_id).bind(expires_at)
+            sqlx::query("INSERT INTO admin_auth_challenges (challenge_id, challenge_b64, user_id, expires_at, binding_link_id) VALUES ($1, $2, $3, $4, $5)")
+                .bind(&challenge_id).bind(&challenge_b64).bind(user_id).bind(expires_at).bind(binding_link_id)
                 .execute(pool).await.map_err(|_| ApiError::Internal)?;
         }
     }
@@ -786,6 +831,13 @@ pub(crate) struct OidcLoginStartResponse {
               (status = 400, description = "OIDC provider not configured or authorization URL invalid"),
               (status = 500, description = "State or random generation failure")))]
 pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Response, ApiError> {
+    start_oidc_authorization(&state, None).await
+}
+
+pub(crate) async fn start_oidc_authorization(
+    state: &AppState,
+    link_context: Option<(String, Uuid)>,
+) -> Result<Response, ApiError> {
     let Some(ref oidc) = state.oidc else {
         return Err(ApiError::BadRequest(
             "OIDC provider not configured".to_owned(),
@@ -799,35 +851,52 @@ pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Re
             "invalid OIDC authorization URL".to_owned(),
         ));
     }
-    let nonce = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let state_token = generate_random_token().map_err(|_| ApiError::Internal)?;
+    let id_token_nonce = generate_random_token().map_err(|_| ApiError::Internal)?;
     let verifier = generate_random_token().map_err(|_| ApiError::Internal)?;
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
     let expires_at = Utc::now() + ChronoDuration::minutes(10);
+    let (link_session_hash, link_user_id) = match link_context {
+        Some((session_hash, user_id)) => (Some(session_hash), Some(user_id)),
+        None => (None, None),
+    };
     match &state.store {
         DeviceStore::Memory(mem) => {
             let mut guard = mem.write().await;
             guard
                 .admin_auth
                 .oidc_states
-                .retain(|_, (expiry, _)| *expiry > Utc::now());
-            guard
-                .admin_auth
-                .oidc_states
-                .insert(nonce.clone(), (expires_at, verifier.clone()));
+                .retain(|_, stored| stored.expires_at > Utc::now());
+            guard.admin_auth.oidc_states.insert(
+                state_token.clone(),
+                crate::oidc_binding::StoredOidcState {
+                    expires_at,
+                    code_verifier: verifier.clone(),
+                    nonce: id_token_nonce.clone(),
+                    link_session_hash,
+                    link_user_id,
+                },
+            );
         }
         DeviceStore::Postgres(pool) => {
             sqlx::query("DELETE FROM admin_oidc_states WHERE expires_at <= now()")
                 .execute(pool)
                 .await
                 .map_err(|_| ApiError::Internal)?;
-            sqlx::query("INSERT INTO admin_oidc_states (state_hash, expires_at, code_verifier) VALUES ($1, $2, $3)")
-                .bind(hash_token_hex(&nonce))
-                .bind(expires_at)
-                .bind(&verifier)
-                .execute(pool)
-                .await
-                .map_err(|_| ApiError::Internal)?;
+            sqlx::query(
+                "INSERT INTO admin_oidc_states (state_hash, expires_at, code_verifier, nonce, link_session_hash, link_user_id)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(hash_token_hex(&state_token))
+            .bind(expires_at)
+            .bind(&verifier)
+            .bind(&id_token_nonce)
+            .bind(&link_session_hash)
+            .bind(link_user_id)
+            .execute(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
         }
     }
     url.query_pairs_mut()
@@ -835,16 +904,17 @@ pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Re
         .append_pair("client_id", &oidc.client_id)
         .append_pair("redirect_uri", &oidc.redirect_uri)
         .append_pair("scope", "openid email profile")
-        .append_pair("state", &nonce)
+        .append_pair("state", &state_token)
+        .append_pair("nonce", &id_token_nonce)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
     let cookie = HeaderValue::from_str(&format!(
-        "{OIDC_STATE_COOKIE_NAME}={nonce}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"
+        "{OIDC_STATE_COOKIE_NAME}={state_token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600"
     ))
     .map_err(|_| ApiError::Internal)?;
     let mut response = Json(OidcLoginStartResponse {
         authorize_url: url.into(),
-        state: nonce,
+        state: state_token,
     })
     .into_response();
     response.headers_mut().insert(header::SET_COOKIE, cookie);
@@ -857,10 +927,13 @@ pub(crate) async fn oidc_login_start(State(state): State<AppState>) -> Result<Re
 #[derive(Debug, Deserialize)]
 struct OidcTokenResponse {
     access_token: String,
+    id_token: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct OidcUserInfoResponse {
+    sub: String,
+    #[serde(default)]
     email: String,
     #[serde(default)]
     email_verified: bool,
@@ -946,6 +1019,10 @@ fn oidc_browser_response(headers: &HeaderMap, mut response: Response) -> Respons
               (status = 401, description = "Invalid state, token exchange or user information"),
               (status = 403, description = "Initial Owner setup is not complete"),
               (status = 500, description = "Store or session failure")))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies OIDC state, PKCE, ID-token signature/claims, UserInfo subject, and handles login vs session-bound link"
+)]
 pub(crate) async fn oidc_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -957,28 +1034,43 @@ pub(crate) async fn oidc_callback(
         ));
     };
     oidc.validate_endpoints()?;
+    let configured_issuer = oidc.effective_issuer()?;
     if !oidc_state_matches_browser(&headers, &query.state) {
         return Err(ApiError::Unauthorized(
             "OIDC state does not match browser".to_owned(),
         ));
     }
-    let login_state = match &state.store {
+    let stored_state = match &state.store {
         DeviceStore::Memory(mem) => mem
             .write()
             .await
             .admin_auth
             .oidc_states
             .remove(&query.state),
-        DeviceStore::Postgres(pool) => sqlx::query_as::<_, (DateTime<Utc>, Option<String>)>(
-            "DELETE FROM admin_oidc_states WHERE state_hash = $1 RETURNING expires_at, code_verifier",
+        DeviceStore::Postgres(pool) => sqlx::query(
+            "DELETE FROM admin_oidc_states WHERE state_hash = $1
+             RETURNING expires_at, code_verifier, nonce, link_session_hash, link_user_id",
         )
         .bind(hash_token_hex(&query.state))
         .fetch_optional(pool)
         .await
         .map_err(|_| ApiError::Internal)?
-        .and_then(|(expires, verifier)| verifier.map(|verifier| (expires, verifier))),
+        .and_then(|row| {
+            let expires_at: DateTime<Utc> = row.try_get("expires_at").ok()?;
+            let code_verifier: Option<String> = row.try_get("code_verifier").ok()?;
+            let nonce: Option<String> = row.try_get("nonce").ok()?;
+            let link_session_hash: Option<String> = row.try_get("link_session_hash").ok()?;
+            let link_user_id: Option<Uuid> = row.try_get("link_user_id").ok()?;
+            Some(crate::oidc_binding::StoredOidcState {
+                expires_at,
+                code_verifier: code_verifier?,
+                nonce: nonce?,
+                link_session_hash,
+                link_user_id,
+            })
+        }),
     };
-    let Some((_, verifier)) = login_state.filter(|(expires, _)| *expires > Utc::now()) else {
+    let Some(stored_state) = stored_state.filter(|st| st.expires_at > Utc::now()) else {
         return Err(ApiError::Unauthorized(
             "invalid or expired OIDC state".to_owned(),
         ));
@@ -997,7 +1089,7 @@ pub(crate) async fn oidc_callback(
             ("redirect_uri", oidc.redirect_uri.as_str()),
             ("client_id", oidc.client_id.as_str()),
             ("client_secret", oidc.client_secret.as_str()),
-            ("code_verifier", verifier.as_str()),
+            ("code_verifier", stored_state.code_verifier.as_str()),
         ])
         .send()
         .await
@@ -1006,6 +1098,21 @@ pub(crate) async fn oidc_callback(
         return Err(ApiError::Unauthorized("OIDC token rejected".to_owned()));
     }
     let token_body: OidcTokenResponse = oidc_json(token_res).await?;
+
+    let verified_id = crate::oidc_verify::verify_id_token_with_jwks(
+        &client,
+        &state.oidc_jwks_cache,
+        &configured_issuer,
+        oidc.jwks_url.as_deref(),
+        &token_body.id_token,
+        &crate::oidc_verify::IdTokenValidation {
+            expected_issuer: &configured_issuer,
+            expected_client_id: &oidc.client_id,
+            expected_nonce: &stored_state.nonce,
+            now: Utc::now(),
+        },
+    )
+    .await?;
 
     let info_res = client
         .get(&oidc.userinfo_url)
@@ -1018,14 +1125,76 @@ pub(crate) async fn oidc_callback(
     }
     let info: OidcUserInfoResponse = oidc_json(info_res).await?;
 
+    if info.sub != verified_id.subject {
+        return Err(ApiError::Unauthorized(
+            "OIDC userinfo subject does not match verified ID token".to_owned(),
+        ));
+    }
+
+    // Session-bound link flow across SameSite=Strict boundary: store a short-lived pending link
+    // without saving the binding or issuing a new session.
+    if let (Some(link_session_hash), Some(link_user_id)) =
+        (stored_state.link_session_hash, stored_state.link_user_id)
+    {
+        let email_hint = (!info.email.trim().is_empty())
+            .then(|| info.email.trim().to_ascii_lowercase())
+            .or_else(|| verified_id.email.clone());
+        let pending = crate::oidc_binding::store_pending_oidc_link(
+            &state.store,
+            link_session_hash,
+            link_user_id,
+            verified_id.issuer,
+            verified_id.subject,
+            email_hint,
+        )
+        .await?;
+        let mut response = Json(&pending).into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_static(
+                "__Host-zorva_oidc_state=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+            ),
+        );
+        if headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|item| item.trim().split(';').next() == Some("text/html"))
+            })
+        {
+            *response.status_mut() = StatusCode::SEE_OTHER;
+            if let Ok(loc) =
+                HeaderValue::from_str(&format!("/settings?oidc_link={}", pending.link_id))
+            {
+                response.headers_mut().insert(header::LOCATION, loc);
+            }
+        }
+        return Ok(response);
+    }
+
     let email = info.email.trim().to_ascii_lowercase();
     if !info.email_verified || email.is_empty() {
         return Err(ApiError::Unauthorized(
             "OIDC provider must verify the email address".to_owned(),
         ));
     }
-    let display_name = info.name.unwrap_or_else(|| email.clone());
-    let user = upsert_oidc_admin(&state.store, &email, &display_name).await?;
+    let display_name = info
+        .name
+        .or(verified_id.name)
+        .unwrap_or_else(|| email.clone());
+    let user = crate::oidc_binding::resolve_or_provision_oidc_user(
+        &state.store,
+        &verified_id.issuer,
+        &verified_id.subject,
+        &email,
+        &display_name,
+    )
+    .await?;
     let response = issue_session_response(
         &state.store,
         &state.audit_integrity_key,
@@ -1045,7 +1214,14 @@ mod oidc_bootstrap_tests {
     async fn oidc_cannot_claim_first_owner_or_close_bootstrap() {
         let state = AppState::default();
         assert!(matches!(
-            upsert_oidc_admin(&state.store, "first@example.test", "First").await,
+            crate::oidc_binding::resolve_or_provision_oidc_user(
+                &state.store,
+                "https://idp.example.test",
+                "sub-first",
+                "first@example.test",
+                "First",
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         let DeviceStore::Memory(mem) = &state.store else {
@@ -1061,9 +1237,15 @@ mod oidc_bootstrap_tests {
             created_at: Utc::now(),
         };
         mem.write().await.admin_auth.users.insert(owner.id, owner);
-        let user = upsert_oidc_admin(&state.store, "new@example.test", "New")
-            .await
-            .unwrap();
+        let user = crate::oidc_binding::resolve_or_provision_oidc_user(
+            &state.store,
+            "https://idp.example.test",
+            "sub-new",
+            "new@example.test",
+            "New",
+        )
+        .await
+        .unwrap();
         assert_eq!(user.role, AdminRole::Viewer);
     }
 
@@ -1075,107 +1257,17 @@ mod oidc_bootstrap_tests {
             .await
             .unwrap();
         assert!(matches!(
-            upsert_oidc_admin(&state.store, "first@example.test", "First").await,
+            crate::oidc_binding::resolve_or_provision_oidc_user(
+                &state.store,
+                "https://idp.example.test",
+                "sub-first",
+                "first@example.test",
+                "First",
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(ensure_bootstrap_token(&state).await.unwrap().is_some());
-    }
-}
-
-async fn upsert_oidc_admin(
-    store: &DeviceStore,
-    email: &str,
-    display_name: &str,
-) -> Result<AdminUser, ApiError> {
-    let now = Utc::now();
-    match store {
-        DeviceStore::Memory(mem) => {
-            let mut guard = mem.write().await;
-            if !guard
-                .admin_auth
-                .users
-                .values()
-                .any(|user| user.role.is_global_admin())
-            {
-                return Err(ApiError::Forbidden(
-                    "complete Owner setup before OIDC sign-in".to_owned(),
-                ));
-            }
-            if let Some(uid) = guard.admin_auth.users_by_email.get(email).copied()
-                && let Some(user) = guard.admin_auth.users.get(&uid)
-            {
-                return Ok(user.clone());
-            }
-            let user = AdminUser {
-                id: Uuid::new_v4(),
-                email: email.to_owned(),
-                display_name: display_name.to_owned(),
-                role: AdminRole::Viewer,
-                created_at: now,
-            };
-            guard.admin_auth.users.insert(user.id, user.clone());
-            guard
-                .tenancy
-                .memberships
-                .insert((crate::tenancy::DEFAULT_TENANT_ID, user.id), user.role);
-            guard
-                .admin_auth
-                .users_by_email
-                .insert(email.to_owned(), user.id);
-            Ok(user)
-        }
-        DeviceStore::Postgres(pool) => {
-            let owner_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM admin_users WHERE role IN ('owner', 'global_admin'))",
-            )
-            .fetch_one(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
-            if !owner_exists {
-                return Err(ApiError::Forbidden(
-                    "complete Owner setup before OIDC sign-in".to_owned(),
-                ));
-            }
-            if let Some(row) = sqlx::query(
-                "SELECT id, email, display_name, role, created_at FROM admin_users WHERE email = $1",
-            )
-            .bind(email)
-            .fetch_optional(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?
-            {
-                let role_str: String = row.try_get("role").map_err(|_| ApiError::Internal)?;
-                let role = AdminRole::from_str_name(&role_str).ok_or_else(|| {
-                    ApiError::Forbidden("unrecognized administrator role".to_owned())
-                })?;
-                return Ok(AdminUser {
-                    id: row.try_get("id").map_err(|_| ApiError::Internal)?,
-                    email: row.try_get("email").map_err(|_| ApiError::Internal)?,
-                    display_name: row.try_get("display_name").map_err(|_| ApiError::Internal)?,
-                    role,
-                    created_at: row.try_get("created_at").map_err(|_| ApiError::Internal)?,
-                });
-            }
-            let user = AdminUser {
-                id: Uuid::new_v4(),
-                email: email.to_owned(),
-                display_name: display_name.to_owned(),
-                role: AdminRole::Viewer,
-                created_at: now,
-            };
-            sqlx::query(
-                "INSERT INTO admin_users (id, email, display_name, role, created_at) VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(user.id)
-            .bind(&user.email)
-            .bind(&user.display_name)
-            .bind(user.role.as_str())
-            .bind(user.created_at)
-            .execute(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
-            Ok(user)
-        }
     }
 }
 
@@ -1692,42 +1784,68 @@ async fn take_valid_challenge(
     challenge_id: &str,
     expected_user: Option<Uuid>,
 ) -> Result<StoredChallenge, ApiError> {
+    let ch = consume_challenge(store, challenge_id).await?;
+    if ch.expires_at <= Utc::now()
+        || ch.binding_link_id.is_some()
+        || (expected_user.is_some() && ch.user_id != expected_user)
+    {
+        return Err(ApiError::Unauthorized(
+            "challenge expired or mismatched".to_owned(),
+        ));
+    }
+    Ok(ch)
+}
+
+pub(crate) async fn take_valid_bound_challenge(
+    store: &DeviceStore,
+    challenge_id: &str,
+    expected_user: Uuid,
+    expected_link_id: &str,
+) -> Result<StoredChallenge, ApiError> {
+    let ch = consume_challenge(store, challenge_id).await?;
+    if ch.expires_at <= Utc::now()
+        || ch.user_id != Some(expected_user)
+        || ch.binding_link_id.as_deref() != Some(expected_link_id)
+    {
+        return Err(ApiError::Forbidden(
+            "passkey challenge is expired or not bound to this pending OIDC link".to_owned(),
+        ));
+    }
+    Ok(ch)
+}
+
+async fn consume_challenge(
+    store: &DeviceStore,
+    challenge_id: &str,
+) -> Result<StoredChallenge, ApiError> {
     match store {
-        DeviceStore::Memory(mem) => {
-            let mut guard = mem.write().await;
-            let ch = guard
-                .admin_auth
-                .challenges
-                .remove(challenge_id)
-                .ok_or_else(|| ApiError::Unauthorized("invalid or expired challenge".to_owned()))?;
-            if ch.expires_at <= Utc::now()
-                || (expected_user.is_some() && ch.user_id != expected_user)
-            {
-                return Err(ApiError::Unauthorized(
-                    "challenge expired or mismatched".to_owned(),
-                ));
-            }
-            Ok(ch)
-        }
+        DeviceStore::Memory(mem) => mem
+            .write()
+            .await
+            .admin_auth
+            .challenges
+            .remove(challenge_id)
+            .ok_or_else(|| ApiError::Unauthorized("invalid or expired challenge".to_owned())),
         DeviceStore::Postgres(pool) => {
-            let row = sqlx::query("DELETE FROM admin_auth_challenges WHERE challenge_id = $1 RETURNING challenge_b64, user_id, expires_at")
-                .bind(challenge_id).fetch_optional(pool).await.map_err(|_| ApiError::Internal)?
-                .ok_or_else(|| ApiError::Unauthorized("invalid or expired challenge".to_owned()))?;
-            let ch = StoredChallenge {
+            let row = sqlx::query(
+                "DELETE FROM admin_auth_challenges WHERE challenge_id = $1
+                 RETURNING challenge_b64, user_id, expires_at, binding_link_id",
+            )
+            .bind(challenge_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or_else(|| ApiError::Unauthorized("invalid or expired challenge".to_owned()))?;
+            Ok(StoredChallenge {
                 challenge_b64: row
                     .try_get("challenge_b64")
                     .map_err(|_| ApiError::Internal)?,
                 user_id: row.try_get("user_id").map_err(|_| ApiError::Internal)?,
                 expires_at: row.try_get("expires_at").map_err(|_| ApiError::Internal)?,
-            };
-            if ch.expires_at <= Utc::now()
-                || (expected_user.is_some() && ch.user_id != expected_user)
-            {
-                return Err(ApiError::Unauthorized(
-                    "challenge expired or mismatched".to_owned(),
-                ));
-            }
-            Ok(ch)
+                binding_link_id: row
+                    .try_get("binding_link_id")
+                    .map_err(|_| ApiError::Internal)?,
+            })
         }
     }
 }
