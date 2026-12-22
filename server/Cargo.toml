@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/zorva-analyzer",
+    "crates/zorva-analyzer-guest",
     "crates/zorva-server",
     "crates/zorva-relay",
 ]

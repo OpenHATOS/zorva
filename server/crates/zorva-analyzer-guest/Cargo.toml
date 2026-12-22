@@ -1,0 +1,29 @@
+[package]
+name = "zorva-analyzer-guest"
+description = "Guest agent for Zorva deep scan analysis VMs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = ["crates-io"]
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "zorva-analyzer-guest"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+rustix = { version = "1.1", features = ["fs", "mount", "process", "system"] }
+tokio-vsock = "0.7"
+
+[dev-dependencies]
+uuid.workspace = true
