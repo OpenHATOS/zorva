@@ -1050,10 +1050,42 @@ Repeat `--allow` for each permitted `VID:PID`. Omitting it clears the list.
 Use `--mode off` to stop USB reporting.
 The agent validates and saves the policy locally, then reevaluates connected
 devices. The saved policy takes precedence over the service environment on
-later starts. This command changes reporting decisions only; it does not
-enforce access to USB devices.
+later starts. Without `--enforce`, the command changes reporting decisions only
+and does not enforce access to USB devices. Existing saved report-only policies
+stay report-only after an upgrade.
+
+To opt in to local USBGuard allowlist enforcement on Fedora, first preview the
+proposed policy with `--enforce` to inspect any connected devices that would be
+blocked and to obtain the snapshot digest:
+
+```sh
+sudo zorva-cli protect usb --mode allowlist --allow 1234:5678 --enforce --preview
+```
+
+Then confirm enforcement with the returned snapshot digest and declare a local
+recovery method (such as `ssh`, `serial`, or `local-console`) when connected
+devices would be blocked:
+
+```sh
+sudo zorva-cli protect usb --mode allowlist --allow 1234:5678 --enforce \
+  --confirm-snapshot <SNAPSHOT_ID> --recovery ssh
+```
+
+Zorva verifies the live device snapshot again before applying rules, records an
+ownership intent journal before writing `/etc/usbguard/rules.conf`, reloads
+`usbguard.service`, and verifies live `usbguard list-rules` output before
+reporting `USB enforcement: active`. If USBGuard is unavailable, status reports
+`degraded`. If non-Zorva USBGuard rules already exist or another administrator
+modifies the rules externally, Zorva reports `conflict` and leaves those rules
+untouched. To restore Zorva's recorded prior USBGuard state safely without
+removing foreign rules, run:
+
+```sh
+sudo zorva-cli protect usb --recover
+```
+
 For the standalone protection service, use the equivalent `eep-cli usb`
-command with the same options, or use the USB reporting form in `eep-gui`.
+command with the same options, or use the USB policy controls in `eep-gui`.
 
 ## Apply a signed threat feed
 

@@ -474,7 +474,7 @@ impl LocalServiceClient {
         parse_json_response(resp).await
     }
 
-    /// Previews the local USB reporting policy through the protected control API.
+    /// Previews the local USB reporting or enforcement policy through the protected control API.
     ///
     /// # Errors
     ///
@@ -489,6 +489,24 @@ impl LocalServiceClient {
             .post(url)
             .timeout(CHECK_OPERATION_TIMEOUT)
             .json(policy)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Safely restores Zorva's recorded `USBGuard` state without altering foreign rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] if authorization or the request fails.
+    pub async fn recover_usb_policy(
+        &self,
+    ) -> Result<zorva_core::protection::UsbPolicyRecoveryResult, IpcError> {
+        let url = format!("{}/v1/usb-policy/recover", self.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .timeout(CHECK_OPERATION_TIMEOUT)
             .send()
             .await?;
         parse_json_response(resp).await

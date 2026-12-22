@@ -271,17 +271,29 @@ pub enum ChecksAction {
 pub enum ProtectionCommand {
     /// Show local protection status.
     Status,
-    /// Configure USB reporting decisions (not enforcement).
+    /// Configure USB reporting decisions or opt-in `USBGuard` allowlist enforcement.
     Usb {
-        /// Reporting mode: off, audit, allowlist, or `read_only`.
-        #[arg(long)]
+        /// Policy mode: off, audit, allowlist, or `read_only`.
+        #[arg(long, default_value = "audit")]
         mode: String,
         /// Allowed VID:PID pair; repeat to add entries. Omit to clear the list.
         #[arg(long = "allow")]
         allowlist: Vec<String>,
-        /// Show proposed decisions without saving the policy.
+        /// Show proposed decisions and affected devices without saving the policy.
         #[arg(long)]
         preview: bool,
+        /// Opt in to local `USBGuard` allowlist enforcement (requires `--confirm-snapshot`).
+        #[arg(long)]
+        enforce: bool,
+        /// Snapshot digest from `--preview` confirming an enforcing change.
+        #[arg(long = "confirm-snapshot")]
+        confirm_snapshot_id: Option<String>,
+        /// Local recovery method (for example `ssh`, `serial`, or `local-console`) when devices would be blocked.
+        #[arg(long = "recovery")]
+        recovery_method: Option<String>,
+        /// Safely restore Zorva's recorded `USBGuard` state without touching foreign rules.
+        #[arg(long)]
+        recover: bool,
     },
     /// Enable host network isolation. Use a local console.
     Isolate,
@@ -549,8 +561,37 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 mode,
                 allowlist,
                 preview,
+                enforce,
+                confirm_snapshot_id,
+                recovery_method,
+                recover,
             } => {
-                let update = zorva_core::protection::UsbPolicyUpdate { mode, allowlist };
+                if recover {
+                    let result = client.recover_usb_policy().await?;
+                    return if cli.json {
+                        Ok(serde_json::to_string_pretty(&result)?)
+                    } else {
+                        Ok(format!(
+                            "USBGuard recovery: {}\nRestored: {}\nConflict: {}\n{}",
+                            match result.enforcement_state {
+                                zorva_core::protection::UsbEnforcementState::Inactive => "inactive",
+                                zorva_core::protection::UsbEnforcementState::Active => "active",
+                                zorva_core::protection::UsbEnforcementState::Degraded => "degraded",
+                                zorva_core::protection::UsbEnforcementState::Conflict => "conflict",
+                            },
+                            if result.restored { "yes" } else { "no" },
+                            if result.conflict { "yes" } else { "no" },
+                            result.message
+                        ))
+                    };
+                }
+                let update = zorva_core::protection::UsbPolicyUpdate {
+                    mode,
+                    allowlist,
+                    enforce,
+                    confirm_snapshot_id,
+                    recovery_method,
+                };
                 if preview {
                     let result = client.preview_usb_policy(&update).await?;
                     return if cli.json {
@@ -2559,6 +2600,10 @@ mod tests {
                     mode,
                     allowlist,
                     preview,
+                    enforce,
+                    confirm_snapshot_id,
+                    recovery_method,
+                    recover,
                 },
         } = cli.command
         else {
@@ -2566,6 +2611,10 @@ mod tests {
         };
         assert_eq!(mode, "allowlist");
         assert!(!preview);
+        assert!(!enforce);
+        assert!(confirm_snapshot_id.is_none());
+        assert!(recovery_method.is_none());
+        assert!(!recover);
         assert_eq!(allowlist, ["1234:5678", "abcd:0001"]);
     }
 
@@ -2662,11 +2711,22 @@ mod tests {
             valid_mode: true,
             allowlist: vec!["1234:5678".into()],
             enforcement_active: false,
+            enforcement_requested: false,
+            enforcement_state: zorva_core::protection::UsbEnforcementState::Inactive,
+            enforcement_note: None,
         };
         let output = format_usb_policy(Some(&policy));
         assert!(output.contains("allowlist"));
         assert!(output.contains("1234:5678"));
         assert!(output.contains("inactive; decisions are logged only"));
+        policy.enforcement_active = true;
+        policy.enforcement_requested = true;
+        policy.enforcement_state = zorva_core::protection::UsbEnforcementState::Active;
+        assert!(format_usb_policy(Some(&policy)).contains("USB enforcement: active"));
+        policy.enforcement_active = false;
+        policy.enforcement_state = zorva_core::protection::UsbEnforcementState::Conflict;
+        policy.enforcement_note = Some("foreign rules present".into());
+        assert!(format_usb_policy(Some(&policy)).contains("conflict; foreign rules present"));
         policy.valid_mode = false;
         assert!(format_usb_policy(Some(&policy)).contains("monitor inactive"));
         policy.mode = "off".into();

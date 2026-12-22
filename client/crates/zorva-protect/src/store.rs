@@ -1045,6 +1045,7 @@ mod tests {
         let policy = zorva_core::protection::UsbPolicyUpdate {
             mode: "allowlist".into(),
             allowlist: vec!["1234:5678".into()],
+            ..Default::default()
         };
         let store = Store::open(&path).unwrap();
         store.save_usb_policy(&policy).unwrap();

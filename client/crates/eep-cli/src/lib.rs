@@ -69,15 +69,27 @@ pub enum Command {
     },
     /// Configure USB reporting decisions (not enforcement).
     Usb {
-        /// Reporting mode: off, audit, allowlist, or `read_only`.
-        #[arg(long)]
+        /// Policy mode: off, audit, allowlist, or `read_only`.
+        #[arg(long, default_value = "audit")]
         mode: String,
         /// Allowed VID:PID pair; repeat to add entries. Omit to clear the list.
         #[arg(long = "allow")]
         allowlist: Vec<String>,
-        /// Show proposed decisions without saving the policy.
+        /// Show proposed decisions and affected devices without saving the policy.
         #[arg(long)]
         preview: bool,
+        /// Opt in to local `USBGuard` allowlist enforcement (requires `--confirm-snapshot`).
+        #[arg(long)]
+        enforce: bool,
+        /// Snapshot digest from `--preview` confirming an enforcing change.
+        #[arg(long = "confirm-snapshot")]
+        confirm_snapshot_id: Option<String>,
+        /// Local recovery method (for example `ssh`, `serial`, or `local-console`).
+        #[arg(long = "recovery")]
+        recovery_method: Option<String>,
+        /// Safely restore Zorva's recorded `USBGuard` state without touching foreign rules.
+        #[arg(long)]
+        recover: bool,
     },
     /// Show protection posture, active engines, and threat feed stats.
     Status,
@@ -498,8 +510,27 @@ pub async fn execute(cli: &Cli) -> Result<String, CliError> {
             mode,
             allowlist,
             preview,
+            enforce,
+            confirm_snapshot_id,
+            recovery_method,
+            recover,
         } => {
-            return execute_usb(&client, mode, allowlist, *preview, cli.json).await;
+            if *recover {
+                let result = client.recover_usb_policy().await?;
+                return Ok(if cli.json {
+                    serde_json::to_string_pretty(&result)?
+                } else {
+                    result.message
+                });
+            }
+            let update = zorva_core::protection::UsbPolicyUpdate {
+                mode: mode.clone(),
+                allowlist: allowlist.clone(),
+                enforce: *enforce,
+                confirm_snapshot_id: confirm_snapshot_id.clone(),
+                recovery_method: recovery_method.clone(),
+            };
+            return execute_usb(&client, &update, *preview, cli.json).await;
         }
         #[cfg(target_os = "linux")]
         Command::Triage { output } => Ok(collect_triage(&client, output, cli.json).await?),
@@ -594,24 +625,19 @@ pub async fn execute(cli: &Cli) -> Result<String, CliError> {
 
 async fn execute_usb(
     client: &LocalServiceClient,
-    mode: &str,
-    allowlist: &[String],
+    update: &zorva_core::protection::UsbPolicyUpdate,
     preview: bool,
     json: bool,
 ) -> Result<String, CliError> {
-    let update = zorva_core::protection::UsbPolicyUpdate {
-        mode: mode.to_owned(),
-        allowlist: allowlist.to_vec(),
-    };
     if preview {
-        let result = client.preview_usb_policy(&update).await?;
+        let result = client.preview_usb_policy(update).await?;
         return if json {
             Ok(serde_json::to_string_pretty(&result)?)
         } else {
             Ok(result.summary())
         };
     }
-    let policy = client.set_usb_policy(&update).await?;
+    let policy = client.set_usb_policy(update).await?;
     if json {
         Ok(serde_json::to_string_pretty(&policy)?)
     } else {
@@ -813,6 +839,9 @@ mod tests {
                 valid_mode: true,
                 allowlist: vec!["1234:5678".to_owned()],
                 enforcement_active: false,
+                enforcement_requested: false,
+                enforcement_state: zorva_core::protection::UsbEnforcementState::Inactive,
+                enforcement_note: None,
             }),
         };
 
