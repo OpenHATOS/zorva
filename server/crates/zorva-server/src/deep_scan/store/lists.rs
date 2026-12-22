@@ -16,10 +16,13 @@ use zorva_core::deep_scan::{
 };
 
 use super::postgres::{db, latest_verdict_in, parse, sha, text, to_u64};
+use crate::deep_scan::lookup::Hit;
 use crate::{ApiError, DeviceStore};
 
 /// Days that an `allow` entry from an analysis is valid (RFC-0010 section 6.7).
 const ANALYSIS_ALLOW_DAYS: i64 = 7;
+/// Days that an entry from a public source is valid.
+const LOOKUP_DAYS: i64 = 30;
 
 /// A list entry with its origin, for administrators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -110,6 +113,16 @@ fn override_effect(sha256: &Sha256Hex, verdict: Verdict) -> ListEffect {
         Verdict::Malicious => analysis_entry(sha256, ListKind::Deny, None),
         Verdict::Clean => analysis_entry(sha256, ListKind::Allow, None),
         Verdict::Suspicious | Verdict::Unknown => ListEffect::Remove,
+    }
+}
+
+/// Tells whether a report replaces what a public source said. On a device, `deny` wins between
+/// the two. Thus an old `deny` would hide a clean result.
+fn replaces_lookup(verdict: Verdict, lookup: ListKind) -> bool {
+    match verdict {
+        Verdict::Clean | Verdict::Malicious => true,
+        Verdict::Suspicious => lookup == ListKind::Allow,
+        Verdict::Unknown => false,
     }
 }
 
@@ -242,6 +255,14 @@ impl ListsMemory {
         if lists.overrides.contains_key(sha256.as_str()) {
             return;
         }
+        let key = (sha256.as_str().to_owned(), ListSource::Lookup);
+        if lists
+            .entries
+            .get(&key)
+            .is_some_and(|listed| replaces_lookup(verdict, listed.entry.kind))
+        {
+            lists.remove(sha256, &[ListSource::Lookup]);
+        }
         if lists
             .apply(sha256, &report_effect(sha256, verdict, now), None, now)
             .is_err()
@@ -263,6 +284,7 @@ impl ListsMemory {
             Some(change.admin),
             now,
         )?;
+        lists.remove(change.sha256, &[ListSource::Lookup]);
         lists.overrides.insert(
             change.sha256.as_str().to_owned(),
             VerdictOverride {
@@ -448,6 +470,20 @@ pub(super) async fn apply_report_in(
     if changed {
         return Ok(());
     }
+    let lookup: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM hash_list_entries WHERE tenant_id = $1 AND sha256 = $2 AND source = $3",
+    )
+    .bind(tenant)
+    .bind(sha256.as_str())
+    .bind(text(&ListSource::Lookup)?)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?;
+    if let Some(kind) = lookup
+        && replaces_lookup(verdict, parse(&kind)?)
+    {
+        remove_in(tx, tenant, sha256, Some(ListSource::Lookup)).await?;
+    }
     let effect = report_effect(sha256, verdict, now);
     match apply_in(tx, tenant, sha256, &effect, None, now).await {
         // The report is more important than the entry, so a full list does not refuse it.
@@ -520,6 +556,7 @@ async fn override_in_postgres(
         now,
     )
     .await?;
+    remove_in(&mut tx, tenant, change.sha256, Some(ListSource::Lookup)).await?;
     tx.commit().await.map_err(|e| db(&e))?;
     Ok(old)
 }
@@ -731,4 +768,78 @@ pub(crate) async fn override_verdict(
             Ok(old)
         }
     }
+}
+
+/// Stores what a public source knows about a hash.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Conflict`] when the list is full and [`ApiError::Internal`] when the
+/// store fails.
+pub(crate) async fn add_lookup_entry(
+    store: &DeviceStore,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+    hit: &Hit,
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    let entry = HashListEntry {
+        sha256: sha256.clone(),
+        kind: hit.kind,
+        source: ListSource::Lookup,
+        expires_at: Some(now + Duration::days(LOOKUP_DAYS)),
+        note: Some(hit.note.clone()),
+    };
+    match store {
+        DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|e| db(&e))?;
+            lock_list(&mut tx, tenant).await?;
+            put_in(&mut tx, tenant, &entry, None, now).await?;
+            tx.commit().await.map_err(|e| db(&e))?;
+        }
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let lists = guard.deep_scan.lists.tenants.entry(tenant).or_default();
+            lists.put(&entry, None, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns the effect of a live entry from a public source.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn lookup_kind(
+    store: &DeviceStore,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+    now: DateTime<Utc>,
+) -> Result<Option<ListKind>, ApiError> {
+    let entry = match store {
+        DeviceStore::Postgres(pool) => sqlx::query(
+            "SELECT sha256, kind, source, expires_at, note FROM hash_list_entries
+             WHERE tenant_id = $1 AND sha256 = $2 AND source = $3",
+        )
+        .bind(tenant)
+        .bind(sha256.as_str())
+        .bind(text(&ListSource::Lookup)?)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| db(&e))?
+        .map(|row| entry_from_row(&row))
+        .transpose()?,
+        DeviceStore::Memory(mem) => {
+            let key = (sha256.as_str().to_owned(), ListSource::Lookup);
+            let guard = mem.read().await;
+            let lists = guard.deep_scan.lists.tenants.get(&tenant);
+            lists
+                .and_then(|lists| lists.entries.get(&key))
+                .map(|listed| listed.entry.clone())
+        }
+    };
+    Ok(entry
+        .filter(|entry| is_live(entry, now))
+        .map(|entry| entry.kind))
 }

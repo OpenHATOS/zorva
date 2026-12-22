@@ -25,8 +25,8 @@ use crate::{ApiError, DeviceStore};
 const MAX_DOWNLOADS: usize = 20;
 
 pub(crate) use lists::{
-    ListedEntry, VerdictChange, VerdictOverride, delete_entry, list_document, list_entries,
-    list_version, override_verdict, put_entry,
+    ListedEntry, VerdictChange, VerdictOverride, add_lookup_entry, delete_entry, list_document,
+    list_entries, list_version, lookup_kind, override_verdict, put_entry,
 };
 pub(crate) use memory::DeepScanMemory;
 pub(crate) use requests::{
@@ -504,6 +504,22 @@ pub(crate) async fn latest_verdict(
     match store {
         DeviceStore::Postgres(pool) => postgres::latest_verdict(pool, tenant, sha256).await,
         DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.latest_verdict(tenant, sha256)),
+    }
+}
+
+/// Tells whether an administrator asked a device for the file with this hash.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn is_requested(
+    store: &DeviceStore,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+) -> Result<bool, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => postgres::is_requested(pool, tenant, sha256).await,
+        DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.is_requested(tenant, sha256)),
     }
 }
 

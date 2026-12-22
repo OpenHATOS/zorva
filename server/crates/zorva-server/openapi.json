@@ -3273,6 +3273,41 @@
         },
         "type": "object"
       },
+      "LookupSettingsSchema": {
+        "properties": {
+          "circl": {
+            "description": "Whether the server asks CIRCL hashlookup.",
+            "type": "boolean"
+          },
+          "has_key": {
+            "description": "Whether a key for `MalwareBazaar` is stored. The server never returns the key.",
+            "type": "boolean"
+          },
+          "malware_bazaar": {
+            "description": "Whether the server asks `MalwareBazaar`.",
+            "type": "boolean"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "circl",
+          "malware_bazaar",
+          "has_key"
+        ],
+        "type": "object"
+      },
       "MeshCertRequestSchema": {
         "properties": {
           "device_id": {
@@ -4069,6 +4104,29 @@
         },
         "required": [
           "kind"
+        ],
+        "type": "object"
+      },
+      "PutLookupSettingsSchema": {
+        "properties": {
+          "circl": {
+            "type": "boolean"
+          },
+          "malware_bazaar": {
+            "description": "Needs a key.",
+            "type": "boolean"
+          },
+          "malware_bazaar_key": {
+            "description": "New key. Without a value, or with an empty value, the stored key stays.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "circl",
+          "malware_bazaar"
         ],
         "type": "object"
       },
@@ -8042,6 +8100,100 @@
         "summary": "Returns the lifecycle and CORS rules to set on the bucket (Owner of the default organization).",
         "tags": [
           "deep_scan::settings"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/settings/lookups": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the role is not sufficient or the store fails.",
+        "operationId": "get_lookup_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LookupSettingsSchema"
+                }
+              }
+            },
+            "description": "Settings. The key is never in the answer"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns the settings of the public hash sources (Owner of the default organization).",
+        "tags": [
+          "deep_scan::lookup_settings"
+        ]
+      },
+      "put": {
+        "description": "When a source is on, the server sends it the hash of each file that a device submits and\nthat has no result. The server encrypts the key.\n\n# Errors\n\nReturns [`ApiError::BadRequest`] for an invalid key, or without a key for `MalwareBazaar`.",
+        "operationId": "put_lookup_settings",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutLookupSettingsSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LookupSettingsSchema"
+                }
+              }
+            },
+            "description": "Settings stored"
+          },
+          "400": {
+            "description": "Invalid key, or no key for MalwareBazaar"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Stores the settings of the public hash sources (Owner of the default organization).",
+        "tags": [
+          "deep_scan::lookup_settings"
         ]
       }
     },

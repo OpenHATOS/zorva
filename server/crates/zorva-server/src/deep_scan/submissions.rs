@@ -10,15 +10,17 @@ use axum::{
     body::Bytes,
     extract::{ConnectInfo, Path, Query, State},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use uuid::Uuid;
 use zorva_core::deep_scan::{
-    DeepScanError, DeviceSubmission, DeviceUploaded, PRESIGN_TTL_SECS, Sha256Hex,
-    SubmissionRequest, SubmissionResponse, UploadedResponse, VerdictResponse,
+    DeepScanError, DeviceSubmission, DeviceUploaded, ListKind, PRESIGN_TTL_SECS, Sha256Hex,
+    SubmissionRequest, SubmissionResponse, SubmissionSource, UploadedResponse, Verdict,
+    VerdictResponse,
 };
 use zorva_core::{AdminSessionInfo, DeviceId};
 
+use super::lookup::lookup;
 use super::presign::{presign_put, sha256_hex_to_b64};
 use super::store::{self, BeginOutcome, SampleRef, Submitter};
 use crate::tenancy::TenantContext;
@@ -27,6 +29,8 @@ use crate::{ApiError, AppState, admin_auth, require_device_tls_identity, tenancy
 /// Largest accepted request body of a deep scan route.
 pub(crate) const BODY_LIMIT_BYTES: usize = 64 * 1024;
 
+/// Identifier in the answer when a public source gave the verdict, not a report.
+const NO_REPORT: Uuid = Uuid::nil();
 const NOT_CONFIGURED: &str = "deep scan is not configured on this server";
 
 #[derive(utoipa::ToSchema)]
@@ -209,6 +213,15 @@ async fn submit(
         ));
     }
     let now = Utc::now();
+    if matches!(submitter, Submitter::Device(_))
+        && let Some(verdict) = public_verdict(state, tenant, request, now).await?
+    {
+        return Ok(SubmissionResponse::Known {
+            submission_id: Uuid::new_v4(),
+            verdict,
+            report_id: NO_REPORT,
+        });
+    }
     let outcome = store::begin_submission(&state.store, tenant, submitter, request, now).await?;
     Ok(match outcome {
         BeginOutcome::Known {
@@ -244,6 +257,52 @@ async fn submit(
             SubmissionResponse::PendingAdmin { submission_id }
         }
     })
+}
+
+fn verdict_from(kind: ListKind) -> Verdict {
+    match kind {
+        ListKind::Allow => Verdict::Clean,
+        ListKind::Deny => Verdict::Malicious,
+    }
+}
+
+/// Returns what a public source knows about a file, if that is sufficient without an analysis.
+///
+/// A result of the tenant and a request of an administrator come first. An `allow` of a public
+/// source does not remove the result of a local scan, so it has no effect for the quarantine.
+async fn public_verdict(
+    state: &AppState,
+    tenant: Uuid,
+    request: &SubmissionRequest,
+    now: DateTime<Utc>,
+) -> Result<Option<Verdict>, ApiError> {
+    let sha256 = &request.sha256;
+    if store::latest_verdict(&state.store, tenant, sha256)
+        .await?
+        .is_some()
+        || store::is_requested(&state.store, tenant, sha256).await?
+    {
+        return Ok(None);
+    }
+    let allow_permitted = request.source != SubmissionSource::Quarantine;
+    let stored = store::lookup_kind(&state.store, tenant, sha256, now).await?;
+    if let Some(kind) = stored.filter(|kind| allow_permitted || *kind == ListKind::Deny) {
+        return Ok(Some(verdict_from(kind)));
+    }
+    let config = state.lookup_config().await?;
+    let addresses = &state.lookup_addresses;
+    let Some(hit) = lookup(addresses, &config, sha256, allow_permitted).await else {
+        return Ok(None);
+    };
+    match store::add_lookup_entry(&state.store, tenant, sha256, &hit, now).await {
+        Ok(()) => Ok(Some(verdict_from(hit.kind))),
+        // Without an entry, `run-script` finds no verdict. The analysis gives one.
+        Err(ApiError::Conflict(reason)) => {
+            tracing::warn!(%tenant, %sha256, reason, "cannot store the answer of a public source");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Accepts a deep scan submission from an enrolled device.
@@ -349,9 +408,17 @@ pub(super) async fn verdict_of(
     tenant: Uuid,
     sha256: &Sha256Hex,
 ) -> Result<VerdictResponse, ApiError> {
-    let (report_id, verdict) = store::latest_verdict(&state.store, tenant, sha256)
-        .await?
-        .ok_or_else(|| ApiError::NotFound("no verdict for this hash".to_owned()))?;
+    let Some((report_id, verdict)) = store::latest_verdict(&state.store, tenant, sha256).await?
+    else {
+        let kind = store::lookup_kind(&state.store, tenant, sha256, Utc::now())
+            .await?
+            .ok_or_else(|| ApiError::NotFound("no verdict for this hash".to_owned()))?;
+        return Ok(VerdictResponse {
+            verdict: verdict_from(kind),
+            report_id: NO_REPORT,
+            downloads: Vec::new(),
+        });
+    };
     Ok(VerdictResponse {
         verdict,
         report_id,
@@ -439,7 +506,7 @@ mod tests {
     use tower::ServiceExt as _;
     use utoipa::OpenApi as _;
     use zorva_core::AdminRole;
-    use zorva_core::deep_scan::{NetworkProfile, ScriptDownload, SubmissionSource, Verdict};
+    use zorva_core::deep_scan::{NetworkProfile, ScriptDownload};
 
     use super::*;
     use crate::deep_scan::config::DeepScanConfig;

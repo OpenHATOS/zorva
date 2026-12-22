@@ -6,6 +6,7 @@ use sqlx::PgPool;
 use zorva_core::deep_scan::{HashListEntry, ListKind, ListSource, MAX_HASH_LIST_ENTRIES};
 
 use super::*;
+use crate::deep_scan::lookup::Hit;
 
 /// A store with a list service.
 struct Env {
@@ -50,6 +51,9 @@ scenarios!(
     the_verdict_of_a_script_names_its_downloads,
     downloads_from_a_simulated_network_are_not_shown,
     entry_50001_is_refused,
+    a_lookup_entry_expires_after_30_days,
+    a_result_replaces_a_lookup_entry,
+    each_tenant_gets_its_own_lookup_entry,
 );
 
 fn microseconds(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -758,4 +762,82 @@ async fn postgres_migration_drops_unfinished_jobs() {
         .unwrap();
     assert_eq!(jobs, ["done"]);
     assert_eq!(samples, ["deleted", "deleted", "uploaded"]);
+}
+
+impl Env {
+    async fn looked_up(&self, tenant: Uuid, sha256: &Sha256Hex, kind: ListKind) {
+        let hit = Hit {
+            kind,
+            note: "from a source".into(),
+        };
+        add_lookup_entry(&self.store, tenant, sha256, &hit, self.now)
+            .await
+            .unwrap();
+    }
+
+    async fn lookup_kind(&self, tenant: Uuid, sha256: &Sha256Hex) -> Option<ListKind> {
+        lookup_kind(&self.store, tenant, sha256, self.now)
+            .await
+            .unwrap()
+    }
+}
+
+async fn a_lookup_entry_expires_after_30_days(env: Env) {
+    let tenant = env.tenant().await;
+    env.looked_up(tenant, &hash(1), ListKind::Allow).await;
+    let end = env.now + Duration::days(30);
+    let expected = HashListEntry {
+        expires_at: Some(end),
+        note: Some("from a source".into()),
+        ..entry(&hash(1), ListKind::Allow, ListSource::Lookup)
+    };
+    assert_eq!(env.document(tenant).await, (1, vec![expected]));
+    for (at, kind) in [
+        (end - Duration::seconds(1), Some(ListKind::Allow)),
+        (end, None),
+    ] {
+        let found = lookup_kind(&env.store, tenant, &hash(1), at).await.unwrap();
+        assert_eq!(found, kind);
+    }
+    // An entry of an administrator is not an answer of a source.
+    let allow = entry(&hash(2), ListKind::Allow, ListSource::Admin);
+    env.put(tenant, &allow).await;
+    assert_eq!(env.lookup_kind(tenant, &hash(2)).await, None);
+}
+
+/// On a device, `deny` wins between an entry of an analysis and an entry of a source.
+async fn a_result_replaces_a_lookup_entry(env: Env) {
+    use ListKind::{Allow, Deny};
+    for (kind, verdict, left) in [
+        (Deny, Verdict::Clean, None),
+        (Allow, Verdict::Malicious, None),
+        (Allow, Verdict::Suspicious, None),
+        // The analysis did not remove the suspicion.
+        (Deny, Verdict::Suspicious, Some(Deny)),
+        (Deny, Verdict::Unknown, Some(Deny)),
+        (Allow, Verdict::Unknown, Some(Allow)),
+    ] {
+        let tenant = env.tenant().await;
+        env.looked_up(tenant, &hash(1), kind).await;
+        env.analysed(tenant, &hash(1), verdict).await;
+        assert_eq!(
+            env.lookup_kind(tenant, &hash(1)).await,
+            left,
+            "{kind:?} {verdict:?}"
+        );
+        // An administrator decides for each verdict.
+        env.looked_up(tenant, &hash(1), Deny).await;
+        env.change(tenant, &hash(1), Verdict::Suspicious)
+            .await
+            .unwrap();
+        assert_eq!(env.lookup_kind(tenant, &hash(1)).await, None);
+    }
+}
+
+async fn each_tenant_gets_its_own_lookup_entry(env: Env) {
+    let (one, two) = (env.tenant().await, env.tenant().await);
+    env.looked_up(one, &hash(1), ListKind::Deny).await;
+    assert_eq!(env.lookup_kind(one, &hash(1)).await, Some(ListKind::Deny));
+    assert_eq!(env.lookup_kind(two, &hash(1)).await, None);
+    assert_eq!(env.document(two).await, (0, Vec::new()));
 }
