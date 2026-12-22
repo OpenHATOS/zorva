@@ -25,7 +25,10 @@ use crate::images::VerifiedImage;
 use jailer::SlotGuard;
 
 pub use firecracker::{BackendOptions, FirecrackerBackend, remove_stale_runs};
-pub use host::{FirecrackerBinaries, HostPaths, HostState, detect_backend, host_state};
+pub use host::{
+    FirecrackerBinaries, HostPaths, HostState, detect_backend, dynamic_gate, host_state,
+    isolate_cpu_set,
+};
 
 /// File in the run directory with the error output of the VM monitor.
 pub const MONITOR_LOG: &str = "monitor.log";

@@ -14,7 +14,8 @@ use crate::identity::Identity;
 use crate::images::ImageStore;
 use crate::pipeline::{PipelineParts, StaticPipeline, stopped};
 use crate::sandbox::{
-    BackendOptions, FirecrackerBackend, HostPaths, detect_backend, host_state, remove_stale_runs,
+    BackendOptions, FirecrackerBackend, HostPaths, detect_backend, host_state, isolate_cpu_set,
+    remove_stale_runs,
 };
 use crate::signatures::{SignatureTools, Signatures};
 use crate::worker::{Worker, WorkerTimes, report_while, static_status, unavailable_status};
@@ -72,6 +73,11 @@ pub async fn serve(
         config.signatures.clone(),
         SignatureTools::default(),
     )?);
+    // Static runs do not need the reservation, so a failure is not fatal. The
+    // gate for dynamic runs reads the real state of the host.
+    if let Err(error) = isolate_cpu_set(&config.sandbox, &paths) {
+        tracing::warn!(%error, "cannot reserve the CPUs for the analysis VMs");
+    }
     let ready = tokio::select! {
         ready = wait_until_ready(&config, &paths, &signatures, api.as_ref()) => ready,
         () = stopped(&mut shutdown) => return Ok(()),

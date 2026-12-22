@@ -13,8 +13,9 @@ use zorva_analyzer::config::{Config, SandboxConfig};
 use zorva_analyzer::images::verify_image;
 use zorva_analyzer::sandbox::firecracker::firecracker_config;
 use zorva_analyzer::sandbox::{
-    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, PreparedImage, RunOutcome,
-    RunSpec, SandboxBackend as _, SandboxError, detect_backend, host_state, remove_stale_runs,
+    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, HostState, PreparedImage,
+    RunOutcome, RunSpec, SandboxBackend as _, SandboxError, detect_backend, dynamic_gate,
+    host_state, isolate_cpu_set, remove_stale_runs,
 };
 use zorva_analyzer_guest::protocol::{
     AGENT_PORT, GuestMessage, HostMessage, RunRequest, read_message, write_message,
@@ -452,6 +453,70 @@ fn sandbox_host_state_needs_a_valid_partition_with_all_siblings() {
     assert!(!host_state(&config, &paths).cpu_set_isolated);
     // CPU 3 shares a core with CPU 2, but it is not in the set.
     assert!(!host_state(&sandbox_config("cpus = \"2\""), &paths).cpu_set_isolated);
+}
+
+#[test]
+fn sandbox_reserves_the_configured_cpus() {
+    let fixture = Fixture::new();
+    let paths = HostPaths {
+        cpu_dir: fixture.path("cpu"),
+        cgroup_root: fixture.path("cgroup"),
+        kvm: fixture.path("kvm"),
+    };
+    let group = fixture.path("cgroup/zorva-analyzer");
+    fs::create_dir_all(fixture.path("cgroup")).unwrap();
+    isolate_cpu_set(&sandbox_config(""), &paths).unwrap();
+    assert!(!group.exists(), "no setting, no control group");
+
+    isolate_cpu_set(&sandbox_config("cpus = \"2-3\""), &paths).unwrap();
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+    assert_eq!(
+        read(fixture.path("cgroup/cgroup.subtree_control")),
+        "+cpuset"
+    );
+    assert_eq!(read(group.join("cpuset.cpus")), "2-3");
+    assert_eq!(read(group.join("cpuset.cpus.exclusive")), "2-3");
+    assert_eq!(read(group.join("cpuset.cpus.partition")), "isolated");
+}
+
+#[test]
+fn sandbox_starts_samples_only_without_a_side_channel_risk() {
+    let config = sandbox_config("cpus = \"2-3\"");
+    let state = |exposed: bool, isolated: bool| HostState {
+        cpu_set: Some("2-3".to_owned()),
+        cpu_set_isolated: isolated,
+        smt_exposure: exposed
+            .then(|| "mds: SMT vulnerable".to_owned())
+            .into_iter()
+            .collect(),
+    };
+    for (exposed, isolated) in [(false, false), (false, true), (true, true)] {
+        assert_eq!(dynamic_gate(&config, &state(exposed, isolated)), Ok(()));
+    }
+    assert_eq!(
+        dynamic_gate(&config, &state(true, false)).unwrap_err(),
+        "Dynamic runs stopped: isolate the VM CPU set or accept the risk"
+    );
+    let accepted = sandbox_config("accept_smt_risk = true");
+    assert_eq!(dynamic_gate(&accepted, &state(true, false)), Ok(()));
+}
+
+/// Needs root. Set `ZORVA_TEST_CPUS` to CPUs with all their sibling threads.
+#[test]
+#[ignore = "needs root and changes the control groups of the host"]
+fn sandbox_isolates_cpus_of_this_host() {
+    let cpus = std::env::var("ZORVA_TEST_CPUS").expect("set ZORVA_TEST_CPUS");
+    let config = sandbox_config(&format!("cpus = \"{cpus}\""));
+    let paths = HostPaths::default();
+    isolate_cpu_set(&config, &paths).unwrap();
+    let state = host_state(&config, &paths);
+    println!("{state:?}");
+    fs::write(
+        "/sys/fs/cgroup/zorva-analyzer/cpuset.cpus.partition",
+        "member",
+    )
+    .unwrap();
+    assert!(state.cpu_set_isolated);
 }
 
 /// Boots the signed image. Set `ZORVA_TEST_ANALYZER_IMAGE` to the image

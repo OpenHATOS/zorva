@@ -168,6 +168,48 @@ pub fn host_state(config: &SandboxConfig, paths: &HostPaths) -> HostState {
     }
 }
 
+/// Reserves the configured CPUs for the analysis VMs. Without `sandbox.cpus`
+/// this does nothing.
+///
+/// # Errors
+///
+/// Returns [`SandboxError::Io`] when the kernel refuses a setting. It accepts
+/// some settings that have no effect, so call [`host_state`] after this.
+pub fn isolate_cpu_set(config: &SandboxConfig, paths: &HostPaths) -> Result<(), SandboxError> {
+    let Some(cpus) = &config.cpus else {
+        return Ok(());
+    };
+    let write = |path: PathBuf, value: &str| {
+        fs::write(&path, value).map_err(|source| SandboxError::Io { path, source })
+    };
+    write(paths.cgroup_root.join("cgroup.subtree_control"), "+cpuset")?;
+    let group = paths.cgroup_root.join(PARENT_CGROUP);
+    match fs::create_dir(&group) {
+        Err(source) if source.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(SandboxError::Io {
+                path: group,
+                source,
+            });
+        }
+        _ => {}
+    }
+    write(group.join("cpuset.cpus"), cpus)?;
+    write(group.join("cpuset.cpus.exclusive"), cpus)?;
+    write(group.join("cpuset.cpus.partition"), "isolated")
+}
+
+/// Decides if the host can start samples (RFC-0010-R21).
+///
+/// # Errors
+///
+/// Returns the reason when a sample in a VM could read data of other programs.
+pub fn dynamic_gate(config: &SandboxConfig, state: &HostState) -> Result<(), String> {
+    if state.smt_exposure.is_empty() || state.cpu_set_isolated || config.accept_smt_risk {
+        return Ok(());
+    }
+    Err("Dynamic runs stopped: isolate the VM CPU set or accept the risk".to_owned())
+}
+
 fn smt_exposure(dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return vec!["the kernel does not report CPU vulnerabilities".to_owned()];
