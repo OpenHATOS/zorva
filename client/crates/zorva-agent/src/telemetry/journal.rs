@@ -363,18 +363,7 @@ fn valid_cursor(cursor: &str) -> bool {
 }
 
 fn check_directory(directory: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let metadata = std::fs::symlink_metadata(directory)?;
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "unsafe telemetry cursor directory",
-        ));
-    }
-    Ok(())
+    super::fs_private::check_private_dir(directory, "unsafe telemetry cursor directory")
 }
 
 impl JournalCursor {
@@ -398,29 +387,13 @@ impl JournalCursor {
     /// # Errors
     /// Returns an error for unsafe, malformed, oversized, or mismatched data.
     pub fn load(&self) -> std::io::Result<Option<String>> {
-        use std::{
-            io::Read as _,
-            os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
-        };
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(self.directory.join(CURSOR_FILE))
-        {
+        use std::io::Read as _;
+        let file = match super::fs_private::open_nofollow_read(&self.directory.join(CURSOR_FILE)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != nix::unistd::geteuid().as_raw()
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "unsafe telemetry cursor file",
-            ));
-        }
+        super::fs_private::check_private_file(&file, "unsafe telemetry cursor file")?;
         let mut bytes = Vec::new();
         file.take(MAX_CURSOR_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
@@ -447,29 +420,13 @@ impl JournalCursor {
     /// # Errors
     /// Returns an error for unsafe, malformed, oversized, or mismatched data.
     pub fn policy_matches(&self, policy: &LogsPolicy) -> std::io::Result<Option<bool>> {
-        use std::{
-            io::Read as _,
-            os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
-        };
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(self.directory.join(POLICY_FILE))
-        {
+        use std::io::Read as _;
+        let file = match super::fs_private::open_nofollow_read(&self.directory.join(POLICY_FILE)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != nix::unistd::geteuid().as_raw()
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "unsafe telemetry policy marker",
-            ));
-        }
+        super::fs_private::check_private_file(&file, "unsafe telemetry policy marker")?;
         let mut bytes = Vec::new();
         file.take(MAX_CURSOR_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
@@ -523,7 +480,7 @@ impl JournalCursor {
         temporary
             .persist(self.directory.join(POLICY_FILE))
             .map_err(|error| error.error)?;
-        std::fs::File::open(&self.directory)?.sync_all()
+        super::fs_private::sync_dir(&self.directory)
     }
 
     /// Prepare a policy before starting a collector or exporter.
@@ -588,7 +545,7 @@ impl JournalCursor {
         temporary
             .persist(self.directory.join(CURSOR_FILE))
             .map_err(|error| error.error)?;
-        std::fs::File::open(&self.directory)?.sync_all()
+        super::fs_private::sync_dir(&self.directory)
     }
 
     /// Remove the cursor, policy marker, and abandoned cursor temporary files
@@ -629,7 +586,7 @@ impl JournalCursor {
             }
         }
         if changed {
-            std::fs::File::open(directory)?.sync_all()?;
+            super::fs_private::sync_dir(directory)?;
         }
         Ok(())
     }
@@ -663,13 +620,11 @@ impl JournalCursor {
 
 #[cfg(test)]
 mod cursor_tests {
+    use super::super::fs_private;
     use super::super::spool::{PushOutcome, Spool, SpoolScope};
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::{
-        fs,
-        os::unix::fs::{PermissionsExt as _, symlink},
-    };
+    use std::fs;
 
     fn scope(id: u128) -> SpoolScope {
         SpoolScope::new(
@@ -682,7 +637,7 @@ mod cursor_tests {
     }
     fn directory() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(dir.path());
         dir
     }
     #[test]
@@ -771,8 +726,11 @@ mod cursor_tests {
         let other = dir.path().join("other");
         fs::write(&other, b"unchanged").unwrap();
         fs::write(dir.path().join(".journal-cursor-orphan"), b"old").unwrap();
-        symlink(&other, dir.path().join(CURSOR_FILE)).unwrap();
-        assert!(cursor.load().is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, dir.path().join(CURSOR_FILE)).unwrap();
+            assert!(cursor.load().is_err());
+        }
         cursor.clear().unwrap();
         assert!(!dir.path().join(".journal-cursor-orphan").exists());
         assert_eq!(fs::read(other).unwrap(), b"unchanged");

@@ -9,7 +9,7 @@ use opentelemetry_proto::tonic::{
     resource::v1::Resource,
 };
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -52,15 +52,15 @@ pub struct HostSample {
     pub at: SystemTime,
 }
 
-/// Linux sysinfo-backed source. The first CPU observation only primes the next one.
-#[cfg(target_os = "linux")]
+/// Host sysinfo-backed source. The first CPU observation only primes the next one.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub struct SysinfoSource {
     system: sysinfo::System,
     disks: sysinfo::Disks,
     networks: sysinfo::Networks,
     cpu_observed_at: Instant,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl Default for SysinfoSource {
     fn default() -> Self {
         let mut system = sysinfo::System::new();
@@ -85,6 +85,13 @@ pub fn include_filesystem(device: &str, kind: &str, mount: &Path) -> bool {
             .iter()
             .any(|p| mount.starts_with(p))
 }
+/// Permit fixed local drives on Windows and exclude removable media or optical filesystems.
+#[must_use]
+pub fn include_windows_filesystem(mount: &str, kind: &str, removable: bool) -> bool {
+    !mount.is_empty()
+        && !removable
+        && !matches!(kind.to_ascii_uppercase().as_str(), "CDFS" | "UDF" | "")
+}
 /// Exclude loopback and common container and tunnel interfaces.
 #[must_use]
 pub fn include_network_name(name: &str) -> bool {
@@ -93,6 +100,27 @@ pub fn include_network_name(name: &str) -> bool {
             .iter()
             .any(|prefix| name.starts_with(prefix))
 }
+/// Exclude loopback, VPN tunnel, and virtual switch interfaces on Windows.
+#[must_use]
+pub fn include_windows_network_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !lower.is_empty()
+        && ![
+            "loopback",
+            "zorva",
+            "wintun",
+            "wireguard",
+            "vethernet",
+            "teredo",
+            "isatap",
+            "6to4",
+            "docker",
+            "podman",
+            "wsl",
+        ]
+        .iter()
+        .any(|token| lower.contains(token))
+}
 
 // statvfs integer widths vary by platform.
 #[cfg(target_os = "linux")]
@@ -100,7 +128,102 @@ fn to_u64<T: Into<u64>>(value: T) -> u64 {
     value.into()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl SysinfoSource {
+    fn sample_disks(&self) -> Vec<FsSample> {
+        #[cfg(target_os = "linux")]
+        {
+            self.disks
+                .list()
+                .iter()
+                .filter_map(|disk| {
+                    let device = disk.name().to_string_lossy();
+                    let kind = disk.file_system().to_string_lossy();
+                    let mount = disk.mount_point();
+                    if !include_filesystem(&device, &kind, mount) {
+                        return None;
+                    }
+                    let info = nix::sys::statvfs::statvfs(mount).ok()?;
+                    let block = to_u64(info.fragment_size());
+                    Some(FsSample {
+                        device: device.into_owned(),
+                        mount: mount.to_string_lossy().into_owned(),
+                        total: to_u64(info.blocks()).saturating_mul(block),
+                        free: to_u64(info.blocks_free()).saturating_mul(block),
+                        available: to_u64(info.blocks_available()).saturating_mul(block),
+                    })
+                })
+                .collect()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.disks
+                .list()
+                .iter()
+                .filter_map(|disk| {
+                    let mount = disk.mount_point().to_string_lossy();
+                    let kind = disk.file_system().to_string_lossy();
+                    if !include_windows_filesystem(&mount, &kind, disk.is_removable()) {
+                        return None;
+                    }
+                    let total = disk.total_space();
+                    if total == 0 {
+                        return None;
+                    }
+                    let available = disk.available_space().min(total);
+                    let device_name = disk.name().to_string_lossy();
+                    let device = if device_name.is_empty() {
+                        mount.clone().into_owned()
+                    } else {
+                        device_name.into_owned()
+                    };
+                    Some(FsSample {
+                        device,
+                        mount: mount.into_owned(),
+                        total,
+                        free: available,
+                        available,
+                    })
+                })
+                .collect()
+        }
+    }
+
+    fn sample_networks(&self) -> Vec<NetSample> {
+        #[cfg(target_os = "linux")]
+        {
+            self.networks
+                .iter()
+                .filter(|(name, _)| {
+                    include_network_name(name)
+                        && Path::new("/sys/class/net")
+                            .join(name)
+                            .join("device")
+                            .exists()
+                })
+                .map(|(name, data)| NetSample {
+                    name: name.clone(),
+                    received: data.total_received(),
+                    transmitted: data.total_transmitted(),
+                })
+                .collect()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.networks
+                .iter()
+                .filter(|(name, _)| include_windows_network_name(name))
+                .map(|(name, data)| NetSample {
+                    name: name.clone(),
+                    received: data.total_received(),
+                    transmitted: data.total_transmitted(),
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl HostSource for SysinfoSource {
     fn sample(&mut self) -> HostSample {
         let cpu_utilization =
@@ -123,44 +246,6 @@ impl HostSource for SysinfoSource {
         self.system.refresh_memory();
         self.disks.refresh(true);
         self.networks.refresh(true);
-        let disks = self
-            .disks
-            .list()
-            .iter()
-            .filter_map(|disk| {
-                let device = disk.name().to_string_lossy();
-                let kind = disk.file_system().to_string_lossy();
-                let mount = disk.mount_point();
-                if !include_filesystem(&device, &kind, mount) {
-                    return None;
-                }
-                let info = nix::sys::statvfs::statvfs(mount).ok()?;
-                let block = to_u64(info.fragment_size());
-                Some(FsSample {
-                    device: device.into_owned(),
-                    mount: mount.to_string_lossy().into_owned(),
-                    total: to_u64(info.blocks()).saturating_mul(block),
-                    free: to_u64(info.blocks_free()).saturating_mul(block),
-                    available: to_u64(info.blocks_available()).saturating_mul(block),
-                })
-            })
-            .collect();
-        let network = self
-            .networks
-            .iter()
-            .filter(|(name, _)| {
-                include_network_name(name)
-                    && Path::new("/sys/class/net")
-                        .join(name)
-                        .join("device")
-                        .exists()
-            })
-            .map(|(name, data)| NetSample {
-                name: name.clone(),
-                received: data.total_received(),
-                transmitted: data.total_transmitted(),
-            })
-            .collect();
         let load = sysinfo::System::load_average();
         HostSample {
             cpu_utilization,
@@ -168,9 +253,9 @@ impl HostSource for SysinfoSource {
             memory_used: self.system.used_memory(),
             swap_total: self.system.total_swap(),
             swap_used: self.system.used_swap(),
-            filesystems: disks,
+            filesystems: self.sample_disks(),
             load: [load.one, load.five, load.fifteen],
-            network,
+            network: self.sample_networks(),
             uptime_secs: sysinfo::System::uptime(),
             at: SystemTime::now(),
         }
@@ -539,13 +624,28 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_filesystem_and_network_filters_exclude_virtual_and_removable_entries() {
+        assert!(include_windows_filesystem(r"C:\", "NTFS", false));
+        assert!(!include_windows_filesystem(r"D:\", "NTFS", true));
+        assert!(!include_windows_filesystem(r"E:\", "CDFS", false));
+        assert!(!include_windows_filesystem("", "NTFS", false));
+
+        assert!(include_windows_network_name("Ethernet"));
+        assert!(include_windows_network_name("Wi-Fi"));
+        assert!(!include_windows_network_name("Loopback Pseudo-Interface 1"));
+        assert!(!include_windows_network_name("vEthernet (WSL)"));
+        assert!(!include_windows_network_name("zorva-wg0"));
+        assert!(!include_windows_network_name("Wintun Userspace Tunnel"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     #[expect(
         clippy::field_reassign_with_default,
         reason = "reset the observation clock after host enumeration"
     )]
-    fn linux_source_waits_for_valid_cpu_interval() {
+    fn host_source_waits_for_valid_cpu_interval() {
         let mut source = SysinfoSource::default();
         source.cpu_observed_at = Instant::now();
         assert!(source.sample().cpu_utilization.is_none());

@@ -22,7 +22,10 @@ pub(super) fn current_logs(
     if guard.device.enrollment != EnrollmentState::Enrolled
         || guard.active_bundle.is_none()
         || guard.last_sync.is_none()
-        || !matches!(guard.device.platform, Platform::Fedora | Platform::Hatos)
+        || !matches!(
+            guard.device.platform,
+            Platform::Fedora | Platform::Hatos | Platform::Windows
+        )
     {
         return None;
     }
@@ -79,9 +82,14 @@ async fn flush(
     if &policy != expected || !spool.belongs_to(&scope)? {
         return Ok(false);
     }
+    let os_type = if guard.device.platform == Platform::Windows {
+        "windows"
+    } else {
+        "linux"
+    };
     let resource = super::metrics::agent_resource(
         &guard.device.hostname,
-        "linux",
+        os_type,
         &guard.device.status.os_version,
         env!("CARGO_PKG_VERSION"),
     );
@@ -190,6 +198,7 @@ pub async fn run_journal(
     .await
 }
 
+#[cfg(target_os = "linux")]
 pub(super) async fn run_journal_observed(
     state: &ServiceState,
     spool: &Spool,
@@ -369,9 +378,9 @@ fn set_journal_error(observations: Option<&super::status::Observations>, error: 
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::fs_private;
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use std::os::unix::fs::PermissionsExt as _;
     use tokio::io::AsyncWriteExt as _;
     use zorva_core::{
         DeviceCa, POLICY_BUNDLE_SCHEMA_VERSION, PolicyBundlePayload, PolicySigningKey,
@@ -421,7 +430,7 @@ pub(super) mod tests {
             current_logs(&state, &guard).unwrap().0
         };
         let directory = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs_private::make_test_dir_private(directory.path());
         let spool = Spool::open(&directory.path().join("spool"), 1024 * 1024, &scope).unwrap();
         let cursor = JournalCursor::new(directory.path(), scope).unwrap();
         (directory, state, spool, cursor, policy)
@@ -521,6 +530,7 @@ pub(super) mod tests {
         assert!(cursor.load().unwrap().is_none());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn supervisor_restarts_from_the_committed_cursor_and_cancels() {
         let (directory, state, spool, cursor, policy) = fixture().await;
@@ -573,6 +583,7 @@ pub(super) mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancellation_stops_a_live_child_and_clears_running_status() {
         use std::sync::atomic::Ordering;
@@ -650,6 +661,7 @@ pub(super) mod tests {
         assert_eq!(supervisor.await.unwrap(), StreamExit::Cancelled);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn exited_collector_reports_error_and_restarts() {
         use std::sync::atomic::{AtomicUsize, Ordering};
