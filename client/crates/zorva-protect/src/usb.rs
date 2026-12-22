@@ -193,9 +193,27 @@ pub fn normalize_policy(
             pid.to_ascii_lowercase()
         ));
     }
+    if update.enforce && mode != "allowlist" {
+        return Err("USBGuard enforcement currently supports allowlist mode only".to_owned());
+    }
+    let confirm_snapshot_id = update
+        .confirm_snapshot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let recovery_method = update
+        .recovery_method
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     Ok(zorva_core::protection::UsbPolicyUpdate {
         mode: mode.to_owned(),
         allowlist: allowlist.into_iter().collect(),
+        enforce: update.enforce,
+        confirm_snapshot_id,
+        recovery_method,
     })
 }
 
@@ -210,9 +228,12 @@ pub fn preview_policy(
     mut devices: Vec<UsbDevice>,
 ) -> Result<zorva_core::protection::UsbPolicyPreview, String> {
     use sha2::{Digest as _, Sha256};
-    use zorva_core::protection::{UsbPolicyPreview, UsbPolicyPreviewDevice};
+    use zorva_core::protection::{UsbPolicyPreview, UsbPolicyPreviewDevice, UsbPolicyUpdate};
     const MAX_DEVICES: usize = 1024;
-    let proposal = normalize_policy(update)?;
+    let mut proposal = normalize_policy(update)?;
+    // Strip confirmation token before computing the digest so confirming with the
+    // returned snapshot_id hashes identically against a fresh scan.
+    proposal.confirm_snapshot_id = None;
     if devices.len() > MAX_DEVICES {
         return Err("too many USB devices for a complete preview".to_owned());
     }
@@ -246,13 +267,26 @@ pub fn preview_policy(
             }
         })
         .collect();
-    let bytes =
-        serde_json::to_vec(&(&proposal, &current, &devices)).map_err(|error| error.to_string())?;
+    let affected_devices: Vec<_> = devices
+        .iter()
+        .filter(|device| matches!(device.decision.as_str(), "block" | "read_only"))
+        .cloned()
+        .collect();
+    let digest_proposal = UsbPolicyUpdate {
+        mode: proposal.mode.clone(),
+        allowlist: proposal.allowlist.clone(),
+        enforce: proposal.enforce,
+        confirm_snapshot_id: None,
+        recovery_method: None,
+    };
+    let bytes = serde_json::to_vec(&(&digest_proposal, &current, &devices))
+        .map_err(|error| error.to_string())?;
     let snapshot_id = hex::encode(Sha256::digest(bytes));
     Ok(UsbPolicyPreview {
         proposal,
         current,
         devices,
+        affected_devices,
         snapshot_id,
     })
 }
@@ -410,6 +444,7 @@ mod tests {
         let proposal = UsbPolicyUpdate {
             mode: "allowlist".into(),
             allowlist: vec!["ABCD:0001".into(), "1234:5678".into()],
+            ..Default::default()
         };
         let mut first = device("1234", "5678", Some("00"));
         first.location = "1-1".into();
@@ -420,6 +455,7 @@ mod tests {
         let reordered = UsbPolicyUpdate {
             mode: "allowlist".into(),
             allowlist: vec!["1234:5678".into(), "abcd:0001".into()],
+            ..Default::default()
         };
         assert_eq!(
             preview,
@@ -427,6 +463,8 @@ mod tests {
         );
         assert_eq!(preview.devices[0].decision, "allow");
         assert_eq!(preview.devices[1].decision, "block");
+        assert_eq!(preview.affected_devices.len(), 1);
+        assert_eq!(preview.affected_devices[0].location, "1-2");
         assert_eq!(proposal.allowlist[0], "ABCD:0001");
         second.serial = Some("changed".into());
         assert_ne!(
@@ -448,6 +486,7 @@ mod tests {
         let proposal = UsbPolicyUpdate {
             mode: "read_only".into(),
             allowlist: vec![],
+            ..Default::default()
         };
         let partial = device("1234", "5678", Some("00"));
         let preview = super::preview_policy(&proposal, None, vec![partial.clone()]).unwrap();
@@ -457,7 +496,8 @@ mod tests {
             super::preview_policy(
                 &UsbPolicyUpdate {
                     mode: "invalid".into(),
-                    allowlist: vec![]
+                    allowlist: vec![],
+                    ..Default::default()
                 },
                 None,
                 vec![]

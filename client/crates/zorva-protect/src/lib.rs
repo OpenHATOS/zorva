@@ -16,6 +16,7 @@ pub mod recovery;
 pub mod scanner;
 pub mod store;
 pub mod usb;
+pub mod usbguard;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -273,6 +274,8 @@ pub enum ServiceError {
     Forbidden(String),
     /// Requested resource does not exist.
     NotFound(String),
+    /// Request conflicts with current device snapshot or external `USBGuard` ownership.
+    Conflict(String),
     /// Internal I/O or database failure.
     Internal(String),
 }
@@ -283,6 +286,7 @@ impl IntoResponse for ServiceError {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad Request", msg),
             Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "Forbidden", msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "Not Found", msg),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, "Conflict", msg),
             Self::Internal(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal Server Error",
@@ -331,6 +335,9 @@ pub struct ServiceState {
     online_feeds_enabled: bool,
     usb_policy: watch::Sender<Option<zorva_core::protection::UsbPolicyStatus>>,
     usb_policy_update_lock: Arc<tokio::sync::Mutex<()>>,
+    usbguard_controller: usbguard::UsbGuardController,
+    usbguard_backend: Arc<dyn usbguard::UsbGuardBackend>,
+    usb_sysfs_root: PathBuf,
     #[cfg(feature = "standalone")]
     api_client: Option<ApiClient>,
     api_url: Option<String>,
@@ -433,10 +440,38 @@ impl ServiceState {
         Self::build(config, store, quarantine_dir)
     }
 
+    /// Creates state backed by an explicit store and `USBGuard` backend (for integration tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if database or initial policy loading fails.
+    pub fn with_store_and_usbguard(
+        config: &ServiceConfig,
+        store: Store,
+        usbguard_backend: Arc<dyn usbguard::UsbGuardBackend>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let quarantine_dir = config.data_dir.join("quarantine");
+        Self::build_with_usbguard(config, store, quarantine_dir, usbguard_backend)
+    }
+
     fn build(
         config: &ServiceConfig,
         store: Store,
         quarantine_dir: PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::build_with_usbguard(
+            config,
+            store,
+            quarantine_dir,
+            Arc::new(usbguard::SystemUsbGuardBackend::default()),
+        )
+    }
+
+    fn build_with_usbguard(
+        config: &ServiceConfig,
+        store: Store,
+        quarantine_dir: PathBuf,
+        usbguard_backend: Arc<dyn usbguard::UsbGuardBackend>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let hostname = config
             .hostname
@@ -498,7 +533,8 @@ impl ServiceState {
             ..EngineHealth::default()
         };
 
-        let (usb_policy, _) = watch::channel(initial_usb_policy(config, &store)?);
+        let (usbguard_controller, usbguard_backend, usb_policy) =
+            init_usbguard_state(config, &store, usbguard_backend)?;
 
         Ok(Self {
             inner: Arc::new(RwLock::new(InnerState {
@@ -532,10 +568,46 @@ impl ServiceState {
             online_feeds_enabled: config.enable_online_feeds,
             usb_policy,
             usb_policy_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            usbguard_controller,
+            usbguard_backend,
+            usb_sysfs_root: PathBuf::from("/sys/bus/usb/devices"),
             #[cfg(feature = "standalone")]
             api_client: None,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
         })
+    }
+
+    /// Overrides the `USBGuard` backend (for deterministic integration tests).
+    #[must_use]
+    pub fn with_usbguard_backend(mut self, backend: Arc<dyn usbguard::UsbGuardBackend>) -> Self {
+        self.usbguard_backend = backend;
+        // Reconcile any persisted enforcing policy against the supplied backend.
+        if let Ok(Some(saved)) = self.store.load_usb_policy()
+            && saved.enforce
+            && let Ok(normalized) = crate::usb::normalize_policy(&saved)
+        {
+            let outcome = self
+                .usbguard_controller
+                .reconcile_startup(self.usbguard_backend.as_ref());
+            let status = zorva_core::protection::UsbPolicyStatus {
+                mode: normalized.mode,
+                valid_mode: true,
+                allowlist: normalized.allowlist,
+                enforcement_active: outcome.active,
+                enforcement_requested: true,
+                enforcement_state: outcome.state,
+                enforcement_note: outcome.note,
+            };
+            self.usb_policy.send_replace(Some(status));
+        }
+        self
+    }
+
+    /// Overrides the sysfs USB root directory (for deterministic integration tests).
+    #[must_use]
+    pub fn with_usb_sysfs_root(mut self, root: PathBuf) -> Self {
+        self.usb_sysfs_root = root;
+        self
     }
 
     /// Authorizes a privileged [`PolkitAction`] for the incoming connection's peer credentials.
@@ -580,28 +652,49 @@ impl ServiceState {
         }
     }
 
-    /// Persists and applies a validated USB reporting policy.
+    /// Updates local USB policy reporting or opt-in `USBGuard` allowlist enforcement.
     ///
     /// The caller must authorize the requesting local administrator before
     /// calling this method.
     ///
     /// # Errors
     ///
-    /// Returns an error if validation or persistence fails.
+    /// Returns an error if validation, preview confirmation, or persistence fails.
     pub async fn update_usb_policy(
         &self,
         update: zorva_core::protection::UsbPolicyUpdate,
     ) -> Result<zorva_core::protection::UsbPolicyStatus, ServiceError> {
+        use zorva_core::protection::{UsbPolicyStatus, UsbPolicyUpdate};
         let update = crate::usb::normalize_policy(&update).map_err(ServiceError::BadRequest)?;
         let _guard = self.usb_policy_update_lock.lock().await;
+
+        let (
+            enforcement_active,
+            enforcement_requested,
+            enforcement_state,
+            enforcement_note,
+            persist_enforce,
+        ) = self.apply_usb_enforcement_transition(&update).await?;
+
+        let stored = UsbPolicyUpdate {
+            mode: update.mode.clone(),
+            allowlist: update.allowlist.clone(),
+            enforce: persist_enforce,
+            confirm_snapshot_id: None,
+            recovery_method: update.recovery_method,
+        };
         self.store
-            .save_usb_policy(&update)
+            .save_usb_policy(&stored)
             .map_err(|error| ServiceError::Internal(error.to_string()))?;
-        let status = zorva_core::protection::UsbPolicyStatus {
+
+        let status = UsbPolicyStatus {
             mode: update.mode,
             valid_mode: true,
             allowlist: update.allowlist,
-            enforcement_active: false,
+            enforcement_active,
+            enforcement_requested,
+            enforcement_state,
+            enforcement_note,
         };
         let changed = { self.usb_policy.borrow().as_ref() != Some(&status) };
         if changed {
@@ -610,7 +703,147 @@ impl ServiceState {
         Ok(status)
     }
 
-    /// Previews local USB reporting decisions without changing policy.
+    async fn apply_usb_enforcement_transition(
+        &self,
+        update: &zorva_core::protection::UsbPolicyUpdate,
+    ) -> Result<
+        (
+            bool,
+            bool,
+            zorva_core::protection::UsbEnforcementState,
+            Option<String>,
+            bool,
+        ),
+        ServiceError,
+    > {
+        use zorva_core::protection::UsbEnforcementState;
+        if update.enforce {
+            let confirm_id = update.confirm_snapshot_id.as_deref().ok_or_else(|| {
+                ServiceError::Conflict(
+                    "enforcing USB policy requires a preview snapshot confirmation".to_owned(),
+                )
+            })?;
+            let current = self.usb_policy.borrow().clone();
+            let root = self.usb_sysfs_root.clone();
+            let proposal_for_preview = update.clone();
+            let fresh_preview = tokio::task::spawn_blocking(move || {
+                let devices = crate::usb::scan_sysfs(&root).map_err(|error| {
+                    ServiceError::Internal(format!("USB device scan failed: {error}"))
+                })?;
+                crate::usb::preview_policy(&proposal_for_preview, current, devices)
+                    .map_err(ServiceError::BadRequest)
+            })
+            .await
+            .map_err(|error| {
+                ServiceError::Internal(format!("USB preview task failed: {error}"))
+            })??;
+            if fresh_preview.snapshot_id != confirm_id {
+                return Err(ServiceError::Conflict(
+                    "USB devices or policy changed since preview; run preview again before confirming".to_owned(),
+                ));
+            }
+            if !fresh_preview.affected_devices.is_empty() && update.recovery_method.is_none() {
+                return Err(ServiceError::BadRequest(
+                    "specify a recovery_method (such as ssh, serial, or local-console) when connected USB devices would be blocked".to_owned(),
+                ));
+            }
+            let controller = self.usbguard_controller.clone();
+            let backend = Arc::clone(&self.usbguard_backend);
+            let allowlist = update.allowlist.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                controller.apply_allowlist(backend.as_ref(), &allowlist)
+            })
+            .await
+            .map_err(|error| {
+                ServiceError::Internal(format!("USBGuard apply task failed: {error}"))
+            })?;
+            let persist = outcome.state != UsbEnforcementState::Conflict;
+            return Ok((outcome.active, true, outcome.state, outcome.note, persist));
+        }
+
+        let was_enforcing = self
+            .usb_policy
+            .borrow()
+            .as_ref()
+            .is_some_and(|status| status.enforcement_requested || status.enforcement_active);
+        if !was_enforcing {
+            return Ok((false, false, UsbEnforcementState::Inactive, None, false));
+        }
+        let controller = self.usbguard_controller.clone();
+        let backend = Arc::clone(&self.usbguard_backend);
+        let recovery = tokio::task::spawn_blocking(move || controller.recover(backend.as_ref()))
+            .await
+            .map_err(|error| {
+                ServiceError::Internal(format!("USBGuard recovery task failed: {error}"))
+            })?;
+        if recovery.conflict {
+            Ok((
+                false,
+                false,
+                UsbEnforcementState::Conflict,
+                Some(recovery.message),
+                false,
+            ))
+        } else if !recovery.restored {
+            Ok((
+                false,
+                false,
+                UsbEnforcementState::Degraded,
+                Some(recovery.message),
+                false,
+            ))
+        } else {
+            Ok((false, false, UsbEnforcementState::Inactive, None, false))
+        }
+    }
+
+    /// Safely restores Zorva's recorded `USBGuard` state without touching foreign rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if persistence or the background recovery worker fails.
+    pub async fn recover_usb_policy(
+        &self,
+    ) -> Result<zorva_core::protection::UsbPolicyRecoveryResult, ServiceError> {
+        let _guard = self.usb_policy_update_lock.lock().await;
+        let controller = self.usbguard_controller.clone();
+        let backend = Arc::clone(&self.usbguard_backend);
+        let result = tokio::task::spawn_blocking(move || controller.recover(backend.as_ref()))
+            .await
+            .map_err(|error| {
+                ServiceError::Internal(format!("USBGuard recovery task failed: {error}"))
+            })?;
+        let current_status = self.usb_policy.borrow().clone();
+        if result.restored
+            && let Some(mut status) = current_status
+        {
+            status.enforcement_active = false;
+            status.enforcement_requested = false;
+            status.enforcement_state = result.enforcement_state;
+            status.enforcement_note = None;
+            let stored = zorva_core::protection::UsbPolicyUpdate {
+                mode: status.mode.clone(),
+                allowlist: status.allowlist.clone(),
+                enforce: false,
+                confirm_snapshot_id: None,
+                recovery_method: None,
+            };
+            self.store
+                .save_usb_policy(&stored)
+                .map_err(|error| ServiceError::Internal(error.to_string()))?;
+            self.usb_policy.send_replace(Some(status));
+        } else if result.conflict
+            && let Some(mut status) = current_status
+        {
+            status.enforcement_active = false;
+            status.enforcement_state = zorva_core::protection::UsbEnforcementState::Conflict;
+            status.enforcement_note = Some(result.message.clone());
+            self.usb_policy.send_replace(Some(status));
+        }
+        Ok(result)
+    }
+
+    /// Previews local USB reporting or enforcement decisions without changing policy.
     ///
     /// # Errors
     ///
@@ -620,11 +853,11 @@ impl ServiceState {
         update: zorva_core::protection::UsbPolicyUpdate,
     ) -> Result<zorva_core::protection::UsbPolicyPreview, ServiceError> {
         let current = self.usb_policy.borrow().clone();
+        let root = self.usb_sysfs_root.clone();
         tokio::task::spawn_blocking(move || {
-            let devices = crate::usb::scan_sysfs(std::path::Path::new("/sys/bus/usb/devices"))
-                .map_err(|error| {
-                    ServiceError::Internal(format!("USB device scan failed: {error}"))
-                })?;
+            let devices = crate::usb::scan_sysfs(&root).map_err(|error| {
+                ServiceError::Internal(format!("USB device scan failed: {error}"))
+            })?;
             crate::usb::preview_policy(&update, current, devices).map_err(ServiceError::BadRequest)
         })
         .await
@@ -1009,6 +1242,7 @@ fn protection_routes() -> Router<ServiceState> {
         .route("/rules", post(post_rule))
         .route("/usb-policy", post(post_usb_policy))
         .route("/usb-policy/preview", post(post_usb_policy_preview))
+        .route("/usb-policy/recover", post(post_usb_policy_recover))
         .route("/rules/{id}", delete(delete_rule))
         .route("/feeds/update", post(post_feeds_update))
         .route("/feeds/bundle", post(post_feed_bundle))
@@ -1028,29 +1262,69 @@ async fn get_status(State(state): State<ServiceState>) -> Json<ServiceStatus> {
     Json(state.status().await)
 }
 
+type UsbGuardInitState = (
+    usbguard::UsbGuardController,
+    Arc<dyn usbguard::UsbGuardBackend>,
+    watch::Sender<Option<zorva_core::protection::UsbPolicyStatus>>,
+);
+
+fn init_usbguard_state(
+    config: &ServiceConfig,
+    store: &Store,
+    backend: Arc<dyn usbguard::UsbGuardBackend>,
+) -> Result<UsbGuardInitState, Box<dyn std::error::Error>> {
+    let controller = usbguard::UsbGuardController::new(config.data_dir.join("usbguard"));
+    let (usb_policy, _) = watch::channel(initial_usb_policy(
+        config,
+        store,
+        &controller,
+        backend.as_ref(),
+    )?);
+    Ok((controller, backend, usb_policy))
+}
+
 fn initial_usb_policy(
     config: &ServiceConfig,
     store: &Store,
+    usbguard_controller: &usbguard::UsbGuardController,
+    usbguard_backend: &dyn usbguard::UsbGuardBackend,
 ) -> Result<Option<zorva_core::protection::UsbPolicyStatus>, Box<dyn std::error::Error>> {
+    use zorva_core::protection::{UsbEnforcementState, UsbPolicyStatus};
     if let Some(saved) = store.load_usb_policy()? {
         let saved = crate::usb::normalize_policy(&saved).map_err(std::io::Error::other)?;
-        Ok(Some(zorva_core::protection::UsbPolicyStatus {
-            mode: saved.mode,
-            valid_mode: true,
-            allowlist: saved.allowlist,
-            enforcement_active: false,
-        }))
-    } else {
-        Ok(config
-            .usb_mode
-            .as_ref()
-            .map(|mode| zorva_core::protection::UsbPolicyStatus {
-                mode: mode.clone(),
-                valid_mode: mode.trim().eq_ignore_ascii_case("off")
-                    || crate::usb::UsbMode::parse(mode).is_some(),
-                allowlist: config.usb_allowlist.clone(),
-                enforcement_active: false,
+        if saved.enforce {
+            let outcome = usbguard_controller.reconcile_startup(usbguard_backend);
+            Ok(Some(UsbPolicyStatus {
+                mode: saved.mode,
+                valid_mode: true,
+                allowlist: saved.allowlist,
+                enforcement_active: outcome.active,
+                enforcement_requested: true,
+                enforcement_state: outcome.state,
+                enforcement_note: outcome.note,
             }))
+        } else {
+            Ok(Some(UsbPolicyStatus {
+                mode: saved.mode,
+                valid_mode: true,
+                allowlist: saved.allowlist,
+                enforcement_active: false,
+                enforcement_requested: false,
+                enforcement_state: UsbEnforcementState::Inactive,
+                enforcement_note: None,
+            }))
+        }
+    } else {
+        Ok(config.usb_mode.as_ref().map(|mode| UsbPolicyStatus {
+            mode: mode.clone(),
+            valid_mode: mode.trim().eq_ignore_ascii_case("off")
+                || crate::usb::UsbMode::parse(mode).is_some(),
+            allowlist: config.usb_allowlist.clone(),
+            enforcement_active: false,
+            enforcement_requested: false,
+            enforcement_state: UsbEnforcementState::Inactive,
+            enforcement_note: None,
+        }))
     }
 }
 
@@ -1080,6 +1354,19 @@ async fn post_usb_policy_preview(
     }
     state.authorize(PolkitAction::ManagePolicy, creds).await?;
     state.preview_usb_policy(update).await.map(Json)
+}
+
+async fn post_usb_policy_recover(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+) -> Result<Json<zorva_core::protection::UsbPolicyRecoveryResult>, ServiceError> {
+    if creds.is_none() {
+        return Err(ServiceError::Forbidden(
+            "USB policy recovery requires a Unix socket connection".to_owned(),
+        ));
+    }
+    state.authorize(PolkitAction::ManagePolicy, creds).await?;
+    state.recover_usb_policy().await.map(Json)
 }
 
 #[cfg(feature = "standalone")]
@@ -2129,6 +2416,7 @@ mod tests {
             .update_usb_policy(zorva_core::protection::UsbPolicyUpdate {
                 mode: "allowlist".into(),
                 allowlist: vec!["abcd:1234".into()],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2137,12 +2425,141 @@ mod tests {
             .update_usb_policy(zorva_core::protection::UsbPolicyUpdate {
                 mode: "off".into(),
                 allowlist: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
         assert_eq!(disabled.mode, "off");
         assert!(disabled.summary().contains("USB reporting is disabled"));
         assert!(changes.has_changed().unwrap());
+    }
+
+    #[derive(Debug)]
+    struct MemUsbGuard {
+        path: PathBuf,
+        file: std::sync::Mutex<Option<String>>,
+        live: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::usbguard::UsbGuardBackend for MemUsbGuard {
+        fn rules_path(&self) -> &Path {
+            &self.path
+        }
+        fn is_available(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_rules_file(&self) -> Result<Option<String>, String> {
+            Ok(self.file.lock().unwrap().clone())
+        }
+        fn write_rules_file(&self, content: &str) -> Result<(), String> {
+            *self.file.lock().unwrap() = Some(content.to_owned());
+            Ok(())
+        }
+        fn reload_daemon(&self) -> Result<(), String> {
+            let text = self.file.lock().unwrap().clone().unwrap_or_default();
+            *self.live.lock().unwrap() = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_owned)
+                .collect();
+            Ok(())
+        }
+        fn list_live_rules(&self) -> Result<Vec<String>, String> {
+            Ok(self.live.lock().unwrap().clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn enforcing_usb_policy_requires_fresh_preview_and_supports_safe_recovery() {
+        use std::sync::Mutex;
+        use zorva_core::protection::{UsbEnforcementState, UsbPolicyUpdate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path().join("sysfs");
+        let dev = sysfs.join("1-1");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("idVendor"), "058f").unwrap();
+        std::fs::write(dev.join("idProduct"), "6387").unwrap();
+
+        let backend = Arc::new(MemUsbGuard {
+            path: dir.path().join("rules.conf"),
+            file: Mutex::new(None),
+            live: Mutex::new(Vec::new()),
+        });
+        let config = test_config(dir.path().to_path_buf());
+        let store = Store::open_in_memory().unwrap();
+        let state = ServiceState::with_store(&config, store.clone())
+            .unwrap()
+            .with_usbguard_backend(backend.clone())
+            .with_usb_sysfs_root(sysfs.clone());
+
+        let proposal = UsbPolicyUpdate {
+            mode: "allowlist".into(),
+            allowlist: vec!["1d6b:0002".into()],
+            enforce: true,
+            confirm_snapshot_id: None,
+            recovery_method: Some("ssh".into()),
+        };
+
+        // 1. Missing snapshot confirmation is rejected (RFC-0005-R2).
+        assert!(matches!(
+            state.update_usb_policy(proposal.clone()).await,
+            Err(ServiceError::Conflict(_))
+        ));
+
+        // 2. Preview highlights the affected device that would be blocked (RFC-0005-R7).
+        let preview = state.preview_usb_policy(proposal.clone()).await.unwrap();
+        assert_eq!(preview.affected_devices.len(), 1);
+        assert_eq!(preview.affected_devices[0].vid, "058f");
+
+        // 3. Stale snapshot (after a new device plugs in) is rejected with Conflict.
+        let dev2 = sysfs.join("1-2");
+        std::fs::create_dir_all(&dev2).unwrap();
+        std::fs::write(dev2.join("idVendor"), "1234").unwrap();
+        std::fs::write(dev2.join("idProduct"), "5678").unwrap();
+        let stale_confirm = UsbPolicyUpdate {
+            confirm_snapshot_id: Some(preview.snapshot_id),
+            ..proposal.clone()
+        };
+        assert!(matches!(
+            state.update_usb_policy(stale_confirm).await,
+            Err(ServiceError::Conflict(_))
+        ));
+
+        // 4. Fresh preview + confirmation applies and verifies USBGuard rules (RFC-0005-R3).
+        let fresh = state.preview_usb_policy(proposal.clone()).await.unwrap();
+        let confirmed = UsbPolicyUpdate {
+            confirm_snapshot_id: Some(fresh.snapshot_id),
+            ..proposal
+        };
+        let status = state.update_usb_policy(confirmed).await.unwrap();
+        assert!(status.enforcement_active);
+        assert_eq!(status.enforcement_state, UsbEnforcementState::Active);
+
+        // 5. Offline restart reconciles the confirmed policy and stays Active (RFC-0005-R8).
+        let restarted = ServiceState::with_store_and_usbguard(&config, store, backend.clone())
+            .unwrap()
+            .with_usb_sysfs_root(sysfs);
+        let restarted_status = restarted.status().await.usb_policy.unwrap();
+        assert!(restarted_status.enforcement_active);
+        assert_eq!(
+            restarted_status.enforcement_state,
+            UsbEnforcementState::Active
+        );
+
+        // 6. Safe recovery restores prior state and clears enforcement (RFC-0005-R10).
+        let recovered = restarted.recover_usb_policy().await.unwrap();
+        assert!(recovered.restored);
+        assert!(!recovered.conflict);
+        assert!(
+            !restarted
+                .status()
+                .await
+                .usb_policy
+                .unwrap()
+                .enforcement_active
+        );
     }
 
     fn test_config(data_dir: PathBuf) -> ServiceConfig {

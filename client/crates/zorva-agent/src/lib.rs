@@ -1405,6 +1405,7 @@ pub fn build_router(state: ServiceState) -> Router {
         .route("/v1/telemetry/metrics", get(get_local_telemetry_metrics))
         .route("/v1/usb-policy", post(update_usb_policy))
         .route("/v1/usb-policy/preview", post(preview_usb_policy))
+        .route("/v1/usb-policy/recover", post(recover_usb_policy))
         .route("/v1/mesh/status", get(get_mesh_status))
         .route("/v1/mesh/certs", post(mesh_runtime::issue_certificate))
         .route("/v1/cert/status", get(get_device_certificate_status))
@@ -2684,6 +2685,41 @@ async fn preview_usb_policy(
         .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
     protection
         .preview_usb_policy(update)
+        .await
+        .map(Json)
+        .map_err(IntoResponse::into_response)
+}
+
+async fn recover_usb_policy(
+    State(state): State<ServiceState>,
+    peer: Option<Extension<ConnectInfo<PeerConnectInfo>>>,
+) -> Result<Json<zorva_core::protection::UsbPolicyRecoveryResult>, axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    if peer
+        .as_ref()
+        .is_none_or(|Extension(ConnectInfo(info))| info.peer.is_none())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ProblemDetails::new(
+                "https://openhatos.org/problems/forbidden",
+                "Forbidden",
+                StatusCode::FORBIDDEN.as_u16(),
+                "USB policy recovery requires a Unix socket connection.",
+            )),
+        )
+            .into_response());
+    }
+    authorize_mutation(&state, peer, PolkitAction::ManageUsbPolicy)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let protection = state
+        .protection
+        .as_ref()
+        .filter(|_| cfg!(target_os = "linux"))
+        .ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+    protection
+        .recover_usb_policy()
         .await
         .map(Json)
         .map_err(IntoResponse::into_response)
