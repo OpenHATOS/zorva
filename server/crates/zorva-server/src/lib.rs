@@ -30,6 +30,7 @@ mod packs;
 mod protection_events;
 pub mod rbac;
 mod reports;
+mod shutdown;
 mod telemetry;
 pub mod tenancy;
 mod tls;
@@ -1630,16 +1631,15 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     if let Some(tls_config) = tls_config {
         let listener = tls::TlsListener::new(listener, tls_config);
-        axum::serve(
+        let server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<tls::TlsPeer>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .with_graceful_shutdown(shutdown_signal());
+        shutdown::with_limit(server.into_future(), shutdown_signal(), shutdown::LIMIT).await?;
     } else {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
+        let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+        shutdown::with_limit(server.into_future(), shutdown_signal(), shutdown::LIMIT).await?;
     }
     Ok(())
 }
