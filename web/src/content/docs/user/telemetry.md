@@ -28,7 +28,7 @@ exclude specified system units. The agent does not send its own service logs.
 When user session logs are off, the agent omits records from user sessions,
 even if the process has a system user ID. It also omits records without a
 user ID unless they come from the kernel.
-The agent truncates each log message to 8 KiB. It drops entries whose JSON
+The agent truncates each log message to 8 KiB. It drops an entry if its JSON
 representation is more than 1 MiB.
 
 A log policy does not show that the collector is active. Check the reported
