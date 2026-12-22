@@ -116,7 +116,7 @@ fn verify_image_succeeds_and_sets_read_only_modes() {
         "vmlinux",
         "static-rootfs.ext4",
     ] {
-        assert_eq!(mode(&dir.join(name)), 0o400, "{name}");
+        assert_eq!(mode(&dir.join(name)), 0o444, "{name}");
     }
 }
 
@@ -239,7 +239,7 @@ async fn image_store_loads_a_local_verified_image() {
     .unwrap();
     let verified = store.load_verified().await.unwrap();
     assert_eq!(verified.version, "2026-12-18");
-    assert_eq!(mode(&dir.join("vmlinux")), 0o400);
+    assert_eq!(mode(&dir.join("vmlinux")), 0o444);
 }
 
 #[test]

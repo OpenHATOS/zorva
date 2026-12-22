@@ -108,7 +108,7 @@ files into `images.dir`.
 
 A public key file holds 32 raw Ed25519 public key bytes, or their standard
 Base64 form with optional whitespace and comment lines. The verifier sets
-verified manifest, signature, kernel and rootfs files to mode `0400`.
+verified manifest, signature, kernel and rootfs files to mode `0444`.
 
 ## Local verification check
 

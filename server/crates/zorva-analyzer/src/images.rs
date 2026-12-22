@@ -134,7 +134,8 @@ pub struct VerifiedImage {
 /// The function checks the manifest signature over the exact manifest bytes
 /// before it parses the manifest, rejects symlinks and path separators, checks
 /// the SHA-256 of the kernel and rootfs, and sets the verified files to mode
-/// `0400`.
+/// `0444`. The images are public, and the unprivileged VM monitors must read
+/// them.
 ///
 /// # Errors
 ///
@@ -178,7 +179,7 @@ pub fn verify_image(dir: &Path, public_key: &[u8]) -> Result<VerifiedImage, Imag
     }
 
     for path in [&manifest_path, &signature_path, &kernel_path, &rootfs_path] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o400))
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444))
             .map_err(|error| image_io(path, error))?;
     }
 

@@ -14,6 +14,11 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/zorva-analyzer/config.toml";
 /// Default state directory of the analyzer service.
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/zorva-analyzer";
 
+/// Default first UID and GID for the VM monitor processes. The range is above
+/// the system and `systemd` users and below the usual subordinate IDs.
+pub const DEFAULT_UID_BASE: u32 = 90_000;
+const MIN_UID_BASE: u32 = 1000;
+
 /// Configuration error.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -85,6 +90,9 @@ pub struct SandboxConfig {
     pub vm_vcpus: u32,
     /// Time limit of each analysis run in seconds.
     pub run_time_limit_secs: u64,
+    /// First UID and GID for the VM monitor processes. Each parallel run uses
+    /// its own UID and GID.
+    pub uid_base: u32,
     /// Accept the SMT side-channel risk for dynamic runs.
     pub accept_smt_risk: bool,
     /// Optional path to the Firecracker binary.
@@ -144,6 +152,7 @@ struct RawSandbox {
     vm_memory_mib: u32,
     vm_vcpus: u32,
     run_time_limit_secs: u64,
+    uid_base: u32,
     accept_smt_risk: bool,
     firecracker_path: Option<PathBuf>,
     jailer_path: Option<PathBuf>,
@@ -158,6 +167,7 @@ impl Default for RawSandbox {
             vm_memory_mib: 1024,
             vm_vcpus: 2,
             run_time_limit_secs: 180,
+            uid_base: DEFAULT_UID_BASE,
             accept_smt_risk: false,
             firecracker_path: None,
             jailer_path: None,
@@ -269,6 +279,11 @@ fn resolve_sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
             "sandbox.run_time_limit_secs must be greater than zero".to_owned(),
         ));
     }
+    if raw.uid_base < MIN_UID_BASE || raw.uid_base.checked_add(raw.max_parallel_runs).is_none() {
+        return Err(ConfigError::Invalid(format!(
+            "sandbox.uid_base must be at least {MIN_UID_BASE} and leave room for all parallel runs"
+        )));
+    }
     if let Some(cpus) = &raw.cpus
         && cpus.trim().is_empty()
     {
@@ -283,6 +298,7 @@ fn resolve_sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
         vm_memory_mib: raw.vm_memory_mib,
         vm_vcpus: raw.vm_vcpus,
         run_time_limit_secs: raw.run_time_limit_secs,
+        uid_base: raw.uid_base,
         accept_smt_risk: raw.accept_smt_risk,
         firecracker_path: raw.firecracker_path,
         jailer_path: raw.jailer_path,
@@ -421,6 +437,7 @@ mod tests {
         assert_eq!(config.sandbox.vm_memory_mib, 1024);
         assert_eq!(config.sandbox.vm_vcpus, 2);
         assert_eq!(config.sandbox.run_time_limit_secs, 180);
+        assert_eq!(config.sandbox.uid_base, 90_000);
         assert!(!config.sandbox.accept_smt_risk);
         assert_eq!(config.sandbox.firecracker_path, None);
         assert_eq!(config.sandbox.jailer_path, None);
@@ -560,6 +577,14 @@ mod tests {
             (
                 "[server]\nurl = \"https://zorva.example.org\"\n[sandbox]\ncpus = \"  \"\n",
                 "sandbox.cpus",
+            ),
+            (
+                "[server]\nurl = \"https://zorva.example.org\"\n[sandbox]\nuid_base = 0\n",
+                "uid_base",
+            ),
+            (
+                "[server]\nurl = \"https://zorva.example.org\"\n[sandbox]\nuid_base = 4294967295\n",
+                "uid_base",
             ),
             (
                 "[server]\nurl = \"https://zorva.example.org\"\n[signatures]\nupdate_hours = 0\n",
