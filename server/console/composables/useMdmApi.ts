@@ -30,9 +30,11 @@ import type {
   InsuranceQuestionResult,
   MeshCertResponse,
   MeshNodeConfig,
+  OidcIdentityView,
   PackageInventory,
   PasskeyAssertionRequest,
   PasskeyChallengeResponse,
+  PendingOidcLinkView,
   PrivateResource,
   ProtectionEvent,
   RolloutRing,
@@ -443,6 +445,42 @@ export function useMdmApi() {
     return apiFetch<MeshCertResponse[]>('/api/v1/mesh/certs')
   }
 
+  async function startOidcLink(): Promise<{ authorize_url: string; state: string }> {
+    return apiFetch('/api/v1/auth/oidc/link/start', { method: 'POST' })
+  }
+
+  async function listPendingOidcLinks(): Promise<PendingOidcLinkView[]> {
+    return apiFetch('/api/v1/auth/oidc/link/pending')
+  }
+
+  async function createOidcLinkChallenge(linkId: string): Promise<PasskeyChallengeResponse> {
+    return apiFetch('/api/v1/auth/oidc/link/challenge', {
+      method: 'POST',
+      body: { link_id: linkId },
+    })
+  }
+
+  async function confirmOidcLink(
+    linkId: string,
+    assertion: PasskeyAssertionRequest,
+  ): Promise<OidcIdentityView> {
+    return apiFetch('/api/v1/auth/oidc/link/confirm', {
+      method: 'POST',
+      body: { link_id: linkId, assertion },
+    })
+  }
+
+  async function listOidcIdentities(): Promise<OidcIdentityView[]> {
+    return apiFetch('/api/v1/auth/oidc/identities')
+  }
+
+  async function unlinkOidcIdentity(issuer: string, subject: string): Promise<void> {
+    await apiFetch('/api/v1/auth/oidc/identities', {
+      method: 'DELETE',
+      body: { issuer, subject },
+    })
+  }
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -456,6 +494,12 @@ export function useMdmApi() {
     startPasskeyLogin,
     finishPasskeyLogin,
     startOidcLogin,
+    startOidcLink,
+    listPendingOidcLinks,
+    createOidcLinkChallenge,
+    confirmOidcLink,
+    listOidcIdentities,
+    unlinkOidcIdentity,
     logout,
     listDevices,
     getDevice,

@@ -398,6 +398,21 @@ export interface TenantListResponse {
   tenants: TenantMembershipSummary[]
 }
 
+export interface PendingOidcLinkView {
+  link_id: string
+  issuer: string
+  subject: string
+  email?: string | null
+  expires_at: string
+}
+
+export interface OidcIdentityView {
+  issuer: string
+  subject: string
+  email_at_link?: string | null
+  created_at: string
+}
+
 export interface BootstrapCompleteRequest {
   token: string
   email: string
