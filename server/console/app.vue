@@ -18,6 +18,9 @@
         <span v-if="apiBase" class="api-badge">API: {{ apiBase }}</span>
       </div>
     </header>
+    <p v-if="tenantSwitchError" class="tenant-error" role="alert">
+      {{ tenantSwitchError }}
+    </p>
     <main class="content">
       <NuxtPage />
     </main>
@@ -26,13 +29,21 @@
 
 <script setup lang="ts">
 const { baseUrl: apiBase, tenants, activeTenantId, selectTenant } = useMdmApi()
+const tenantSwitchError = ref<string | null>(null)
 
 async function onTenantChange(event: Event) {
   const target = event.target as HTMLSelectElement | null
   if (!target?.value) return
-  await selectTenant(target.value)
-  if (import.meta.client) {
-    window.location.reload()
+  tenantSwitchError.value = null
+  try {
+    await selectTenant(target.value)
+    if (import.meta.client) {
+      window.location.reload()
+    }
+  } catch (error) {
+    target.value = activeTenantId.value ?? ''
+    tenantSwitchError.value =
+      error instanceof Error ? error.message : 'Unable to switch active organization.'
   }
 }
 </script>

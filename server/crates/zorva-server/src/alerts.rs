@@ -571,7 +571,15 @@ pub(crate) async fn dispatch_alert_detailed(
                     .alert_delivery_tenants
                     .insert(delivery_id.clone(), target_tenant);
                 let excess = guard.alerts.deliveries.len().saturating_sub(1000);
-                guard.alerts.deliveries.drain(..excess);
+                let removed_ids: Vec<String> = guard
+                    .alerts
+                    .deliveries
+                    .drain(..excess)
+                    .map(|rec| rec.delivery_id)
+                    .collect();
+                for removed_id in removed_ids {
+                    guard.tenancy.alert_delivery_tenants.remove(&removed_id);
+                }
             }
             DeviceStore::Postgres(pool) => {
                 let event_kind = serde_json::to_value(payload.event_kind)

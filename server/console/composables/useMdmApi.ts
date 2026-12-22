@@ -92,6 +92,15 @@ export function useMdmApi() {
     const headers: Record<string, string> = {
       ...(init.headers as Record<string, string> | undefined),
     }
+    if (
+      activeTenantId.value
+      && path !== '/api/v1/auth/me'
+      && path !== '/api/v1/tenants'
+      && path !== '/api/v1/tenants/select'
+      && !('X-Zorva-Tenant-Id' in headers)
+    ) {
+      headers['X-Zorva-Tenant-Id'] = activeTenantId.value
+    }
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && csrfToken.value) {
       headers['X-CSRF-Token'] = csrfToken.value
     }

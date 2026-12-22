@@ -1304,6 +1304,10 @@ pub(crate) async fn update_admin_role(
             user.role = req.role;
             let updated = user.clone();
             guard
+                .tenancy
+                .memberships
+                .insert((crate::tenancy::DEFAULT_TENANT_ID, target_id), req.role);
+            guard
                 .admin_auth
                 .audit_events
                 .push(role_change_audit(&session.user.email, &updated));
@@ -1353,6 +1357,17 @@ pub(crate) async fn update_admin_role(
             .await
             .map_err(|_| ApiError::Internal)?
             .ok_or_else(|| ApiError::NotFound(format!("admin {target_id} not found")))?;
+            sqlx::query(
+                "INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at)
+                 VALUES ($1, $2, $3, now())
+                 ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+            )
+            .bind(crate::tenancy::DEFAULT_TENANT_ID)
+            .bind(target_id)
+            .bind(req.role.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
             let updated = AdminUser {
                 id: row.try_get("id").map_err(|_| ApiError::Internal)?,
                 email: row.try_get("email").map_err(|_| ApiError::Internal)?,
@@ -1984,7 +1999,26 @@ pub(crate) async fn record_admin_audit(
     outcome: &str,
     detail: &str,
 ) {
-    if require_admin_audit(store, actor, action, outcome, detail)
+    record_admin_audit_for_tenant(
+        store,
+        crate::tenancy::DEFAULT_TENANT_ID,
+        actor,
+        action,
+        outcome,
+        detail,
+    )
+    .await;
+}
+
+pub(crate) async fn record_admin_audit_for_tenant(
+    store: &DeviceStore,
+    tenant_id: Uuid,
+    actor: Option<&str>,
+    action: &str,
+    outcome: &str,
+    detail: &str,
+) {
+    if require_admin_audit_for_tenant(store, tenant_id, actor, action, outcome, detail)
         .await
         .is_err()
     {
@@ -1999,6 +2033,25 @@ pub(crate) async fn require_admin_audit(
     outcome: &str,
     detail: &str,
 ) -> Result<(), ApiError> {
+    require_admin_audit_for_tenant(
+        store,
+        crate::tenancy::DEFAULT_TENANT_ID,
+        actor,
+        action,
+        outcome,
+        detail,
+    )
+    .await
+}
+
+pub(crate) async fn require_admin_audit_for_tenant(
+    store: &DeviceStore,
+    tenant_id: Uuid,
+    actor: Option<&str>,
+    action: &str,
+    outcome: &str,
+    detail: &str,
+) -> Result<(), ApiError> {
     let event = AdminAuditEvent {
         event_id: Uuid::new_v4().to_string(),
         actor: actor.map(ToOwned::to_owned),
@@ -2008,12 +2061,20 @@ pub(crate) async fn require_admin_audit(
         occurred_at: Utc::now(),
     };
     match store {
-        DeviceStore::Memory(mem) => mem.write().await.admin_auth.audit_events.push(event),
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            guard
+                .tenancy
+                .admin_audit_tenants
+                .insert(event.event_id.clone(), tenant_id);
+            guard.admin_auth.audit_events.push(event);
+        }
         DeviceStore::Postgres(pool) => {
             if sqlx::query(
-                "INSERT INTO admin_audit_events (event_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO admin_audit_events (event_id, tenant_id, actor, action, outcome, detail, occurred_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(&event.event_id)
+            .bind(tenant_id)
             .bind(&event.actor)
             .bind(&event.action)
             .bind(&event.outcome)

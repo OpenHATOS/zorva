@@ -2199,10 +2199,13 @@ mod windows_assignment_tests {
             },
         );
 
-        let Json(preview) =
-            crate::fleet::preview_group_assignment(State(state.clone()), Path(group_id.clone()))
-                .await
-                .unwrap();
+        let Json(preview) = crate::fleet::preview_group_assignment(
+            State(state.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
+            Path(group_id.clone()),
+        )
+        .await
+        .unwrap();
         assert_eq!(preview.members.len(), 2);
         let pro_row = preview
             .members

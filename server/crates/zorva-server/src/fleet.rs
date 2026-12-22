@@ -153,6 +153,15 @@ pub(crate) async fn effective_policy_without_exceptions(
     let refs: Vec<&DeviceGroup> = groups.iter().collect();
     let (pack, overrides) = resolve_group_and_device_assignment(&refs, None, &[]);
     let resolved = if let Some(pack_id) = pack {
+        let device_tenant = crate::tenancy::resolve_device_tenant(store, device_id)
+            .await?
+            .unwrap_or(crate::tenancy::DEFAULT_TENANT_ID);
+        if let Some((owner, builtin)) = crate::tenancy::resolve_pack_tenant(store, &pack_id).await?
+            && !builtin
+            && owner != device_tenant
+        {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
         Some(packs::resolve_pack_checks_for_store(store, &pack_id, &overrides).await?)
     } else {
         None
@@ -257,11 +266,19 @@ pub(crate) fn memory_policy_without_exceptions(
 )]
 pub(crate) async fn preview_group_assignment(
     State(state): State<AppState>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Path(group_id): Path<String>,
 ) -> Result<Json<GroupAssignmentPreview>, ApiError> {
     let (pack_id, overrides, members) = load_group_for_preview(&state.store, &group_id).await?;
     let checks = match &pack_id {
         Some(pack_id) => {
+            if let Some((owner, builtin)) =
+                crate::tenancy::resolve_pack_tenant(&state.store, pack_id).await?
+                && !builtin
+                && owner != tenant.tenant_id
+            {
+                return Err(crate::tenancy::cross_tenant_forbidden());
+            }
             packs::resolve_pack_checks_for_store(&state.store, pack_id, &overrides).await?
         }
         None => Vec::new(),
@@ -377,18 +394,24 @@ pub(crate) async fn upsert_group(
             "group name cannot be empty".to_owned(),
         ));
     }
-    if let Some(pack_id) = req.pack_id.as_deref()
-        && let Some((owner, builtin)) =
+    if let Some(pack_id) = req.pack_id.as_deref() {
+        let Some((owner, builtin)) =
             crate::tenancy::resolve_pack_tenant(&state.store, pack_id).await?
-        && !builtin
-        && owner != tenant.tenant_id
-    {
-        return Err(crate::tenancy::cross_tenant_forbidden());
+        else {
+            return Err(ApiError::NotFound(format!(
+                "check pack '{pack_id}' not found"
+            )));
+        };
+        if !builtin && owner != tenant.tenant_id {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
     }
     for dev_id in &req.device_ids {
-        if let Some(owner) = crate::tenancy::resolve_device_tenant(&state.store, *dev_id).await?
-            && owner != tenant.tenant_id
-        {
+        let Some(owner) = crate::tenancy::resolve_device_tenant(&state.store, *dev_id).await?
+        else {
+            return Err(ApiError::NotFound(format!("device {dev_id} not found")));
+        };
+        if owner != tenant.tenant_id {
             return Err(crate::tenancy::cross_tenant_forbidden());
         }
     }
@@ -1183,11 +1206,15 @@ pub(crate) async fn list_groups_for_device(
         }
         DeviceStore::Memory(mem) => {
             let guard = mem.read().await;
+            let device_tenant = guard.tenancy.device_tenant(device_id);
             Ok(guard
                 .fleet
                 .groups
                 .values()
-                .filter(|g| g.device_ids.contains(&device_id))
+                .filter(|g| {
+                    guard.tenancy.group_tenant(&g.group_id) == device_tenant
+                        && g.device_ids.contains(&device_id)
+                })
                 .cloned()
                 .collect())
         }

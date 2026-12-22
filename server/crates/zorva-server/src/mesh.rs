@@ -1146,12 +1146,6 @@ pub(crate) async fn upsert_resource(
             "resource_id and name must not be empty".to_owned(),
         ));
     }
-    if let Some(owner) =
-        crate::tenancy::resolve_mesh_resource_tenant(&state.store, &res.resource_id).await?
-        && owner != tenant.tenant_id
-    {
-        return Err(crate::tenancy::cross_tenant_forbidden());
-    }
     if res.kind == PrivateResourceKind::Node
         && let Ok(target_uuid) = uuid::Uuid::parse_str(res.target.trim())
         && let Some(owner) =
@@ -1167,6 +1161,11 @@ pub(crate) async fn upsert_resource(
     }
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
+        if guard.mesh.resources.contains_key(&res.resource_id)
+            && guard.tenancy.mesh_resource_tenant(&res.resource_id) != tenant.tenant_id
+        {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
         guard
             .tenancy
             .mesh_resource_tenants
@@ -1181,11 +1180,24 @@ pub(crate) async fn upsert_resource(
             PrivateResourceKind::SubnetCidr => "subnet_cidr",
             PrivateResourceKind::DnsAlias => "dns_alias",
         };
-        sqlx::query("INSERT INTO private_resources (resource_id, tenant_id, name, kind, target, dns_alias)
+        let result = sqlx::query(
+            "INSERT INTO private_resources (resource_id, tenant_id, name, kind, target, dns_alias)
             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (resource_id) DO UPDATE SET
-            name = EXCLUDED.name, kind = EXCLUDED.kind, target = EXCLUDED.target, dns_alias = EXCLUDED.dns_alias")
-            .bind(&res.resource_id).bind(tenant.tenant_id).bind(&res.name).bind(kind).bind(&res.target).bind(&res.dns_alias)
-            .execute(pool).await.map_err(|_| ApiError::Internal)?;
+            name = EXCLUDED.name, kind = EXCLUDED.kind, target = EXCLUDED.target, dns_alias = EXCLUDED.dns_alias
+            WHERE private_resources.tenant_id = EXCLUDED.tenant_id",
+        )
+        .bind(&res.resource_id)
+        .bind(tenant.tenant_id)
+        .bind(&res.name)
+        .bind(kind)
+        .bind(&res.target)
+        .bind(&res.dns_alias)
+        .execute(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+        if result.rows_affected() == 0 {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
     }
     fleet::record_fleet_audit(
         &state.store,
@@ -1210,19 +1222,27 @@ pub(crate) async fn upsert_resource(
 pub(crate) async fn delete_resource(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
-        if guard.mesh.resources.remove(&id).is_none() {
+        if !guard.mesh.resources.contains_key(&id) {
             return Err(ApiError::NotFound(format!("resource {id} not found")));
         }
+        if guard.tenancy.mesh_resource_tenant(&id) != tenant.tenant_id {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
+        guard.mesh.resources.remove(&id);
+        guard.tenancy.mesh_resource_tenants.remove(&id);
     } else if let DeviceStore::Postgres(pool) = &state.store {
-        let deleted = sqlx::query("DELETE FROM private_resources WHERE resource_id = $1")
-            .bind(&id)
-            .execute(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        let deleted =
+            sqlx::query("DELETE FROM private_resources WHERE resource_id = $1 AND tenant_id = $2")
+                .bind(&id)
+                .bind(tenant.tenant_id)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
         if deleted.rows_affected() == 0 {
             return Err(ApiError::NotFound(format!("resource {id} not found")));
         }
@@ -1286,12 +1306,6 @@ pub(crate) async fn upsert_grant(
     grant
         .validate()
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    if let Some(owner) =
-        crate::tenancy::resolve_mesh_grant_tenant(&state.store, &grant.grant_id).await?
-        && owner != tenant.tenant_id
-    {
-        return Err(crate::tenancy::cross_tenant_forbidden());
-    }
     for res_id in &grant.destination_resources {
         if let Some(owner) =
             crate::tenancy::resolve_mesh_resource_tenant(&state.store, res_id).await?
@@ -1302,6 +1316,11 @@ pub(crate) async fn upsert_grant(
     }
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
+        if guard.mesh.grants.contains_key(&grant.grant_id)
+            && guard.tenancy.mesh_grant_tenant(&grant.grant_id) != tenant.tenant_id
+        {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
         guard
             .tenancy
             .mesh_grant_tenants
@@ -1311,11 +1330,23 @@ pub(crate) async fn upsert_grant(
             .grants
             .insert(grant.grant_id.clone(), grant.clone());
     } else if let DeviceStore::Postgres(pool) = &state.store {
-        sqlx::query("INSERT INTO access_grants (grant_id, tenant_id, name, definition, expires_at)
+        let result = sqlx::query(
+            "INSERT INTO access_grants (grant_id, tenant_id, name, definition, expires_at)
             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (grant_id) DO UPDATE SET
-            name = EXCLUDED.name, definition = EXCLUDED.definition, expires_at = EXCLUDED.expires_at")
-            .bind(&grant.grant_id).bind(tenant.tenant_id).bind(&grant.name).bind(sqlx::types::Json(&grant)).bind(grant.expires_at)
-            .execute(pool).await.map_err(|_| ApiError::Internal)?;
+            name = EXCLUDED.name, definition = EXCLUDED.definition, expires_at = EXCLUDED.expires_at
+            WHERE access_grants.tenant_id = EXCLUDED.tenant_id",
+        )
+        .bind(&grant.grant_id)
+        .bind(tenant.tenant_id)
+        .bind(&grant.name)
+        .bind(sqlx::types::Json(&grant))
+        .bind(grant.expires_at)
+        .execute(pool)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+        if result.rows_affected() == 0 {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
     }
     fleet::record_fleet_audit(
         &state.store,
@@ -1340,19 +1371,27 @@ pub(crate) async fn upsert_grant(
 pub(crate) async fn delete_grant(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     if let DeviceStore::Memory(mem) = &state.store {
         let mut guard = mem.write().await;
-        if guard.mesh.grants.remove(&id).is_none() {
+        if !guard.mesh.grants.contains_key(&id) {
             return Err(ApiError::NotFound(format!("grant {id} not found")));
         }
+        if guard.tenancy.mesh_grant_tenant(&id) != tenant.tenant_id {
+            return Err(crate::tenancy::cross_tenant_forbidden());
+        }
+        guard.mesh.grants.remove(&id);
+        guard.tenancy.mesh_grant_tenants.remove(&id);
     } else if let DeviceStore::Postgres(pool) = &state.store {
-        let deleted = sqlx::query("DELETE FROM access_grants WHERE grant_id = $1")
-            .bind(&id)
-            .execute(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        let deleted =
+            sqlx::query("DELETE FROM access_grants WHERE grant_id = $1 AND tenant_id = $2")
+                .bind(&id)
+                .bind(tenant.tenant_id)
+                .execute(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?;
         if deleted.rows_affected() == 0 {
             return Err(ApiError::NotFound(format!("grant {id} not found")));
         }
@@ -2145,6 +2184,7 @@ mod tests {
         delete_grant(
             State(state.clone()),
             Extension(session.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
             Path(grant.grant_id),
         )
         .await
@@ -2152,6 +2192,7 @@ mod tests {
         delete_resource(
             State(state.clone()),
             Extension(session),
+            Extension(crate::tenancy::TenantContext::default()),
             Path(resource.resource_id),
         )
         .await

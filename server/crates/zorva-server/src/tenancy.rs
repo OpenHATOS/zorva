@@ -388,37 +388,6 @@ pub(crate) async fn resolve_operator_tenant_context(
     }
 }
 
-/// Ensures an administrator user has a membership row in `tenant_id`.
-pub(crate) async fn ensure_membership(
-    store: &DeviceStore,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    role: AdminRole,
-) -> Result<(), ApiError> {
-    let now = Utc::now();
-    match store {
-        DeviceStore::Memory(mem) => {
-            let mut guard = mem.write().await;
-            guard.tenancy.memberships.insert((tenant_id, user_id), role);
-        }
-        DeviceStore::Postgres(pool) => {
-            sqlx::query(
-                "INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role",
-            )
-            .bind(tenant_id)
-            .bind(user_id)
-            .bind(role.as_str())
-            .bind(now)
-            .execute(pool)
-            .await
-            .map_err(|_| ApiError::Internal)?;
-        }
-    }
-    Ok(())
-}
-
 /// Resolves the authoritative `tenant_id` of an enrolled device from storage (RFC-0008-R4).
 pub(crate) async fn resolve_device_tenant(
     store: &DeviceStore,
@@ -444,6 +413,37 @@ pub(crate) async fn resolve_device_tenant(
     }
 }
 
+/// Percent-decodes a single URI path segment using the same UTF-8 rules as Axum `Path`,
+/// rejecting malformed percent sequences so encoded IDs cannot bypass tenant boundary checks.
+fn decode_uri_segment(raw: &str) -> Result<String, ApiError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ApiError::BadRequest(
+                    "malformed percent-encoding in request path".to_owned(),
+                ));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
+                ApiError::BadRequest("malformed percent-encoding in request path".to_owned())
+            })?;
+            let decoded = u8::from_str_radix(hex, 16).map_err(|_| {
+                ApiError::BadRequest("malformed percent-encoding in request path".to_owned())
+            })?;
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        ApiError::BadRequest("non-UTF-8 percent-encoded segment in request path".to_owned())
+    })
+}
+
 /// Middleware defense-in-depth gate: enforces that any path-targeted admin resource belongs to
 /// `tenant.tenant_id`, returning RFC 9457 `403 Forbidden` for cross-tenant references (RFC-0008-R3).
 pub(crate) async fn enforce_path_tenant_boundary(
@@ -452,16 +452,21 @@ pub(crate) async fn enforce_path_tenant_boundary(
     method: &Method,
     path: &str,
 ) -> Result<(), ApiError> {
-    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let raw_segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     // All admin API routes start with /api/v1/...
-    if segments.len() < 4 || segments[0] != "api" || segments[1] != "v1" {
+    if raw_segments.len() < 4 || raw_segments[0] != "api" || raw_segments[1] != "v1" {
         return Ok(());
     }
-    match (
-        segments[2],
-        segments.get(3).copied(),
-        segments.get(4).copied(),
-    ) {
+    let seg2 = decode_uri_segment(raw_segments[2])?;
+    let seg3 = raw_segments
+        .get(3)
+        .map(|s| decode_uri_segment(s))
+        .transpose()?;
+    let seg4 = raw_segments
+        .get(4)
+        .map(|s| decode_uri_segment(s))
+        .transpose()?;
+    match (seg2.as_str(), seg3.as_deref(), seg4.as_deref()) {
         ("devices", Some(raw_id), _) | ("mesh", Some("nodes"), Some(raw_id)) => {
             if let Ok(device_id) = parse_device_id(raw_id)
                 && let Some(owner) = resolve_device_tenant(store, device_id).await?
@@ -933,8 +938,9 @@ pub(crate) async fn create_tenant(
             tx.commit().await.map_err(|_| ApiError::Internal)?;
         }
     }
-    admin_auth::record_admin_audit(
+    admin_auth::record_admin_audit_for_tenant(
         &state.store,
+        tenant.tenant_id,
         Some(&session.user.email),
         "tenant_created",
         "success",
@@ -1034,6 +1040,10 @@ pub(crate) async fn select_session_tenant(
 }
 
 /// Adds or updates an administrator's membership within a tenant (Owner in that tenant required).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Enforces atomic last-Owner protection and membership upsert in both stores"
+)]
 pub(crate) async fn upsert_tenant_member(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
@@ -1051,25 +1061,95 @@ pub(crate) async fn upsert_tenant_member(
             "only a tenant Owner may manage tenant memberships".to_owned(),
         ));
     }
-    let user_exists = match &state.store {
-        DeviceStore::Memory(mem) => mem.read().await.admin_auth.users.contains_key(&req.user_id),
-        DeviceStore::Postgres(pool) => {
-            sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM admin_users WHERE id = $1)")
-                .bind(req.user_id)
-                .fetch_one(pool)
-                .await
-                .map_err(|_| ApiError::Internal)?
+    match &state.store {
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            if !guard.admin_auth.users.contains_key(&req.user_id) {
+                return Err(ApiError::NotFound(format!(
+                    "admin user {} not found",
+                    req.user_id
+                )));
+            }
+            let current_role = guard
+                .tenancy
+                .memberships
+                .get(&(target_tenant, req.user_id))
+                .copied();
+            if current_role == Some(AdminRole::Owner) && req.role != AdminRole::Owner {
+                let owners = guard
+                    .tenancy
+                    .memberships
+                    .iter()
+                    .filter(|((tid, _), role)| *tid == target_tenant && **role == AdminRole::Owner)
+                    .count();
+                if owners <= 1 {
+                    return Err(ApiError::Forbidden(
+                        "the last tenant Owner cannot be demoted".to_owned(),
+                    ));
+                }
+            }
+            guard
+                .tenancy
+                .memberships
+                .insert((target_tenant, req.user_id), req.role);
         }
-    };
-    if !user_exists {
-        return Err(ApiError::NotFound(format!(
-            "admin user {} not found",
-            req.user_id
-        )));
+        DeviceStore::Postgres(pool) => {
+            let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
+            sqlx::query("LOCK TABLE tenant_memberships IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+            let user_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM admin_users WHERE id = $1)")
+                    .bind(req.user_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| ApiError::Internal)?;
+            if !user_exists {
+                return Err(ApiError::NotFound(format!(
+                    "admin user {} not found",
+                    req.user_id
+                )));
+            }
+            let current_role: Option<String> = sqlx::query_scalar(
+                "SELECT role FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2",
+            )
+            .bind(target_tenant)
+            .bind(req.user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            if current_role.as_deref() == Some("owner") && req.role != AdminRole::Owner {
+                let owners: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM tenant_memberships WHERE tenant_id = $1 AND role = 'owner'",
+                )
+                .bind(target_tenant)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+                if owners <= 1 {
+                    return Err(ApiError::Forbidden(
+                        "the last tenant Owner cannot be demoted".to_owned(),
+                    ));
+                }
+            }
+            sqlx::query(
+                "INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at)
+                 VALUES ($1, $2, $3, now())
+                 ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+            )
+            .bind(target_tenant)
+            .bind(req.user_id)
+            .bind(req.role.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
+        }
     }
-    ensure_membership(&state.store, target_tenant, req.user_id, req.role).await?;
-    admin_auth::record_admin_audit(
+    admin_auth::record_admin_audit_for_tenant(
         &state.store,
+        target_tenant,
         Some(&session.user.email),
         "tenant_member_updated",
         "success",
@@ -1457,6 +1537,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cross_res_del.status(), StatusCode::FORBIDDEN);
+
+        // Percent-encoded resource IDs must also be blocked at the tenant boundary.
+        let encoded_res_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/mesh/resources/%61cme-db")
+                    .header(header::COOKIE, &cookie_default_only)
+                    .header("x-csrf-token", &csrf_default_only)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(encoded_res_del.status(), StatusCode::FORBIDDEN);
+
+        // Demoting the sole Owner of Tenant B via membership upsert must be rejected.
+        let me_a_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header(header::COOKIE, &cookie_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let me_a: zorva_core::AdminSessionInfo = serde_json::from_slice(
+            &axum::body::to_bytes(me_a_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let demote_sole_owner = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tenants/{}/members", tenant_b.id))
+                    .header(header::COOKIE, &cookie_a)
+                    .header("x-csrf-token", &csrf_a)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&UpsertTenantMemberRequest {
+                            user_id: me_a.user.id,
+                            role: AdminRole::Viewer,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(demote_sole_owner.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

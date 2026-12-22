@@ -151,6 +151,7 @@ async fn finish(store: &DeviceStore, claim: &Claim, success: bool) -> Result<(),
                 .is_some_and(|item| item.lease_id == Some(claim.lease_id));
             if valid && success {
                 guard.webhook_outbox.remove(&claim.id);
+                guard.tenancy.webhook_delivery_tenants.remove(&claim.id);
             } else if valid && let Some(item) = guard.webhook_outbox.get_mut(&claim.id) {
                 item.dead = dead;
                 item.lease_id = None;

@@ -836,6 +836,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             header::AUTHORIZATION,
             header::HeaderName::from_static("x-enrollment-token"),
             header::HeaderName::from_static("x-csrf-token"),
+            header::HeaderName::from_static("x-zorva-tenant-id"),
         ]);
 
     let device_router = Router::new()
