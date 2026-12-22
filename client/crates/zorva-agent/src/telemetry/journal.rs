@@ -679,8 +679,19 @@ mod cursor_tests {
         let spool = Spool::open(&spool_path, 100, &scope).unwrap();
         let cursor = JournalCursor::new(dir.path(), scope).unwrap();
         cursor.queue_batch(&spool, 1, b"batch", "s=one").unwrap();
-        fs::rename(&spool_path, dir.path().join("moved-spool")).unwrap();
-        fs::write(&spool_path, b"not a directory").unwrap();
+        #[cfg(unix)]
+        {
+            fs::rename(&spool_path, dir.path().join("moved-spool")).unwrap();
+            fs::write(&spool_path, b"not a directory").unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows cannot rename a directory while its lock file is open;
+            // replacing manifest.json with a directory triggers a spool write error.
+            let manifest = spool_path.join("manifest.json");
+            fs::remove_file(&manifest).unwrap();
+            fs::create_dir(&manifest).unwrap();
+        }
         assert!(cursor.queue_batch(&spool, 1, b"next", "s=two").is_err());
         assert_eq!(cursor.load().unwrap().as_deref(), Some("s=one"));
     }
