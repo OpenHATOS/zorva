@@ -331,6 +331,7 @@ pub(crate) async fn enroll_reviewed(
         tpm_backed: req.csr.tpm_backed,
         identity_sha256: &identity,
         reviewed,
+        recovery_response: None,
     };
     if req.platform == Platform::Windows
         && req.wireguard_pubkey_b64.is_none()
@@ -357,6 +358,15 @@ pub(crate) async fn enroll_reviewed(
     )
     .await?;
     let bootstrap = prepared.as_ref().map(|(signed, _)| signed.clone());
+    let response = zorva_core::CsrEnrollResponse {
+        enrollment: record.enrollment,
+        certificate: cert.clone(),
+        wireguard_bootstrap: bootstrap.clone(),
+    };
+    let issued = IssuedCert {
+        recovery_response: prepared.as_ref().map(|_| &response),
+        ..issued
+    };
     let device_id = record.id;
     let record = match redeem_code(&state.store, token, record, Some(issued)).await {
         Ok(record) => record,
@@ -370,22 +380,19 @@ pub(crate) async fn enroll_reviewed(
         certificate: cert,
         wireguard_bootstrap: bootstrap,
     };
-    if let Some((_, generation)) = prepared {
-        let _ = crate::bootstrap_alloc::store_recovery_response(&state.store, device_id, &response)
-            .await;
-        if let Some(config) = state.public_enroll()
-            && let Err(err) = crate::bootstrap_alloc::provision_fenced_assignment(
-                &state.store,
-                state.wireguard_host(),
-                config,
-                device_id,
-                generation,
-            )
-            .await
-        {
-            tracing::error!(%err, %device_id, "fenced WireGuard peer provisioning failed; assignment remains pending");
-            return Err(ApiError::Internal);
-        }
+    if let Some((_, generation)) = prepared
+        && let Some(config) = state.public_enroll()
+        && let Err(err) = crate::bootstrap_alloc::provision_fenced_assignment(
+            &state.store,
+            state.wireguard_host(),
+            config,
+            device_id,
+            generation,
+        )
+        .await
+    {
+        tracing::error!(%err, %device_id, "fenced WireGuard peer provisioning failed; assignment remains pending");
+        return Err(ApiError::Internal);
     }
     Ok((StatusCode::CREATED, Json(response)))
 }
@@ -572,7 +579,10 @@ async fn allocate_and_sign_bootstrap(
             .wireguard_host()
             .list_peers(interface)
             .await
-            .unwrap_or_default()
+            .map_err(|err| {
+                tracing::warn!(%err, interface, "failed to inspect WireGuard peers before bootstrap allocation");
+                ApiError::Internal
+            })?
     } else {
         Vec::new()
     };
@@ -1005,13 +1015,27 @@ async fn ensure_enrollment_allowed_for_token(
     Ok(())
 }
 
-/// Removes a provisioned peer when the enrollment commit fails.
+async fn device_is_registered(state: &AppState, device_id: zorva_core::DeviceId) -> bool {
+    match &state.store {
+        DeviceStore::Memory(mem) => mem.read().await.devices.contains_key(&device_id),
+        DeviceStore::Postgres(pool) => {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM devices WHERE id = $1)")
+                .bind(device_id.as_uuid())
+                .fetch_one(pool)
+                .await
+                .unwrap_or(true)
+        }
+    }
+}
+
+/// Removes a provisioned peer when the enrollment commit fails, unless another concurrent
+/// enrollment already committed this device.
 async fn rollback_bootstrap(
     state: &AppState,
     bootstrap: Option<&zorva_core::enrollment::SignedWireGuardBootstrap>,
     device_id: zorva_core::DeviceId,
 ) {
-    if bootstrap.is_none() {
+    if bootstrap.is_none() || device_is_registered(state, device_id).await {
         return;
     }
     if let Err(error) = crate::bootstrap_alloc::begin_device_unenroll_removal(
@@ -1033,6 +1057,7 @@ struct IssuedCert<'a> {
     tpm_backed: bool,
     identity_sha256: &'a str,
     reviewed: Option<&'a str>,
+    recovery_response: Option<&'a zorva_core::CsrEnrollResponse>,
 }
 
 fn verify_review(
@@ -1131,6 +1156,12 @@ async fn redeem_code(
                         identity_sha256: Some(issued.identity_sha256.to_owned()),
                     },
                 );
+                if let Some(recovery) = issued.recovery_response
+                    && let Some(assignment) = guard.bootstrap.assignments.get_mut(&record.id)
+                {
+                    assignment.recovery_response = Some(recovery.clone());
+                    assignment.updated_at = now;
+                }
             }
             if let Some(code) = guard.enrollment.codes.get_mut(&code_id) {
                 code.view.used_count += 1;
@@ -1177,6 +1208,19 @@ async fn redeem_postgres_code(
             Some(issued.identity_sha256),
         )
         .await?;
+        if let Some(recovery) = issued.recovery_response {
+            sqlx::query(
+                "UPDATE bootstrap_address_assignments
+                 SET recovery_response_json = $2, updated_at = $3
+                 WHERE device_id = $1",
+            )
+            .bind(record.id.as_uuid())
+            .bind(sqlx::types::Json(recovery))
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        }
     }
     tx.commit().await.map_err(|_| ApiError::Internal)?;
     Ok(())

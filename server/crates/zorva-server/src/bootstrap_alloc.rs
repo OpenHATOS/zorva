@@ -328,25 +328,61 @@ pub fn parse_wg_dump(output: &str) -> Vec<HostPeer> {
     peers
 }
 
-/// Extracts single-host IPv4 addresses reserved by unknown host peers so the allocator never
-/// hands out an address already configured on the host interface.
+/// IPv4 CIDR prefix parsed from host `WireGuard` `AllowedIPs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Prefix {
+    network: u32,
+    mask: u32,
+}
+
+impl Ipv4Prefix {
+    /// Parses an IPv4 address or CIDR prefix (`a.b.c.d` or `a.b.c.d/len`).
+    #[must_use]
+    pub fn parse(cidr: &str) -> Option<Self> {
+        let (ip_str, prefix_len) = match cidr.trim().split_once('/') {
+            Some((ip, len_str)) => {
+                let len = len_str.parse::<u8>().ok()?;
+                if len > 32 {
+                    return None;
+                }
+                (ip, len)
+            }
+            None => (cidr.trim(), 32),
+        };
+        let ip = ip_str.parse::<Ipv4Addr>().ok()?;
+        let mask = if prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        Some(Self {
+            network: u32::from(ip) & mask,
+            mask,
+        })
+    }
+
+    /// Returns `true` when `ip` falls inside this prefix.
+    #[must_use]
+    pub const fn contains(self, ip: Ipv4Addr) -> bool {
+        (ip.to_bits() & self.mask) == self.network
+    }
+}
+
+/// Extracts full IPv4 prefixes reserved by unknown host peers so the allocator never
+/// hands out an address contained in an existing peer's `AllowedIPs` (for example `/24`).
 #[must_use]
-pub fn host_peer_excluded_ips<S: std::hash::BuildHasher>(
+pub fn host_peer_excluded_prefixes<S: std::hash::BuildHasher>(
     peers: &[HostPeer],
     known_pubkeys: &HashSet<String, S>,
-) -> HashSet<Ipv4Addr> {
-    let mut excluded = HashSet::new();
+) -> Vec<Ipv4Prefix> {
+    let mut excluded = Vec::new();
     for peer in peers {
         if known_pubkeys.contains(&peer.public_key) {
             continue;
         }
         for cidr in &peer.allowed_ips {
-            if let Some((ip_str, _)) = cidr.split_once('/')
-                && let Ok(v4) = ip_str.parse::<Ipv4Addr>()
-            {
-                excluded.insert(v4);
-            } else if let Ok(v4) = cidr.parse::<Ipv4Addr>() {
-                excluded.insert(v4);
+            if let Some(prefix) = Ipv4Prefix::parse(cidr) {
+                excluded.push(prefix);
             }
         }
     }
@@ -354,7 +390,7 @@ pub fn host_peer_excluded_ips<S: std::hash::BuildHasher>(
 }
 
 /// Selects the next free `(Ipv4Addr, Ipv6Addr)` overlay pair excluding management reservations,
-/// all existing mesh/bootstrap assignments (in any state), and unknown host peers.
+/// all existing mesh/bootstrap assignments (in any state), and unknown host peer prefixes.
 ///
 /// # Errors
 ///
@@ -363,7 +399,7 @@ pub(crate) fn select_free_overlay_ips(
     used_v4: &HashSet<Ipv4Addr>,
     used_v6: &HashSet<Ipv6Addr>,
     reserved: &HashSet<IpAddr>,
-    host_excluded_v4: &HashSet<Ipv4Addr>,
+    host_excluded_prefixes: &[Ipv4Prefix],
 ) -> Result<(Ipv4Addr, Ipv6Addr), ApiError> {
     (0..MESH_OVERLAY_HOST_COUNT)
         .map(allocate_overlay_ips)
@@ -372,7 +408,9 @@ pub(crate) fn select_free_overlay_ips(
                 && !used_v6.contains(v6)
                 && !reserved.contains(&IpAddr::V4(*v4))
                 && !reserved.contains(&IpAddr::V6(*v6))
-                && !host_excluded_v4.contains(v4)
+                && !host_excluded_prefixes
+                    .iter()
+                    .any(|prefix| prefix.contains(*v4))
         })
         .ok_or_else(|| ApiError::BadRequest("overlay address pool is full".to_owned()))
 }
@@ -435,6 +473,7 @@ pub(crate) async fn allocate_bootstrap_assignment(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "in-memory allocation mirrors PostgreSQL transaction inputs"
 )]
 async fn allocate_bootstrap_assignment_memory(
@@ -462,10 +501,20 @@ async fn allocate_bootstrap_assignment_memory(
                 .map(|n| n.wireguard_pubkey.clone()),
         )
         .collect();
-    let host_excluded = host_peer_excluded_ips(host_peers, &known_pubkeys);
+    let host_excluded = host_peer_excluded_prefixes(host_peers, &known_pubkeys);
 
-    if let Some(existing) = guard.bootstrap.assignments.get(&device_id) {
-        return reuse_or_reject_existing(existing, pubkey, reserved);
+    if let Some(existing) = guard.bootstrap.assignments.get_mut(&device_id) {
+        let updated = reuse_or_reject_existing(
+            existing,
+            pubkey,
+            identity_sha256,
+            code_hash,
+            recovery_expires_at,
+            now,
+            reserved,
+        )?;
+        *existing = updated.clone();
+        return Ok(updated);
     }
     if guard
         .bootstrap
@@ -543,6 +592,10 @@ async fn allocate_bootstrap_assignment_memory(
 fn reuse_or_reject_existing(
     existing: &BootstrapAssignment,
     pubkey: &str,
+    identity_sha256: &str,
+    code_hash: Option<&str>,
+    recovery_expires_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
     reserved: &HashSet<IpAddr>,
 ) -> Result<BootstrapAssignment, ApiError> {
     if existing.state == BootstrapAssignmentState::Conflict {
@@ -570,11 +623,82 @@ fn reuse_or_reject_existing(
             "wireguard public key does not match existing bootstrap assignment".to_owned(),
         ));
     }
-    Ok(existing.clone())
+    if !existing.identity_sha256.is_empty()
+        && !identity_sha256.is_empty()
+        && existing.identity_sha256 != identity_sha256
+    {
+        return Err(ApiError::Forbidden(
+            "device identity does not match existing bootstrap assignment".to_owned(),
+        ));
+    }
+    let mut updated = existing.clone();
+    // Only an uncommitted Pending reservation may refresh its recovery bindings.
+    if updated.state == BootstrapAssignmentState::Pending && updated.recovery_response.is_none() {
+        if updated.identity_sha256.is_empty() && !identity_sha256.is_empty() {
+            identity_sha256.clone_into(&mut updated.identity_sha256);
+        }
+        if code_hash.is_some() {
+            updated.code_hash = code_hash.map(ToOwned::to_owned);
+            updated.recovery_expires_at = recovery_expires_at;
+        }
+        updated.updated_at = now;
+    }
+    Ok(updated)
+}
+
+struct LegacyMeshRow {
+    device_id: DeviceId,
+    ipv4_cgnat: Ipv4Addr,
+    ipv6_ula: Option<Ipv6Addr>,
+    wireguard_pubkey: String,
+}
+
+async fn load_mesh_rows_pg(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    exclude_revoked: bool,
+) -> Result<Vec<LegacyMeshRow>, ApiError> {
+    let query = if exclude_revoked {
+        "SELECT m.device_id, m.ipv4_cgnat, m.wireguard_pubkey, m.config
+         FROM mesh_nodes m
+         LEFT JOIN devices d ON d.id = m.device_id
+         WHERE d.enrollment IS DISTINCT FROM 'revoked'"
+    } else {
+        "SELECT device_id, ipv4_cgnat, wireguard_pubkey, config FROM mesh_nodes"
+    };
+    let rows = sqlx::query(query)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let raw_id: Uuid = row.try_get("device_id").map_err(|_| ApiError::Internal)?;
+        let ipv4_str: String = row.try_get("ipv4_cgnat").map_err(|_| ApiError::Internal)?;
+        let ipv4_cgnat = ipv4_str
+            .parse::<Ipv4Addr>()
+            .map_err(|_| ApiError::Internal)?;
+        let wireguard_pubkey: String = row
+            .try_get("wireguard_pubkey")
+            .map_err(|_| ApiError::Internal)?;
+        let config: serde_json::Value = row
+            .try_get::<sqlx::types::Json<serde_json::Value>, _>("config")
+            .map_or(serde_json::Value::Null, |v| v.0);
+        let ipv6_ula = config
+            .get("ipv6_ula")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<Ipv6Addr>().ok());
+        out.push(LegacyMeshRow {
+            device_id: DeviceId::from_uuid(raw_id),
+            ipv4_cgnat,
+            ipv6_ula,
+            wireguard_pubkey,
+        });
+    }
+    Ok(out)
 }
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "PostgreSQL allocation transaction carries all authoritative inputs"
 )]
 async fn allocate_bootstrap_assignment_pg(
@@ -595,41 +719,62 @@ async fn allocate_bootstrap_assignment_pg(
         .map_err(|_| ApiError::Internal)?;
 
     let existing_assignments = load_all_assignments_pg(&mut tx).await?;
-    let existing_nodes: Vec<sqlx::types::Json<MeshNodeConfig>> =
-        sqlx::query_scalar("SELECT config FROM mesh_nodes")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|_| ApiError::Internal)?;
+    let existing_nodes = load_mesh_rows_pg(&mut tx, false).await?;
 
     let known_pubkeys: HashSet<String> = existing_assignments
         .iter()
         .map(|a| a.wireguard_pubkey.clone())
-        .chain(existing_nodes.iter().map(|n| n.0.wireguard_pubkey.clone()))
+        .chain(existing_nodes.iter().map(|n| n.wireguard_pubkey.clone()))
         .collect();
-    let host_excluded = host_peer_excluded_ips(host_peers, &known_pubkeys);
+    let host_excluded = host_peer_excluded_prefixes(host_peers, &known_pubkeys);
 
     if let Some(existing) = existing_assignments
         .iter()
         .find(|a| a.device_id == device_id)
     {
-        return reuse_or_reject_existing(existing, pubkey, reserved);
+        let updated = reuse_or_reject_existing(
+            existing,
+            pubkey,
+            identity_sha256,
+            code_hash,
+            recovery_expires_at,
+            now,
+            reserved,
+        )?;
+        if updated.identity_sha256 != existing.identity_sha256
+            || updated.code_hash != existing.code_hash
+            || updated.recovery_expires_at != existing.recovery_expires_at
+        {
+            sqlx::query(
+                "UPDATE bootstrap_address_assignments
+                 SET identity_sha256 = $2, code_hash = $3, recovery_expires_at = $4, updated_at = $5
+                 WHERE device_id = $1 AND state = 'pending' AND recovery_response_json IS NULL",
+            )
+            .bind(device_id.as_uuid())
+            .bind(&updated.identity_sha256)
+            .bind(&updated.code_hash)
+            .bind(updated.recovery_expires_at)
+            .bind(updated.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            tx.commit().await.map_err(|_| ApiError::Internal)?;
+        }
+        return Ok(updated);
     }
     if existing_assignments
         .iter()
         .any(|a| a.wireguard_pubkey == pubkey)
         || existing_nodes
             .iter()
-            .any(|n| n.0.device_id != device_id && n.0.wireguard_pubkey == pubkey)
+            .any(|n| n.device_id != device_id && n.wireguard_pubkey == pubkey)
     {
         return Err(ApiError::BadRequest(
             "bootstrap public key conflicts with an existing device".to_owned(),
         ));
     }
 
-    let (ipv4, ipv6) = if let Some(node) = existing_nodes
-        .iter()
-        .find(|n| n.0.device_id == device_id)
-        .map(|n| &n.0)
+    let (ipv4, ipv6) = if let Some(node) = existing_nodes.iter().find(|n| n.device_id == device_id)
     {
         if reserved.contains(&IpAddr::V4(node.ipv4_cgnat)) {
             return Err(ApiError::BadRequest(
@@ -645,12 +790,12 @@ async fn allocate_bootstrap_assignment_pg(
     } else {
         let used_v4: HashSet<Ipv4Addr> = existing_nodes
             .iter()
-            .map(|n| n.0.ipv4_cgnat)
+            .map(|n| n.ipv4_cgnat)
             .chain(existing_assignments.iter().map(|a| a.ipv4_cgnat))
             .collect();
         let used_v6: HashSet<Ipv6Addr> = existing_nodes
             .iter()
-            .filter_map(|n| n.0.ipv6_ula)
+            .filter_map(|n| n.ipv6_ula)
             .chain(existing_assignments.iter().filter_map(|a| a.ipv6_ula))
             .collect();
         let (v4, v6) = select_free_overlay_ips(&used_v4, &used_v6, reserved, &host_excluded)?;
@@ -693,6 +838,7 @@ async fn allocate_bootstrap_assignment_pg(
 }
 
 /// Stores the public enrollment response for lost-response recovery (RFC-0007-R10).
+#[cfg(test)]
 pub(crate) async fn store_recovery_response(
     store: &DeviceStore,
     device_id: DeviceId,
@@ -752,6 +898,21 @@ pub(crate) async fn provision_fenced_assignment(
         return Err("stale bootstrap worker generation; aborting peer operation".to_owned());
     }
     let allowed = format!("{}/32", assignment.ipv4_cgnat);
+    // WireGuard keeps only one peer per allowed IP prefix and silently steals routes on
+    // `wg set`. Verify under the fence that no other peer already owns this address.
+    let existing_peers = backend.list_peers(interface).await?;
+    let conflicting_owner = existing_peers.iter().any(|peer| {
+        peer.public_key != assignment.wireguard_pubkey
+            && peer.allowed_ips.iter().any(|cidr| {
+                Ipv4Prefix::parse(cidr).is_some_and(|prefix| prefix.contains(assignment.ipv4_cgnat))
+            })
+    });
+    if conflicting_owner {
+        return Err(
+            "host WireGuard interface already routes this address to another peer; keeping assignment pending"
+                .to_owned(),
+        );
+    }
     backend
         .set_peer(interface, &assignment.wireguard_pubkey, &allowed)
         .await?;
@@ -1035,6 +1196,13 @@ async fn import_legacy_mesh_nodes_memory(
         if guard.bootstrap.assignments.contains_key(&node.device_id) {
             continue;
         }
+        if guard
+            .devices
+            .get(&node.device_id)
+            .is_some_and(|d| d.record.enrollment == zorva_core::EnrollmentState::Revoked)
+        {
+            continue;
+        }
         let conflict = if reserved.contains(&IpAddr::V4(node.ipv4_cgnat)) {
             Some("legacy mesh address conflicts with private management reservation")
         } else if guard
@@ -1103,13 +1271,10 @@ async fn import_legacy_mesh_nodes_pg(
         .iter()
         .map(|a| a.wireguard_pubkey.clone())
         .collect();
-    let nodes: Vec<sqlx::types::Json<MeshNodeConfig>> =
-        sqlx::query_scalar("SELECT config FROM mesh_nodes")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-    for item in nodes {
-        let node = item.0;
+    let nodes = load_mesh_rows_pg(&mut tx, true)
+        .await
+        .map_err(|_| "failed to load legacy mesh nodes".to_owned())?;
+    for node in nodes {
         if existing_ids.contains(&node.device_id) {
             continue;
         }
@@ -1241,6 +1406,7 @@ pub(crate) async fn issue_recovery_challenge(
     let now = Utc::now();
     let code_hash = hash_token_hex(token.trim());
     verify_code_not_revoked(store, &code_hash).await?;
+    verify_device_not_revoked(store, device_id).await?;
     let assignment = load_assignment(store, device_id)
         .await
         .map_err(|_| ApiError::Internal)?
@@ -1310,6 +1476,7 @@ pub(crate) async fn complete_recovery_retry(
     let now = Utc::now();
     let code_hash = hash_token_hex(token.trim());
     verify_code_not_revoked(store, &code_hash).await?;
+    verify_device_not_revoked(store, req.device_id).await?;
 
     let pubkey_bytes = STANDARD
         .decode(req.identity_pubkey_b64.trim())
@@ -1399,6 +1566,33 @@ async fn verify_code_not_revoked(store: &DeviceStore, code_hash: &str) -> Result
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+async fn verify_device_not_revoked(
+    store: &DeviceStore,
+    device_id: DeviceId,
+) -> Result<(), ApiError> {
+    let revoked = match store {
+        DeviceStore::Memory(mem) => mem
+            .read()
+            .await
+            .devices
+            .get(&device_id)
+            .is_some_and(|d| d.record.enrollment == zorva_core::EnrollmentState::Revoked),
+        DeviceStore::Postgres(pool) => {
+            sqlx::query_scalar::<_, Option<String>>("SELECT enrollment FROM devices WHERE id = $1")
+                .bind(device_id.as_uuid())
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ApiError::Internal)?
+                .flatten()
+                .is_some_and(|state| state == "revoked")
+        }
+    };
+    if revoked {
+        return Err(ApiError::Forbidden("device has been revoked".to_owned()));
     }
     Ok(())
 }
@@ -2006,6 +2200,58 @@ mod tests {
             complete_recovery_retry(&store, &config.origin, token, &bad_req)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_host_peer_subnet_and_live_route_conflict_are_rejected() {
+        let store = DeviceStore::Memory(Arc::new(RwLock::new(crate::MemoryStore::default())));
+        let config = test_public_config();
+        let reserved = crate::mesh::management_reservations(Some(&config));
+        let backend = Arc::new(FakeWgBackend::default());
+
+        // Unknown peer covers the entire 100.64.0.0/24 subnet; allocator must skip to 100.64.1.0.
+        let unknown_peers = vec![HostPeer {
+            public_key: STANDARD.encode([99u8; 32]),
+            allowed_ips: vec!["100.64.0.0/24".to_owned()],
+        }];
+        let assigned = allocate_bootstrap_assignment(
+            &store,
+            DeviceId::new(),
+            &STANDARD.encode([10u8; 32]),
+            "id-10",
+            None,
+            &reserved,
+            &unknown_peers,
+        )
+        .await
+        .expect("allocate outside /24");
+        assert_eq!(assigned.ipv4_cgnat, Ipv4Addr::new(100, 64, 1, 0));
+
+        // If another peer claims the assigned /32 on the host interface before fenced provisioning,
+        // `provision_fenced_assignment` must fail without stealing the route.
+        let squatter_key = STANDARD.encode([88u8; 32]);
+        backend
+            .set_peer("wg-test0", &squatter_key, "100.64.1.0/32")
+            .await
+            .unwrap();
+        let err = provision_fenced_assignment(
+            &store,
+            backend.as_ref(),
+            &config,
+            assigned.device_id,
+            assigned.generation,
+        )
+        .await
+        .expect_err("must refuse overwriting live peer route");
+        assert!(err.contains("already routes this address"));
+        let host_peers = backend.list_peers("wg-test0").await.unwrap();
+        assert!(host_peers.iter().any(|p| p.public_key == squatter_key
+            && p.allowed_ips.iter().any(|ip| ip == "100.64.1.0/32")));
+        assert!(
+            !host_peers
+                .iter()
+                .any(|p| p.public_key == assigned.wireguard_pubkey)
         );
     }
 }
