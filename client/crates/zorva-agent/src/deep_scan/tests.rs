@@ -404,6 +404,29 @@ async fn the_event_is_recorded_before_the_upload_starts() {
 }
 
 #[tokio::test]
+async fn the_local_status_shows_the_policy_and_the_last_upload() {
+    let mut f = fixture(Some(policy(UploadMode::Auto, false))).await;
+    let sha256 = f.quarantine(CONTENT);
+    let status = |state: ServiceState| async move {
+        let axum::Json(status) = crate::get_status(State(state)).await;
+        status.deep_scan.unwrap()
+    };
+    let before = status(f.state.clone()).await;
+    assert_eq!(before.quarantined, UploadMode::Auto);
+    assert_eq!(before.last_upload, None);
+    f.run_after(0).await;
+    let after = status(f.state.clone()).await;
+    let upload = after.last_upload.unwrap();
+    assert_eq!(upload.path, "/home/sam/Downloads/tool.bin");
+    assert_eq!(upload.sha256, sha256);
+    assert_eq!(after.waiting, 0);
+    f.set_policy(None).await;
+    let off = status(f.state.clone()).await;
+    assert_eq!(off.quarantined, UploadMode::Off);
+    assert!(off.last_upload.is_some(), "the record stays");
+}
+
+#[tokio::test]
 async fn no_event_means_no_upload() {
     let mut f = fixture(Some(policy(UploadMode::Auto, false))).await;
     let sha256 = f.quarantine(CONTENT);

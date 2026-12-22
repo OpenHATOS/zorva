@@ -2276,6 +2276,12 @@ fn format_status_output(status: &zorva_ipc::LocalServiceStatus) -> String {
         status.device.spec.telemetry.as_ref(),
         status.device.status.telemetry.as_ref(),
     ));
+    if let Some(deep_scan) = &status.deep_scan {
+        use std::fmt::Write as _;
+        for (label, text) in deep_scan.lines() {
+            let _ = write!(out, "\n{:<18}{text}", format!("{label}:"));
+        }
+    }
     if let Some(model) = facts.get("hardware.model") {
         use std::fmt::Write as _;
         let vendor = facts.get("hardware.vendor").map_or("", String::as_str);

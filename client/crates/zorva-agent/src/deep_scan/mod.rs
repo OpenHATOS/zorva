@@ -97,6 +97,34 @@ async fn link(state: &ServiceState) -> Option<Link> {
     })
 }
 
+/// Returns what the device user sees about deep scan, or `None` without endpoint protection.
+pub(crate) fn local_status(
+    state: &ServiceState,
+    policy: Option<&DeepScanPolicy>,
+) -> Option<zorva_ipc::DeepScanLocalStatus> {
+    let store = state.protection.as_ref()?.store();
+    let read = || {
+        let last_upload = store.last_deep_scan_upload()?;
+        Ok::<_, zorva_protect::store::StoreError>((last_upload, store.deep_scan_waiting()?))
+    };
+    let (last_upload, waiting) = read()
+        .inspect_err(|error| tracing::warn!(%error, "cannot read the deep scan queue"))
+        .ok()?;
+    let policy = policy.cloned().unwrap_or_default();
+    Some(zorva_ipc::DeepScanLocalStatus {
+        quarantined: policy.upload_quarantined,
+        unknown_executables: policy.upload_unknown_executables,
+        last_upload: last_upload.and_then(|sample| {
+            Some(zorva_ipc::UploadRecord {
+                at: sample.uploaded_at?,
+                path: sample.path,
+                sha256: sample.sha256,
+            })
+        }),
+        waiting,
+    })
+}
+
 /// Starts the task that sends the files of the queue.
 pub(crate) fn spawn(state: ServiceState) {
     if state.protection.is_none() {

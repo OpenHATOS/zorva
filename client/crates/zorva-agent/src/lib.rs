@@ -2108,6 +2108,7 @@ async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatu
             .map(|runtime| runtime.spool_limit_bytes()),
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         telemetry_spool_limit_bytes: None,
+        deep_scan: deep_scan::local_status(&state, guard.device.spec.deep_scan.as_ref()),
     })
 }
 
@@ -2836,6 +2837,7 @@ async fn enroll(
                 api_url: guard.api_url.clone(),
                 last_sync: guard.last_sync,
                 telemetry_spool_limit_bytes: None,
+                deep_scan: None,
             },
             endpoint_changed,
         )
