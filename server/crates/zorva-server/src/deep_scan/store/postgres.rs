@@ -200,6 +200,22 @@ async fn decide_in(
     Ok(decision)
 }
 
+pub(super) async fn is_requested(
+    pool: &PgPool,
+    tenant: Uuid,
+    sha256: &Sha256Hex,
+) -> Result<bool, ApiError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM analysis_submissions
+         WHERE tenant_id = $1 AND sha256 = $2 AND approval = 'requested')",
+    )
+    .bind(tenant)
+    .bind(sha256.as_str())
+    .fetch_one(pool)
+    .await
+    .map_err(|e| db(&e))
+}
+
 pub(super) async fn begin_submission(
     pool: &PgPool,
     tenant: Uuid,

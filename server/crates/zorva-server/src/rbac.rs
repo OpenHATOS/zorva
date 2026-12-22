@@ -107,7 +107,7 @@ fn classify_read_action(tail: &[&str]) -> Option<ActionGroup> {
         | ["auth", "oidc", "identities"]
         | ["tenants"] => Some(ActionGroup::SelfService),
         ["admin", "deep-scan", "settings"]
-        | ["admin", "deep-scan", "settings", "bucket-rules"]
+        | ["admin", "deep-scan", "settings", "bucket-rules" | "lookups"]
         | ["admin", "users"]
         | ["audit", "sinks"]
         | ["alerts", "channels"]
@@ -235,6 +235,9 @@ fn classify_write_action(method: &Method, tail: &[&str]) -> Option<ActionGroup> 
             Some(ActionGroup::ManageEnrollmentUsersMeshDestinations)
         }
         ["admin", "deep-scan", "settings"] if matches!(*method, Method::PUT | Method::DELETE) => {
+            Some(ActionGroup::ManageEnrollmentUsersMeshDestinations)
+        }
+        ["admin", "deep-scan", "settings", "lookups"] if *method == Method::PUT => {
             Some(ActionGroup::ManageEnrollmentUsersMeshDestinations)
         }
         ["alerts", "channels", _]

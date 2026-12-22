@@ -2,9 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { Decrypter, generateIdentity, identityToRecipient } from 'age-encryption'
-import { aiOpinion, canRequestAgain, encryptFor, errorText, hostNames, policySummary, reportSections, requestText, serviceStatus, sha256Hex, submitFile } from '../utils/deepScan.ts'
+import { aiOpinion, canRequestAgain, encryptFor, entrySource, errorText, hostNames, lookupUpdate, policySummary, reportSections, requestText, serviceStatus, sha256Hex, submitFile } from '../utils/deepScan.ts'
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const HASH = 'a'.repeat(64)
 const CONTENT = new TextEncoder().encode('a strange program')
 
 async function key() {
@@ -237,6 +238,20 @@ test('the status of an analysis service shows where data goes', () => {
   assert.deepEqual(serviceStatus({ ...status, ai_models: undefined, dynamic_runs_enabled: false }).slice(2), ['Starts samples: no', 'AI: off'])
   assert.deepEqual(serviceStatus({ ...status, backend: 'unavailable', backend_version: 'no KVM' }), ['Cannot run jobs: no KVM'])
   assert.deepEqual(serviceStatus(null), ['No status yet'])
+})
+
+test('a list entry shows who made it', () => {
+  const entry = { sha256: HASH, kind: 'allow', created_at: '2026-12-22T00:00:00Z' }
+  assert.equal(entrySource({ ...entry, source: 'admin', created_by: 'sam@example.org' }), 'sam@example.org')
+  assert.equal(entrySource({ ...entry, source: 'admin' }), 'Administrator')
+  assert.equal(entrySource({ ...entry, source: 'analysis' }), 'Analysis')
+  assert.equal(entrySource({ ...entry, source: 'lookup' }), 'Public hash source')
+})
+
+test('an empty MalwareBazaar key keeps the stored key', () => {
+  const form = { circl: true, malware_bazaar: true }
+  assert.deepEqual(lookupUpdate(form, ' '), form)
+  assert.deepEqual(lookupUpdate(form, ' key '), { ...form, malware_bazaar_key: 'key' })
 })
 
 test('an unknown report format does not break the page', () => {

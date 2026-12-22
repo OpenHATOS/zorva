@@ -2369,6 +2369,7 @@ const ROUTES: &[(&str, RouteZone)] = &[
     ("/api/v1/admin/deep-scan/submissions", RouteZone::Admin),
     ("/api/v1/admin/deep-scan/requests", RouteZone::Admin),
     ("/api/v1/admin/deep-scan/settings", RouteZone::Admin),
+    ("/api/v1/admin/deep-scan/settings/lookups", RouteZone::Admin),
     ("/api/v1/admin/deep-scan/status", RouteZone::Admin),
     (
         "/api/v1/admin/deep-scan/settings/bucket-rules",

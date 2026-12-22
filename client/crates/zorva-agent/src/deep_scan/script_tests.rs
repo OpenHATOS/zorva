@@ -85,6 +85,25 @@ async fn a_local_deny_entry_applies_without_enrolment() {
     }
 }
 
+/// A public source only says that a script is common.
+#[tokio::test]
+async fn an_allow_entry_of_a_public_source_is_no_result_for_a_script() {
+    let f = fixture(None).await;
+    let sha256 = hash(SCRIPT);
+    let protection = f.state.protection.as_ref().unwrap();
+    for (kind, list) in [("allow", "none"), ("deny", "deny")] {
+        protection
+            .set_local_hash_entries(vec![
+                serde_json::from_value(json!({ "sha256": sha256, "kind": kind, "source": "lookup",
+                    "expires_at": null, "note": "known" }))
+                .unwrap(),
+            ])
+            .await;
+        assert_eq!(f.check(&sha256).await["list"], list);
+    }
+    assert_eq!(f.check(&sha256).await["note"], "known");
+}
+
 #[tokio::test]
 async fn the_policy_applies_while_the_server_is_not_available() {
     let f = fixture(Some(DeepScanPolicy {

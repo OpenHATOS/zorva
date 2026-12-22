@@ -70,6 +70,10 @@ upload in the local event log before it starts the upload.
 Zorva encrypts the file on your device. Only the analysis system of your
 organization can read it.
 
+Your administrator can also turn on public hash sources. Then the hash of the
+file goes to CIRCL hashlookup or MalwareBazaar, also when your device does not
+send the file. The file, its path and the name of your device do not go there.
+
 Your administrator can also get an opinion from AI. Then a part of the analysis
 report goes to an outside service. The file itself does not go there. The part
 has, for example, the programs that started and the servers that they contacted.

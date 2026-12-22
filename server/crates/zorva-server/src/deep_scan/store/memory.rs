@@ -86,6 +86,7 @@ pub(crate) struct DeepScanMemory {
     pub(super) services: super::services::ServicesMemory,
     pub(super) lists: super::lists::ListsMemory,
     pub(crate) settings: Option<crate::deep_scan::settings::StoredSettings>,
+    pub(crate) lookups: crate::deep_scan::lookup_settings::StoredLookups,
     samples: HashMap<(Uuid, String), Sample>,
     submissions: Vec<Submission>,
     jobs: Vec<Job>,
@@ -135,6 +136,15 @@ impl DeepScanMemory {
             .verdict_change(tenant, sha256.as_str())
             .map_or(report.report.verdict, |change| change.verdict);
         Some((report.id, verdict))
+    }
+
+    /// Tells whether an administrator asked a device for the file with this hash.
+    pub(crate) fn is_requested(&self, tenant: Uuid, sha256: &Sha256Hex) -> bool {
+        self.submissions.iter().any(|submission| {
+            submission.tenant == tenant
+                && submission.sha256 == sha256.as_str()
+                && submission.approval == Some(Approval::Requested)
+        })
     }
 
     pub(crate) fn begin_submission(

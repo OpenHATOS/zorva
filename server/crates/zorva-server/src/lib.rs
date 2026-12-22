@@ -225,6 +225,8 @@ pub struct AppState {
     telemetry_ingest: Arc<telemetry::ingest::IngestState>,
     browser_telemetry: Arc<telemetry::browser::BrowserTelemetryState>,
     deep_scan: Option<Arc<deep_scan::config::DeepScanConfig>>,
+    lookup_addresses: Arc<deep_scan::lookup::Addresses>,
+    lookup_limits: Arc<deep_scan::lookup::DeviceLimits>,
     command_hub: Arc<commands::CommandStreamHub>,
 }
 
@@ -490,6 +492,8 @@ impl AppState {
             telemetry_ingest: Arc::default(),
             browser_telemetry: Arc::default(),
             deep_scan: None,
+            lookup_addresses: Arc::default(),
+            lookup_limits: Arc::default(),
             command_hub: Arc::default(),
         }
     }
@@ -552,6 +556,8 @@ impl AppState {
             telemetry_ingest: Arc::default(),
             browser_telemetry: Arc::default(),
             deep_scan: None,
+            lookup_addresses: Arc::default(),
+            lookup_limits: Arc::default(),
             command_hub: Arc::default(),
         })
     }
@@ -1061,6 +1067,12 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/admin/deep-scan/settings/bucket-rules",
             get(deep_scan::settings::bucket_rules),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/settings/lookups",
+            get(deep_scan::lookup_settings::get_lookup_settings)
+                .put(deep_scan::lookup_settings::put_lookup_settings)
+                .layer(deep_scan_body_limit()),
         )
         .route(
             "/api/v1/admin/deep-scan/lists",
@@ -1755,6 +1767,8 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     deep_scan::settings::put_deep_scan_settings,
     deep_scan::settings::delete_deep_scan_settings,
     deep_scan::settings::bucket_rules,
+    deep_scan::lookup_settings::get_lookup_settings,
+    deep_scan::lookup_settings::put_lookup_settings,
     deep_scan::requests::list_submissions,
     deep_scan::requests::request_sample,
     deep_scan::lists::get_lists,
