@@ -9,6 +9,8 @@ This directory builds the static guest images for `zorva-analyzer`.
 - `Containerfile.rootfs` builds the Fedora 45 minimal root file system with
   the static analysis tools and the guest agent.
 - `kernel-zorva.fragment` holds the Zorva kernel configuration additions.
+- `requirements-unblob.txt` locks `unblob` and all its Python packages with
+  SHA-256 values. The build accepts only these wheels.
 - `versions.lock.json` records the kernel checksum, the Firecracker v1.19.0
   guest configuration URLs and checksums, the Fedora package list and the
   pinned external tool archives with their SHA-256 values.
@@ -50,7 +52,7 @@ suppress the warning.
 The output directory contains:
 
 - `vmlinux`: the stripped kernel with the `.BTF` section.
-- `static-rootfs.ext4`: the Fedora 45 root file system, about 430 MiB.
+- `static-rootfs.ext4`: the Fedora 45 root file system.
 - `static.manifest.json`: the image manifest with schema version 1.
 - `static.manifest.json.sig`: 64 raw Ed25519 signature bytes, when signed.
 - `zorva-analyzer-static-<version>.tar.gz`: the release archive. The archive
@@ -69,7 +71,7 @@ The output directory contains:
 
 `build.sh` downloads each file, writes `checksums.txt`, and
 `Containerfile.rootfs` checks it with `sha256sum -c` before it installs the
-files. `unblob` is installed with pip into the rootfs. The other three are
+files. `pip` installs `unblob` from `requirements-unblob.txt`. The other three are
 self-contained binaries. Fedora 45 packages are installed with `dnf`; the
 build stage records their versions from the RPM database.
 

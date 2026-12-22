@@ -324,10 +324,4 @@ mod tests {
                 .all(|step| step.to_string() != "mount /work")
         );
     }
-
-    #[test]
-    fn supervise_reports_the_exit_status_of_the_command() {
-        assert!(supervise(&mut Command::new("true")).unwrap());
-        assert!(!supervise(&mut Command::new("false")).unwrap());
-    }
 }

@@ -85,7 +85,8 @@ CONTEXT="$(mktemp -d)"
 trap 'rm -rf "$CONTEXT"' EXIT
 
 cp "$SCRIPT_DIR/Containerfile.kernel" "$SCRIPT_DIR/Containerfile.rootfs" \
-   "$SCRIPT_DIR/kernel-zorva.fragment" "$SCRIPT_DIR/versions.lock.json" "$CONTEXT/"
+   "$SCRIPT_DIR/kernel-zorva.fragment" "$SCRIPT_DIR/versions.lock.json" \
+   "$SCRIPT_DIR/requirements-unblob.txt" "$CONTEXT/"
 mkdir -p "$CONTEXT/guest-agent" "$CONTEXT/external"
 cp "$GUEST_AGENT" "$CONTEXT/guest-agent/zorva-analyzer-guest"
 chmod 0644 "$CONTEXT/guest-agent/zorva-analyzer-guest"
@@ -108,8 +109,9 @@ done < "$CONTEXT/external.list"
 
 KERNEL_TAG="zorva-analyzer-kernel:local-${VERSION}"
 ROOTFS_TAG="zorva-analyzer-rootfs:local-${VERSION}"
-podman build --pull=missing -t "$KERNEL_TAG" -f "$CONTEXT/Containerfile.kernel" "$CONTEXT"
+# The kernel build is slow, so an error in the root file system shows first.
 podman build --pull=missing -t "$ROOTFS_TAG" -f "$CONTEXT/Containerfile.rootfs" "$CONTEXT"
+podman build --pull=missing -t "$KERNEL_TAG" -f "$CONTEXT/Containerfile.kernel" "$CONTEXT"
 
 KERNEL_CONTAINER="zorva-analyzer-kernel-$$-$RANDOM"
 ROOTFS_CONTAINER="zorva-analyzer-rootfs-$$-$RANDOM"

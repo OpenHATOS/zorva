@@ -3,19 +3,20 @@
 # verified external/ archives.
 FROM fedora:45 AS build
 
-RUN dnf -y install e2fsprogs tar gzip unzip python3 python3-pip && dnf clean all
+RUN dnf -y install e2fsprogs tar gzip unzip python3 python3.13 python3-pip && dnf clean all
 
 COPY versions.lock.json /tmp/versions.lock.json
+COPY requirements-unblob.txt /tmp/requirements-unblob.txt
 COPY external/ /tmp/external/
 COPY guest-agent/zorva-analyzer-guest /tmp/zorva-analyzer-guest
 
 RUN cd /tmp/external && sha256sum -c checksums.txt \
     && mkdir -p /rootfs \
-    && dnf -y --installroot=/rootfs --releasever=45 --setopt=install_weak_deps=False install \
+    && dnf -y --installroot=/rootfs --use-host-config --releasever=45 --setopt=install_weak_deps=False install \
         bash coreutils util-linux e2fsprogs file file-libs 7zip rpm rpm2cpio \
-        dpkg msitools clamav ShellCheck strace bpftrace python3 curl \
+        dpkg msitools clamav ShellCheck strace bpftrace python3.13 curl \
         ca-certificates gnupg2 osslsigncode lz4 lzop unar zstd \
-    && dnf clean all --installroot=/rootfs \
+    && dnf --installroot=/rootfs --use-host-config clean all \
     && install -D -m 0755 /tmp/zorva-analyzer-guest /rootfs/usr/libexec/zorva-analyzer-guest \
     && mkdir -p /rootfs/usr/local/bin /tmp/yara-x \
     && unzip -q /tmp/external/capa-v10.0.0-linux.zip -d /tmp/capa \
@@ -25,15 +26,16 @@ RUN cd /tmp/external && sha256sum -c checksums.txt \
     && tar -xzf /tmp/external/yara-x-v1.25.0-x86_64-unknown-linux-gnu.tar.gz -C /tmp/yara-x \
     && install -m 0755 /tmp/yara-x/yr /rootfs/usr/local/bin/yr \
     && ln -s yr /rootfs/usr/local/bin/yara-x \
-    && pip3 install --no-cache-dir --root /rootfs --prefix /usr \
-        /tmp/external/unblob-26.11.26-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl \
+    && pip3 --python /usr/bin/python3.13 install --no-cache-dir --require-hashes \
+        --only-binary :all: --root /rootfs --prefix /usr -r /tmp/requirements-unblob.txt \
     && mkdir -p /rootfs/sbin /rootfs/proc /rootfs/sys /rootfs/dev \
         /rootfs/run /rootfs/tmp /rootfs/work /rootfs/signatures \
     && printf '%s\n' '#!/bin/sh' 'exec /usr/libexec/zorva-analyzer-guest --init' > /rootfs/sbin/zorva-init \
     && chmod 0755 /rootfs/sbin/zorva-init \
     && rpm --root /rootfs -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n' > /tmp/rpm-tools.tsv \
     && python3 -c 'import json,sys; t={}; [t.setdefault(k,v) for k,v in (l.rstrip("\n").split("\t",1) for l in open(sys.argv[1], encoding="utf-8") if "\t" in l)]; open(sys.argv[2], "w", encoding="utf-8").write(json.dumps(t, indent=2, sort_keys=True) + "\n")' /tmp/rpm-tools.tsv /tmp/rpm-tools.json \
-    && truncate -s 430M /tmp/static-rootfs.ext4 \
+    && size_kib="$(du -sk /rootfs | cut -f1)" \
+    && truncate -s "$((size_kib * 110 / 100 + 32768))K" /tmp/static-rootfs.ext4 \
     && mkfs.ext4 -q -F -L zorva-static -d /rootfs /tmp/static-rootfs.ext4
 
 FROM scratch

@@ -1,7 +1,9 @@
 # Zorva guest kernel fragment. Merge after Firecracker's CI kernel config and
 # ftrace.config. These options provide BTF, kprobes, uprobes, BPF events, vsock
 # and overlay for the static guest image.
-CONFIG_DEBUG_INFO=y
+# CONFIG_DEBUG_INFO has no prompt. Only the choice of a DWARF version sets it.
+# CONFIG_DEBUG_INFO_NONE is not set
+CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT=y
 CONFIG_DEBUG_INFO_BTF=y
 CONFIG_KPROBES=y
 CONFIG_KPROBE_EVENTS=y
