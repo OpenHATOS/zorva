@@ -151,6 +151,14 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_ENABLE_PROCESS_MONITOR", default_value_t = false)]
     pub enable_process_monitor: bool,
 
+    /// Extra debugger or JIT runtime names/paths exempted from injection/fileless alerts.
+    #[arg(
+        long = "injection-allowlist",
+        env = "EEP_INJECTION_ALLOWLIST",
+        value_delimiter = ','
+    )]
+    pub injection_allowlist: Vec<String>,
+
     /// Enable ransomware canary decoy files and entropy-burst detection.
     #[arg(long, env = "EEP_ENABLE_RANSOMWARE_GUARD", default_value_t = false)]
     pub enable_ransomware_guard: bool,
@@ -245,6 +253,7 @@ impl ServiceConfig {
             fanotify_audit_only: false,
             fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
+            injection_allowlist: Vec::new(),
             enable_ransomware_guard: false,
             enable_persistence_auditor: false,
             fim_paths: Vec::new(),
@@ -2081,10 +2090,12 @@ async fn start_process_monitor(
     if !config.enable_process_monitor {
         return None;
     }
+    let allowlist = detection::process::InjectionAllowlist::with_extra(&config.injection_allowlist);
     match detection::process::spawn_process_monitor_with_activity(
         state.store.clone(),
         Arc::clone(&state.process_cache),
         Arc::clone(&state.process_monitor_active),
+        allowlist,
     )
     .await
     {
@@ -2593,6 +2604,7 @@ mod tests {
             fanotify_audit_only: false,
             fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
+            injection_allowlist: Vec::new(),
             enable_ransomware_guard: false,
             enable_persistence_auditor: false,
             fim_paths: Vec::new(),
