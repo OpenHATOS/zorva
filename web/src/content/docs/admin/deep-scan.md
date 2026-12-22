@@ -33,7 +33,8 @@ different host.
    and sends back a verdict and a report.
 
 If a report exists for a hash, the server returns that verdict at once. No
-second upload is necessary. Only one upload for a hash is open at a time.
+second upload is necessary. The server can also
+[ask public hash sources](#ask-public-hash-sources) first. Only one upload for a hash is open at a time.
 
 Each organization on the server has its own samples, jobs, reports and hash
 lists. An organization cannot see that another organization has the same file.
@@ -228,6 +229,55 @@ These rules always apply:
 - If you turn a setting on, the device does not send files from before the
   change. In quarantine, an administrator can still request them.
 
+## Ask public hash sources
+
+This function is optional, and it is off by default. When you turn it on, the
+server asks public sources about the hash of a file before a device sends the
+file. If a source knows the file, the device does not send it.
+
+| Source | Effect of a hit | Key |
+|---|---|---|
+| [CIRCL hashlookup](https://hashlookup.circl.lu/) | `allow` entry, if CIRCL knows the file from more than one source and does not mark it as malicious | Not necessary |
+| [MalwareBazaar](https://bazaar.abuse.ch/) | `deny` entry | Free key from [abuse.ch](https://auth.abuse.ch/). Commercial use can need a subscription. |
+
+:::caution
+The hashes of the files leave your organization. A source can learn from a hash
+that somebody on your server has a known file. The setting applies to all
+organizations on the server.
+:::
+
+The server sends only the SHA-256 hash, and the key for MalwareBazaar. It does
+not send the file, the path, the device or the name of an organization.
+
+An Owner of the default organization can change the setting:
+
+1. In the console, open **Settings** and find **Deep scan**.
+2. Under **Public hash sources**, select the sources.
+3. For MalwareBazaar, write the key. The server encrypts it and never shows it.
+4. Select **Save hash sources**.
+
+You can also use `GET` and `PUT /api/v1/admin/deep-scan/settings/lookups` with
+the fields `circl`, `malware_bazaar` and `malware_bazaar_key`.
+
+These rules apply:
+
+- An entry from a public source ends after 30 days. The
+  [hash lists](/zorva/admin/hash-lists/) show it as `Public hash source`.
+- An entry of an administrator comes first. A result of your analysis service
+  replaces the entry.
+- For a file in quarantine, the server ignores an `allow` from a public source.
+  A local scan found something in this file.
+- The server does not ask the sources when an administrator submits a file or
+  requests a file from a device. The analysis then always occurs.
+- The server waits no more than 5 seconds. If a source that is on does not
+  answer, the server makes no `allow` entry, and the device sends the file. The
+  server log shows the reason.
+- If you turn a source off, its entries stay until they end. You can remove them
+  from the hash lists.
+
+A public source can be wrong. An `allow` entry says only that the file is
+common. Attackers also use common programs.
+
 ## Check install scripts
 
 Many installers tell the user to start a script with `curl … | sh`. Tell your
@@ -334,5 +384,7 @@ The server records these events in the administrator audit log:
 - `deep_scan.policy.update` for the deep scan policy of a device.
 - `deep_scan.settings.change` and `deep_scan.settings.delete` for the settings.
   The events do not contain the secret.
+- `deep_scan.lookups.change` for the public hash sources. The event does not
+  contain the key.
 - `deep_scan.service.code_create`, `deep_scan.service.enroll` and
   `deep_scan.service.revoke` for service management.

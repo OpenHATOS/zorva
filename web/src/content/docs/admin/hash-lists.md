@@ -69,12 +69,14 @@ The server has one list for each organization. All enrolled Linux devices of the
 organization get it at the next sync. An agent that does not know hash lists
 does not get it.
 
-Two sources add entries:
+These sources add entries:
 
 - **An analysis.** A `malicious` verdict adds a `deny` entry. A `clean` verdict
   adds an `allow` entry that expires after 7 days. A `suspicious` or `unknown` verdict adds
   no entry. See [Deep scan](/zorva/admin/deep-scan/).
 - **An administrator.** An Owner or an Admin can add and remove entries.
+- **A public hash source.** This is off by default. The entry ends after 30 days.
+  See [Ask public hash sources](/zorva/admin/deep-scan/#ask-public-hash-sources).
 
 In the console, open **Deep scan** and then **Hash lists**. You can also use these
 API requests:
@@ -84,7 +86,7 @@ API requests:
   administrator. Send `kind` (`deny` or `allow`). `expires_at` and `note` are
   optional.
 - `DELETE /api/v1/admin/deep-scan/lists/{sha256}` removes all entries for the
-  hash, also the entry of an analysis.
+  hash, also the entries of an analysis and of a public hash source.
 
 :::caution
 A `deny` entry of an administrator applies to all Linux devices of the
@@ -103,20 +105,21 @@ If a file has more than one entry, the first match in this order applies:
 2. Administrator `deny` from the server
 3. Local `allow`
 4. Administrator `allow` from the server
-5. `deny` from an analysis
-6. `allow` from an analysis
+5. `deny` from an analysis or a public hash source
+6. `allow` from an analysis or a public hash source
 
 A local rule that blocks a hash comes before an `allow` entry of the server. A
 `deny` entry of a local file or of an administrator comes before a local rule
 that allows the hash.
 
 A local `allow` entry and an administrator `allow` entry also turn off the other
-detections for that file. An `allow` entry from an analysis does not.
+detections for that file. An `allow` entry from an analysis or a public
+hash source does not.
 
 ## Files of the operating system
 
-An analysis can give a wrong verdict. If an installed RPM package owns the file
-and its content did not change, a `deny` entry from an analysis does not block
+An analysis or a public hash source can give a wrong verdict. If an installed RPM package owns the file
+and its content did not change, a `deny` entry of such a source does not block
 the file. The agent records an event with the rule
 `DeepScan.HashList.PackageFile`. Examine these events.
 

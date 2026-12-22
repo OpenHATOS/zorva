@@ -84,6 +84,10 @@ query. Zorva records each upload in the local event log before it sends the
 script. If the line does not show `scripts of run-script`, the script stays on
 your computer.
 
+Your administrator can also turn on public hash sources. Then the hash of the
+script goes to CIRCL hashlookup or MalwareBazaar before an upload. The script, its
+address and the name of your device do not go there.
+
 Your administrator can also get an opinion from AI. Then a part of the analysis
 report goes to an outside service. The script itself does not go there. The part
 has, for example, the programs that started and the servers that they contacted.

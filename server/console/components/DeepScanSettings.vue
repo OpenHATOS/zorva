@@ -136,6 +136,8 @@ onMounted(load)
       <button type="button" :disabled="busy" @click="showRules">Show the rules</button>
       <pre v-if="rules">{{ rules }}</pre>
 
+      <DeepScanLookups />
+
       <h3>Analysis services</h3>
       <p v-if="!services.length" class="muted">There is no analysis service. Without one, there are no results.</p>
       <ul v-else>

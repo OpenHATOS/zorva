@@ -10,6 +10,8 @@ import type {
   DeepScanStatus,
   DeepScanVerdict,
   HashLists,
+  LookupSettingsUpdate,
+  LookupSettingsView,
   SubmissionRequest,
   SubmissionResponse,
   WaitingSubmission,
@@ -536,6 +538,9 @@ export function useMdmApi() {
     putDeepScanSettings: (body: DeepScanSettingsUpdate) =>
       apiFetch<DeepScanSettingsView>(`${deepScanPath}/settings`, { method: 'PUT', body }),
     deleteDeepScanSettings: () => apiFetch<void>(`${deepScanPath}/settings`, { method: 'DELETE' }),
+    getLookupSettings: () => apiFetch<LookupSettingsView>(`${deepScanPath}/settings/lookups`),
+    putLookupSettings: (body: LookupSettingsUpdate) =>
+      apiFetch<LookupSettingsView>(`${deepScanPath}/settings/lookups`, { method: 'PUT', body }),
     getBucketRules: (origin: string) =>
       apiFetch<{ lifecycle: unknown; cors: unknown }>(
         `${deepScanPath}/settings/bucket-rules?origin=${encodeURIComponent(origin)}`,

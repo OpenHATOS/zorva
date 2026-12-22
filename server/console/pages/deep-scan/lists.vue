@@ -38,7 +38,7 @@
             <tr v-for="entry in shown" :key="`${entry.sha256}-${entry.source}`">
               <td><code>{{ entry.sha256 }}</code></td>
               <td>{{ entry.kind === 'deny' ? 'Block' : 'Permit' }}</td>
-              <td>{{ entry.source === 'admin' ? entry.created_by ?? 'Administrator' : 'Analysis' }}</td>
+              <td>{{ entrySource(entry) }}</td>
               <td>{{ entry.expires_at ? localTime(entry.expires_at) : 'No end' }}</td>
               <td>{{ entry.note ?? '—' }}</td>
               <td v-if="canEdit"><button type="button" :disabled="busy" @click="remove(entry.sha256)">Remove</button></td>

@@ -370,6 +370,12 @@ export interface HashListEntry {
   created_at: string
 }
 
+/** Tells who made a list entry. */
+export function entrySource(entry: HashListEntry): string {
+  if (entry.source === 'admin') return entry.created_by ?? 'Administrator'
+  return entry.source === 'lookup' ? 'Public hash source' : 'Analysis'
+}
+
 export interface HashLists {
   version: number
   entries: HashListEntry[]
@@ -432,6 +438,26 @@ export interface DeepScanSettingsUpdate {
   max_upload_mib: number
   sample_retention_days: number
   artifact_retention_days: number
+}
+
+export interface LookupSettingsView {
+  circl: boolean
+  malware_bazaar: boolean
+  has_key: boolean
+  updated_by: string | null
+  updated_at: string | null
+}
+
+export interface LookupSettingsUpdate {
+  circl: boolean
+  malware_bazaar: boolean
+  malware_bazaar_key?: string
+}
+
+/** Makes the new settings. Without a key, the server keeps the stored key. */
+export function lookupUpdate(form: { circl: boolean; malware_bazaar: boolean }, key: string): LookupSettingsUpdate {
+  const malware_bazaar_key = key.trim()
+  return { ...form, ...(malware_bazaar_key ? { malware_bazaar_key } : {}) }
 }
 
 const STATE_LABELS: Record<string, string> = {
