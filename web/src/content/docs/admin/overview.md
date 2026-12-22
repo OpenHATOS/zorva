@@ -606,6 +606,30 @@ When you host multiple organizations on one server:
   PostgreSQL composite foreign keys reject cross-tenant links in storage.
 - Local client enforcement remains unchanged when a device is offline.
 
+### Operator roles and tamper-evident audit logs
+
+Administrator API routes enforce a fail-closed role permission matrix:
+
+| Role | Permitted actions |
+| --- | --- |
+| `read_only` | Read device inventory, check status, packs, groups, exceptions, mesh inventory, and compliance reports. |
+| `triage_analyst` | `read_only` access plus protection events, tamper events, command history, deep-scan status, and log search. |
+| `reverse_engineer` | `triage_analyst` access plus deep-scan sample submissions and analysis uploads. |
+| `incident_responder` | `reverse_engineer` access plus host isolation changes and containment commands (`lock`, `isolate_host`, `release_isolation`, `rerun_checks`). |
+| `global_admin` | Full tenant administration, destructive commands (`reboot`, `vt_lockdown`, `cryptographic_wipe`), recovery keys, policy management, user roles, enrollment codes, and audit verification. |
+
+Existing accounts keep their access after upgrade: `owner` and `admin` map to
+`global_admin`, and `viewer` keeps read-only triage access without write
+permissions. Unmapped routes and unrecognized role names fail closed with RFC
+9457 `403 Forbidden`.
+
+The server seals administrator audit records per tenant in a contiguous
+HMAC-SHA256 hash chain. Set `ZORVA_AUDIT_INTEGRITY_KEY` to provide a dedicated
+audit HMAC secret (if unset, the server derives a separate domain-separated key
+from `MDM_ESCROW_MASTER_KEY`). Call `GET /api/v1/admin/audit/verify` as a
+`global_admin` or `owner` to verify the active tenant's audit chain and detect
+modified, deleted, or reordered records.
+
 ### Register a mesh node
 
 To enable the agent’s mesh, set `ZORVA_MESH_ENDPOINT` in the systemd

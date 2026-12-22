@@ -10,6 +10,7 @@ mod alert_digest;
 mod alert_schedule;
 mod alerts;
 mod api_schema;
+pub mod audit_integrity;
 mod audit_syslog;
 pub mod backup;
 pub mod bootstrap_alloc;
@@ -25,6 +26,7 @@ mod isolation;
 pub mod mesh;
 mod packs;
 mod protection_events;
+pub mod rbac;
 mod reports;
 mod telemetry;
 pub mod tenancy;
@@ -210,6 +212,7 @@ pub struct AppState {
     signing_keys: Arc<RwLock<Vec<Arc<PolicySigningKey>>>>,
     device_ca: Arc<DeviceCa>,
     escrow_master_key: [u8; 32],
+    audit_integrity_key: [u8; 32],
     oidc: Option<OidcConfig>,
     relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
     public_enroll: Option<Arc<PublicEnrollConfig>>,
@@ -465,12 +468,15 @@ impl AppState {
         signing_key: Arc<PolicySigningKey>,
         device_ca: Arc<DeviceCa>,
     ) -> Self {
+        let escrow_master_key = load_escrow_master_key();
+        let audit_integrity_key = audit_integrity::derive_audit_integrity_key(&escrow_master_key);
         Self {
             store: DeviceStore::Memory(Arc::new(RwLock::new(MemoryStore::default()))),
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![signing_key])),
             device_ca,
-            escrow_master_key: load_escrow_master_key(),
+            escrow_master_key,
+            audit_integrity_key,
             oidc: OidcConfig::from_env(),
             relay_signer: None,
             public_enroll: None,
@@ -522,13 +528,16 @@ impl AppState {
 
         let active_key = signing_key.unwrap_or_else(generate_ephemeral_signing_key);
         let ca = device_ca.unwrap_or_else(generate_ephemeral_device_ca);
+        let escrow_master_key = load_escrow_master_key();
+        let audit_integrity_key = audit_integrity::derive_audit_integrity_key(&escrow_master_key);
 
         Ok(Self {
             store: DeviceStore::Postgres(pool),
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![active_key])),
             device_ca: ca,
-            escrow_master_key: load_escrow_master_key(),
+            escrow_master_key,
+            audit_integrity_key,
             oidc: OidcConfig::from_env(),
             relay_signer: None,
             public_enroll: None,
@@ -984,6 +993,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             post(admin_auth::update_admin_role),
         )
         .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
+        .route(
+            "/api/v1/admin/audit/verify",
+            get(audit_integrity::verify_admin_audit_handler),
+        )
         .route(
             "/api/v1/admin/deep-scan/submissions",
             post(deep_scan::submissions::submit_from_admin).layer(deep_scan_body_limit()),

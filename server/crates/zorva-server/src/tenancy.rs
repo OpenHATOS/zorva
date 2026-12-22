@@ -855,9 +855,9 @@ pub(crate) async fn create_tenant(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<CreateTenantRequest>,
 ) -> Result<(StatusCode, Json<TenantRecord>), ApiError> {
-    if tenant.role != AdminRole::Owner {
+    if !tenant.role.is_global_admin() {
         return Err(ApiError::Forbidden(
-            "only an Owner may create a tenant".to_owned(),
+            "only an Owner or Global Admin may create a tenant".to_owned(),
         ));
     }
     let slug = validate_tenant_slug(&req.slug)?;
@@ -1056,9 +1056,9 @@ pub(crate) async fn upsert_tenant_member(
     if target_tenant != tenant.tenant_id {
         return Err(cross_tenant_forbidden());
     }
-    if tenant.role != AdminRole::Owner {
+    if !tenant.role.is_global_admin() {
         return Err(ApiError::Forbidden(
-            "only a tenant Owner may manage tenant memberships".to_owned(),
+            "only a tenant Owner or Global Admin may manage tenant memberships".to_owned(),
         ));
     }
     match &state.store {
@@ -1075,16 +1075,16 @@ pub(crate) async fn upsert_tenant_member(
                 .memberships
                 .get(&(target_tenant, req.user_id))
                 .copied();
-            if current_role == Some(AdminRole::Owner) && req.role != AdminRole::Owner {
+            if current_role.is_some_and(AdminRole::is_global_admin) && !req.role.is_global_admin() {
                 let owners = guard
                     .tenancy
                     .memberships
                     .iter()
-                    .filter(|((tid, _), role)| *tid == target_tenant && **role == AdminRole::Owner)
+                    .filter(|((tid, _), role)| *tid == target_tenant && role.is_global_admin())
                     .count();
                 if owners <= 1 {
                     return Err(ApiError::Forbidden(
-                        "the last tenant Owner cannot be demoted".to_owned(),
+                        "the last tenant Owner or Global Admin cannot be demoted".to_owned(),
                     ));
                 }
             }
@@ -1119,9 +1119,14 @@ pub(crate) async fn upsert_tenant_member(
             .fetch_optional(&mut *tx)
             .await
             .map_err(|_| ApiError::Internal)?;
-            if current_role.as_deref() == Some("owner") && req.role != AdminRole::Owner {
+            if current_role
+                .as_deref()
+                .and_then(AdminRole::from_str_name)
+                .is_some_and(AdminRole::is_global_admin)
+                && !req.role.is_global_admin()
+            {
                 let owners: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM tenant_memberships WHERE tenant_id = $1 AND role = 'owner'",
+                    "SELECT COUNT(*) FROM tenant_memberships WHERE tenant_id = $1 AND role IN ('owner', 'global_admin')",
                 )
                 .bind(target_tenant)
                 .fetch_one(&mut *tx)
@@ -1129,7 +1134,7 @@ pub(crate) async fn upsert_tenant_member(
                 .map_err(|_| ApiError::Internal)?;
                 if owners <= 1 {
                     return Err(ApiError::Forbidden(
-                        "the last tenant Owner cannot be demoted".to_owned(),
+                        "the last tenant Owner or Global Admin cannot be demoted".to_owned(),
                     ));
                 }
             }

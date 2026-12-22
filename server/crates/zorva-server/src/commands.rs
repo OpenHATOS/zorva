@@ -120,9 +120,17 @@ struct CommandExecutionResultSchema {
 pub(crate) async fn enqueue_device_command(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Path(id): Path<String>,
     Json(req): Json<EnqueueCommandRequest>,
 ) -> Result<(StatusCode, Json<SignedRemoteCommand>), ApiError> {
+    if !crate::rbac::role_allows_command(tenant.role, req.kind) {
+        return Err(ApiError::Forbidden(format!(
+            "role '{}' is not permitted to enqueue {:?} commands",
+            tenant.role.as_str(),
+            req.kind
+        )));
+    }
     let device_id = parse_device_id(&id)?;
     let hostname = lookup_device_hostname(&state.store, device_id).await?;
     let effective = agent_details::effective_capabilities(&state.store, device_id).await?;
