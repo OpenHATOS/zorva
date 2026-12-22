@@ -85,7 +85,7 @@ pub enum Message {
     UsbModeChanged(String),
     /// Update the comma-separated USB allowlist field.
     UsbAllowlistChanged(String),
-    /// Toggle opt-in `USBGuard` allowlist enforcement.
+    /// Toggle opt-in USB allowlist or read-only enforcement.
     UsbEnforceToggled,
     /// Update the declared local recovery method when enforcing.
     UsbRecoveryMethodChanged(String),
@@ -492,8 +492,7 @@ impl App {
                 self.usb_form.preview_snapshot_id = None;
                 self.usb_form.dirty = false;
                 if policy.enforcement_active {
-                    "USB allowlist enforcement is active and verified."
-                        .clone_into(&mut self.banner);
+                    "USB enforcement is active and verified.".clone_into(&mut self.banner);
                 } else if let Some(note) = &policy.enforcement_note {
                     self.banner = format!("USB policy saved (enforcement inactive): {note}");
                 } else {
@@ -561,7 +560,7 @@ impl App {
     fn usb_policy_controls(&self) -> iced::widget::Column<'_, Message> {
         column![
             text(if self.usb_form.enforce {
-                "USB policy (USBGuard allowlist enforcement requires preview confirmation)"
+                "USB policy (enforcing allowlist or read_only requires preview confirmation)"
             } else {
                 "USB reporting policy (decisions are not enforced)"
             }),

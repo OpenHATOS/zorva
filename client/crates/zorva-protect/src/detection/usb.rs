@@ -149,6 +149,13 @@ fn enforcement_outcome_label(
     if policy.mode == crate::usb::UsbMode::Audit || decision == UsbDecision::Observe {
         return "logged_only";
     }
+    if decision == UsbDecision::Unknown {
+        return match enforcement_state {
+            UsbEnforcementState::Conflict => "conflict",
+            UsbEnforcementState::Inactive => "logged_only",
+            UsbEnforcementState::Active | UsbEnforcementState::Degraded => "degraded",
+        };
+    }
     if enforcement_active && enforcement_state == UsbEnforcementState::Active {
         "enforced"
     } else {

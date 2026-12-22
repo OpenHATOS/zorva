@@ -78,7 +78,7 @@ pub enum Command {
         /// Show proposed decisions and affected devices without saving the policy.
         #[arg(long)]
         preview: bool,
-        /// Opt in to local `USBGuard` allowlist enforcement (requires `--confirm-snapshot`).
+        /// Opt in to local USB allowlist (`USBGuard`) or `read_only` block-device enforcement (requires `--confirm-snapshot`).
         #[arg(long)]
         enforce: bool,
         /// Snapshot digest from `--preview` confirming an enforcing change.

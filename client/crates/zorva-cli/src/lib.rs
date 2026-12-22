@@ -271,7 +271,7 @@ pub enum ChecksAction {
 pub enum ProtectionCommand {
     /// Show local protection status.
     Status,
-    /// Configure USB reporting decisions or opt-in `USBGuard` allowlist enforcement.
+    /// Configure USB reporting decisions or opt-in allowlist / read-only enforcement.
     Usb {
         /// Policy mode: off, audit, allowlist, or `read_only`.
         #[arg(long, default_value = "audit")]
@@ -282,7 +282,7 @@ pub enum ProtectionCommand {
         /// Show proposed decisions and affected devices without saving the policy.
         #[arg(long)]
         preview: bool,
-        /// Opt in to local `USBGuard` allowlist enforcement (requires `--confirm-snapshot`).
+        /// Opt in to local USB allowlist (`USBGuard`) or `read_only` block-device enforcement (requires `--confirm-snapshot`).
         #[arg(long)]
         enforce: bool,
         /// Snapshot digest from `--preview` confirming an enforcing change.
