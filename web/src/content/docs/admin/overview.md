@@ -530,11 +530,18 @@ with `{"kind":"isolate_host"}` to isolate a device, or
 The list returns 404 if the device does not exist and an empty array if it
 exists but has no commands.
 
-The agent verifies the signed command and applies it during authenticated HTTPS
-sync. The server accepts results from the enrolled device certificate. If the
-agent cannot report a saved result and receives the command again, it retries
-the report. A local root operator can also release isolation with the command
-above if the management server is unreachable.
+The agent maintains a persistent mTLS Server-Sent Events connection to
+`GET /api/v1/devices/{id}/commands/stream` for low-latency delivery, and also
+receives pending commands during periodic HTTPS sync. Commands queued while a
+device is offline stay persisted with their TTL and replay on reconnect unless
+they expire first. After verifying the Ed25519 signature and TTL, the agent
+acknowledges acceptance with `POST /api/v1/devices/{id}/commands/{cmd_id}/ack`
+and reports the final outcome to
+`POST /api/v1/devices/{id}/commands/{cmd_id}/result`. Each command record keeps
+`delivered_at`, `accepted_at`, and `executed_at` audit timestamps. If the agent
+cannot report a saved result and receives the command again, it retries the
+report. A local root operator can also release isolation with the command above
+if the management server is unreachable.
 
 ### Agent capabilities and command refusals
 

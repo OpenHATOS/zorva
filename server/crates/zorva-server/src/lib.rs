@@ -12,6 +12,7 @@ mod alerts;
 mod api_schema;
 mod audit_syslog;
 pub mod backup;
+pub mod bootstrap_alloc;
 mod checks_store;
 mod commands;
 pub mod deep_scan;
@@ -187,6 +188,7 @@ struct MemoryStore {
     exceptions: exceptions::MemoryExceptionsState,
     alerts: alerts::MemoryAlertsState,
     enrollment: enrollment::MemoryEnrollmentState,
+    bootstrap: bootstrap_alloc::MemoryBootstrapState,
     mesh: mesh::MemoryMeshState,
     device_reports: HashMap<DeviceId, Vec<device_reports::MemoryDeviceReport>>,
     browser_telemetry: telemetry::browser::BrowserTelemetryMemory,
@@ -209,10 +211,12 @@ pub struct AppState {
     oidc: Option<OidcConfig>,
     relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
     public_enroll: Option<Arc<PublicEnrollConfig>>,
+    wireguard_host: Arc<dyn bootstrap_alloc::WireGuardHostBackend>,
     telemetry: Option<Arc<telemetry::o2::O2Client>>,
     telemetry_ingest: Arc<telemetry::ingest::IngestState>,
     browser_telemetry: Arc<telemetry::browser::BrowserTelemetryState>,
     deep_scan: Option<Arc<deep_scan::config::DeepScanConfig>>,
+    command_hub: Arc<commands::CommandStreamHub>,
 }
 
 /// Settings for the enrollment-only public listener and `WireGuard` bootstrap.
@@ -468,10 +472,12 @@ impl AppState {
             oidc: OidcConfig::from_env(),
             relay_signer: None,
             public_enroll: None,
+            wireguard_host: Arc::new(bootstrap_alloc::SystemWireGuardHostBackend::default()),
             telemetry: None,
             telemetry_ingest: Arc::default(),
             browser_telemetry: Arc::default(),
             deep_scan: None,
+            command_hub: Arc::default(),
         }
     }
 
@@ -524,10 +530,12 @@ impl AppState {
             oidc: OidcConfig::from_env(),
             relay_signer: None,
             public_enroll: None,
+            wireguard_host: Arc::new(bootstrap_alloc::SystemWireGuardHostBackend::default()),
             telemetry: None,
             telemetry_ingest: Arc::default(),
             browser_telemetry: Arc::default(),
             deep_scan: None,
+            command_hub: Arc::default(),
         })
     }
 
@@ -540,6 +548,35 @@ impl AppState {
     /// Installs the enrollment-only public listener settings.
     pub fn set_public_enroll(&mut self, config: Arc<PublicEnrollConfig>) {
         self.public_enroll = Some(config);
+    }
+
+    /// Overrides the host `WireGuard` backend for deterministic fencing and recovery tests.
+    #[must_use]
+    pub fn with_wireguard_host(
+        mut self,
+        backend: Arc<dyn bootstrap_alloc::WireGuardHostBackend>,
+    ) -> Self {
+        self.wireguard_host = backend;
+        self
+    }
+
+    /// Returns the active host `WireGuard` backend.
+    #[must_use]
+    pub fn wireguard_host(&self) -> &dyn bootstrap_alloc::WireGuardHostBackend {
+        self.wireguard_host.as_ref()
+    }
+
+    /// Imports legacy mesh nodes and reconciles durable bootstrap peers against the host interface.
+    ///
+    /// # Errors
+    /// Returns an error if store or host interface inspection fails.
+    pub async fn reconcile_bootstrap_peers(
+        &self,
+    ) -> Result<bootstrap_alloc::ReconciliationSummary, String> {
+        let Some(config) = self.public_enroll() else {
+            return Ok(bootstrap_alloc::ReconciliationSummary::default());
+        };
+        bootstrap_alloc::reconcile_bootstrap_peers(&self.store, self.wireguard_host(), config).await
     }
 
     /// Returns the most recently created policy signing key.
@@ -825,6 +862,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         )
         .route("/api/v1/enroll/renew", post(renew_cert))
         .route("/api/v1/devices/{id}/unenroll", post(verify_unenroll))
+        .route(
+            "/api/v1/devices/{id}/commands/{cmd_id}/ack",
+            post(commands::ack_device_command),
+        )
         .route(
             "/api/v1/devices/{id}/commands/{cmd_id}/result",
             post(commands::report_command_result),
@@ -1171,7 +1212,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             admin_auth::require_admin_session,
         ));
 
-    Router::new()
+    let timed_router = Router::new()
         .merge(device_router)
         .merge(auth_router)
         .merge(admin_router)
@@ -1180,8 +1221,19 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             Duration::from_secs(30),
         ))
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+        .layer(CompressionLayer::new());
+
+    // Long-lived mTLS command stream stays outside the 30s request timeout and
+    // response compression layers so frames flush immediately without buffering.
+    let stream_router = Router::new().route(
+        "/api/v1/devices/{id}/commands/stream",
+        get(commands::stream_device_commands),
+    );
+
+    Router::new()
+        .merge(timed_router)
+        .merge(stream_router)
         .layer(cors)
-        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -1207,6 +1259,7 @@ pub fn wireguard_peer_args(interface: &str, public_key: &str, address: &str) -> 
 /// # Errors
 ///
 /// Returns an error when the interface is configured but `wg` fails.
+#[cfg(test)]
 pub(crate) async fn provision_peer(
     config: &PublicEnrollConfig,
     public_key: &str,
@@ -1291,6 +1344,7 @@ pub fn wireguard_peer_remove_args(interface: &str, public_key: &str) -> Vec<Stri
 /// # Errors
 ///
 /// Returns an error when the interface is configured but `wg` fails.
+#[cfg(test)]
 pub(crate) async fn deprovision_peer(
     config: &PublicEnrollConfig,
     public_key: &str,
@@ -1317,6 +1371,14 @@ pub fn build_public_enroll_router(state: AppState) -> Router {
         .route("/api/v1/ca.pem", get(get_ca_pem))
         .route("/api/v1/policy-keys", get(get_policy_keys))
         .route("/api/v1/enroll/csr", post(enrollment::public_enroll_csr))
+        .route(
+            "/api/v1/enroll/recovery/challenge",
+            post(bootstrap_alloc::public_recovery_challenge),
+        )
+        .route(
+            "/api/v1/enroll/recovery/complete",
+            post(bootstrap_alloc::public_recovery_complete),
+        )
         .route("/api/v1/enroll/preview", post(enrollment::enroll_preview))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -1392,6 +1454,20 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
         .map(Arc::new);
     if let Some(public) = &config.public_enroll {
         state.set_public_enroll(Arc::new(public.clone()));
+        match state.reconcile_bootstrap_peers().await {
+            Ok(summary) => tracing::info!(
+                imported = summary.imported,
+                verified_active = summary.verified_active,
+                released = summary.released,
+                conflicts = summary.conflicts,
+                deferred = summary.deferred,
+                "reconciled durable bootstrap peer assignments on startup"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                "startup bootstrap peer reconciliation failed; assignments remain preserved"
+            ),
+        }
     }
 
     let tls_config = if let Some(files) = &config.tls_files {
@@ -3019,12 +3095,25 @@ async fn verify_unenroll(
     let token_hash = hash_token_hex(token);
     let now = Utc::now();
 
-    match &state.store {
+    let response = match &state.store {
         DeviceStore::Postgres(pool) => {
-            verify_unenroll_postgres(pool, device_id, &token_hash, now).await
+            verify_unenroll_postgres(pool, device_id, &token_hash, now).await?
         }
-        DeviceStore::Memory(mem) => verify_unenroll_memory(mem, device_id, &token_hash, now).await,
+        DeviceStore::Memory(mem) => {
+            verify_unenroll_memory(mem, device_id, &token_hash, now).await?
+        }
+    };
+    if let Err(error) = bootstrap_alloc::begin_device_unenroll_removal(
+        &state.store,
+        state.wireguard_host(),
+        state.public_enroll(),
+        device_id,
+    )
+    .await
+    {
+        tracing::warn!(%error, %device_id, "deferred WireGuard peer removal; address remains reserved");
     }
+    Ok(response)
 }
 
 async fn verify_unenroll_postgres(
