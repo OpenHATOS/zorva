@@ -1,0 +1,32 @@
+[Unit]
+Description=Zorva Deep Scan Analysis Service
+Documentation=https://openhatos.github.io/zorva/admin/deep-scan-analyzer/
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# The jailer program needs root to make a chroot, a control group and a
+# separate UID for each virtual machine.
+ExecStart=/usr/local/bin/zorva-analyzer run --config /etc/zorva-analyzer/config.toml
+Restart=on-failure
+RestartSec=10
+# The service stops the virtual machines and deletes the plaintext samples.
+TimeoutStopSec=60
+KillMode=mixed
+UMask=0077
+StateDirectory=zorva-analyzer
+StateDirectoryMode=0700
+RuntimeDirectory=zorva-analyzer
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+# ProtectClock= is not here, because it also blocks /dev/kvm.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Core files could contain plaintext samples or the age key.
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

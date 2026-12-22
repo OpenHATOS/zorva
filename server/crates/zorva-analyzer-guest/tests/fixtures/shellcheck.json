@@ -1,0 +1,1 @@
+{"comments":[{"file":"s.sh","line":3,"endLine":3,"column":6,"endColumn":10,"level":"warning","code":2154,"message":"foo is referenced but not assigned.","fix":null}]}

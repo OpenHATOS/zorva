@@ -1,0 +1,5 @@
+/tmp/release.rpm:
+    Header OpenPGP DSA signature: NOTFOUND
+    Header OpenPGP V4 RSA/SHA256 signature, key ID e06f8ecdd651ff2e: NOKEY
+    Header SHA256 digest: OK
+    Payload SHA256 digest: OK

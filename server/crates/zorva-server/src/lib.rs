@@ -936,6 +936,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             post(deep_scan::jobs::fail_analysis_job).layer(deep_scan_body_limit()),
         )
         .route(
+            "/api/v1/analysis/jobs/{id}/reject-sample",
+            post(deep_scan::jobs::reject_analysis_job_sample).layer(deep_scan_body_limit()),
+        )
+        .route(
             "/api/v1/analysis/status",
             post(deep_scan::jobs::report_analysis_service_status).layer(deep_scan_body_limit()),
         );
@@ -1684,6 +1688,7 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     deep_scan::jobs::analysis_job_artifact_urls,
     deep_scan::jobs::report_analysis_job,
     deep_scan::jobs::fail_analysis_job,
+    deep_scan::jobs::reject_analysis_job_sample,
     deep_scan::jobs::report_analysis_service_status,
     deep_scan::admin::list_jobs,
     deep_scan::admin::get_job,

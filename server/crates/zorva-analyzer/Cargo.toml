@@ -1,0 +1,43 @@
+[package]
+name = "zorva-analyzer"
+description = "Zorva deep scan analysis service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = ["crates-io"]
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "zorva-analyzer"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+age.workspace = true
+chrono.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zorva-analyzer-guest = { version = "0.2.0", path = "../zorva-analyzer-guest" }
+zorva-core.workspace = true
+
+async-trait = "0.1"
+base64 = "0.22"
+flate2.workspace = true
+ring = "0.17"
+rustix = { version = "1.1", features = ["process"] }
+tar = "0.4"
+
+[dev-dependencies]
+axum.workspace = true

@@ -1,0 +1,217 @@
+//! The `zorva-analyzer run` command.
+
+use std::error::Error;
+use std::fs::{File, TryLockError};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+
+use crate::client::{AnalyzerApi, ApiClient};
+use crate::config::Config;
+use crate::fetch::{ObjectClient, RunDir};
+use crate::identity::Identity;
+use crate::images::ImageStore;
+use crate::pipeline::{PipelineParts, StaticPipeline, stopped};
+use crate::sandbox::{
+    BackendOptions, FirecrackerBackend, HostPaths, detect_backend, host_state, remove_stale_runs,
+};
+use crate::signatures::{SignatureTools, Signatures};
+use crate::worker::{Worker, WorkerTimes, report_while, static_status, unavailable_status};
+
+/// Time between two checks for old signatures. It is also the delay after a
+/// failed update.
+const SIGNATURE_CHECK: Duration = Duration::from_hours(1);
+/// First delay after a failed start. Each failure doubles it.
+const FIRST_RETRY: Duration = Duration::from_mins(1);
+const JAIL_DIR: &str = "jail";
+
+/// Runs the analysis service until `SIGTERM` or `SIGINT`.
+///
+/// # Errors
+///
+/// Returns an error when the service cannot start.
+pub async fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let (stop, shutdown) = watch::channel(false);
+    let service = serve(config, shutdown);
+    tokio::pin!(service);
+    tokio::select! {
+        result = &mut service => return result,
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+    stop.send_replace(true);
+    service.await
+}
+
+/// Runs the analysis service until `shutdown` changes to `true`.
+///
+/// A host without KVM, Firecracker, a guest image or a `ClamAV` database cannot
+/// run jobs. The service then reports the reason to the server and tries again.
+///
+/// # Errors
+///
+/// Returns an error when the service has no valid identity or configuration.
+pub async fn serve(
+    config: Config,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), Box<dyn Error>> {
+    let state_dir = &config.server.state_dir;
+    let paths = HostPaths::default();
+    let _lock = lock_state_dir(state_dir)?;
+    // An earlier process can leave plaintext and VMs. Their removal must not
+    // depend on a step that can fail.
+    remove_stale_runs(&state_dir.join(JAIL_DIR), &paths.cgroup_root)?;
+    RunDir::remove_stale(state_dir)?;
+
+    let identity = Arc::new(Identity::load(state_dir)?);
+    let api = Arc::new(ApiClient::new(&config, &identity)?);
+    let objects = ObjectClient::new(&config)?;
+    let signatures = Arc::new(Signatures::new(
+        config.signatures.clone(),
+        SignatureTools::default(),
+    )?);
+    let ready = tokio::select! {
+        ready = wait_until_ready(&config, &paths, &signatures, api.as_ref()) => ready,
+        () = stopped(&mut shutdown) => return Ok(()),
+    };
+    let updates = tokio::spawn({
+        let signatures = signatures.clone();
+        async move {
+            loop {
+                tokio::time::sleep(SIGNATURE_CHECK).await;
+                if signatures.is_stale() {
+                    update_signatures(&signatures).await;
+                }
+            }
+        }
+    });
+    let pipeline = StaticPipeline::new(PipelineParts {
+        api: api.clone(),
+        objects,
+        identity,
+        images: ready.images,
+        signatures,
+        backend: Arc::new(ready.backend),
+        config: config.clone(),
+    });
+    let sandbox = config.sandbox.clone();
+    let capacity = sandbox.max_parallel_runs;
+    let version = ready.version;
+    tracing::info!(
+        image = ready.image_version,
+        firecracker = version,
+        capacity,
+        "the service is ready"
+    );
+    Worker {
+        api,
+        runner: Arc::new(pipeline),
+        status: Arc::new(move || {
+            static_status("firecracker", &version, &host_state(&sandbox, &paths))
+        }),
+        capacity,
+        times: WorkerTimes::default(),
+    }
+    .run(shutdown)
+    .await;
+    updates.abort();
+    Ok(())
+}
+
+/// Makes sure that only one service uses the state directory. The lock ends when the file closes.
+fn lock_state_dir(state_dir: &Path) -> Result<File, String> {
+    let path = state_dir.join("lock");
+    let file = File::create(&path)
+        .map_err(|error| format!("cannot access {}: {error}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(format!(
+            "another process uses the state directory {}",
+            state_dir.display()
+        )),
+        Err(TryLockError::Error(error)) => Err(format!("cannot lock {}: {error}", path.display())),
+    }
+}
+
+/// Parts that a host needs to run jobs.
+struct Ready {
+    images: ImageStore,
+    image_version: String,
+    backend: FirecrackerBackend,
+    version: String,
+}
+
+async fn wait_until_ready(
+    config: &Config,
+    paths: &HostPaths,
+    signatures: &Signatures,
+    api: &dyn AnalyzerApi,
+) -> Ready {
+    let interval = WorkerTimes::default().status_interval;
+    let mut delay = FIRST_RETRY;
+    let mut status = unavailable_status("the service starts");
+    loop {
+        let result = report_while(api, &status, interval, prepare(config, paths, signatures)).await;
+        match result {
+            Ok(ready) => return ready,
+            Err(error) => {
+                tracing::error!(%error, ?delay, "the service cannot run jobs");
+                status = unavailable_status(&error.to_string());
+            }
+        }
+        report_while(api, &status, interval, tokio::time::sleep(delay)).await;
+        delay = (delay * 2).min(SIGNATURE_CHECK);
+    }
+}
+
+async fn prepare(
+    config: &Config,
+    paths: &HostPaths,
+    signatures: &Signatures,
+) -> Result<Ready, Box<dyn Error + Send + Sync>> {
+    // A start with an image that cannot run would fail each job.
+    let images = ImageStore::new(&config.images)?;
+    let image = images.load_verified().await?;
+    let binaries = detect_backend(&config.sandbox, paths).await?;
+    if let Some(note) = binaries.version_note() {
+        tracing::warn!("{note}");
+    }
+    let version = binaries.version.clone();
+    let backend = FirecrackerBackend::new(
+        binaries,
+        BackendOptions {
+            jail_base: config.server.state_dir.join(JAIL_DIR),
+            cgroup_root: paths.cgroup_root.clone(),
+            uid_base: config.sandbox.uid_base,
+            slots: config.sandbox.max_parallel_runs,
+        },
+    )?;
+    if signatures.is_stale() {
+        update_signatures(signatures).await;
+    }
+    // Without a database, each job would get the verdict `unknown`, and the
+    // server would keep it for the hash.
+    if !signatures.image().await?.has_clamav {
+        return Err("there is no ClamAV database, refer to the service log".into());
+    }
+    Ok(Ready {
+        images,
+        image_version: image.version,
+        backend,
+        version,
+    })
+}
+
+/// A failed update is not fatal: the last good signatures stay in use.
+async fn update_signatures(signatures: &Signatures) {
+    tracing::info!("the signature update starts");
+    match signatures.update().await {
+        Ok(()) => tracing::info!("the signatures are up to date"),
+        Err(error) => tracing::error!(%error, "the signature update failed"),
+    }
+}

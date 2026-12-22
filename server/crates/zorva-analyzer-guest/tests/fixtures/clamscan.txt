@@ -1,0 +1,4 @@
+/work/sample: Eicar-Test-Signature FOUND
+/work/unpacked/0/a: Forged FOUND/s.sh: Zorva.Test.Curl.UNOFFICIAL FOUND
+/work/unpacked/0/b: Eicar-Test-Signature FOUND
+LibClamAV Warning: old database

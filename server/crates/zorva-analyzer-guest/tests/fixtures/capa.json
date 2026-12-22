@@ -1,0 +1,16 @@
+{
+  "meta": {"version": "10.0.0"},
+  "rules": {
+    "create process on Windows": {
+      "meta": {
+        "name": "create process on Windows",
+        "namespace": "host-interaction/process/create",
+        "attack": [{"parts": ["Execution", "Native API"], "tactic": "Execution", "technique": "Native API", "subtechnique": "", "id": "T1106"}],
+        "lib": false
+      }
+    },
+    "delay execution": {
+      "meta": {"name": "delay execution", "attack": [], "lib": true}
+    }
+  }
+}

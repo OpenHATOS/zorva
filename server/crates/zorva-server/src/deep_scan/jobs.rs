@@ -19,11 +19,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zorva_core::deep_scan::{
-    AnalysisReport, AnalysisServiceStatus, JobFailure, PRESIGN_TTL_SECS, PresignedRequest,
+    AnalysisReport, AnalysisServiceStatus, JobFailure, MAX_REJECT_REASON_CHARS, PRESIGN_TTL_SECS,
+    PresignedRequest, RejectSampleRequest,
 };
 
 use super::config::DeepScanConfig;
-use super::presign::{presign_get, presign_put_artifact};
+use super::presign::{presign_delete, presign_get, presign_put_artifact};
 use super::services::require_analyzer;
 use super::store::{self, JobState};
 use super::submissions::{
@@ -93,6 +94,14 @@ struct AnalysisReportSchema {
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes a job failure")]
 struct JobFailureSchema {
+    reason: String,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes a sample rejection")]
+struct RejectSampleRequestSchema {
+    /// At most 512 characters.
+    #[schema(max_length = 512)]
     reason: String,
 }
 
@@ -369,6 +378,51 @@ pub(crate) async fn fail_analysis_job(
     }
     let state = store::fail_job(&state.store, job_id, service_id, &failure, Utc::now()).await?;
     Ok(Json(FailResponse { state }))
+}
+
+/// Rejects a sample whose plaintext does not match its job.
+///
+/// The job fails without a retry and gets a report with the verdict `unknown`.
+/// The response is a presigned `DELETE` request for the sample object.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Conflict`] when the service does not hold a live lease.
+#[utoipa::path(post, path = "/api/v1/analysis/jobs/{id}/reject-sample", security(("analysis_service_certificate" = [])),
+    params(("id" = String, Path, description = "Job UUID")),
+    request_body = RejectSampleRequestSchema,
+    responses((status = 200, description = "Presigned DELETE request for the sample, valid for 15 minutes", body = PresignedRequestSchema),
+              (status = 400, description = "Invalid job UUID or reason"),
+              (status = 401, description = "No client certificate"),
+              (status = 403, description = "The certificate is not an active analysis service"),
+              (status = 409, description = "The service holds no live lease for this job"),
+              (status = 413, description = "Request body is larger than 64 KiB"),
+              (status = 422, description = "Deep scan is not configured on this server"),
+              (status = 500, description = "Store failure")))]
+pub(crate) async fn reject_analysis_job_sample(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
+    body: Bytes,
+) -> Result<Json<PresignedRequest>, ApiError> {
+    let service_id = require_analyzer(&state.store, peer).await?;
+    let job_id = parse_id(&id, "job id")?;
+    let rejection: RejectSampleRequest = parse_body(&body)?;
+    if rejection.reason.chars().count() > MAX_REJECT_REASON_CHARS {
+        return Err(ApiError::BadRequest(format!(
+            "reason is longer than {MAX_REJECT_REASON_CHARS} characters"
+        )));
+    }
+    let config = config(&state)?;
+    let now = Utc::now();
+    let sha256 =
+        store::reject_job(&state.store, job_id, service_id, &rejection.reason, now).await?;
+    Ok(Json(presign_delete(
+        &config.target,
+        &sample_key(&sha256),
+        now,
+        PRESIGN_TTL_SECS,
+    )))
 }
 
 /// Updates the status of the analysis service and marks it as seen.
@@ -723,11 +777,11 @@ mod tests {
             None,
         )
         .await;
-        for action in ["report", "fail", "extend", "sample-url"] {
+        for action in ["report", "fail", "extend", "sample-url", "reject-sample"] {
             let uri = format!("/api/v1/analysis/jobs/{job_id}/{action}");
             let body = match action {
                 "report" => Some(report_body("clean")),
-                "fail" => Some(serde_json::json!({"reason": "x"})),
+                "fail" | "reject-sample" => Some(serde_json::json!({"reason": "x"})),
                 _ => None,
             };
             let response = call(&app, "POST", &uri, Some(peer("other-analyzer")), body).await;
@@ -780,6 +834,69 @@ mod tests {
             StatusCode::CONFLICT,
             "the lease ended with the failure"
         );
+    }
+
+    #[tokio::test]
+    async fn reject_sample_fails_the_job_and_returns_a_delete_url() {
+        let (state, app, _) = setup().await;
+        let job_id = queue_job(&state, "a", SubmissionSource::Manual).await;
+        let lease = "/api/v1/analysis/jobs/lease";
+        call(&app, "POST", lease, Some(peer(FINGERPRINT)), None).await;
+        let uri = format!("/api/v1/analysis/jobs/{job_id}/reject-sample");
+
+        let long = serde_json::json!({"reason": "x".repeat(513)});
+        let response = call(&app, "POST", &uri, Some(peer(FINGERPRINT)), Some(long)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // The limit counts characters, not bytes.
+        let reason = "é".repeat(512);
+        let body = serde_json::json!({"reason": reason});
+        let response = call(
+            &app,
+            "POST",
+            &uri,
+            Some(peer(FINGERPRINT)),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let delete: PresignedRequest = body_json(response).await;
+        assert_eq!(delete.method, "DELETE");
+        assert!(delete.url.starts_with(&format!(
+            "http://127.0.0.1:39000/deep-scan/samples/{}.age?",
+            "a".repeat(64)
+        )));
+
+        let detail = store::get_job(&state.store, DEFAULT_TENANT, job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.summary.state, JobState::Failed);
+        let report = detail.report.unwrap().report;
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.summary, format!("Sample rejected: {reason}"));
+        assert_eq!(report.details, serde_json::json!({"reject_reason": reason}));
+
+        // The job does not retry, and the lease is gone.
+        let response = call(&app, "POST", lease, Some(peer(FINGERPRINT)), None).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = call(&app, "POST", &uri, Some(peer(FINGERPRINT)), Some(body)).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn reject_sample_after_lease_expiry_is_409() {
+        let (state, app, _) = setup().await;
+        let job_id = queue_job(&state, "a", SubmissionSource::Manual).await;
+        let lease = "/api/v1/analysis/jobs/lease";
+        call(&app, "POST", lease, Some(peer(FINGERPRINT)), None).await;
+        if let crate::DeviceStore::Memory(mem) = &state.store {
+            mem.write().await.deep_scan.expire_leases(Utc::now());
+        }
+        let uri = format!("/api/v1/analysis/jobs/{job_id}/reject-sample");
+        let body = serde_json::json!({"reason": "hash mismatch"});
+        let response = call(&app, "POST", &uri, Some(peer(FINGERPRINT)), Some(body)).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
@@ -949,6 +1066,7 @@ mod tests {
         for path in [
             "/api/v1/analysis/jobs/lease",
             "/api/v1/analysis/jobs/{id}/report",
+            "/api/v1/analysis/jobs/{id}/reject-sample",
             "/api/v1/analysis/status",
         ] {
             assert_eq!(

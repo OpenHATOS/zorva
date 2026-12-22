@@ -11,8 +11,8 @@ use zorva_core::deep_scan::{
 
 use super::{
     BeginOutcome, Decision, JobDetail, JobState, JobSummary, StoredReport, SubmissionInfo,
-    Submitter, UploadState, conflict_not_leased, decide_submission, profile_for, unknown_report,
-    upload_expiry,
+    Submitter, UploadState, conflict_deleted, conflict_not_leased, decide_submission, profile_for,
+    rejected_report, unknown_report, upload_expiry,
 };
 use crate::ApiError;
 
@@ -188,6 +188,9 @@ impl DeepScanMemory {
             .samples
             .get_mut(&submission.sha256)
             .ok_or(ApiError::Internal)?;
+        if sample.upload_state == UploadState::Deleted {
+            return Err(conflict_deleted());
+        }
         sample.upload_state = UploadState::Uploaded;
         sample.upload_expires_at = None;
         let job_id = Uuid::new_v4();
@@ -224,25 +227,31 @@ impl DeepScanMemory {
             let failure = JobFailure {
                 reason: "analysis timed out".to_owned(),
             };
-            self.finish_failed(id, &failure, now);
+            self.finish_failed(id, &failure.reason, unknown_report(&failure), now);
         }
     }
 
-    fn finish_failed(&mut self, job_id: Uuid, failure: &JobFailure, now: DateTime<Utc>) {
+    fn finish_failed(
+        &mut self,
+        job_id: Uuid,
+        reason: &str,
+        report: AnalysisReport,
+        now: DateTime<Utc>,
+    ) {
         let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) else {
             return;
         };
         job.state = JobState::Failed;
         job.leased_by = None;
         job.lease_expires_at = None;
-        job.last_error = Some(failure.reason.clone());
+        job.last_error = Some(reason.to_owned());
         job.updated_at = now;
         let sha256 = job.sha256.clone();
         self.reports.push(ReportRecord {
             id: Uuid::new_v4(),
             job_id,
             sha256,
-            report: unknown_report(failure),
+            report,
             created_at: now,
         });
     }
@@ -371,7 +380,7 @@ impl DeepScanMemory {
     ) -> Result<JobState, ApiError> {
         let attempts = self.live_lease(job_id, service_id, now)?.attempts;
         if attempts >= MAX_ATTEMPTS {
-            self.finish_failed(job_id, failure, now);
+            self.finish_failed(job_id, &failure.reason, unknown_report(failure), now);
             return Ok(JobState::Failed);
         }
         let job = self
@@ -385,6 +394,21 @@ impl DeepScanMemory {
         job.last_error = Some(failure.reason.clone());
         job.updated_at = now;
         Ok(JobState::Queued)
+    }
+
+    pub(crate) fn reject_job(
+        &mut self,
+        job_id: Uuid,
+        service_id: Uuid,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Sha256Hex, ApiError> {
+        let sha256 = self.job_sample(job_id, service_id, now)?;
+        self.finish_failed(job_id, reason, rejected_report(reason), now);
+        if let Some(sample) = self.samples.get_mut(sha256.as_str()) {
+            sample.upload_state = UploadState::Deleted;
+        }
+        Ok(sha256)
     }
 
     fn summary(&self, job: &Job) -> Option<JobSummary> {
@@ -651,6 +675,43 @@ mod tests {
         assert_eq!(store.latest_verdict(&sha).unwrap().1, Verdict::Unknown);
         let detail = store.get_job(TENANT, job_id).unwrap();
         assert_eq!(detail.last_error.as_deref(), Some("vm did not boot"));
+    }
+
+    #[test]
+    fn a_deleted_sample_needs_a_new_submission() {
+        let mut store = DeepScanMemory::default();
+        let job_id = queued(&mut store, "a", now());
+        let service = Uuid::new_v4();
+        store.lease_job(service, now()).unwrap();
+        store
+            .reject_job(job_id, service, "mismatch", now())
+            .unwrap();
+        let old = store.submissions[0].id;
+        assert!(matches!(
+            store.mark_uploaded(old, &admin(), None, now()),
+            Err(ApiError::Conflict(_))
+        ));
+        assert_eq!(store.jobs.len(), 1);
+    }
+
+    #[test]
+    fn a_wrong_upload_does_not_block_the_analysis_of_the_real_file() {
+        let mut store = DeepScanMemory::default();
+        let job_id = queued(&mut store, "a", now());
+        let service = Uuid::new_v4();
+        store.lease_job(service, now()).unwrap();
+        let sha256 = store
+            .reject_job(job_id, service, "hash mismatch", now())
+            .unwrap();
+        assert_eq!(sha256.as_str(), "a".repeat(64));
+        assert_eq!(
+            store.samples[sha256.as_str()].upload_state,
+            UploadState::Deleted
+        );
+
+        let again = queued(&mut store, "a", now());
+        assert_ne!(again, job_id);
+        assert_eq!(store.lease_job(service, now()).unwrap().job_id, again);
     }
 
     #[test]

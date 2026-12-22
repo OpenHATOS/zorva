@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "fedora": "45",
+  "kernel": {
+    "version": "6.18.68",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.68.tar.xz",
+    "sha256": "9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b"
+  },
+  "firecracker": {
+    "ref": "v1.19.0",
+    "guest_config_url": "https://raw.githubusercontent.com/firecracker-microvm/firecracker/v1.19.0/resources/guest_configs/microvm-kernel-ci-x86_64-6.18.config",
+    "guest_config_sha256": "ba22401a0c7292a4c024ebcd10a562d4a1f1bfd2faed671406d3b159c0cf5215",
+    "ftrace_config_url": "https://raw.githubusercontent.com/firecracker-microvm/firecracker/v1.19.0/resources/guest_configs/ftrace.config",
+    "ftrace_config_sha256": "d2c74ad3ed6890e31b0bdde3f44525293b1c08f48edfec35cedc7c9f6522e2ef"
+  },
+  "dnf_packages": [
+    "7zip",
+    "bash",
+    "bpftrace",
+    "ca-certificates",
+    "clamav",
+    "coreutils",
+    "curl",
+    "dpkg",
+    "e2fsprogs",
+    "file",
+    "file-libs",
+    "gnupg2",
+    "lz4",
+    "lzop",
+    "msitools",
+    "osslsigncode",
+    "python3",
+    "rpm",
+    "rpm2cpio",
+    "ShellCheck",
+    "strace",
+    "unar",
+    "util-linux",
+    "zstd"
+  ],
+  "external": [
+    {
+      "name": "capa",
+      "version": "10.0.0",
+      "filename": "capa-v10.0.0-linux.zip",
+      "url": "https://github.com/mandiant/capa/releases/download/v10.0.0/capa-v10.0.0-linux.zip",
+      "sha256": "96cb5115f495024a478b0e9f9f77f9027058155589235fbd4c50e7382055fcca"
+    },
+    {
+      "name": "floss",
+      "version": "3.2.0",
+      "filename": "floss-v3.2.0-linux.zip",
+      "url": "https://github.com/mandiant/flare-floss/releases/download/v3.2.0/floss-v3.2.0-linux.zip",
+      "sha256": "c449366960b688769b6510662cd6db6a3bf9edada4e8a8878056becd324df52c"
+    },
+    {
+      "name": "unblob",
+      "version": "26.11.26",
+      "filename": "unblob-26.11.26-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/a2/9b/610a67f77f16d7ae465aa3821d83d6d72bfa60a6389c1cf0473eea30f01b/unblob-26.11.26-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "sha256": "6c478f1e55fe326ff853eb460f47c0d4f441dda1091a7257635c72c2c160ba7f"
+    },
+    {
+      "name": "yara-x",
+      "version": "1.25.0",
+      "filename": "yara-x-v1.25.0-x86_64-unknown-linux-gnu.tar.gz",
+      "url": "https://github.com/VirusTotal/yara-x/releases/download/v1.25.0/yara-x-v1.25.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "d41f47bf8f22fd68c70ca4d72c1d26276a81b247b23afb48acc19944ac2a3cd8"
+    }
+  ]
+}

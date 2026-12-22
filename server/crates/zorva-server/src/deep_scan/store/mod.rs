@@ -176,7 +176,10 @@ pub(crate) enum Decision {
 
 /// Decides the outcome of a submission from the stored state of its hash.
 ///
-/// A report always wins (RFC-0010-R4). An open upload gives `Pending`
+/// A report wins (RFC-0010-R4), with one exception: an `unknown` report of a
+/// deleted sample. The analysis service rejects an upload that does not match
+/// its hash. Without the exception, a wrong upload would block the analysis of
+/// the real file. An open upload gives `Pending`
 /// (RFC-0010-R38). An expired upload URL gives a new upload.
 // RFC-0010-R37: after RFC-0008, filter the report lookup by tenant here.
 pub(crate) fn decide_submission(
@@ -184,7 +187,16 @@ pub(crate) fn decide_submission(
     sample: Option<(UploadState, Option<DateTime<Utc>>)>,
     now: DateTime<Utc>,
 ) -> Decision {
-    if let Some((report_id, verdict)) = latest_report {
+    let rejected = matches!(
+        (latest_report, sample),
+        (
+            Some((_, Verdict::Unknown)),
+            Some((UploadState::Deleted | UploadState::AwaitingUpload, _))
+        )
+    );
+    if let Some((report_id, verdict)) = latest_report
+        && !rejected
+    {
         return Decision::Known { report_id, verdict };
     }
     match sample {
@@ -212,6 +224,10 @@ pub(crate) fn profile_for(source: SubmissionSource) -> NetworkProfile {
     }
 }
 
+pub(crate) fn conflict_deleted() -> ApiError {
+    ApiError::Conflict("the sample was deleted, so a new submission is necessary".to_owned())
+}
+
 pub(crate) fn conflict_not_leased() -> ApiError {
     ApiError::Conflict("the job is not leased by this service, or the lease expired".to_owned())
 }
@@ -223,6 +239,16 @@ pub(crate) fn unknown_report(failure: &JobFailure) -> AnalysisReport {
         ai_verdict: None,
         summary: format!("analysis failed: {}", failure.reason),
         details: serde_json::json!({ "failure": failure.reason }),
+    }
+}
+
+pub(crate) fn rejected_report(reason: &str) -> AnalysisReport {
+    AnalysisReport {
+        verdict: Verdict::Unknown,
+        rule_verdict: Verdict::Unknown,
+        ai_verdict: None,
+        summary: format!("Sample rejected: {reason}"),
+        details: serde_json::json!({ "reject_reason": reason }),
     }
 }
 
@@ -361,6 +387,31 @@ pub(crate) async fn fail_job(
     }
 }
 
+/// Fails a job without a retry because its sample does not match, and marks the
+/// sample as deleted. Returns the sample hash.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Conflict`] when the service does not hold a live lease.
+pub(crate) async fn reject_job(
+    store: &DeviceStore,
+    job_id: Uuid,
+    service_id: Uuid,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<Sha256Hex, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => {
+            postgres::reject_job(pool, job_id, service_id, reason, now).await
+        }
+        DeviceStore::Memory(mem) => mem
+            .write()
+            .await
+            .deep_scan
+            .reject_job(job_id, service_id, reason, now),
+    }
+}
+
 /// Returns the sample hash of a job after a lease check.
 ///
 /// # Errors
@@ -448,6 +499,31 @@ mod tests {
                 verdict: report.1
             }
         );
+    }
+
+    #[test]
+    fn a_rejected_sample_can_be_uploaded_again() {
+        let unknown = Some((Uuid::from_u128(1), Verdict::Unknown));
+        let expires = Some(now() + Duration::seconds(1));
+        for (state, expires, decision) in [
+            (
+                UploadState::Deleted,
+                None,
+                Decision::NeedsUpload { reset: true },
+            ),
+            // The new upload is open.
+            (UploadState::AwaitingUpload, expires, Decision::Pending),
+        ] {
+            assert_eq!(
+                decide_submission(unknown, Some((state, expires)), now()),
+                decision
+            );
+        }
+        // The analysis of a correct sample gave no verdict.
+        assert!(matches!(
+            decide_submission(unknown, Some((UploadState::Uploaded, None)), now()),
+            Decision::Known { .. }
+        ));
     }
 
     #[test]

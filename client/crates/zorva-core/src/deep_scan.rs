@@ -99,6 +99,9 @@ pub enum SubmissionSource {
     Manual,
 }
 
+/// Maximum length of [`RejectSampleRequest::reason`] in characters.
+pub const MAX_REJECT_REASON_CHARS: usize = 512;
+
 /// Network profile of an analysis run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -313,10 +316,207 @@ pub struct AnalysisReport {
     pub details: serde_json::Value,
 }
 
+/// Details of a static analysis run in [`AnalysisReport::details`].
+///
+/// Values such as severities and formats are text, so that an older reader
+/// accepts a report from a newer analysis service.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StaticReport {
+    /// Rules that decided the verdict, the most important rule first.
+    pub reasons: Vec<RuleReason>,
+    /// Signer of the sample, when the administrator trusts its key.
+    pub trusted_signature: Option<String>,
+    /// Version of the guest image.
+    pub image_version: String,
+    /// Duration of the run in milliseconds.
+    pub duration_ms: u64,
+    /// Notes of the analysis service about the run.
+    pub notes: Vec<String>,
+    /// Type of the sample.
+    pub file_type: Option<ReportFileType>,
+    /// Files from archives and installers.
+    pub unpacked: Vec<ReportUnpackedFile>,
+    /// YARA matches.
+    pub yara: Vec<ReportYaraHit>,
+    /// `ClamAV` signatures that matched.
+    pub clamav: Vec<String>,
+    /// Capabilities of an executable.
+    pub capa: Option<ReportCapa>,
+    /// Strings of an executable.
+    pub floss: Option<ReportStrings>,
+    /// Package and code signatures.
+    pub signatures: Vec<ReportSignature>,
+    /// `ShellCheck` findings.
+    pub shellcheck: Vec<ReportShellCheck>,
+    /// Findings of the Zorva script rules.
+    pub script_findings: Vec<ReportScriptFinding>,
+    /// Limits that the run reached.
+    pub limits: Vec<ReportLimit>,
+    /// Tools that failed.
+    pub tool_errors: Vec<ReportToolError>,
+}
+
+/// One rule that decided the verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleReason {
+    /// Stable identifier, for example `script.download_execute`.
+    pub rule_id: String,
+    /// Verdict that the rule supports.
+    pub verdict: Verdict,
+    /// Short explanation.
+    pub message: String,
+}
+
+/// Type of a sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportFileType {
+    /// MIME type.
+    pub mime: String,
+    /// `elf`, `pe` or `other`.
+    pub format: String,
+    /// The executable code looks compressed or encrypted.
+    pub packed: bool,
+}
+
+/// One file from an archive or installer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportUnpackedFile {
+    /// Path in the archive.
+    pub path: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// SHA-256 in lowercase hexadecimal.
+    pub sha256: String,
+    /// Archive depth, starting at 1.
+    pub depth: u32,
+    /// Tool that extracted the file.
+    pub unpacker: String,
+    /// The file is a Linux program with compressed or encrypted code.
+    #[serde(default)]
+    pub packed: bool,
+}
+
+/// One YARA match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportYaraHit {
+    /// Rule name.
+    pub rule: String,
+    /// Rule source.
+    pub namespace: String,
+    /// Rule tags.
+    pub tags: Vec<String>,
+    /// `info`, `suspicious` or `malicious`.
+    pub severity_hint: String,
+    /// File that matched.
+    pub path: String,
+}
+
+/// Capabilities of an executable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportCapa {
+    /// Capabilities.
+    pub capabilities: Vec<ReportCapability>,
+}
+
+/// One capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportCapability {
+    /// Rule name.
+    pub name: String,
+    /// Rule namespace.
+    pub namespace: Option<String>,
+    /// ATT&CK technique identifiers.
+    pub attack: Vec<String>,
+}
+
+/// Strings of an executable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportStrings {
+    /// Plain strings.
+    pub static_strings: Vec<String>,
+    /// Strings that the code makes on the stack.
+    pub stack_strings: Vec<String>,
+    /// Strings that a tight loop decodes.
+    pub tight_strings: Vec<String>,
+    /// Strings that a decoder function makes.
+    pub decoded_strings: Vec<String>,
+}
+
+/// Result of one signature check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportSignature {
+    /// `rpm`, `authenticode` or `detached_gpg`.
+    pub kind: String,
+    /// Signed file.
+    pub path: String,
+    /// The signature agrees with the file and the key is known.
+    pub valid: bool,
+    /// Key fingerprint, key ID or certificate subject.
+    pub signer: Option<String>,
+    /// The administrator trusts the key.
+    pub trusted_key: bool,
+}
+
+/// One `ShellCheck` finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportShellCheck {
+    /// Script file.
+    pub path: String,
+    /// Line number.
+    pub line: u32,
+    /// `error`, `warning`, `info` or `style`.
+    pub level: String,
+    /// `ShellCheck` code.
+    pub code: u32,
+    /// Finding text.
+    pub message: String,
+}
+
+/// One finding of the Zorva script rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportScriptFinding {
+    /// Rule name, for example `download_execute`.
+    pub rule: String,
+    /// `info`, `suspicious` or `malicious`.
+    pub severity: String,
+    /// Script file.
+    pub path: String,
+    /// Line number.
+    pub line: u32,
+    /// Download hosts.
+    pub hosts: Vec<String>,
+}
+
+/// A limit that a run reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportLimit {
+    /// Limit name, for example `max_depth`.
+    pub limit: String,
+    /// File or tool that reached the limit.
+    pub subject: String,
+}
+
+/// Failure of one tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportToolError {
+    /// Tool name.
+    pub tool: String,
+    /// Reason for the failure.
+    pub message: String,
+}
+
 /// Failure reported by the analysis service for a job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobFailure {
     /// Human-readable failure reason.
+    pub reason: String,
+}
+
+/// Request to reject a sample whose plaintext does not match its job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectSampleRequest {
+    /// Human-readable reason, at most [`MAX_REJECT_REASON_CHARS`] characters.
     pub reason: String,
 }
 
