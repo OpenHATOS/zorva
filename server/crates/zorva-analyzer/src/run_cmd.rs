@@ -11,7 +11,7 @@ use crate::client::{AnalyzerApi, ApiClient};
 use crate::config::Config;
 use crate::fetch::{ObjectClient, RunDir};
 use crate::identity::Identity;
-use crate::images::ImageStore;
+use crate::images::{ImageName, ImageStore};
 use crate::pipeline::{PipelineParts, StaticPipeline, stopped};
 use crate::sandbox::{
     BackendOptions, FirecrackerBackend, HostPaths, detect_backend, host_state, isolate_cpu_set,
@@ -164,7 +164,7 @@ async fn prepare(
 ) -> Result<Ready, Box<dyn Error + Send + Sync>> {
     // A start with an image that cannot run would fail each job.
     let images = ImageStore::new(&config.images)?;
-    let image = images.load_verified().await?;
+    let image = images.load_verified(ImageName::Static).await?;
     let binaries = detect_backend(&config.sandbox, paths).await?;
     if let Some(note) = binaries.version_note() {
         tracing::warn!("{note}");

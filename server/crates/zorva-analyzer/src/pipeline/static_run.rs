@@ -15,6 +15,7 @@ use zorva_core::deep_scan::{AnalysisJob, AnalysisReport, NetworkProfile, Verdict
 use super::{PipelineError, StaticPipeline};
 use crate::artifacts::{Artifact, MAX_ARTIFACT_BYTES, upload};
 use crate::fetch::{RunDir, fetch_and_prepare};
+use crate::images::ImageName;
 use crate::report::{RunInfo, build_report};
 use crate::sandbox::{RunSpec, SandboxError};
 use crate::verdict::{RunContext, score_static};
@@ -30,7 +31,7 @@ const MAX_GUEST_ERROR_CHARS: usize = 300;
 impl StaticPipeline {
     pub(super) async fn analyze(&self, job: &AnalysisJob) -> Result<Verdict, PipelineError> {
         let started = Instant::now();
-        let image = self.images.load_verified().await?;
+        let image = self.images.load_verified(ImageName::Static).await?;
         let image = self.backend.prepare(&image).await?;
         let signatures = self.signatures.image().await?;
         let mut notes = Vec::new();
@@ -57,7 +58,7 @@ impl StaticPipeline {
             run_id: Uuid::new_v4(),
             sample_disk: sample.disk,
             sample_size: sample.size,
-            signatures_disk: signatures.path,
+            signatures_disk: Some(signatures.path),
             // The guest and an unpacker can each make a copy of the sample.
             scratch_bytes: SCRATCH_BYTES.saturating_add(sample.size.saturating_mul(2)),
             vcpus: sandbox.vm_vcpus,

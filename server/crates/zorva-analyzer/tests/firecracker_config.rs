@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 use zorva_analyzer::config::{Config, SandboxConfig};
-use zorva_analyzer::images::verify_image;
+use zorva_analyzer::images::{ImageName, verify_image};
 use zorva_analyzer::sandbox::firecracker::firecracker_config;
 use zorva_analyzer::sandbox::{
     BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, HostState, PreparedImage,
@@ -108,7 +108,7 @@ impl Fixture {
             },
             sample_disk: self.path("sample.raw"),
             sample_size: 10,
-            signatures_disk: self.path("sigs"),
+            signatures_disk: Some(self.path("sigs")),
             scratch_bytes: 1 << 20,
             vcpus: 2,
             memory_mib: 1024,
@@ -456,6 +456,21 @@ fn sandbox_host_state_needs_a_valid_partition_with_all_siblings() {
 }
 
 #[test]
+fn firecracker_config_of_a_dynamic_run_has_no_signatures_disk() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec();
+    spec.signatures_disk = None;
+    let config = firecracker_config(&spec).unwrap();
+    let ids: Vec<&str> = config["drives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|drive| drive["drive_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["rootfs", "sample", "scratch"]);
+}
+
+#[test]
 fn sandbox_reserves_the_configured_cpus() {
     let fixture = Fixture::new();
     let paths = HostPaths {
@@ -533,7 +548,7 @@ async fn firecracker_boots_static_image() {
     let env = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
     let fixture = Fixture::new();
     let key = fs::read(env("ZORVA_TEST_IMAGE_KEY")).unwrap();
-    let image = verify_image(&env("ZORVA_TEST_ANALYZER_IMAGE"), &key).unwrap();
+    let image = verify_image(&env("ZORVA_TEST_ANALYZER_IMAGE"), ImageName::Static, &key).unwrap();
 
     let is_root = fixture.uid == 0;
     let binaries = detect_backend(&sandbox_config(""), &HostPaths::default())
@@ -570,7 +585,7 @@ async fn firecracker_boots_static_image() {
     fs::write(fixture.path("sample.raw"), sample).unwrap();
     let mut spec = fixture.spec();
     spec.image = backend.prepare(&image).await.unwrap();
-    spec.signatures_disk = signatures;
+    spec.signatures_disk = Some(signatures);
     spec.sample_size = sample.len() as u64;
     spec.scratch_bytes = 1 << 30;
     spec.cpu_set = None;

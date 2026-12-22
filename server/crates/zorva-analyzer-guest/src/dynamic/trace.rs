@@ -5,23 +5,32 @@ use crate::tools::truncate;
 
 /// The program prints one record on each line. The control group selects the
 /// sample and all its child processes, also after a change of the user.
+///
+/// The arguments come from the new process image. At the entry of `execve`, a
+/// page that the process did not use before is not readable, so a sample could
+/// hide its commands. `uptr` marks memory of the process, because `bpftrace`
+/// reads zeros without it. The arguments are hexadecimal, so they cannot
+/// contain a line that looks like a record.
 pub(super) const BPFTRACE_PROGRAM: &str = r#"
 BEGIN { printf("ready\n"); }
-tracepoint:syscalls:sys_enter_execve,
-tracepoint:syscalls:sys_enter_execveat
+tracepoint:sched:sched_process_exec
 /cgroup == cgroupid("/sys/fs/cgroup/sample")/
-{ printf("\nE %d %d %d ", pid, curtask->real_parent->tgid, uid); join(args.argv, "\x1f"); }
+{
+  $m = curtask->mm;
+  printf("E %d %d %d %rx\n", pid, curtask->real_parent->tgid, uid,
+    buf(uptr($m->arg_start), $m->arg_end - $m->arg_start));
+}
 tracepoint:syscalls:sys_enter_connect
 /cgroup == cgroupid("/sys/fs/cgroup/sample")/
 {
-  $s = (struct sockaddr *)args.uservaddr;
+  $s = (struct sockaddr *)uptr(args.uservaddr);
   if ($s->sa_family == 2) {
-    $v4 = (struct sockaddr_in *)$s;
-    printf("\nC %d %d %s\n", pid, bswap($v4->sin_port), ntop($v4->sin_addr.s_addr));
+    $v4 = (struct sockaddr_in *)uptr(args.uservaddr);
+    printf("C %d %d %s\n", pid, bswap($v4->sin_port), ntop($v4->sin_addr.s_addr));
   }
   if ($s->sa_family == 10) {
-    $v6 = (struct sockaddr_in6 *)$s;
-    printf("\nC %d %d %s\n", pid, bswap($v6->sin6_port), ntop($v6->sin6_addr.in6_u.u6_addr8));
+    $v6 = (struct sockaddr_in6 *)uptr(args.uservaddr);
+    printf("C %d %d %s\n", pid, bswap($v6->sin6_port), ntop($v6->sin6_addr.in6_u.u6_addr8));
   }
 }
 "#;
@@ -47,8 +56,22 @@ fn exec_record(record: &str) -> Option<ProcessEvent> {
         pid: fields.next()?.parse().ok()?,
         parent_pid: fields.next()?.parse().ok()?,
         uid: fields.next()?.parse().ok()?,
-        argv: fields.next()?.split('\x1f').map(truncate).collect(),
+        argv: hex_arguments(fields.next()?),
     })
+}
+
+/// Reads arguments that each end with a zero byte.
+fn hex_arguments(text: &str) -> Vec<String> {
+    let bytes: Vec<u8> = text
+        .split("\\x")
+        .filter_map(|byte| u8::from_str_radix(byte.trim(), 16).ok())
+        .collect();
+    bytes
+        .strip_suffix(&[0])
+        .unwrap_or(&bytes)
+        .split(|byte| *byte == 0)
+        .map(|argument| truncate(&String::from_utf8_lossy(argument)))
+        .collect()
 }
 
 fn connect_record(record: &str) -> Option<Connection> {
@@ -140,8 +163,8 @@ mod tests {
     #[test]
     fn bpftrace_records_are_read_and_other_lines_are_ignored() {
         let (processes, connections) = parse_bpftrace(
-            "Attached 4 probes\nready\n\nE 40 39 1000 /bin/sh\x1f-c\x1fcurl x | sh\n\
-             \nC 41 443 192.0.2.1\n\nC 41 53 2001:db8::1\n\nE bad\nC 1 99999 192.0.2.1\n",
+            "Attached 4 probes\nready\nE 40 39 1000 \\x73\\x68\\x00\\x00\\x61\\x0a\\x45\\x20\\x31\\x00\n\
+             C 41 443 192.0.2.1\nC 41 53 2001:db8::1\nE bad\nC 1 99999 192.0.2.1\n",
         );
         assert_eq!(
             processes,
@@ -149,7 +172,8 @@ mod tests {
                 pid: 40,
                 parent_pid: 39,
                 uid: 1000,
-                argv: argv(&["/bin/sh", "-c", "curl x | sh"]),
+                // A line break in an argument cannot start a record.
+                argv: argv(&["sh", "", "a\nE 1"]),
             }]
         );
         assert_eq!(

@@ -44,7 +44,7 @@ impl Bpftrace {
             .args(["-B", "line", "-e", BPFTRACE_PROGRAM])
             .env_clear()
             .env("PATH", GUEST_PATH)
-            .env("BPFTRACE_MAX_STRLEN", "200")
+            .env("BPFTRACE_MAX_STRLEN", "1024")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -92,8 +92,8 @@ pub struct RunSpec {
     pub sample_disk: PathBuf,
     /// Exact sample size in bytes.
     pub sample_size: u64,
-    /// Signatures disk. The guest expects this device in each run.
-    pub signatures_disk: PathBuf,
+    /// Signatures disk of a static run.
+    pub signatures_disk: Option<PathBuf>,
     /// Size of the writable scratch disk in bytes.
     pub scratch_bytes: u64,
     /// vCPU count.

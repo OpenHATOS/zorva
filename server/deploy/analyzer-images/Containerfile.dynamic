@@ -1,0 +1,43 @@
+# Fedora 45 root file system for the dynamic image. The guest agent starts the
+# sample in a writable copy of this file system. Build it with build.sh.
+FROM fedora:45 AS build
+
+RUN dnf -y install e2fsprogs python3 systemd && dnf clean all
+
+COPY guest-agent/zorva-analyzer-guest /tmp/zorva-analyzer-guest
+
+# The package set is what install scripts normally expect. `cronie` and
+# `systemd` are here so that a sample can add a job or a service. The guest does
+# not start `systemd`, so the build makes the directories of `tmpfiles.d`.
+RUN mkdir -p /rootfs \
+    && dnf -y --installroot=/rootfs --use-host-config --releasever=45 --setopt=install_weak_deps=False install \
+        bash coreutils util-linux e2fsprogs iproute strace bpftrace sudo \
+        rpm dpkg python3 perl-interpreter curl wget2-wget tar gzip bzip2 xz \
+        unzip zstd ca-certificates cronie systemd findutils grep sed gawk \
+        diffutils procps-ng hostname which file git-core openssl gnupg2 \
+        openssh-clients shadow-utils \
+    && dnf --installroot=/rootfs --use-host-config clean all \
+    && install -D -m 0755 /tmp/zorva-analyzer-guest /rootfs/usr/libexec/zorva-analyzer-guest \
+    && useradd --root /rootfs --uid 1000 --create-home --shell /bin/bash sample \
+    && printf '%s\n' \
+        'sample ALL=(ALL) NOPASSWD: ALL' \
+        'Defaults:sample env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY"' \
+        'Defaults:sample env_keep += "SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS"' \
+        > /rootfs/etc/sudoers.d/sample \
+    && chmod 0440 /rootfs/etc/sudoers.d/sample \
+    && mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/run /rootfs/work /rootfs/var/lib/dpkg/updates /rootfs/var/lib/dpkg/info \
+    && touch /rootfs/var/lib/dpkg/status /rootfs/etc/resolv.conf \
+    && { systemd-tmpfiles --root=/rootfs --create --exclude-prefix=/dev --exclude-prefix=/proc --exclude-prefix=/sys --exclude-prefix=/run || true; } \
+    && test -d /rootfs/var/spool/cron \
+    && chmod 1777 /rootfs/tmp /rootfs/var/tmp \
+    && printf '%s\n' '#!/bin/sh' 'exec /usr/libexec/zorva-analyzer-guest --init-dynamic' > /rootfs/usr/sbin/zorva-init \
+    && chmod 0755 /rootfs/usr/sbin/zorva-init \
+    && rpm --root /rootfs -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n' > /tmp/rpm-tools.tsv \
+    && python3 -c 'import json,sys; t={}; [t.setdefault(k,v) for k,v in (l.rstrip("\n").split("\t",1) for l in open(sys.argv[1], encoding="utf-8") if "\t" in l)]; open(sys.argv[2], "w", encoding="utf-8").write(json.dumps(t, indent=2, sort_keys=True) + "\n")' /tmp/rpm-tools.tsv /tmp/rpm-tools.json \
+    && size_kib="$(du -sk /rootfs | cut -f1)" \
+    && truncate -s "$((size_kib * 110 / 100 + 32768))K" /tmp/dynamic-rootfs.ext4 \
+    && mkfs.ext4 -q -F -L zorva-dynamic -d /rootfs /tmp/dynamic-rootfs.ext4
+
+FROM scratch
+COPY --from=build /tmp/dynamic-rootfs.ext4 /dynamic-rootfs.ext4
+COPY --from=build /tmp/rpm-tools.json /rpm-tools.json

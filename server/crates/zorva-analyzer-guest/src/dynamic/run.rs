@@ -331,6 +331,10 @@ fn record_trace(bpftrace: Option<Bpftrace>, root: bool, result: &mut DynamicRunR
     if let Some(bpftrace) = bpftrace {
         let output = bpftrace.finish();
         (result.processes, result.connections) = parse_bpftrace(&output.text);
+        // The first program is `setpriv` from `start`, not from the sample.
+        if !root && !result.processes.is_empty() {
+            result.processes.remove(0);
+        }
         result.tracer = Tracer::Bpftrace;
         if let Some(problem) = output.problem {
             result.tracer = Tracer::None;

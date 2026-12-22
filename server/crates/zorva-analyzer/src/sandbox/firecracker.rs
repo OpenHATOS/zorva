@@ -190,6 +190,16 @@ pub fn firecracker_config(spec: &RunSpec) -> Result<Value, SandboxError> {
             "is_read_only": read_only,
         })
     };
+    // The guest finds the disks by their order. The scratch disk is vdd in a
+    // static run, and vdc in a dynamic run, which has no signatures disk.
+    let mut drives = vec![
+        drive("rootfs", ROOTFS_FILE, true),
+        drive("sample", SAMPLE_FILE, true),
+    ];
+    if spec.signatures_disk.is_some() {
+        drives.push(drive("signatures", SIGNATURES_FILE, true));
+    }
+    drives.push(drive("scratch", SCRATCH_FILE, false));
     Ok(json!({
         "boot-source": {
             "kernel_image_path": KERNEL_FILE,
@@ -199,13 +209,7 @@ pub fn firecracker_config(spec: &RunSpec) -> Result<Value, SandboxError> {
             "vcpu_count": spec.vcpus,
             "mem_size_mib": spec.memory_mib,
         },
-        // The guest finds the disks by their order: vda, vdb, vdc and vdd.
-        "drives": [
-            drive("rootfs", ROOTFS_FILE, true),
-            drive("sample", SAMPLE_FILE, true),
-            drive("signatures", SIGNATURES_FILE, true),
-            drive("scratch", SCRATCH_FILE, false),
-        ],
+        "drives": drives,
         "vsock": {
             "guest_cid": GUEST_CID,
             "uds_path": VSOCK_FILE,
@@ -305,7 +309,9 @@ fn fill_jail(
     create_private_dir(root)?;
     place_shared_file(&spec.image.kernel, &root.join(KERNEL_FILE), uid)?;
     place_shared_file(&spec.image.rootfs, &root.join(ROOTFS_FILE), uid)?;
-    place_shared_file(&spec.signatures_disk, &root.join(SIGNATURES_FILE), uid)?;
+    if let Some(disk) = &spec.signatures_disk {
+        place_shared_file(disk, &root.join(SIGNATURES_FILE), uid)?;
+    }
     place_sample(
         &spec.sample_disk,
         spec.sample_size,

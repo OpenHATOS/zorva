@@ -11,8 +11,45 @@ use super::ImageError;
 
 /// Current guest image manifest schema version.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
-/// Name of the static guest image.
-pub const STATIC_IMAGE_NAME: &str = "static";
+
+/// Guest image of a run type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageName {
+    /// Image with the static tools. It never starts a sample.
+    Static,
+    /// Image that starts the sample.
+    Dynamic,
+}
+
+impl ImageName {
+    /// Name in the manifest and in file names.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    /// Manifest file name in the image directory.
+    #[must_use]
+    pub fn manifest_file(self) -> String {
+        format!("{}.manifest.json", self.as_str())
+    }
+
+    /// Name of the detached signature file in the image directory.
+    #[must_use]
+    pub fn signature_file(self) -> String {
+        format!("{}.manifest.json.sig", self.as_str())
+    }
+}
+
+impl std::fmt::Display for ImageName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Guest image manifest. The Ed25519 signature covers the exact manifest bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,8 +57,8 @@ pub const STATIC_IMAGE_NAME: &str = "static";
 pub struct ImageManifest {
     /// Manifest schema version.
     pub schema_version: u32,
-    /// Image name, `static` in phase 2.
-    pub name: String,
+    /// Image name.
+    pub name: ImageName,
     /// Image version, for example a build date.
     pub version: String,
     /// Kernel file name inside the image directory.
@@ -47,11 +84,6 @@ impl ImageManifest {
     pub fn validate(&self) -> Result<(), ImageError> {
         if self.schema_version != MANIFEST_SCHEMA_VERSION {
             return Err(ImageError::UnsupportedSchema(self.schema_version));
-        }
-        if self.name != STATIC_IMAGE_NAME {
-            return Err(ImageError::InvalidManifest(format!(
-                "image name must be {STATIC_IMAGE_NAME}"
-            )));
         }
         if self.version.trim().is_empty()
             || self.version.len() > 128
@@ -174,7 +206,7 @@ mod tests {
     fn manifest() -> ImageManifest {
         ImageManifest {
             schema_version: 1,
-            name: "static".to_owned(),
+            name: ImageName::Static,
             version: "2026-12-18".to_owned(),
             kernel: "vmlinux".to_owned(),
             kernel_sha256: Sha256Hex::from_str(&"a".repeat(64)).unwrap(),

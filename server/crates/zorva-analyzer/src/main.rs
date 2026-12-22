@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use zorva_analyzer::config::DEFAULT_CONFIG_PATH;
+use zorva_analyzer::images::ImageName;
 use zorva_analyzer::signatures::{SignatureTools, Signatures};
 use zorva_analyzer::{Config, Identity, enroll};
 
@@ -57,9 +58,9 @@ enum Command {
 enum ImagesCommand {
     /// Build a guest image and sign its manifest.
     Build {
-        /// Image name, for example `static`.
-        #[arg(long, value_name = "NAME")]
-        name: String,
+        /// Image name: `static` or `dynamic`.
+        #[arg(long, value_name = "NAME", value_parser = parse_image_name)]
+        name: ImageName,
         /// Output directory for the image files.
         #[arg(long, value_name = "DIR")]
         output: PathBuf,
@@ -115,7 +116,7 @@ async fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     signing_key,
                     recipes,
                 },
-        } => build_image(&name, &output, &signing_key, &recipes).await,
+        } => build_image(name, &output, &signing_key, &recipes).await,
         Command::Signatures {
             command: SignaturesCommand::Update,
         } => {
@@ -129,19 +130,22 @@ async fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Runs the image build script, which needs Podman and network access.
+fn parse_image_name(text: &str) -> Result<ImageName, String> {
+    [ImageName::Static, ImageName::Dynamic]
+        .into_iter()
+        .find(|name| name.as_str() == text)
+        .ok_or_else(|| "the images are `static` and `dynamic`".to_owned())
+}
+
 async fn build_image(
-    name: &str,
+    name: ImageName,
     output: &Path,
     signing_key: &Path,
     recipes: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if name != "static" {
-        return Err(
-            format!("there is no recipe for the image {name:?}, only for \"static\"").into(),
-        );
-    }
     let script = recipes.join("build.sh");
     let status = tokio::process::Command::new(&script)
+        .args(["--name", name.as_str()])
         .arg("--output")
         .arg(output)
         .arg("--signing-key")
@@ -226,14 +230,16 @@ mod tests {
             "--config",
             "/nonexistent/config.toml",
             "--name",
-            "other",
+            "dynamic",
             "--output",
             "/tmp/images",
             "--signing-key",
             "/tmp/key",
+            "--recipes",
+            "/nonexistent",
         ])
         .unwrap();
         let error = execute(cli).await.unwrap_err().to_string();
-        assert!(error.contains("no recipe"), "{error}");
+        assert!(error.contains("/nonexistent/build.sh"), "{error}");
     }
 }
