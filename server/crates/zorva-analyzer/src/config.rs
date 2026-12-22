@@ -351,6 +351,24 @@ fn non_empty_path(path: PathBuf, field: &str) -> Result<PathBuf, ConfigError> {
     Ok(path)
 }
 
+/// Returns `true` when `url` uses HTTPS or points to the local host.
+///
+/// The enrolment code and the analysis API must not cross a network in clear
+/// text. Plain HTTP is only for a server on the same host.
+pub(crate) fn transport_is_protected(url: &reqwest::Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    })
+}
+
 fn normalize_server_url(value: &str) -> Result<String, ConfigError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -371,6 +389,11 @@ fn normalize_server_url(value: &str) -> Result<String, ConfigError> {
         return Err(ConfigError::Invalid(
             "server.url must be an HTTP or HTTPS origin without a path, query, fragment or credentials"
                 .to_owned(),
+        ));
+    }
+    if !transport_is_protected(&url) {
+        return Err(ConfigError::Invalid(
+            "server.url must use HTTPS unless the host is a loopback address".to_owned(),
         ));
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
@@ -501,6 +524,10 @@ mod tests {
             (
                 "[server]\nurl = \"https://zorva.example.org/api\"\n",
                 "server.url must be an HTTP or HTTPS origin",
+            ),
+            (
+                "[server]\nurl = \"http://zorva.example.org\"\n",
+                "server.url must use HTTPS",
             ),
             (
                 "[server]\nurl = \"ftp://zorva.example.org\"\n",

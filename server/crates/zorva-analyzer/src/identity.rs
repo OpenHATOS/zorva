@@ -396,10 +396,13 @@ fn write_file_new(path: &Path, data: &[u8]) -> Result<(), IdentityError> {
         .open(path)
         .map_err(|error| io_error(path, error))?;
     file.set_permissions(fs::Permissions::from_mode(FILE_MODE))
-        .map_err(|error| io_error(path, error))?;
-    file.write_all(data)
-        .map_err(|error| io_error(path, error))?;
-    file.sync_all().map_err(|error| io_error(path, error))
+        .and_then(|()| file.write_all(data))
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            // This call created the file, so a partial file is safe to remove.
+            let _ = fs::remove_file(path);
+            io_error(path, error)
+        })
 }
 
 #[cfg(test)]

@@ -341,6 +341,8 @@ fn static_image_build_script_builds_and_verifies() {
     if std::env::var("ZORVA_TEST_IMAGE_BUILD").as_deref() != Ok("1") {
         return;
     }
+    let guest_agent = std::env::var_os("ZORVA_TEST_GUEST_AGENT_BIN")
+        .expect("set ZORVA_TEST_GUEST_AGENT_BIN to a static zorva-analyzer-guest binary");
     let root = TempDir::new("build-script");
     let output = root.path().join("out");
     let script =
@@ -350,6 +352,8 @@ fn static_image_build_script_builds_and_verifies() {
         .arg(&output)
         .arg("--version")
         .arg("test")
+        .arg("--guest-agent")
+        .arg(guest_agent)
         .arg("--skip-sign")
         .status()
         .unwrap();

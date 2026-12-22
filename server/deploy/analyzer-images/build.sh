@@ -67,8 +67,8 @@ fi
 
 if [ -z "$GUEST_AGENT" ]; then
   for candidate in \
-    "$SCRIPT_DIR/../../../target/x86_64-unknown-linux-musl/release/zorva-analyzer-guest" \
-    "$SCRIPT_DIR/../../../target/release/zorva-analyzer-guest"; do
+    "$SCRIPT_DIR/../../target/x86_64-unknown-linux-musl/release/zorva-analyzer-guest" \
+    "$SCRIPT_DIR/../../target/release/zorva-analyzer-guest"; do
     if [ -f "$candidate" ]; then
       GUEST_AGENT="$candidate"
       break
@@ -127,7 +127,7 @@ cleanup_containers
 
 KERNEL_SHA="$(sha256sum "$OUTPUT/vmlinux" | awk '{print $1}')"
 ROOTFS_SHA="$(sha256sum "$OUTPUT/static-rootfs.ext4" | awk '{print $1}')"
-AGENT_SHA="$(sha256sum "$GUEST_AGENT" | awk '{print $1}')"
+AGENT_SHA="$(sha256sum "$CONTEXT/guest-agent/zorva-analyzer-guest" | awk '{print $1}')"
 
 python3 - "$OUTPUT" "$VERSION" "$KERNEL_SHA" "$ROOTFS_SHA" "$AGENT_SHA" "$SCRIPT_DIR/versions.lock.json" "$CONTEXT/rpm-tools.json" <<'PY'
 import json
@@ -157,6 +157,8 @@ PY
 
 MANIFEST="$OUTPUT/static.manifest.json"
 SIGNATURE="$OUTPUT/static.manifest.json.sig"
+# A signature from an earlier build does not match the new manifest.
+rm -f "$SIGNATURE"
 if [ "$SKIP_SIGN" -eq 0 ] && [ -n "$SIGNING_KEY" ]; then
   openssl pkeyutl -sign -rawin -inkey "$SIGNING_KEY" -in "$MANIFEST" -out "$SIGNATURE"
 elif [ "$SKIP_SIGN" -eq 0 ]; then

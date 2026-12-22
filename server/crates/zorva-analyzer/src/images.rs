@@ -375,14 +375,16 @@ fn move_verified_files(
     for name in names {
         let source = source_dir.join(name);
         let dest = dest_dir.join(name);
-        if fs::symlink_metadata(&dest).is_ok() {
-            return Err(ImageError::DestinationNotEmpty(dest));
-        }
-        if let Err(error) = fs::rename(&source, &dest) {
+        let result = if fs::symlink_metadata(&dest).is_ok() {
+            Err(ImageError::DestinationNotEmpty(dest.clone()))
+        } else {
+            fs::rename(&source, &dest).map_err(|error| image_io(&source, error))
+        };
+        if let Err(error) = result {
             for path in moved {
                 let _ = fs::remove_file(path);
             }
-            return Err(image_io(&source, error));
+            return Err(error);
         }
         moved.push(dest);
     }
@@ -395,11 +397,21 @@ fn extract_release_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), I
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
         .entries()
-        .map_err(|error| ImageError::Archive(error.to_string()))?;
+        .map_err(|error| ImageError::Archive(error.to_string()))?
+        // Raw iteration returns PAX and GNU metadata as entries, which the type
+        // check rejects. Without it, `tar` buffers metadata of any size and
+        // applies PAX size overrides that the header size check does not see.
+        .raw(true);
     let mut total_bytes = 0u64;
-    let mut file_count = 0usize;
+    let mut entry_count = 0usize;
     for entry in entries {
         let mut entry = entry.map_err(|error| ImageError::Archive(error.to_string()))?;
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(ImageError::Archive(
+                "archive contains too many entries".to_owned(),
+            ));
+        }
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
             continue;
@@ -413,12 +425,6 @@ fn extract_release_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), I
             .path()
             .map_err(|error| ImageError::Archive(error.to_string()))?;
         let name = flat_archive_name(&path)?;
-        file_count += 1;
-        if file_count > MAX_ARCHIVE_ENTRIES {
-            return Err(ImageError::Archive(
-                "archive contains too many files".to_owned(),
-            ));
-        }
         let size = entry
             .header()
             .size()
@@ -675,5 +681,95 @@ mod tests {
             parse_public_key(b"short").unwrap_err(),
             ImageError::InvalidPublicKey(_)
         ));
+    }
+
+    fn unit_dir(label: &str) -> TempGuard {
+        let path =
+            std::env::temp_dir().join(format!("zorva-images-unit-{label}-{}", Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        TempGuard(path)
+    }
+
+    fn write_archive(path: &Path, build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) {
+        let mut builder = tar::Builder::new(Vec::new());
+        build(&mut builder);
+        let bytes = builder.into_inner().unwrap();
+        let file = File::create(path).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        encoder.write_all(&bytes).unwrap();
+        encoder.finish().unwrap();
+    }
+
+    fn append(builder: &mut tar::Builder<Vec<u8>>, kind: tar::EntryType, name: &str, data: &[u8]) {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_size(u64::try_from(data.len()).unwrap());
+        header.set_mode(0o600);
+        builder.append_data(&mut header, name, data).unwrap();
+    }
+
+    #[test]
+    fn archive_with_extension_metadata_is_rejected() {
+        for kind in [
+            tar::EntryType::XHeader,
+            tar::EntryType::GNULongName,
+            tar::EntryType::XGlobalHeader,
+        ] {
+            let dir = unit_dir("metadata");
+            let archive = dir.0.join("archive.tar.gz");
+            write_archive(&archive, |builder| {
+                append(builder, kind, "meta", b"12 size=100\n");
+                append(builder, tar::EntryType::Regular, "vmlinux", b"kernel");
+            });
+            let error = extract_release_archive(&archive, &dir.0).unwrap_err();
+            assert!(
+                error.to_string().contains("non-regular file"),
+                "{kind:?}: {error}"
+            );
+            assert!(!dir.0.join("vmlinux").exists());
+        }
+    }
+
+    #[test]
+    fn archive_directories_count_toward_the_entry_limit() {
+        let dir = unit_dir("directories");
+        let archive = dir.0.join("archive.tar.gz");
+        write_archive(&archive, |builder| {
+            for index in 0..=MAX_ARCHIVE_ENTRIES {
+                append(
+                    builder,
+                    tar::EntryType::Directory,
+                    &format!("d{index}"),
+                    b"",
+                );
+            }
+        });
+        let error = extract_release_archive(&archive, &dir.0).unwrap_err();
+        assert!(error.to_string().contains("too many"), "{error}");
+    }
+
+    #[test]
+    fn failed_install_removes_the_files_it_moved() {
+        let source = unit_dir("source");
+        let dest = unit_dir("dest");
+        let hash = "0".repeat(64);
+        let manifest: ImageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "name": "static", "version": "1",
+            "kernel": "vmlinux", "kernel_sha256": hash,
+            "rootfs": "rootfs.ext4", "rootfs_sha256": hash,
+            "guest_agent_sha256": hash, "tools": {}
+        }))
+        .unwrap();
+        for name in [MANIFEST_FILE, SIGNATURE_FILE, "vmlinux", "rootfs.ext4"] {
+            fs::write(source.0.join(name), b"new").unwrap();
+        }
+        fs::write(dest.0.join("vmlinux"), b"old").unwrap();
+        assert!(matches!(
+            move_verified_files(&source.0, &dest.0, &manifest).unwrap_err(),
+            ImageError::DestinationNotEmpty(_)
+        ));
+        assert!(!dest.0.join(MANIFEST_FILE).exists());
+        assert!(!dest.0.join(SIGNATURE_FILE).exists());
+        assert_eq!(fs::read(dest.0.join("vmlinux")).unwrap(), b"old");
     }
 }

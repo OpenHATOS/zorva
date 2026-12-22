@@ -11,7 +11,7 @@ use std::time::Duration;
 use thiserror::Error;
 use zorva_core::deep_scan::{AnalyzerEnrollRequest, AnalyzerEnrollResponse};
 
-use crate::config::Config;
+use crate::config::{Config, transport_is_protected};
 use crate::identity::{GeneratedIdentity, Identity, IdentityError};
 
 /// Enrolment error.
@@ -164,6 +164,11 @@ fn validate_server_origin(value: &str) -> Result<String, EnrollError> {
                 .to_owned(),
         ));
     }
+    if !transport_is_protected(&url) {
+        return Err(EnrollError::InvalidServerUrl(
+            "the server URL must use HTTPS unless the host is a loopback address".to_owned(),
+        ));
+    }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
@@ -229,5 +234,30 @@ mod tests {
     fn limit_message_counts_characters_not_bytes() {
         assert_eq!(limit_message("ééé", 2), "éé");
         assert_eq!(limit_message("abc", 2), "ab");
+    }
+
+    #[test]
+    fn plain_http_is_accepted_only_for_loopback() {
+        for url in [
+            "https://zorva.example.org",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+        ] {
+            assert!(validate_server_origin(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://zorva.example.org",
+            "http://192.0.2.1",
+            "http://localhost.example.org",
+        ] {
+            assert!(
+                matches!(
+                    validate_server_origin(url).unwrap_err(),
+                    EnrollError::InvalidServerUrl(_)
+                ),
+                "{url}"
+            );
+        }
     }
 }

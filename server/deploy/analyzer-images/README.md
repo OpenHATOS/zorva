@@ -23,7 +23,7 @@ This directory builds the static guest images for `zorva-analyzer`.
 
 ## Requirements
 
-- Rootless podman or buildah on Linux x86_64.
+- Rootless podman on Linux x86_64.
 - Network access to `cdn.kernel.org`, GitHub and PyPI for the kernel,
   Firecracker configuration files and pinned external archives.
 - A built static `zorva-analyzer-guest` binary, for example at
