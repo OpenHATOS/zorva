@@ -211,6 +211,8 @@ def main() -> None:
     ):
         fail("Disabled telemetry must not deploy OpenObserve resources")
     disabled_server = find_resource(disabled_resources, "Deployment", "test-server")
+    if disabled_server is None:
+        fail("Disabled telemetry must still deploy the server Deployment")
     disabled_server_env = (
         dig(disabled_server, "spec", "template", "spec", "containers", 0, "env") or []
     )
