@@ -10,7 +10,9 @@ pub mod enroll;
 pub mod fetch;
 pub mod identity;
 pub mod images;
+pub mod report;
 pub mod sandbox;
+pub mod verdict;
 
 pub use config::{BackendChoice, Config, ConfigError};
 pub use enroll::{EnrollError, enroll};
