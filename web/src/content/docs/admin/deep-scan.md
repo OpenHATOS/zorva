@@ -10,11 +10,13 @@ administrator sends the file for analysis in an isolated virtual machine. The
 result is a verdict and a report.
 
 :::caution
-This version contains the server side only. The server accepts submissions,
-gives out upload URLs, keeps the job queue and enrols analysis services. No
-analysis runs yet. A job stays queued until an analysis service leases it. The
-analysis service is not part of this version.
+This version does a static analysis only. Devices do not send files
+automatically yet. A job stays queued until an analysis service leases it.
 :::
+
+The server keeps the job queue. The
+[analysis service](/zorva/admin/deep-scan-analyzer/) examines the samples on a
+different host.
 
 ## How a sample moves
 
@@ -32,6 +34,10 @@ analysis service is not part of this version.
 
 If a report exists for a hash, the server returns that verdict at once. No
 second upload is necessary. Only one upload for a hash is open at a time.
+
+If an uploaded file does not agree with its declared hash, the analysis
+service rejects it. The server deletes the file and permits a new upload for
+the same hash.
 
 ## Prepare the object store
 
@@ -107,8 +113,8 @@ Only an Owner can enrol or revoke a service.
 1. Send `POST /api/v1/admin/deep-scan/services/codes` with an Owner session.
    The answer contains a one-time code. The code is valid for one hour. The
    server stores only a hash of the code.
-2. Give the code to the analysis service. The service sends
-   `POST /api/v1/analysis/enroll` with the code, a name, an Ed25519 public
+2. On the analysis host, run `zorva-analyzer enroll --code CODE`. The service
+   sends `POST /api/v1/analysis/enroll` with the code, a name, an Ed25519 public
    key and its age public key.
 3. The server returns the service certificate. The certificate is valid for 365
    days.

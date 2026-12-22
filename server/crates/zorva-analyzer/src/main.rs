@@ -1,11 +1,15 @@
 //! Entry point for `zorva-analyzer`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
 use zorva_analyzer::config::DEFAULT_CONFIG_PATH;
+use zorva_analyzer::signatures::{SignatureTools, Signatures};
 use zorva_analyzer::{Config, Identity, enroll};
+
+const DEFAULT_RECIPES_DIR: &str = "/usr/share/zorva-analyzer/images";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -59,9 +63,12 @@ enum ImagesCommand {
         /// Output directory for the image files.
         #[arg(long, value_name = "DIR")]
         output: PathBuf,
-        /// Ed25519 signing key file.
+        /// Ed25519 signing key file in PEM format.
         #[arg(long, value_name = "PATH")]
         signing_key: PathBuf,
+        /// Directory with the image recipes and `build.sh`.
+        #[arg(long, value_name = "DIR", default_value = DEFAULT_RECIPES_DIR)]
+        recipes: PathBuf,
     },
 }
 
@@ -73,6 +80,11 @@ enum SignaturesCommand {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .init();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -93,34 +105,53 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Age recipient: {}", identity.age_recipient());
             Ok(())
         }
-        Command::Run => Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "`zorva-analyzer run` is added in phase 2 task 9",
-        )
-        .into()),
+        Command::Run => zorva_analyzer::run_cmd::run(config).await,
         Command::Images {
             command:
                 ImagesCommand::Build {
                     name,
                     output,
                     signing_key,
+                    recipes,
                 },
-        } => Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!(
-                "`zorva-analyzer images build` is added in phase 2 task 2 (name {name}, output {}, key {})",
-                output.display(),
-                signing_key.display()
-            ),
-        )
-        .into()),
+        } => build_image(&name, &output, &signing_key, &recipes).await,
         Command::Signatures {
             command: SignaturesCommand::Update,
-        } => Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "`zorva-analyzer signatures update` is added in phase 2 task 8",
-        )
-        .into()),
+        } => {
+            Signatures::new(config.signatures, SignatureTools::default())?
+                .update()
+                .await?;
+            println!("The signatures are up to date.");
+            Ok(())
+        }
+    }
+}
+
+/// Runs the image build script, which needs Podman and network access.
+async fn build_image(
+    name: &str,
+    output: &Path,
+    signing_key: &Path,
+    recipes: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if name != "static" {
+        return Err(
+            format!("there is no recipe for the image {name:?}, only for \"static\"").into(),
+        );
+    }
+    let script = recipes.join("build.sh");
+    let status = tokio::process::Command::new(&script)
+        .arg("--output")
+        .arg(output)
+        .arg("--signing-key")
+        .arg(signing_key)
+        .status()
+        .await
+        .map_err(|error| format!("cannot start {}: {error}", script.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("the image build failed: {status}").into())
     }
 }
 

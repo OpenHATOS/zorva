@@ -27,6 +27,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 toml.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
 zorva-analyzer-guest = { version = "0.2.0", path = "../zorva-analyzer-guest" }
 zorva-core.workspace = true

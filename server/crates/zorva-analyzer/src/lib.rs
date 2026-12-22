@@ -13,9 +13,11 @@ pub mod identity;
 pub mod images;
 pub mod pipeline;
 pub mod report;
+pub mod run_cmd;
 pub mod sandbox;
 pub mod signatures;
 pub mod verdict;
+pub mod worker;
 
 pub use config::{BackendChoice, Config, ConfigError};
 pub use enroll::{EnrollError, enroll};

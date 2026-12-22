@@ -242,6 +242,55 @@ jobs:
         if: steps.detect.outputs.present == 'true' && matrix.workspace == 'client'
         run: bash scripts/test-wait-release-ci.sh
 
+  deep-scan-kvm:
+    name: Deep scan analysis VMs
+    # The guest kernel build is slow, so this job does not run for each pull
+    # request. Start it by hand for a change to the analysis service.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check access to KVM
+        run: test -c /dev/kvm
+
+      - name: Install Firecracker and jailer
+        env:
+          VERSION: v1.19.0
+          SHA256: 400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a
+        run: |
+          archive="firecracker-${VERSION}-x86_64.tgz"
+          curl -fsSLO "https://github.com/firecracker-microvm/firecracker/releases/download/${VERSION}/${archive}"
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive"
+          for program in firecracker jailer; do
+            sudo install -m 0755 "release-${VERSION}-x86_64/${program}-${VERSION}-x86_64" "/usr/local/bin/${program}"
+          done
+
+      - name: Build and sign the guest image
+        working-directory: server
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked -p zorva-analyzer-guest --target x86_64-unknown-linux-musl
+          openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/image-key.pem"
+          openssl pkey -in "$RUNNER_TEMP/image-key.pem" -pubout -outform DER | tail -c 32 > "$RUNNER_TEMP/image.pub"
+          deploy/analyzer-images/build.sh --output "$RUNNER_TEMP/image" --signing-key "$RUNNER_TEMP/image-key.pem"
+
+      - name: Analyze samples in VMs under jailer
+        working-directory: server
+        run: |
+          export ZORVA_TEST_ANALYZER_IMAGE="$RUNNER_TEMP/image"
+          export ZORVA_TEST_IMAGE_KEY="$RUNNER_TEMP/image.pub"
+          # The jailer needs root.
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+          cargo test --locked -p zorva-analyzer --test firecracker_config --test kvm_static -- --ignored --nocapture --test-threads=1
+
   rust-windows:
     name: Rust client on Windows
     # Builds and tests the client crates that run on Windows. Linux-only
