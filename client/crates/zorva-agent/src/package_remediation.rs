@@ -241,6 +241,7 @@ mod tests {
         );
 
         let spec = DeviceSpec {
+            deep_scan: None,
             target_os_version: None,
             policies: BTreeMap::from([
                 ("patches.auto_apply".to_owned(), "true".to_owned()),
@@ -298,6 +299,7 @@ mod tests {
         );
 
         let spec = DeviceSpec {
+            deep_scan: None,
             target_os_version: None,
             policies: BTreeMap::from([
                 ("patches.auto_apply".to_owned(), "true".to_owned()),

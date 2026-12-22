@@ -45,21 +45,35 @@ pub(crate) async fn record_page(
                 }
             }
             if queue_webhooks {
+                let device_tenant = guard.tenancy.device_tenant(device_id);
                 for event in &inserted {
                     let delivery =
                         crate::webhook_outbox::MemoryDelivery::new(device_id, event.clone());
+                    guard
+                        .tenancy
+                        .webhook_delivery_tenants
+                        .insert(delivery.id, device_tenant);
                     guard.webhook_outbox.insert(delivery.id, delivery);
                 }
             }
         }
         DeviceStore::Postgres(pool) => {
             let mut tx = pool.begin().await.map_err(|err| store_error(&err))?;
+            let device_tenant: uuid::Uuid = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT tenant_id FROM devices WHERE id = $1), $2)",
+            )
+            .bind(device_id.as_uuid())
+            .bind(crate::tenancy::DEFAULT_TENANT_ID)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|err| store_error(&err))?;
             for event in &page.events {
                 let rows = sqlx::query(
-                    "INSERT INTO protection_events (device_id, event_id, event)
-                     VALUES ($1, $2, $3) ON CONFLICT (device_id, event_id) DO NOTHING",
+                    "INSERT INTO protection_events (device_id, tenant_id, event_id, event)
+                     VALUES ($1, $2, $3, $4) ON CONFLICT (device_id, event_id) DO NOTHING",
                 )
                 .bind(device_id.as_uuid())
+                .bind(device_tenant)
                 .bind(event.id)
                 .bind(SqlJson(event.clone()))
                 .execute(&mut *tx)
@@ -67,8 +81,8 @@ pub(crate) async fn record_page(
                 .map_err(|err| store_error(&err))?;
                 if rows.rows_affected() == 1 {
                     if queue_webhooks {
-                        sqlx::query("INSERT INTO webhook_outbox (id, device_id, event_id) VALUES ($1, $2, $3)")
-                            .bind(uuid::Uuid::new_v4()).bind(device_id.as_uuid()).bind(event.id)
+                        sqlx::query("INSERT INTO webhook_outbox (id, tenant_id, device_id, event_id) VALUES ($1, $2, $3, $4)")
+                            .bind(uuid::Uuid::new_v4()).bind(device_tenant).bind(device_id.as_uuid()).bind(event.id)
                             .execute(&mut *tx).await.map_err(|err| store_error(&err))?;
                     }
                     inserted.push(event.clone());
@@ -304,6 +318,7 @@ pub(crate) struct FleetExportQuery {
 )]
 pub(crate) async fn export_ocsf(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<crate::tenancy::TenantContext>,
     Query(params): Query<FleetExportQuery>,
 ) -> Result<Response, ApiError> {
     let limit = params.limit.unwrap_or(1000).clamp(1, 5000);
@@ -313,6 +328,7 @@ pub(crate) async fn export_ocsf(
             let mut rows: Vec<(DeviceId, ProtectionEvent)> = guard
                 .protection_events
                 .iter()
+                .filter(|(id, _)| guard.tenancy.device_tenant(**id) == tenant.tenant_id)
                 .flat_map(|(id, events)| events.iter().map(move |event| (*id, event.clone())))
                 .collect();
             rows.sort_by_key(|row| std::cmp::Reverse(row.1.occurred_at));
@@ -322,8 +338,10 @@ pub(crate) async fn export_ocsf(
         DeviceStore::Postgres(pool) => {
             let rows = sqlx::query_as::<_, (sqlx::types::Uuid, SqlJson<ProtectionEvent>)>(
                 "SELECT device_id, event FROM protection_events
-                 ORDER BY received_seq DESC LIMIT $1",
+                 WHERE tenant_id = $1
+                 ORDER BY received_seq DESC LIMIT $2",
             )
+            .bind(tenant.tenant_id)
             .bind(i64::from(limit))
             .fetch_all(pool)
             .await

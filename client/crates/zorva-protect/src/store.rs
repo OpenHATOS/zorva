@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use thiserror::Error;
 use uuid::Uuid;
+use zorva_core::deep_scan::HashListPayload;
 use zorva_core::protection::{
     AlertSeverity, EventKind, EventPage, PersistenceEntry, PersistenceVector, PolicyRule,
     ProcessContext, QuarantineEntry, RuleAction, RuleKind, SecurityEvent,
@@ -29,7 +30,7 @@ pub enum StoreError {
 /// Thread-safe handle to the local SQLite database.
 #[derive(Debug, Clone)]
 pub struct Store {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl Store {
@@ -159,8 +160,79 @@ impl Store {
         Ok(())
     }
 
+    /// Saves the verified hash list of a server and replaces the last one.
+    ///
+    /// # Errors
+    /// Returns an error if the list cannot be saved.
+    pub fn save_signed_hash_list(
+        &self,
+        server: &str,
+        list: &HashListPayload,
+    ) -> Result<(), StoreError> {
+        let payload = serde_json::to_string(list)
+            .map_err(|error| StoreError::CorruptRecord(error.to_string()))?;
+        let version = i64::try_from(list.version)
+            .map_err(|_| StoreError::CorruptRecord("hash list version".to_owned()))?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO signed_hash_list (singleton, server, tenant_id, version, payload)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(singleton) DO UPDATE SET server = ?1, tenant_id = ?2, version = ?3,
+             payload = ?4",
+            params![server, list.tenant_id, version, payload],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the tenant and the version of the saved hash list of a server.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be read.
+    pub fn signed_hash_list_version(
+        &self,
+        server: &str,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT tenant_id, version FROM signed_hash_list WHERE server = ?1",
+                params![server],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(tenant, version)| (tenant, u64::try_from(version).unwrap_or(0))))
+    }
+
+    /// Returns the saved hash list.
+    ///
+    /// # Errors
+    /// Returns an error if the list cannot be read.
+    pub fn signed_hash_list(&self) -> Result<Option<HashListPayload>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let payload: Option<String> = conn
+            .query_row("SELECT payload FROM signed_hash_list", [], |row| row.get(0))
+            .optional()?;
+        payload
+            .map(|json| {
+                serde_json::from_str(&json)
+                    .map_err(|error| StoreError::CorruptRecord(error.to_string()))
+            })
+            .transpose()
+    }
+
+    /// Deletes the saved hash list.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be changed.
+    pub fn delete_signed_hash_list(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute("DELETE FROM signed_hash_list", [])?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute_batch(crate::deep_scan::SCHEMA)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -171,9 +243,13 @@ impl Store {
                 snapshot TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS signed_hash_list (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1), server TEXT NOT NULL,
+                tenant_id TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS usb_policy_config (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                config_json TEXT NOT NULL
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1), config_json TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS events (
@@ -635,6 +711,7 @@ impl Store {
                 entry.quarantined_at.to_string(),
             ],
         )?;
+        crate::deep_scan::queue_quarantined(&conn, entry)?;
         Ok(())
     }
 

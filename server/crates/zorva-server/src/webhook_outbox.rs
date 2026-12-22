@@ -151,6 +151,7 @@ async fn finish(store: &DeviceStore, claim: &Claim, success: bool) -> Result<(),
                 .is_some_and(|item| item.lease_id == Some(claim.lease_id));
             if valid && success {
                 guard.webhook_outbox.remove(&claim.id);
+                guard.tenancy.webhook_delivery_tenants.remove(&claim.id);
             } else if valid && let Some(item) = guard.webhook_outbox.get_mut(&claim.id) {
                 item.dead = dead;
                 item.lease_id = None;
@@ -223,11 +224,28 @@ pub(crate) fn start(store: DeviceStore, config: webhooks::WebhookConfig) {
 )]
 pub(crate) async fn list_dead(
     State(state): State<AppState>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Query(query): Query<DeadLetterQuery>,
 ) -> Result<Json<Vec<DeadDelivery>>, ApiError> {
     let mut items = match &state.store {
-        DeviceStore::Memory(mem) => mem.read().await.webhook_outbox.values().filter(|item| item.dead).map(|item| DeadDelivery { id: item.id, device_id: item.device_id.as_uuid(), event_id: item.event.id, attempts: item.attempts, created_at: item.created_at }).collect::<Vec<_>>(),
-        DeviceStore::Postgres(pool) => return Ok(Json(sqlx::query("SELECT id, device_id, event_id, attempts, created_at FROM webhook_outbox WHERE state = 'dead' ORDER BY created_at DESC, id DESC LIMIT 100 OFFSET $1").bind(i64::from(query.offset)).fetch_all(pool).await.map_err(|error| database_error(&error))?.into_iter().map(|row| Ok(DeadDelivery { id: row.try_get("id").map_err(|error| database_error(&error))?, device_id: row.try_get("device_id").map_err(|error| database_error(&error))?, event_id: row.try_get("event_id").map_err(|error| database_error(&error))?, attempts: row.try_get("attempts").map_err(|error| database_error(&error))?, created_at: row.try_get("created_at").map_err(|error| database_error(&error))? })).collect::<Result<Vec<_>, ApiError>>()?)),
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard
+                .webhook_outbox
+                .values()
+                .filter(|item| {
+                    item.dead && guard.tenancy.webhook_delivery_tenant(item.id) == tenant.tenant_id
+                })
+                .map(|item| DeadDelivery {
+                    id: item.id,
+                    device_id: item.device_id.as_uuid(),
+                    event_id: item.event.id,
+                    attempts: item.attempts,
+                    created_at: item.created_at,
+                })
+                .collect::<Vec<_>>()
+        }
+        DeviceStore::Postgres(pool) => return Ok(Json(sqlx::query("SELECT id, device_id, event_id, attempts, created_at FROM webhook_outbox WHERE state = 'dead' AND tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT 100 OFFSET $2").bind(tenant.tenant_id).bind(i64::from(query.offset)).fetch_all(pool).await.map_err(|error| database_error(&error))?.into_iter().map(|row| Ok(DeadDelivery { id: row.try_get("id").map_err(|error| database_error(&error))?, device_id: row.try_get("device_id").map_err(|error| database_error(&error))?, event_id: row.try_get("event_id").map_err(|error| database_error(&error))?, attempts: row.try_get("attempts").map_err(|error| database_error(&error))?, created_at: row.try_get("created_at").map_err(|error| database_error(&error))? })).collect::<Result<Vec<_>, ApiError>>()?)),
     };
     items.sort_by_key(|item| std::cmp::Reverse((item.created_at, item.id)));
     Ok(Json(
@@ -357,11 +375,15 @@ mod tests {
             ..AppState::default()
         };
         assert_eq!(
-            list_dead(State(state.clone()), Query(DeadLetterQuery::default()))
-                .await
-                .unwrap()
-                .0
-                .len(),
+            list_dead(
+                State(state.clone()),
+                Extension(crate::tenancy::TenantContext::default()),
+                Query(DeadLetterQuery::default()),
+            )
+            .await
+            .unwrap()
+            .0
+            .len(),
             1
         );
         assert!(
@@ -388,14 +410,22 @@ mod tests {
             item.created_at = now + Duration::seconds(n);
             mem.write().await.webhook_outbox.insert(item.id, item);
         }
-        let first = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 0 }))
-            .await
-            .unwrap()
-            .0;
-        let second = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 100 }))
-            .await
-            .unwrap()
-            .0;
+        let first = list_dead(
+            State(state.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
+            Query(DeadLetterQuery { offset: 0 }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let second = list_dead(
+            State(state.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
+            Query(DeadLetterQuery { offset: 100 }),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(first.len(), 100);
         assert_eq!(second.len(), 1);
         assert!(
@@ -405,11 +435,15 @@ mod tests {
         );
         assert!(first.last().unwrap().created_at > second[0].created_at);
         assert_eq!(
-            list_dead(State(state), Query(DeadLetterQuery { offset: u32::MAX }))
-                .await
-                .unwrap()
-                .0
-                .len(),
+            list_dead(
+                State(state),
+                Extension(crate::tenancy::TenantContext::default()),
+                Query(DeadLetterQuery { offset: u32::MAX }),
+            )
+            .await
+            .unwrap()
+            .0
+            .len(),
             0
         );
     }
@@ -753,11 +787,15 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            list_dead(State(state.clone()), Query(DeadLetterQuery::default()))
-                .await
-                .unwrap()
-                .0
-                .len(),
+            list_dead(
+                State(state.clone()),
+                Extension(crate::tenancy::TenantContext::default()),
+                Query(DeadLetterQuery::default()),
+            )
+            .await
+            .unwrap()
+            .0
+            .len(),
             1
         );
         sqlx::query("CREATE FUNCTION reject_webhook_retry_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action = 'webhook_retry' THEN RAISE EXCEPTION 'fixture'; END IF; RETURN NEW; END $$").execute(pool).await.unwrap();
@@ -834,14 +872,22 @@ mod tests {
             .unwrap();
         sqlx::query("WITH events AS (INSERT INTO protection_events (device_id, event_id, event) SELECT $1, gen_random_uuid(), '{}'::jsonb FROM generate_series(1, 101) RETURNING event_id) INSERT INTO webhook_outbox (id, device_id, event_id, state) SELECT gen_random_uuid(), $1, event_id, 'dead' FROM events")
             .bind(device.as_uuid()).execute(pool).await.unwrap();
-        let first = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 0 }))
-            .await
-            .unwrap()
-            .0;
-        let second = list_dead(State(state.clone()), Query(DeadLetterQuery { offset: 100 }))
-            .await
-            .unwrap()
-            .0;
+        let first = list_dead(
+            State(state.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
+            Query(DeadLetterQuery { offset: 0 }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let second = list_dead(
+            State(state.clone()),
+            Extension(crate::tenancy::TenantContext::default()),
+            Query(DeadLetterQuery { offset: 100 }),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(first.len(), 100);
         assert_eq!(second.len(), 1);
         assert!(first.iter().all(|item| item.id != second[0].id));

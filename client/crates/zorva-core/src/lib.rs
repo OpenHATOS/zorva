@@ -372,6 +372,9 @@ pub struct DeviceSpec {
     /// Optional telemetry settings; absent means telemetry is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<TelemetryPolicy>,
+    /// Deep scan settings. Without them, the agent uploads no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_scan: Option<deep_scan::DeepScanPolicy>,
 }
 
 /// Endpoint protection settings carried in local and signed device policy.
@@ -544,6 +547,9 @@ pub struct SyncRequest {
     /// Queued endpoint protection events for authenticated HTTPS sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_events: Option<ProtectionEventPage>,
+    /// Version of the hash list on the device. An agent without hash lists does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_list_version: Option<u64>,
 }
 
 /// Response returned by the remote Web API containing the latest desired state.
@@ -564,6 +570,9 @@ pub struct SyncResponse {
     /// Cursor acknowledged after the server stores the whole event page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_events_ack: Option<u64>,
+    /// Signed hash lists, when the version on the device is not the current version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_list: Option<deep_scan::SignedHashList>,
 }
 
 /// Classification of agent tamper or unauthorized unenrollment attempts.
@@ -721,6 +730,7 @@ mod tests {
                 protection: None,
                 host_isolation: None,
                 telemetry: None,
+                deep_scan: None,
             },
             status: DeviceStatus {
                 os_version: "Fedora Linux 45 (Workstation Edition)".to_owned(),

@@ -5,9 +5,11 @@ use std::io::Read;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
+use zorva_core::deep_scan::ListSource;
 use zorva_core::protection::{ScanReport, ScanVerdict};
 
 use crate::feeds::ThreatIndex;
+use crate::hash_lists::{HASH_LIST_RULE, ListDecision, PACKAGE_FILE_RULE};
 use crate::scanner::archive::{
     ArchiveError, ArchiveLimits, inspect_archive_bytes, is_supported_archive,
 };
@@ -109,15 +111,21 @@ pub fn scan_reader_with_yara<R: Read>(
         });
     }
 
+    let mut package_exception = None;
     if let Some(rule_name) = threats.match_blocked_hash(&sha256) {
-        return Ok(ScanReport {
-            path: path_str,
-            sha256,
-            file_size,
-            verdict: ScanVerdict::Malicious,
-            rule_name: Some(rule_name),
-            quarantined_id: None,
-        });
+        // A wrong verdict for a file of the operating system must not stop the device. An
+        // entry of an administrator always applies.
+        if rule_name == HASH_LIST_RULE
+            && matches!(
+                threats.hash_lists().decide(&sha256, chrono::Utc::now()),
+                ListDecision::Deny(ListSource::Analysis | ListSource::Lookup)
+            )
+            && threats.hash_lists().is_package_file(path, &sha256)
+        {
+            package_exception = Some(PACKAGE_FILE_RULE.to_owned());
+        } else {
+            return Ok(malicious_report(path_str, sha256, file_size, rule_name));
+        }
     }
 
     if contains_subslice(&prefix, EICAR_SIGNATURE) {
@@ -160,7 +168,7 @@ pub fn scan_reader_with_yara<R: Read>(
         sha256,
         file_size,
         verdict: ScanVerdict::Clean,
-        rule_name: None,
+        rule_name: package_exception,
         quarantined_id: None,
     })
 }

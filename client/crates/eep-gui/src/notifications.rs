@@ -54,6 +54,7 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         EventKind::NetworkFqdnBlocked => ("Blocked Malicious Domain", "network-error"),
         EventKind::FileMalicious => ("Malware Detected", "dialog-warning"),
         EventKind::FileQuarantined => ("Threat Quarantined", "security-high"),
+        EventKind::SampleUploaded => ("File Sent for Analysis", "document-send"),
         EventKind::FileRestored => ("File Restored from Quarantine", "security-medium"),
         EventKind::FeedUpdated => ("Threat Feeds Updated", "software-update-available"),
         EventKind::FeedRollback => ("Threat Feed Rollback", "dialog-warning"),
@@ -81,7 +82,12 @@ pub fn map_event_to_notification(event: &SecurityEvent) -> DesktopNotification {
         NotificationUrgency::Low => 4_000,
     };
 
-    let mut body = format!("{}\nTarget: {}", event.summary, event.target);
+    let mut body = if event.kind == EventKind::SampleUploaded {
+        let name = event.target.rsplit('/').next().unwrap_or_default();
+        format!("Zorva sent a file for analysis: {name}. Your administrator gets the result.")
+    } else {
+        format!("{}\nTarget: {}", event.summary, event.target)
+    };
     let techniques = event.techniques();
     if !techniques.is_empty() {
         body.push_str("\nATT&CK: ");
@@ -120,6 +126,7 @@ const fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::FileMalicious => "file_malicious",
         EventKind::FileQuarantined => "file_quarantined",
         EventKind::FileRestored => "file_restored",
+        EventKind::SampleUploaded => "sample_uploaded",
         EventKind::FeedUpdated => "feed_updated",
         EventKind::FeedRollback => "feed_rollback",
         EventKind::SuspiciousProcessChain => "suspicious_process_chain",
@@ -413,6 +420,22 @@ mod tests {
             occurred_at: Timestamp::now(),
             process: None,
         }
+    }
+
+    #[test]
+    fn an_upload_event_makes_a_notification() {
+        let mut event = sample_event(
+            EventKind::SampleUploaded,
+            AlertSeverity::Low,
+            "/home/sam/Downloads/tool.bin",
+        );
+        event.rule_name = None;
+        let notification = map_event_to_notification(&event);
+        assert_eq!(
+            notification.body,
+            "Zorva sent a file for analysis: tool.bin. Your administrator gets the result."
+        );
+        assert!(NotificationRateLimiter::default().should_notify(&event, Instant::now()));
     }
 
     #[test]

@@ -115,11 +115,8 @@ jobs:
       - name: Audit console dependencies
         run: npm audit --audit-level=moderate
 
-      - name: Test assignment editing
-        run: npm run test:assignment
-
-      - name: Test Windows fleet filters and previews
-        run: npm run test:windows
+      - name: Test the console
+        run: npm test
 
       - name: Generate the console
         run: npm run generate
@@ -325,6 +322,18 @@ jobs:
           sudo systemctl start zorva-analyzer || result=$?
           sudo journalctl -u zorva-analyzer --no-pager -o cat | tail -n 200
           exit "$result"
+
+      - name: Block a file on a second device after an analysis
+        run: |
+          # The package index of the runner image can name versions that do not exist any more.
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          sudo chmod 666 /dev/kvm
+          cargo build --manifest-path server/Cargo.toml --locked -p zorva-server -p zorva-analyzer
+          cargo build --manifest-path client/Cargo.toml --locked -p zorva-agent -p zorva-cli
+          export ZORVA_TEST_ANALYZER_IMAGE="$RUNNER_TEMP/image"
+          export ZORVA_TEST_IMAGE_KEY="$RUNNER_TEMP/image.pub"
+          bash tests/e2e/deep-scan/run.sh
 
   rust-windows:
     name: Rust client on Windows

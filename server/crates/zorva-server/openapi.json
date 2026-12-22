@@ -44,6 +44,13 @@
         ],
         "type": "object"
       },
+      "AddressingSchema": {
+        "enum": [
+          "path",
+          "virtual-host"
+        ],
+        "type": "string"
+      },
       "AdminAuditEventSchema": {
         "properties": {
           "action": {
@@ -486,6 +493,77 @@
         ],
         "type": "object"
       },
+      "ApprovalInfoSchema": {
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/ApprovalSchema"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RequestStateSchema"
+              }
+            ]
+          },
+          "requested_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SubmissionSourceSchema"
+          },
+          "submission_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "submission_id",
+          "sha256",
+          "size",
+          "device_id",
+          "source",
+          "approval",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ApprovalSchema": {
+        "enum": [
+          "pending",
+          "requested",
+          "uploaded"
+        ],
+        "type": "string"
+      },
       "ApproveSubnetsRequestSchema": {
         "properties": {
           "subnets": {
@@ -850,6 +928,21 @@
         },
         "required": [
           "enabled"
+        ],
+        "type": "object"
+      },
+      "BucketRulesSchema": {
+        "properties": {
+          "cors": {
+            "description": "CORS configuration for the S3 API."
+          },
+          "lifecycle": {
+            "description": "Lifecycle configuration for the S3 API."
+          }
+        },
+        "required": [
+          "lifecycle",
+          "cors"
         ],
         "type": "object"
       },
@@ -1520,6 +1613,106 @@
           "event_id",
           "attempts",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "DeepScanSettingsSchema": {
+        "properties": {
+          "access_key_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "addressing": {
+            "$ref": "#/components/schemas/AddressingSchema"
+          },
+          "artifact_retention_days": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bucket": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "configured": {
+            "description": "Whether deep scan is on.",
+            "type": "boolean"
+          },
+          "endpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "has_secret": {
+            "description": "Whether a secret is stored. The server never returns the secret.",
+            "type": "boolean"
+          },
+          "managed_by_environment": {
+            "description": "Whether environment variables of the server set the values. Then they are read-only.",
+            "type": "boolean"
+          },
+          "max_upload_mib": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sample_retention_days": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "managed_by_environment",
+          "addressing",
+          "has_secret",
+          "max_upload_mib",
+          "sample_retention_days",
+          "artifact_retention_days"
+        ],
+        "type": "object"
+      },
+      "DeepScanStateSchema": {
+        "properties": {
+          "configured": {
+            "description": "Whether the server has an object store for deep scan.",
+            "type": "boolean"
+          },
+          "max_upload_mib": {
+            "description": "Largest encrypted upload in MiB.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "configured",
+          "max_upload_mib"
         ],
         "type": "object"
       },
@@ -2625,6 +2818,27 @@
         ],
         "type": "object"
       },
+      "HashListsSchema": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ListedEntrySchema"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "Increases with each change.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "entries"
+        ],
+        "type": "object"
+      },
       "HostIsolationRequestSchema": {
         "properties": {
           "control_plane_host": {
@@ -2772,6 +2986,17 @@
                 "$ref": "#/components/schemas/VerdictSchema"
               }
             ]
+          },
+          "verdict_change": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VerdictOverrideSchema",
+                "description": "Verdict of an administrator. It is in effect in place of the verdict of the report."
+              }
+            ]
           }
         },
         "required": [
@@ -2843,7 +3068,7 @@
               },
               {
                 "$ref": "#/components/schemas/VerdictSchema",
-                "description": "Verdict of the report. Empty while the job has no report."
+                "description": "Verdict in effect. A change of an administrator comes before the verdict of the report.\nEmpty while the job has no report."
               }
             ]
           }
@@ -2856,6 +3081,68 @@
           "attempts",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "ListKindSchema": {
+        "enum": [
+          "allow",
+          "deny"
+        ],
+        "type": "string"
+      },
+      "ListSourceSchema": {
+        "enum": [
+          "admin",
+          "analysis",
+          "lookup",
+          "local"
+        ],
+        "type": "string"
+      },
+      "ListedEntrySchema": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "description": "Administrator that made the entry. Empty for an entry from an analysis.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "The entry has no effect after this time. Without a value, the entry does not expire.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ListKindSchema"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ListSourceSchema"
+          }
+        },
+        "required": [
+          "sha256",
+          "kind",
+          "source",
+          "created_at"
         ],
         "type": "object"
       },
@@ -3752,6 +4039,120 @@
         ],
         "type": "object"
       },
+      "PutEntrySchema": {
+        "properties": {
+          "expires_at": {
+            "description": "End of the entry. Without a value, the entry does not expire.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ListKindSchema"
+          },
+          "note": {
+            "description": "Note with a maximum of 500 characters.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "PutSettingsSchema": {
+        "properties": {
+          "access_key_id": {
+            "type": "string"
+          },
+          "addressing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AddressingSchema",
+                "description": "Default `path`."
+              }
+            ]
+          },
+          "artifact_retention_days": {
+            "description": "Default 90, maximum 3650.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "Origin of the object store. `http://` is possible only for a loopback address.",
+            "type": "string"
+          },
+          "max_upload_mib": {
+            "description": "Default 200, maximum 4096.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "region": {
+            "description": "Default `auto`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sample_retention_days": {
+            "description": "Default 30, maximum 3650.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "secret_access_key": {
+            "description": "New secret. Without a value, or with an empty value, the stored secret stays.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "endpoint",
+          "bucket",
+          "access_key_id"
+        ],
+        "type": "object"
+      },
+      "PutVerdictSchema": {
+        "properties": {
+          "reason": {
+            "description": "Reason with 1 to 500 characters.",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          }
+        },
+        "required": [
+          "verdict",
+          "reason"
+        ],
+        "type": "object"
+      },
       "RecipientSchema": {
         "properties": {
           "age_recipient": {
@@ -3931,6 +4332,29 @@
           }
         ],
         "description": "A package inventory response and its report availability."
+      },
+      "RequestStateSchema": {
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`queued`, `delivered`, `running`, `succeeded`, `failed` or `expired`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "expires_at"
+        ],
+        "type": "object"
       },
       "RequiredMeshStateSchema": {
         "enum": [
@@ -4177,6 +4601,40 @@
           "completed"
         ],
         "type": "string"
+      },
+      "SampleRequestSchema": {
+        "properties": {
+          "submission_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "submission_id"
+        ],
+        "type": "object"
+      },
+      "SampleRequestedSchema": {
+        "properties": {
+          "command_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "command_id",
+          "expires_at"
+        ],
+        "type": "object"
       },
       "SeriesResponse": {
         "properties": {
@@ -4434,15 +4892,21 @@
       "SubmissionRequestSchema": {
         "properties": {
           "encrypted_sha256": {
-            "description": "SHA-256 of the encrypted object, 64 lowercase hexadecimal characters.",
+            "description": "SHA-256 of the encrypted object, 64 lowercase hexadecimal characters.\nNecessary to get an upload URL. Present only together with `encrypted_size`.",
             "pattern": "^[0-9a-f]{64}$",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "encrypted_size": {
             "description": "Encrypted object size in bytes.",
             "format": "int64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "file_type": {
             "type": [
@@ -4487,8 +4951,6 @@
         "required": [
           "sha256",
           "size",
-          "encrypted_sha256",
-          "encrypted_size",
           "source"
         ],
         "type": "object"
@@ -4765,7 +5227,8 @@
           "cryptographic_wipe",
           "isolate_host",
           "release_isolation",
-          "rerun_checks"
+          "rerun_checks",
+          "request_sample"
         ],
         "type": "string"
       },
@@ -4806,6 +5269,13 @@
           "kind": {
             "$ref": "#/components/schemas/SyncCommandKindSchema"
           },
+          "sample_sha256": {
+            "description": "SHA-256 of the file for `request_sample`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sequence": {
             "format": "int64",
             "minimum": 0,
@@ -4828,6 +5298,51 @@
         ],
         "type": "object"
       },
+      "SyncDeepScanPolicySchema": {
+        "description": "Deep scan settings of a device. Missing values have their default.",
+        "properties": {
+          "max_upload_mib": {
+            "description": "The default is 200.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "script_verdict_wait_secs": {
+            "description": "The default is 300.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unknown_script": {
+            "description": "`allow`, `ask_user` or `block`. The default is `ask_user`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upload_quarantined": {
+            "description": "`off`, `ask_admin` or `auto`. The default is `off`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upload_unknown_executables": {
+            "description": "The default is `false`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SyncDeviceSpecSchema": {
         "description": "Desired device policy returned by sync.",
         "properties": {
@@ -4836,6 +5351,17 @@
               "$ref": "#/components/schemas/ResolvedCheckSchema"
             },
             "type": "array"
+          },
+          "deep_scan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncDeepScanPolicySchema",
+                "description": "Deep scan settings. Without them, the agent uploads no file."
+              }
+            ]
           },
           "flatpak": {
             "oneOf": [
@@ -5999,6 +6525,15 @@
             "$ref": "#/components/schemas/SyncFormFactorSchema",
             "description": "Device form factor as defined by the shared protocol."
           },
+          "hash_list_version": {
+            "description": "Version of the hash list on the device.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "hostname": {
             "type": "string"
           },
@@ -6053,6 +6588,17 @@
         "properties": {
           "enrollment": {
             "$ref": "#/components/schemas/SyncEnrollmentSchema"
+          },
+          "hash_list": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncSignedHashListSchema",
+                "description": "Signed hash lists, when the version on the device is not the current version."
+              }
+            ]
           },
           "pending_commands": {
             "description": "Signed command envelopes.",
@@ -6163,6 +6709,28 @@
           "key_id",
           "signature_b64",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "SyncSignedHashListSchema": {
+        "description": "Signed hash lists of the tenant.",
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "payload_b64": {
+            "description": "Base64 form of the JSON payload.",
+            "type": "string"
+          },
+          "signature_b64": {
+            "description": "Base64 form of the Ed25519 signature.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "payload_b64",
+          "signature_b64"
         ],
         "type": "object"
       },
@@ -6577,6 +7145,45 @@
         ],
         "type": "object"
       },
+      "VerdictChangedSchema": {
+        "properties": {
+          "previous_verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          }
+        },
+        "required": [
+          "verdict",
+          "previous_verdict"
+        ],
+        "type": "object"
+      },
+      "VerdictOverrideSchema": {
+        "properties": {
+          "changed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "changed_by": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictSchema"
+          }
+        },
+        "required": [
+          "verdict",
+          "reason",
+          "changed_by",
+          "changed_at"
+        ],
+        "type": "object"
+      },
       "VerdictResponseSchema": {
         "properties": {
           "report_id": {
@@ -6806,6 +7413,160 @@
         ]
       }
     },
+    "/api/v1/admin/deep-scan/lists": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the store fails.",
+        "operationId": "get_lists",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HashListsSchema"
+                }
+              }
+            },
+            "description": "Version and entries. Expired entries are included"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists the hash list entries of the tenant, newest first (any administrator role).",
+        "tags": [
+          "deep_scan::lists"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/lists/{sha256}": {
+      "delete": {
+        "description": "The change also removes an entry that an analysis made.\n\n# Errors\n\nReturns [`ApiError::NotFound`] when the lists do not have the hash.",
+        "operationId": "delete_list_entry",
+        "parameters": [
+          {
+            "description": "SHA-256 of the file",
+            "in": "path",
+            "name": "sha256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Entries removed. Devices get the list at the next sync"
+          },
+          "400": {
+            "description": "Invalid hash"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "The lists do not have the hash"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Removes a file hash from the lists of the tenant (Admin or Owner).",
+        "tags": [
+          "deep_scan::lists"
+        ]
+      },
+      "put": {
+        "description": "# Errors\n\nReturns [`ApiError::BadRequest`] for an invalid entry and [`ApiError::Conflict`] when the\nlist is full.",
+        "operationId": "put_list_entry",
+        "parameters": [
+          {
+            "description": "SHA-256 of the file",
+            "in": "path",
+            "name": "sha256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutEntrySchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Entry stored. Devices get the list at the next sync"
+          },
+          "400": {
+            "description": "Invalid hash, end time or note"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "409": {
+            "description": "The list is full"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Allows or blocks a file hash on all devices of the tenant (Admin or Owner).",
+        "tags": [
+          "deep_scan::lists"
+        ]
+      }
+    },
     "/api/v1/admin/deep-scan/recipients": {
       "get": {
         "description": "# Errors\n\nReturns [`ApiError::Internal`] when the store fails.",
@@ -6839,6 +7600,82 @@
         "summary": "Lists the age recipients for sample encryption, for an administrator.",
         "tags": [
           "deep_scan::services"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/requests": {
+      "post": {
+        "description": "The device gets a signed command that is valid for 7 days. A second request for the same\nfile does not add a second command.\n\n# Errors\n\nReturns [`ApiError::NotFound`] when the tenant has no such submission and\n[`ApiError::Conflict`] when the submission does not wait for a sample, or the agent of the\ndevice cannot send samples.",
+        "operationId": "request_sample",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SampleRequestSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SampleRequestedSchema"
+                }
+              }
+            },
+            "description": "The command was in the queue already"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SampleRequestedSchema"
+                }
+              }
+            },
+            "description": "Command queued"
+          },
+          "400": {
+            "description": "Invalid request body"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Submission not found"
+          },
+          "409": {
+            "description": "The submission does not wait for a sample, or the agent cannot send samples"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Asks a device to send the sample of a submission (Incident Responder, Admin or Owner).",
+        "tags": [
+          "deep_scan::requests"
         ]
       }
     },
@@ -6980,7 +7817,293 @@
         ]
       }
     },
+    "/api/v1/admin/deep-scan/settings": {
+      "delete": {
+        "description": "# Errors\n\nReturns [`ApiError::NotFound`] when there are no settings and [`ApiError::Conflict`] when\nenvironment variables set deep scan.",
+        "operationId": "delete_deep_scan_settings",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deep scan is off"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "There are no settings"
+          },
+          "409": {
+            "description": "Environment variables set deep scan"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Removes the settings and turns deep scan off (Owner of the default organization).",
+        "tags": [
+          "deep_scan::settings"
+        ]
+      },
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the role is not sufficient or the store fails.",
+        "operationId": "get_deep_scan_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeepScanSettingsSchema"
+                }
+              }
+            },
+            "description": "Settings. The secret is never in the answer"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns the deep scan settings without the secret (Owner of the default organization).",
+        "tags": [
+          "deep_scan::settings"
+        ]
+      },
+      "put": {
+        "description": "The settings are in effect at once. The server encrypts the secret.\n\n# Errors\n\nReturns [`ApiError::BadRequest`] for an invalid value and [`ApiError::Conflict`] when\nenvironment variables set deep scan.",
+        "operationId": "put_deep_scan_settings",
+        "parameters": [
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutSettingsSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeepScanSettingsSchema"
+                }
+              }
+            },
+            "description": "Settings stored"
+          },
+          "400": {
+            "description": "Invalid value"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "409": {
+            "description": "Environment variables set deep scan"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Stores the deep scan settings (Owner of the default organization).",
+        "tags": [
+          "deep_scan::settings"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/settings/bucket-rules": {
+      "get": {
+        "description": "The server does not change the bucket.\n\n# Errors\n\nReturns [`ApiError::BadRequest`] for an invalid origin.",
+        "operationId": "bucket_rules",
+        "parameters": [
+          {
+            "description": "Origin of the console, for example https://zorva.example.org",
+            "in": "query",
+            "name": "origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BucketRulesSchema"
+                }
+              }
+            },
+            "description": "Rules for the S3 API"
+          },
+          "400": {
+            "description": "Invalid origin"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns the lifecycle and CORS rules to set on the bucket (Owner of the default organization).",
+        "tags": [
+          "deep_scan::settings"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/status": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError::Internal`] when the store fails.",
+        "operationId": "deep_scan_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeepScanStateSchema"
+                }
+              }
+            },
+            "description": "State of deep scan"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Tells if deep scan is on, and the largest upload (any administrator role).",
+        "tags": [
+          "deep_scan::policy"
+        ]
+      }
+    },
     "/api/v1/admin/deep-scan/submissions": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError`] when the query is invalid or the store fails.",
+        "operationId": "list_submissions",
+        "parameters": [
+          {
+            "description": "pending, requested or uploaded",
+            "in": "query",
+            "name": "approval",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number of submissions. Default 50, maximum 200.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ApprovalInfoSchema"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Submissions, newest first"
+          },
+          "400": {
+            "description": "Invalid approval state or limit"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Lists submissions that need, or needed, an administrator (any administrator role).",
+        "tags": [
+          "deep_scan::requests"
+        ]
+      },
       "post": {
         "description": "# Errors\n\nReturns [`ApiError`] when the body is invalid or the store fails.",
         "operationId": "submit_from_admin",
@@ -7102,6 +8225,129 @@
         "summary": "Confirms that an administrator uploaded the encrypted sample, and queues the analysis.",
         "tags": [
           "deep_scan::submissions"
+        ]
+      }
+    },
+    "/api/v1/admin/deep-scan/verdicts/{sha256}": {
+      "get": {
+        "description": "# Errors\n\nReturns [`ApiError::NotFound`] when the tenant has no verdict for the hash.",
+        "operationId": "verdict_for_admin",
+        "parameters": [
+          {
+            "description": "SHA-256 of the file",
+            "in": "path",
+            "name": "sha256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerdictResponseSchema"
+                }
+              }
+            },
+            "description": "Verdict in effect"
+          },
+          "400": {
+            "description": "Invalid hash"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "404": {
+            "description": "No verdict for this hash"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Returns the verdict of the tenant for a hash (any administrator role).",
+        "tags": [
+          "deep_scan::policy"
+        ]
+      },
+      "put": {
+        "description": "# Errors\n\nReturns [`ApiError::NotFound`] when the tenant has no report for the hash.",
+        "operationId": "put_verdict",
+        "parameters": [
+          {
+            "description": "SHA-256 of the file",
+            "in": "path",
+            "name": "sha256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutVerdictSchema"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerdictChangedSchema"
+                }
+              }
+            },
+            "description": "Verdict changed for this tenant"
+          },
+          "400": {
+            "description": "Invalid hash, verdict or reason"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "No report for this hash"
+          },
+          "409": {
+            "description": "The hash list is full"
+          },
+          "500": {
+            "description": "Store failure"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Changes the verdict of a hash for the tenant (Admin or Owner).",
+        "tags": [
+          "deep_scan::lists"
         ]
       }
     },
@@ -8640,6 +9886,9 @@
           },
           "500": {
             "description": "Store failure"
+          },
+          "503": {
+            "description": "Deep scan is not configured on this server, so try again later"
           }
         },
         "security": [
@@ -9471,6 +10720,85 @@
         "summary": "Records execution lifecycle outcome reported by `mdm-serviced` for a remote command.",
         "tags": [
           "commands"
+        ]
+      }
+    },
+    "/api/v1/devices/{id}/deep-scan-policy": {
+      "put": {
+        "description": "The device gets the signed policy at the next sync.\n\n# Errors\n\nReturns [`ApiError::BadRequest`] for an invalid policy and [`ApiError::NotFound`] for an\nunknown device.",
+        "operationId": "put_device_policy",
+        "parameters": [
+          {
+            "description": "Device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session CSRF token",
+            "in": "header",
+            "name": "x-csrf-token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SyncDeepScanPolicySchema"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Deep scan policy, or null to turn deep scan off"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncDeviceSpecSchema"
+                }
+              }
+            },
+            "description": "Saved device specification"
+          },
+          "400": {
+            "description": "Invalid device UUID or policy"
+          },
+          "401": {
+            "description": "Missing administrator session"
+          },
+          "403": {
+            "description": "Insufficient role or invalid CSRF token"
+          },
+          "404": {
+            "description": "Device not found"
+          },
+          "500": {
+            "description": "Policy or audit storage failed"
+          }
+        },
+        "security": [
+          {
+            "admin_session": []
+          }
+        ],
+        "summary": "Replaces the deep scan policy of one device (Admin or Owner).",
+        "tags": [
+          "deep_scan::policy"
         ]
       }
     },

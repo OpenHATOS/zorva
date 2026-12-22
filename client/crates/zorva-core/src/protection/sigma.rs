@@ -161,6 +161,7 @@ fn kind_name(kind: EventKind) -> &'static str {
         EventKind::FileMalicious => "file_malicious",
         EventKind::FileQuarantined => "file_quarantined",
         EventKind::FileRestored => "file_restored",
+        EventKind::SampleUploaded => "sample_uploaded",
         EventKind::FeedUpdated => "feed_updated",
         EventKind::FeedRollback => "feed_rollback",
         EventKind::SuspiciousProcessChain => "suspicious_process_chain",

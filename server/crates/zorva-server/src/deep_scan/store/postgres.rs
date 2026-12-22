@@ -13,32 +13,33 @@ use zorva_core::deep_scan::{
 };
 
 use super::{
-    BeginOutcome, Decision, JobDetail, JobState, JobSummary, StoredReport, SubmissionInfo,
-    Submitter, UploadState, conflict_deleted, conflict_not_leased, decide_submission, profile_for,
-    rejected_report, unknown_report, upload_expiry,
+    BeginOutcome, Decision, JobDetail, JobState, JobSummary, SampleRef, SampleState, StoredReport,
+    SubmissionInfo, Submitter, UploadState, conflict_deleted, conflict_not_leased,
+    conflict_other_upload, decide_submission, lists, profile_for, rejected_report, unknown_report,
+    upload_expiry,
 };
 use crate::ApiError;
 
-fn db(error: &sqlx::Error) -> ApiError {
+pub(super) fn db(error: &sqlx::Error) -> ApiError {
     tracing::error!(%error, "deep scan database error");
     ApiError::Internal
 }
 
-fn text<T: Serialize>(value: &T) -> Result<String, ApiError> {
+pub(super) fn text<T: Serialize>(value: &T) -> Result<String, ApiError> {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(text)) => Ok(text),
         _ => Err(ApiError::Internal),
     }
 }
 
-fn parse<T: DeserializeOwned>(value: &str) -> Result<T, ApiError> {
+pub(super) fn parse<T: DeserializeOwned>(value: &str) -> Result<T, ApiError> {
     serde_json::from_value(serde_json::Value::String(value.to_owned())).map_err(|error| {
         tracing::error!(%error, value, "deep scan database holds an unknown value");
         ApiError::Internal
     })
 }
 
-fn sha(value: &str) -> Result<Sha256Hex, ApiError> {
+pub(super) fn sha(value: &str) -> Result<Sha256Hex, ApiError> {
     value.parse().map_err(|_| ApiError::Internal)
 }
 
@@ -50,7 +51,7 @@ fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn to_u64(value: i64) -> u64 {
+pub(super) fn to_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
@@ -60,21 +61,27 @@ fn to_u32(value: i32) -> u32 {
 
 pub(super) async fn latest_verdict(
     pool: &PgPool,
+    tenant: Uuid,
     sha256: &Sha256Hex,
 ) -> Result<Option<(Uuid, Verdict)>, ApiError> {
-    latest_verdict_in(pool, sha256.as_str()).await
+    latest_verdict_in(pool, tenant, sha256.as_str()).await
 }
 
-async fn latest_verdict_in<'e, E>(
+/// A verdict of an administrator comes before the verdict of the report.
+pub(super) async fn latest_verdict_in<'e, E>(
     executor: E,
+    tenant: Uuid,
     sha256: &str,
 ) -> Result<Option<(Uuid, Verdict)>, ApiError>
 where
     E: sqlx::Executor<'e, Database = Postgres>,
 {
     let row = sqlx::query(
-        "SELECT report_id, verdict FROM analysis_reports WHERE sha256 = $1 ORDER BY created_at DESC LIMIT 1",
+        "SELECT r.report_id, COALESCE(o.verdict, r.verdict) AS verdict FROM analysis_reports r
+         LEFT JOIN verdict_overrides o ON o.tenant_id = r.tenant_id AND o.sha256 = r.sha256
+         WHERE r.tenant_id = $1 AND r.sha256 = $2 ORDER BY r.created_at DESC LIMIT 1",
     )
+    .bind(tenant)
     .bind(sha256)
     .fetch_optional(executor)
     .await
@@ -89,74 +96,128 @@ where
     .transpose()
 }
 
+fn identity(submitter: &Submitter) -> (Option<Uuid>, Option<&str>) {
+    match submitter {
+        Submitter::Device(id) => (Some(id.as_uuid()), None),
+        Submitter::Admin(email) => (None, Some(email.as_str())),
+    }
+}
+
+/// Makes the sample row, or locks the existing row and decides from its state.
+async fn decide_in(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    submission_id: Uuid,
+    submitter: &Submitter,
+    req: &SubmissionRequest,
+    now: DateTime<Utc>,
+) -> Result<Decision, ApiError> {
+    let sha256 = req.sha256.as_str();
+    let has_object = req.encrypted_object().is_some();
+    let expires_at = has_object.then(|| upload_expiry(now));
+    let upload_submission = has_object.then_some(submission_id);
+    let inserted = sqlx::query(
+        "INSERT INTO analysis_samples (tenant_id, sha256, size, encrypted_sha256, encrypted_size, file_type, upload_state,
+             upload_expires_at, upload_submission_id, first_seen)
+         VALUES ($1, $2, $3, $4, $5, $6, 'awaiting_upload', $7, $8, $9) ON CONFLICT (tenant_id, sha256) DO NOTHING",
+    )
+    .bind(tenant)
+    .bind(sha256)
+    .bind(to_i64(req.size))
+    .bind(req.encrypted_sha256.as_ref().map(Sha256Hex::as_str))
+    .bind(req.encrypted_size.map(to_i64))
+    .bind(&req.file_type)
+    .bind(expires_at)
+    .bind(upload_submission)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?
+    .rows_affected()
+        == 1;
+    if inserted {
+        return Ok(Decision::NeedsUpload { reset: false });
+    }
+    let row = sqlx::query(
+        "SELECT p.upload_state, p.upload_expires_at, o.device_id, o.admin_email FROM analysis_samples p
+         LEFT JOIN analysis_submissions o ON o.submission_id = p.upload_submission_id
+         WHERE p.tenant_id = $1 AND p.sha256 = $2 FOR UPDATE OF p",
+    )
+    .bind(tenant)
+    .bind(sha256)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?;
+    let uploader: (Option<Uuid>, Option<String>) = (
+        row.try_get("device_id").map_err(|e| db(&e))?,
+        row.try_get("admin_email").map_err(|e| db(&e))?,
+    );
+    let sample = SampleState {
+        upload: parse(
+            &row.try_get::<String, _>("upload_state")
+                .map_err(|e| db(&e))?,
+        )?,
+        expires_at: row.try_get("upload_expires_at").map_err(|e| db(&e))?,
+        own_upload: has_object && (uploader.0, uploader.1.as_deref()) == identity(submitter),
+    };
+    let report = latest_verdict_in(&mut **tx, tenant, sha256).await?;
+    let decision = decide_submission(report, Some(sample), now);
+    if has_object && decision == (Decision::NeedsUpload { reset: true }) {
+        sqlx::query(
+            "UPDATE analysis_samples SET size = $3, encrypted_sha256 = $4, encrypted_size = $5, file_type = $6,
+             upload_state = 'awaiting_upload', upload_expires_at = $7, upload_submission_id = $8
+             WHERE tenant_id = $1 AND sha256 = $2",
+        )
+        .bind(tenant)
+        .bind(sha256)
+        .bind(to_i64(req.size))
+        .bind(req.encrypted_sha256.as_ref().map(Sha256Hex::as_str))
+        .bind(req.encrypted_size.map(to_i64))
+        .bind(&req.file_type)
+        .bind(expires_at)
+        .bind(upload_submission)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| db(&e))?;
+    }
+    Ok(decision)
+}
+
 pub(super) async fn begin_submission(
     pool: &PgPool,
-    tenant: &str,
+    tenant: Uuid,
     submitter: &Submitter,
     req: &SubmissionRequest,
     now: DateTime<Utc>,
 ) -> Result<BeginOutcome, ApiError> {
     let mut tx = pool.begin().await.map_err(|e| db(&e))?;
     let sha256 = req.sha256.as_str();
-    let inserted = sqlx::query(
-        "INSERT INTO analysis_samples (sha256, size, encrypted_sha256, encrypted_size, file_type, upload_state, upload_expires_at, first_seen)
-         VALUES ($1, $2, $3, $4, $5, 'awaiting_upload', $6, $7) ON CONFLICT (sha256) DO NOTHING",
-    )
-    .bind(sha256)
-    .bind(to_i64(req.size))
-    .bind(req.encrypted_sha256.as_str())
-    .bind(to_i64(req.encrypted_size))
-    .bind(&req.file_type)
-    .bind(upload_expiry(now))
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| db(&e))?
-    .rows_affected()
-        == 1;
-
-    let decision = if inserted {
-        Decision::NeedsUpload { reset: false }
-    } else {
-        let row = sqlx::query(
-            "SELECT upload_state, upload_expires_at FROM analysis_samples WHERE sha256 = $1 FOR UPDATE",
+    let submission_id = Uuid::new_v4();
+    let decision = decide_in(&mut tx, tenant, submission_id, submitter, req, now).await?;
+    let needs_admin =
+        req.encrypted_object().is_none() && matches!(decision, Decision::NeedsUpload { .. });
+    let (device_id, admin_email) = identity(submitter);
+    if needs_admin {
+        let waiting: Option<Uuid> = sqlx::query_scalar(
+            "SELECT submission_id FROM analysis_submissions
+             WHERE tenant_id = $1 AND sha256 = $2 AND approval IN ('pending', 'requested')
+               AND device_id IS NOT DISTINCT FROM $3 AND admin_email IS NOT DISTINCT FROM $4
+             ORDER BY created_at LIMIT 1",
         )
+        .bind(tenant)
         .bind(sha256)
-        .fetch_one(&mut *tx)
+        .bind(device_id)
+        .bind(admin_email)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| db(&e))?;
-        let state: String = row.try_get("upload_state").map_err(|e| db(&e))?;
-        let expires: Option<DateTime<Utc>> =
-            row.try_get("upload_expires_at").map_err(|e| db(&e))?;
-        let report = latest_verdict_in(&mut *tx, sha256).await?;
-        let decision =
-            decide_submission(report, Some((parse::<UploadState>(&state)?, expires)), now);
-        if decision == (Decision::NeedsUpload { reset: true }) {
-            sqlx::query(
-                "UPDATE analysis_samples SET size = $2, encrypted_sha256 = $3, encrypted_size = $4, file_type = $5,
-                 upload_state = 'awaiting_upload', upload_expires_at = $6 WHERE sha256 = $1",
-            )
-            .bind(sha256)
-            .bind(to_i64(req.size))
-            .bind(req.encrypted_sha256.as_str())
-            .bind(to_i64(req.encrypted_size))
-            .bind(&req.file_type)
-            .bind(upload_expiry(now))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| db(&e))?;
+        if let Some(submission_id) = waiting {
+            return Ok(BeginOutcome::PendingAdmin { submission_id });
         }
-        decision
-    };
-
-    let submission_id = Uuid::new_v4();
-    let (device_id, admin_email) = match submitter {
-        Submitter::Device(id) => (Some(id.as_uuid()), None),
-        Submitter::Admin(email) => (None, Some(email.as_str())),
-    };
+    }
     sqlx::query(
-        "INSERT INTO analysis_submissions (submission_id, tenant_id, sha256, device_id, admin_email, source, source_url, path, interpreter, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO analysis_submissions (submission_id, tenant_id, sha256, device_id, admin_email, source, source_url, path, interpreter, approval, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(submission_id)
     .bind(tenant)
@@ -167,21 +228,13 @@ pub(super) async fn begin_submission(
     .bind(&req.source_url)
     .bind(&req.path)
     .bind(&req.interpreter)
+    .bind(needs_admin.then_some("pending"))
     .bind(now)
     .execute(&mut *tx)
     .await
     .map_err(|e| db(&e))?;
     tx.commit().await.map_err(|e| db(&e))?;
-
-    Ok(match decision {
-        Decision::Known { report_id, verdict } => BeginOutcome::Known {
-            submission_id,
-            verdict,
-            report_id,
-        },
-        Decision::NeedsUpload { .. } => BeginOutcome::NeedsUpload { submission_id },
-        Decision::Pending => BeginOutcome::Pending { submission_id },
-    })
+    Ok(decision.outcome(submission_id, needs_admin))
 }
 
 pub(super) async fn mark_uploaded(
@@ -202,27 +255,28 @@ pub(super) async fn mark_uploaded(
     .ok_or_else(|| ApiError::NotFound(format!("submission {submission_id} not found")))?;
     let device_id: Option<Uuid> = row.try_get("device_id").map_err(|e| db(&e))?;
     let admin_email: Option<String> = row.try_get("admin_email").map_err(|e| db(&e))?;
-    let owner = match submitter {
-        Submitter::Device(id) => device_id == Some(id.as_uuid()),
-        Submitter::Admin(email) => admin_email.as_deref() == Some(email.as_str()),
-    };
-    if !owner {
+    if (device_id, admin_email.as_deref()) != identity(submitter) {
         return Err(ApiError::Forbidden(
             "the submission belongs to another identity".to_owned(),
         ));
     }
-    let tenant: String = row.try_get("tenant_id").map_err(|e| db(&e))?;
+    let tenant: Uuid = row.try_get("tenant_id").map_err(|e| db(&e))?;
     let sha256: String = row.try_get("sha256").map_err(|e| db(&e))?;
     let source: SubmissionSource = parse(&row.try_get::<String, _>("source").map_err(|e| db(&e))?)?;
 
-    sqlx::query("SELECT 1 FROM analysis_samples WHERE sha256 = $1 FOR UPDATE")
-        .bind(&sha256)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| db(&e))?;
-    let existing = sqlx::query(
-        "SELECT job_id FROM analysis_jobs WHERE sha256 = $1 AND state <> 'failed' LIMIT 1",
+    let sample = sqlx::query(
+        "SELECT upload_state, upload_submission_id, encrypted_sha256 IS NOT NULL AS has_object
+         FROM analysis_samples WHERE tenant_id = $1 AND sha256 = $2 FOR UPDATE",
     )
+    .bind(tenant)
+    .bind(&sha256)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| db(&e))?;
+    let existing = sqlx::query(
+        "SELECT job_id FROM analysis_jobs WHERE tenant_id = $1 AND sha256 = $2 AND state <> 'failed' LIMIT 1",
+    )
+    .bind(tenant)
     .bind(&sha256)
     .fetch_optional(&mut *tx)
     .await
@@ -230,17 +284,37 @@ pub(super) async fn mark_uploaded(
     if let Some(row) = existing {
         return row.try_get("job_id").map_err(|e| db(&e));
     }
-    let updated = sqlx::query(
+    let state: UploadState = parse(
+        &sample
+            .try_get::<String, _>("upload_state")
+            .map_err(|e| db(&e))?,
+    )?;
+    let has_object: bool = sample.try_get("has_object").map_err(|e| db(&e))?;
+    let uploader: Option<Uuid> = sample.try_get("upload_submission_id").map_err(|e| db(&e))?;
+    if state == UploadState::Deleted {
+        return Err(conflict_deleted());
+    }
+    if !has_object || (state == UploadState::AwaitingUpload && uploader != Some(submission_id)) {
+        return Err(conflict_other_upload());
+    }
+    sqlx::query(
         "UPDATE analysis_samples SET upload_state = 'uploaded', upload_expires_at = NULL
-         WHERE sha256 = $1 AND upload_state <> 'deleted'",
+         WHERE tenant_id = $1 AND sha256 = $2",
     )
+    .bind(tenant)
     .bind(&sha256)
     .execute(&mut *tx)
     .await
     .map_err(|e| db(&e))?;
-    if updated.rows_affected() == 0 {
-        return Err(conflict_deleted());
-    }
+    sqlx::query(
+        "UPDATE analysis_submissions SET approval = 'uploaded'
+         WHERE tenant_id = $1 AND sha256 = $2 AND approval IS NOT NULL",
+    )
+    .bind(tenant)
+    .bind(&sha256)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| db(&e))?;
     let job_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO analysis_jobs (job_id, tenant_id, sha256, submission_id, state, network_profile, attempts, created_at, updated_at)
@@ -269,7 +343,7 @@ async fn finish_failed(
 ) -> Result<(), ApiError> {
     let row = sqlx::query(
         "UPDATE analysis_jobs SET state = 'failed', leased_by = NULL, lease_expires_at = NULL, last_error = $2, updated_at = $3
-         WHERE job_id = $1 RETURNING sha256",
+         WHERE job_id = $1 RETURNING tenant_id, sha256",
     )
     .bind(job_id)
     .bind(reason)
@@ -277,26 +351,30 @@ async fn finish_failed(
     .fetch_one(&mut **tx)
     .await
     .map_err(|e| db(&e))?;
-    let sha256: String = row.try_get("sha256").map_err(|e| db(&e))?;
-    insert_report(tx, job_id, &sha256, report, now).await?;
+    let sample = SampleRef {
+        tenant: row.try_get("tenant_id").map_err(|e| db(&e))?,
+        sha256: sha(&row.try_get::<String, _>("sha256").map_err(|e| db(&e))?)?,
+    };
+    insert_report(tx, job_id, &sample, report, now).await?;
     Ok(())
 }
 
 async fn insert_report(
     tx: &mut Transaction<'_, Postgres>,
     job_id: Uuid,
-    sha256: &str,
+    sample: &SampleRef,
     report: &AnalysisReport,
     now: DateTime<Utc>,
 ) -> Result<Uuid, ApiError> {
     let report_id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO analysis_reports (report_id, job_id, sha256, verdict, rule_verdict, ai_verdict, report, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO analysis_reports (report_id, job_id, tenant_id, sha256, verdict, rule_verdict, ai_verdict, report, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(report_id)
     .bind(job_id)
-    .bind(sha256)
+    .bind(sample.tenant)
+    .bind(sample.sha256.as_str())
     .bind(text(&report.verdict)?)
     .bind(text(&report.rule_verdict)?)
     .bind(report.ai_verdict.as_ref().map(text).transpose()?)
@@ -354,7 +432,7 @@ pub(super) async fn lease_job(
     let lease_expires_at = lease_end(now);
     let job = sqlx::query(
         "UPDATE analysis_jobs SET state = 'leased', attempts = attempts + 1, leased_by = $2, lease_expires_at = $3, updated_at = $4
-         WHERE job_id = $1 RETURNING sha256, submission_id, network_profile, attempts",
+         WHERE job_id = $1 RETURNING tenant_id, sha256, submission_id, network_profile, attempts",
     )
     .bind(job_id)
     .bind(service_id)
@@ -366,8 +444,9 @@ pub(super) async fn lease_job(
     let sha256: String = job.try_get("sha256").map_err(|e| db(&e))?;
     let submission_id: Uuid = job.try_get("submission_id").map_err(|e| db(&e))?;
     let sample = sqlx::query(
-        "SELECT size, encrypted_sha256, encrypted_size, file_type FROM analysis_samples WHERE sha256 = $1",
+        "SELECT size, encrypted_sha256, encrypted_size, file_type FROM analysis_samples WHERE tenant_id = $1 AND sha256 = $2",
     )
+    .bind(job.try_get::<Uuid, _>("tenant_id").map_err(|e| db(&e))?)
     .bind(&sha256)
     .fetch_one(&mut *tx)
     .await
@@ -408,15 +487,15 @@ pub(super) async fn lease_job(
 
 /// Locks the job row and checks that the service holds a live lease.
 ///
-/// Returns the sample hash and the attempt number.
+/// Returns the sample and the attempt number.
 async fn lock_live_lease(
     tx: &mut Transaction<'_, Postgres>,
     job_id: Uuid,
     service_id: Uuid,
     now: DateTime<Utc>,
-) -> Result<(String, u32), ApiError> {
+) -> Result<(SampleRef, u32), ApiError> {
     let row = sqlx::query(
-        "SELECT sha256, attempts FROM analysis_jobs
+        "SELECT tenant_id, sha256, attempts FROM analysis_jobs
          WHERE job_id = $1 AND state = 'leased' AND leased_by = $2 AND lease_expires_at > $3 FOR UPDATE",
     )
     .bind(job_id)
@@ -427,7 +506,10 @@ async fn lock_live_lease(
     .map_err(|e| db(&e))?
     .ok_or_else(conflict_not_leased)?;
     Ok((
-        row.try_get("sha256").map_err(|e| db(&e))?,
+        SampleRef {
+            tenant: row.try_get("tenant_id").map_err(|e| db(&e))?,
+            sha256: sha(&row.try_get::<String, _>("sha256").map_err(|e| db(&e))?)?,
+        },
         to_u32(row.try_get("attempts").map_err(|e| db(&e))?),
     ))
 }
@@ -437,11 +519,11 @@ pub(super) async fn job_sample(
     job_id: Uuid,
     service_id: Uuid,
     now: DateTime<Utc>,
-) -> Result<Sha256Hex, ApiError> {
+) -> Result<SampleRef, ApiError> {
     let mut tx = pool.begin().await.map_err(|e| db(&e))?;
-    let (sha256, _) = lock_live_lease(&mut tx, job_id, service_id, now).await?;
+    let (sample, _) = lock_live_lease(&mut tx, job_id, service_id, now).await?;
     tx.commit().await.map_err(|e| db(&e))?;
-    sha(&sha256)
+    Ok(sample)
 }
 
 pub(super) async fn extend_lease(
@@ -474,8 +556,9 @@ pub(super) async fn complete_job(
     now: DateTime<Utc>,
 ) -> Result<Uuid, ApiError> {
     let mut tx = pool.begin().await.map_err(|e| db(&e))?;
-    let (sha256, _) = lock_live_lease(&mut tx, job_id, service_id, now).await?;
-    let report_id = insert_report(&mut tx, job_id, &sha256, report, now).await?;
+    let (sample, _) = lock_live_lease(&mut tx, job_id, service_id, now).await?;
+    let report_id = insert_report(&mut tx, job_id, &sample, report, now).await?;
+    lists::apply_report_in(&mut tx, sample.tenant, &sample.sha256, report.verdict, now).await?;
     sqlx::query(
         "UPDATE analysis_jobs SET state = 'done', leased_by = NULL, lease_expires_at = NULL, updated_at = $2 WHERE job_id = $1",
     )
@@ -524,28 +607,33 @@ pub(super) async fn reject_job(
     service_id: Uuid,
     reason: &str,
     now: DateTime<Utc>,
-) -> Result<Sha256Hex, ApiError> {
+) -> Result<SampleRef, ApiError> {
     let mut tx = pool.begin().await.map_err(|e| db(&e))?;
-    let (sha256, _) = lock_live_lease(&mut tx, job_id, service_id, now).await?;
+    let (sample, _) = lock_live_lease(&mut tx, job_id, service_id, now).await?;
     finish_failed(&mut tx, job_id, reason, &rejected_report(reason), now).await?;
-    sqlx::query("UPDATE analysis_samples SET upload_state = 'deleted' WHERE sha256 = $1")
-        .bind(&sha256)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| db(&e))?;
+    sqlx::query(
+        "UPDATE analysis_samples SET upload_state = 'deleted' WHERE tenant_id = $1 AND sha256 = $2",
+    )
+    .bind(sample.tenant)
+    .bind(sample.sha256.as_str())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| db(&e))?;
     tx.commit().await.map_err(|e| db(&e))?;
-    sha(&sha256)
+    Ok(sample)
 }
 
 /// Joins a job with its first submission and report, then appends a literal tail.
 macro_rules! summary_sql {
     ($tail:literal) => {
         concat!(
-            "SELECT j.job_id, j.sha256, j.state, s.source, r.verdict, j.attempts, j.created_at, j.updated_at,
-                j.network_profile, j.last_error
+            "SELECT j.job_id, j.sha256, j.state, s.source, j.attempts, j.created_at, j.updated_at,
+                j.network_profile, j.last_error,
+                CASE WHEN r.verdict IS NOT NULL THEN COALESCE(o.verdict, r.verdict) END AS verdict
              FROM analysis_jobs j
              JOIN analysis_submissions s ON s.submission_id = j.submission_id
-             LEFT JOIN analysis_reports r ON r.job_id = j.job_id ",
+             LEFT JOIN analysis_reports r ON r.job_id = j.job_id
+             LEFT JOIN verdict_overrides o ON o.tenant_id = j.tenant_id AND o.sha256 = j.sha256 ",
             $tail
         )
     };
@@ -567,7 +655,7 @@ fn summary_from_row(row: &PgRow) -> Result<JobSummary, ApiError> {
 
 pub(super) async fn list_jobs(
     pool: &PgPool,
-    tenant: &str,
+    tenant: Uuid,
     limit: u32,
 ) -> Result<Vec<JobSummary>, ApiError> {
     let rows = sqlx::query(summary_sql!(
@@ -583,7 +671,7 @@ pub(super) async fn list_jobs(
 
 pub(super) async fn get_job(
     pool: &PgPool,
-    tenant: &str,
+    tenant: Uuid,
     job_id: Uuid,
 ) -> Result<Option<JobDetail>, ApiError> {
     let Some(row) = sqlx::query(summary_sql!("WHERE j.tenant_id = $1 AND j.job_id = $2"))
@@ -640,6 +728,7 @@ pub(super) async fn get_job(
                 .map_err(|e| db(&e))?,
         )?,
         last_error: row.try_get("last_error").map_err(|e| db(&e))?,
+        verdict_change: None,
         submissions,
         report,
     }))
@@ -651,11 +740,13 @@ mod tests {
 
     use super::*;
 
+    const TENANT: Uuid = crate::tenancy::DEFAULT_TENANT_ID;
+
     /// Runs the lease and failure sequence of the memory tests on PostgreSQL.
     #[tokio::test]
     #[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
     #[expect(clippy::too_many_lines, reason = "one sequence on one database")]
-    async fn lease_and_failure_sequence_on_postgres() {
+    async fn postgres_lease_and_failure_sequence() {
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("ZORVA_TEST_DATABASE_URL");
         let pool = PgPool::connect(&url).await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
@@ -665,8 +756,8 @@ mod tests {
         let req = SubmissionRequest {
             sha256: sha256.clone(),
             size: 10,
-            encrypted_sha256: Sha256Hex::from_str(&"e".repeat(64)).unwrap(),
-            encrypted_size: 100,
+            encrypted_sha256: Some(Sha256Hex::from_str(&"e".repeat(64)).unwrap()),
+            encrypted_size: Some(100),
             file_type: None,
             source: SubmissionSource::Script,
             source_url: Some("https://example.org/i.sh".into()),
@@ -676,14 +767,15 @@ mod tests {
         let now = Utc::now();
         let admin = Submitter::Admin("admin@example.org".into());
         let BeginOutcome::NeedsUpload { submission_id } =
-            begin_submission(&pool, "default", &admin, &req, now)
+            begin_submission(&pool, TENANT, &admin, &req, now)
                 .await
                 .unwrap()
         else {
             panic!("expected an upload request");
         };
+        let other = Submitter::Admin("other@example.org".into());
         assert!(matches!(
-            begin_submission(&pool, "default", &admin, &req, now)
+            begin_submission(&pool, TENANT, &other, &req, now)
                 .await
                 .unwrap(),
             BeginOutcome::Pending { .. }
@@ -725,10 +817,14 @@ mod tests {
             JobState::Failed
         );
         assert_eq!(
-            latest_verdict(&pool, &sha256).await.unwrap().unwrap().1,
+            latest_verdict(&pool, TENANT, &sha256)
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
             Verdict::Unknown
         );
-        let detail = get_job(&pool, "default", job_id).await.unwrap().unwrap();
+        let detail = get_job(&pool, TENANT, job_id).await.unwrap().unwrap();
         assert_eq!(detail.last_error.as_deref(), Some("vm did not boot"));
         assert!(detail.report.is_some());
 
@@ -741,7 +837,7 @@ mod tests {
         let mut jobs = Vec::new();
         for _ in 0..2 {
             let BeginOutcome::NeedsUpload { submission_id } =
-                begin_submission(&pool, "default", &admin, &req, now)
+                begin_submission(&pool, TENANT, &admin, &req, now)
                     .await
                     .unwrap()
             else {
@@ -754,13 +850,13 @@ mod tests {
             let rejected = reject_job(&pool, job_id, service, "hash mismatch", now)
                 .await
                 .unwrap();
-            assert_eq!(rejected, sha256);
+            assert_eq!(rejected.sha256, sha256);
             // The object is gone, so the old submission cannot start a job.
             assert!(matches!(
                 mark_uploaded(&pool, submission_id, &admin, None, now).await,
                 Err(ApiError::Conflict(_))
             ));
-            let detail = get_job(&pool, "default", job_id).await.unwrap().unwrap();
+            let detail = get_job(&pool, TENANT, job_id).await.unwrap().unwrap();
             assert_eq!(detail.summary.state, JobState::Failed);
             assert_eq!(
                 detail.report.unwrap().report.summary,

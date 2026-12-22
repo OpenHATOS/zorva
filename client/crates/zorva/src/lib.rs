@@ -837,6 +837,11 @@ impl App {
             ) {
                 summary = summary.push(text(line));
             }
+            if let Some(deep_scan) = &status.deep_scan {
+                for (label, value) in deep_scan.lines() {
+                    summary = summary.push(text(format!("{label}: {value}")));
+                }
+            }
             summary
         } else {
             column![text("No status loaded yet.")]

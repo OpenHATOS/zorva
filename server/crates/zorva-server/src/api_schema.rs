@@ -854,6 +854,8 @@ pub(crate) struct SyncRequestSchema {
     /// Firmware inventory.
     firmware: Option<SyncFirmwareInventorySchema>,
     protection_events: Option<SyncProtectionEventPageSchema>,
+    /// Version of the hash list on the device.
+    hash_list_version: Option<u64>,
 }
 
 /// A signed policy bundle returned to the device.
@@ -862,6 +864,17 @@ pub(crate) struct SyncRequestSchema {
 pub(crate) struct SignedPolicyBundleSchema {
     key_id: String,
     payload_b64: String,
+    signature_b64: String,
+}
+
+/// Signed hash lists of the tenant.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes signed hash lists")]
+pub(crate) struct SyncSignedHashListSchema {
+    key_id: String,
+    /// Base64 form of the JSON payload.
+    payload_b64: String,
+    /// Base64 form of the Ed25519 signature.
     signature_b64: String,
 }
 
@@ -879,6 +892,8 @@ pub(crate) struct SyncResponseSchema {
     #[serde(default)]
     pending_commands: Vec<SyncSignedCommandSchema>,
     protection_events_ack: Option<u64>,
+    /// Signed hash lists, when the version on the device is not the current version.
+    hash_list: Option<SyncSignedHashListSchema>,
 }
 
 #[derive(utoipa::ToSchema)]
@@ -1125,6 +1140,25 @@ pub(crate) struct SyncDeviceSpecSchema {
     /// Optional telemetry settings. Missing settings leave telemetry off unless inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     telemetry: Option<SyncTelemetryPolicySchema>,
+    /// Deep scan settings. Without them, the agent uploads no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deep_scan: Option<SyncDeepScanPolicySchema>,
+}
+
+/// Deep scan settings of a device. Missing values have their default.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes the deep scan policy")]
+pub(crate) struct SyncDeepScanPolicySchema {
+    /// `off`, `ask_admin` or `auto`. The default is `off`.
+    upload_quarantined: Option<String>,
+    /// The default is `false`.
+    upload_unknown_executables: Option<bool>,
+    /// The default is 200.
+    max_upload_mib: Option<u32>,
+    /// `allow`, `ask_user` or `block`. The default is `ask_user`.
+    unknown_script: Option<String>,
+    /// The default is 300.
+    script_verdict_wait_secs: Option<u32>,
 }
 
 /// Optional metrics and log settings.
@@ -1373,6 +1407,7 @@ pub(crate) enum SyncCommandKindSchema {
     IsolateHost,
     ReleaseIsolation,
     RerunChecks,
+    RequestSample,
 }
 
 #[derive(utoipa::ToSchema)]
@@ -1400,6 +1435,8 @@ pub(crate) struct SyncCommandPayloadSchema {
     #[schema(format = DateTime)]
     expires_at: String,
     wipe_target_device: Option<String>,
+    /// SHA-256 of the file for `request_sample`.
+    sample_sha256: Option<String>,
     issued_by_admin_id: Option<String>,
 }
 

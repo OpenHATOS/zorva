@@ -497,6 +497,8 @@ pub enum EventKind {
     UsbDeviceAttached,
     /// An execution policy matched; the event summary records whether it was blocked or audited.
     ExecutionBlocked,
+    /// The agent sends a file to the deep scan of the management server.
+    SampleUploaded,
 }
 
 /// Returns owned technique identifiers for an event kind.
@@ -516,7 +518,7 @@ pub const fn mitre_techniques(kind: EventKind) -> &'static [&'static str] {
         EventKind::NetworkFqdnBlocked => &["T1071.004"],
         EventKind::FileMalicious => &["T1204"],
         EventKind::FileQuarantined => &["T1204", "T1587.001"],
-        EventKind::FileRestored => &[],
+        EventKind::FileRestored | EventKind::SampleUploaded => &[],
         EventKind::FeedUpdated | EventKind::FeedRollback => &["T1588.007"],
         EventKind::SuspiciousProcessChain => &["T1059.004", "T1059.005"],
         EventKind::RansomwareCanaryTripped | EventKind::RansomwareEntropyBurst => &["T1486"],
@@ -1058,6 +1060,7 @@ mod tests {
             EventKind::FileMalicious,
             EventKind::FileQuarantined,
             EventKind::FileRestored,
+            EventKind::SampleUploaded,
             EventKind::FeedUpdated,
             EventKind::FeedRollback,
             EventKind::SuspiciousProcessChain,

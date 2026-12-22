@@ -585,6 +585,93 @@ Windows agent refuses the command and returns a failed result. A Linux agent kee
 enforcement that earlier releases allowed. The server records an enqueue refusal in the administrator
 audit log as `remote_command_denied`. For an agent refusal, see the failed result in the device command list.
 
+### Multi-tenant isolation
+
+Single-organization self-hosted servers run inside a seeded `default` tenant
+(`00000000-0000-0000-0000-000000000001`). Existing devices, packs, and
+administrator accounts stay in that tenant after upgrade with their original
+IDs intact.
+
+When you host multiple organizations on one server:
+
+- Create an organization with `POST /api/v1/tenants` and assign members with
+  `POST /api/v1/tenants/{id}/members`.
+- Switch an operator session with `POST /api/v1/tenants/select` (or pick the
+  organization from the console top bar, which appears only when an operator
+  belongs to more than one tenant).
+- Devices enrolled through an enrollment code belong to the code's tenant. All
+  device sync, mesh map, command, alert, and webhook traffic uses the tenant
+  derived from the authenticated device identity.
+- Cross-tenant API reads and mutations return RFC 9457 `403 Forbidden`, and
+  PostgreSQL composite foreign keys reject cross-tenant links in storage.
+- Local client enforcement remains unchanged when a device is offline.
+
+### Operator roles and tamper-evident audit logs
+
+Administrator API routes enforce a fail-closed role permission matrix:
+
+| Role | Permitted actions |
+| --- | --- |
+| `read_only` | Read device inventory, check status, packs, groups, exceptions, mesh inventory, and compliance reports. |
+| `triage_analyst` | `read_only` access plus protection events, tamper events, command history, deep-scan status, and log search. |
+| `reverse_engineer` | `triage_analyst` access plus deep-scan sample submissions and analysis uploads. |
+| `incident_responder` | `reverse_engineer` access plus host isolation changes and containment commands (`lock`, `isolate_host`, `release_isolation`, `rerun_checks`). |
+| `global_admin` | Full tenant administration, destructive commands (`reboot`, `vt_lockdown`, `cryptographic_wipe`), recovery keys, policy management, user roles, enrollment codes, and audit verification. |
+
+Existing accounts keep their access after upgrade: `owner` and `admin` map to
+`global_admin`, and `viewer` keeps read-only triage access without write
+permissions. Unmapped routes and unrecognized role names fail closed with RFC
+9457 `403 Forbidden`.
+
+The server seals administrator audit records per tenant in a contiguous
+HMAC-SHA256 hash chain. Set `ZORVA_AUDIT_INTEGRITY_KEY` to provide a dedicated
+audit HMAC secret (if unset, the server derives a separate domain-separated key
+from `MDM_ESCROW_MASTER_KEY`). Call `GET /api/v1/admin/audit/verify` as a
+`global_admin` or `owner` to verify the active tenant's audit chain and detect
+modified, deleted, or reordered records.
+
+### OIDC ID-token verification and account linking
+
+When OIDC sign-in is enabled (`MDM_OIDC_CLIENT_ID`, `MDM_OIDC_CLIENT_SECRET`,
+`MDM_OIDC_AUTH_URL`, `MDM_OIDC_TOKEN_URL`, `MDM_OIDC_USERINFO_URL`, and
+`MDM_OIDC_REDIRECT_URI`), configure `MDM_OIDC_ISSUER` to match the provider's
+exact `iss` claim and optionally set `MDM_OIDC_JWKS_URL` (otherwise the server
+discovers `jwks_uri` from `{issuer}/.well-known/openid-configuration`).
+
+On every callback, the server verifies the ID-token signature (`RS256`, `ES256`,
+`ES384`, or `EdDSA` against the provider JWKS, refreshing on key rotation),
+exact `iss`, `aud`, `azp`, `exp`, bounded `iat` (10-minute maximum age),
+single-use `nonce`, and that the UserInfo `sub` matches the ID-token `sub`.
+
+Existing administrator accounts are never auto-linked by email address. To link
+an existing account across the `SameSite=Strict` admin session cookie boundary:
+
+1. Start linking from an authenticated session with `POST /api/v1/auth/oidc/link/start`
+   (with `X-CSRF-Token`) and complete the provider redirect.
+2. The callback records a short-lived pending link without saving the binding or
+   issuing a new session.
+3. On the same-origin console session, inspect `GET /api/v1/auth/oidc/link/pending`,
+   request a link-bound sign-in-key challenge with `POST /api/v1/auth/oidc/link/challenge`,
+   and confirm with `POST /api/v1/auth/oidc/link/confirm` using the fresh sign-in-key
+   assertion.
+4. Manage linked identities with `GET` and `DELETE /api/v1/auth/oidc/identities`.
+   Removing a binding requires at least one registered sign-in key so account
+   recovery stays available.
+
+Before upgrading a server that already has OIDC-only accounts without sign-in
+keys, identify those accounts in PostgreSQL:
+
+```sql
+SELECT u.id, u.email, u.role
+FROM admin_users u
+LEFT JOIN admin_passkeys p ON p.user_id = u.id
+WHERE p.credential_id IS NULL;
+```
+
+Ask each listed operator to register a sign-in key before upgrading, or after
+upgrade have a `global_admin` or `owner` explicitly bind their verified
+`(issuer, subject)` with `POST /api/v1/admin/users/{id}/oidc-identities`.
+
 ### Register a mesh node
 
 To enable the agent’s mesh, set `ZORVA_MESH_ENDPOINT` in the systemd

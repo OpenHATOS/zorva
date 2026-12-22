@@ -38,3 +38,34 @@ collector status. Older agents possibly do not collect logs. An administrator
 can search these logs in the console.
 
 The `zorva-cli` command also accepts the same telemetry and status commands.
+
+## Files that Zorva sends for analysis
+
+Your administrator can turn on deep scan. Then Zorva can send a suspicious file
+from your Linux device to an isolated analysis system of your organization.
+Deep scan is off by default.
+
+Run `zorva-cli status` to see what applies to your device. The Zorva desktop
+status page shows the same lines:
+
+```text
+Deep scan:        on (uploads: quarantined files, after admin request)
+Files waiting:    1
+Last upload:      2026-12-17 14:02  /home/sam/Downloads/tool.bin  sha256 9f2c...
+```
+
+- **Deep scan** shows which files Zorva can send. `quarantined files, after
+  admin request` means that Zorva sends the path, the size and the hash of the
+  file first. It sends the file only if an administrator requests it. `unknown
+  programs` are programs that no software package on your device owns.
+- **Files waiting** shows how many files wait for an upload or for a decision
+  of an administrator.
+- **Last upload** shows the last file that Zorva sent. This line stays when your
+  administrator turns deep scan off.
+
+The desktop also shows a notification for each upload: "Zorva sent a file for
+analysis: tool.bin. Your administrator gets the result." Zorva records each
+upload in the local event log before it starts the upload.
+
+Zorva encrypts the file on your device. Only the analysis system of your
+organization can read it.

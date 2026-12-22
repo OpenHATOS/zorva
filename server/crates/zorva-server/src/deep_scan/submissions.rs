@@ -20,8 +20,9 @@ use zorva_core::deep_scan::{
 use zorva_core::{AdminSessionInfo, DeviceId};
 
 use super::presign::{presign_put, sha256_hex_to_b64};
-use super::store::{self, BeginOutcome, DEFAULT_TENANT, Submitter};
-use crate::{ApiError, AppState, admin_auth, require_device_tls_identity, tls};
+use super::store::{self, BeginOutcome, SampleRef, Submitter};
+use crate::tenancy::TenantContext;
+use crate::{ApiError, AppState, admin_auth, require_device_tls_identity, tenancy, tls};
 
 /// Largest accepted request body of a deep scan route.
 pub(crate) const BODY_LIMIT_BYTES: usize = 64 * 1024;
@@ -58,9 +59,10 @@ struct SubmissionRequestSchema {
     size: u64,
     /// SHA-256 of the encrypted object, 64 lowercase hexadecimal characters.
     #[schema(pattern = "^[0-9a-f]{64}$")]
-    encrypted_sha256: String,
+    /// Necessary to get an upload URL. Present only together with `encrypted_size`.
+    encrypted_sha256: Option<String>,
     /// Encrypted object size in bytes.
-    encrypted_size: u64,
+    encrypted_size: Option<u64>,
     file_type: Option<String>,
     source: SubmissionSourceSchema,
     /// HTTPS source of a script. Only for the source `script`.
@@ -134,7 +136,7 @@ struct UploadedResponseSchema {
 
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "describes the verdict response")]
-struct VerdictResponseSchema {
+pub(crate) struct VerdictResponseSchema {
     verdict: VerdictSchema,
     #[schema(format = "uuid")]
     report_id: String,
@@ -147,8 +149,8 @@ pub(crate) struct VerdictQuery {
 }
 
 /// Object key of the encrypted sample.
-pub(crate) fn sample_key(sha256: &Sha256Hex) -> String {
-    format!("samples/{sha256}.age")
+pub(crate) fn sample_key(sample: &SampleRef) -> String {
+    format!("samples/{}/{}.age", sample.tenant, sample.sha256)
 }
 
 /// Parses a JSON body and reports every failure as `400`, not `422`.
@@ -167,22 +169,38 @@ fn rejected(reason: &str) -> SubmissionResponse {
     }
 }
 
+/// Returns the tenant of an enrolled device.
+pub(super) async fn device_tenant(state: &AppState, device: DeviceId) -> Result<Uuid, ApiError> {
+    tenancy::resolve_device_tenant(&state.store, device)
+        .await?
+        .ok_or_else(|| ApiError::Forbidden("the device is not enrolled".to_owned()))
+}
+
 async fn submit(
     state: &AppState,
+    tenant: Uuid,
     submitter: &Submitter,
     request: &SubmissionRequest,
 ) -> Result<SubmissionResponse, ApiError> {
-    let Some(config) = &state.deep_scan else {
-        return Ok(rejected(NOT_CONFIGURED));
+    let Some(config) = state.deep_scan_config().await? else {
+        return match submitter {
+            Submitter::Admin(_) => Ok(rejected(NOT_CONFIGURED)),
+            // An agent keeps the file in its queue and sends it after the setup.
+            Submitter::Device(_) => Err(ApiError::Unavailable(NOT_CONFIGURED.to_owned())),
+        };
     };
     match request.validate(config.max_upload_bytes) {
         Ok(()) => {}
         Err(error @ DeepScanError::TooLarge { .. }) => return Ok(rejected(&error.to_string())),
         Err(error) => return Err(ApiError::BadRequest(error.to_string())),
     }
+    if request.encrypted_object().is_none() && matches!(submitter, Submitter::Admin(_)) {
+        return Err(ApiError::BadRequest(
+            "encrypted_sha256 and encrypted_size are necessary".to_owned(),
+        ));
+    }
     let now = Utc::now();
-    let outcome =
-        store::begin_submission(&state.store, DEFAULT_TENANT, submitter, request, now).await?;
+    let outcome = store::begin_submission(&state.store, tenant, submitter, request, now).await?;
     Ok(match outcome {
         BeginOutcome::Known {
             submission_id,
@@ -193,18 +211,29 @@ async fn submit(
             verdict,
             report_id,
         },
-        BeginOutcome::NeedsUpload { submission_id } => SubmissionResponse::Upload {
-            submission_id,
-            upload: presign_put(
-                &config.target,
-                &sample_key(&request.sha256),
-                request.encrypted_size,
-                &sha256_hex_to_b64(&request.encrypted_sha256),
-                now,
-                PRESIGN_TTL_SECS,
-            ),
-        },
+        BeginOutcome::NeedsUpload { submission_id } => {
+            let (encrypted_sha256, encrypted_size) =
+                request.encrypted_object().ok_or(ApiError::Internal)?;
+            let sample = SampleRef {
+                tenant,
+                sha256: request.sha256.clone(),
+            };
+            SubmissionResponse::Upload {
+                submission_id,
+                upload: presign_put(
+                    &config.target,
+                    &sample_key(&sample),
+                    encrypted_size,
+                    &sha256_hex_to_b64(encrypted_sha256),
+                    now,
+                    PRESIGN_TTL_SECS,
+                ),
+            }
+        }
         BeginOutcome::Pending { submission_id } => SubmissionResponse::Pending { submission_id },
+        BeginOutcome::PendingAdmin { submission_id } => {
+            SubmissionResponse::PendingAdmin { submission_id }
+        }
     })
 }
 
@@ -221,7 +250,8 @@ async fn submit(
               (status = 401, description = "Device identity not accepted"),
               (status = 403, description = "Certificate belongs to another device or is revoked"),
               (status = 413, description = "Request body is larger than 64 KiB"),
-              (status = 500, description = "Store failure")))]
+              (status = 500, description = "Store failure"),
+              (status = 503, description = "Deep scan is not configured on this server, so try again later")))]
 pub(crate) async fn submit_from_device(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
@@ -229,8 +259,11 @@ pub(crate) async fn submit_from_device(
 ) -> Result<Json<SubmissionResponse>, ApiError> {
     let submission: DeviceSubmission = parse_body(&body)?;
     require_device_tls_identity(&state.store, submission.device_id, peer).await?;
+    let tenant = device_tenant(&state, submission.device_id).await?;
     let submitter = Submitter::Device(submission.device_id);
-    Ok(Json(submit(&state, &submitter, &submission.request).await?))
+    Ok(Json(
+        submit(&state, tenant, &submitter, &submission.request).await?,
+    ))
 }
 
 /// Confirms that a device uploaded the encrypted sample, and queues the analysis.
@@ -294,7 +327,8 @@ pub(crate) async fn verdict_for_device(
         .parse()
         .map_err(|error: DeepScanError| ApiError::BadRequest(error.to_string()))?;
     require_device_tls_identity(&state.store, query.device_id, peer).await?;
-    let (report_id, verdict) = store::latest_verdict(&state.store, &sha256)
+    let tenant = device_tenant(&state, query.device_id).await?;
+    let (report_id, verdict) = store::latest_verdict(&state.store, tenant, &sha256)
         .await?
         .ok_or_else(|| ApiError::NotFound("no verdict for this hash".to_owned()))?;
     Ok(Json(VerdictResponse { verdict, report_id }))
@@ -317,14 +351,16 @@ pub(crate) async fn verdict_for_device(
 pub(crate) async fn submit_from_admin(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<TenantContext>,
     body: Bytes,
 ) -> Result<Json<SubmissionResponse>, ApiError> {
     let request: SubmissionRequest = parse_body(&body)?;
     let submitter = Submitter::Admin(session.user.email.clone());
-    let response = submit(&state, &submitter, &request).await?;
+    let response = submit(&state, tenant.tenant_id, &submitter, &request).await?;
     if !matches!(response, SubmissionResponse::Rejected { .. }) {
-        admin_auth::record_admin_audit(
+        admin_auth::record_admin_audit_for_tenant(
             &state.store,
+            tenant.tenant_id,
             Some(&session.user.email),
             "deep_scan.submission.create",
             "success",
@@ -383,6 +419,7 @@ mod tests {
     use super::*;
     use crate::deep_scan::config::DeepScanConfig;
     use crate::deep_scan::presign::{Addressing, S3Target};
+    use crate::tenancy::DEFAULT_TENANT_ID as DEFAULT_TENANT;
     use crate::tests::{create_test_admin_session, enroll_test_peer, post_json_with_peer};
     use crate::{ApiDoc, build_router};
 
@@ -404,8 +441,8 @@ mod tests {
         SubmissionRequest {
             sha256: "a".repeat(64).parse().unwrap(),
             size: 1000,
-            encrypted_sha256: "b".repeat(64).parse().unwrap(),
-            encrypted_size: 1200,
+            encrypted_sha256: Some("b".repeat(64).parse().unwrap()),
+            encrypted_size: Some(1200),
             file_type: None,
             source,
             source_url: (source == SubmissionSource::Script)
@@ -468,10 +505,10 @@ mod tests {
         assert_eq!(upload.headers["content-length"], "1200");
         assert_eq!(
             upload.headers["x-amz-checksum-sha256"],
-            sha256_hex_to_b64(&request.encrypted_sha256)
+            sha256_hex_to_b64(request.encrypted_sha256.as_ref().unwrap())
         );
         assert!(upload.url.starts_with(&format!(
-            "http://127.0.0.1:39000/deep-scan/samples/{}.age?",
+            "http://127.0.0.1:39000/deep-scan/samples/00000000-0000-0000-0000-000000000001/{}.age?",
             request.sha256
         )));
         assert!(upload.url.contains(
@@ -661,13 +698,50 @@ mod tests {
         );
     }
 
+    /// An agent does not try again after `rejected`, but the setup can be complete later.
+    #[tokio::test]
+    async fn device_submission_when_deep_scan_off_is_503() {
+        let app = build_router(AppState::default(), &[]);
+        let device = DeviceId::new();
+        let peer = enroll_test_peer(&app, device, "deep-scan-host").await;
+        let response = post_json_with_peer(
+            &app,
+            "/api/v1/deep-scan/submissions",
+            &DeviceSubmission {
+                device_id: device,
+                request: submission(SubmissionSource::Quarantine),
+            },
+            Some(peer),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn a_submission_without_encrypted_object_gets_no_upload_url() {
+        let state = AppState::default().with_deep_scan(config());
+        let auth = create_test_admin_session(&state, AdminRole::Admin).await;
+        let app = build_router(state, &[]);
+        let mut request = submission(SubmissionSource::Manual);
+        request.encrypted_sha256 = None;
+        request.encrypted_size = None;
+        let response = admin_post(
+            &app,
+            "/api/v1/admin/deep-scan/submissions",
+            &auth,
+            Some(&request),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn sample_larger_than_the_limit_is_rejected_with_reason() {
         let state = AppState::default().with_deep_scan(config());
         let auth = create_test_admin_session(&state, AdminRole::Admin).await;
         let app = build_router(state, &[]);
         let mut request = submission(SubmissionSource::Manual);
-        request.encrypted_size = 2 * 1024 * 1024;
+        request.encrypted_size = Some(2 * 1024 * 1024);
         let response = admin_post(
             &app,
             "/api/v1/admin/deep-scan/submissions",

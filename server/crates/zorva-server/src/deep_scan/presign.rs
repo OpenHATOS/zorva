@@ -13,7 +13,8 @@ use ring::hmac;
 use zorva_core::deep_scan::{PRESIGN_TTL_SECS, PresignedRequest, Sha256Hex};
 
 /// How the bucket is addressed in the request URL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Addressing {
     /// Bucket name in the URL path (`/bucket/key`).
     Path,

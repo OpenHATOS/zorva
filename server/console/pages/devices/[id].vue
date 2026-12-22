@@ -70,6 +70,11 @@
         <p v-if="telemetryMessage" :class="{ error: telemetryFailed }" :role="telemetryFailed ? 'alert' : 'status'">{{ telemetryMessage }}</p>
       </div>
 
+      <div class="card" aria-labelledby="deep-scan-policy-title">
+        <h2 id="deep-scan-policy-title">Deep scan</h2>
+        <DeepScanPolicy :device-id="device.id" :policy="device.spec.deep_scan ?? null" :can-edit="canEditTelemetry" @saved="spec => { if (device) device.spec = spec }" />
+      </div>
+
       <div class="card" aria-labelledby="protection-events-title">
         <div class="title-row">
           <h2 id="protection-events-title">Protection events</h2>

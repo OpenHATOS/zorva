@@ -59,6 +59,11 @@ fedora-release-candidate output="target/fedora-release-candidate":
 fedora-enforcing-release-candidate output="target/fedora-enforcing-release-candidate":
     ZORVA_TEST_SELINUX_ENFORCING=1 ZORVA_TEST_RELAY=1 SKIP_CARGO_BUILD=0 ZORVA_TEST_RPM_DIR= ZORVA_TESTED_RPM_DIR={{quote(output)}} bash tests/e2e/qemu/run-e2e.sh
 
+# Run deep scan from a file on one device to the block on a second device.
+# Refer to the start of the script for the necessary variables.
+vm-deep-scan:
+    bash tests/e2e/deep-scan/run.sh
+
 # Run the inherited endpoint protection scenarios in a Fedora VM.
 vm-eep:
     bash tests/vm/run-fedora-vm-tests.sh

@@ -1,5 +1,20 @@
 import type { BrowserTelemetryEvent } from '~/utils/browserTelemetry'
 import type {
+  AnalysisServiceSummary,
+  DeepScanJob,
+  DeepScanJobDetail,
+  DeepScanPolicy,
+  DeepScanRecipient,
+  DeepScanSettingsUpdate,
+  DeepScanSettingsView,
+  DeepScanStatus,
+  DeepScanVerdict,
+  HashLists,
+  SubmissionRequest,
+  SubmissionResponse,
+  WaitingSubmission,
+} from '~/utils/deepScan'
+import type {
   AccessGrant,
   AdminSessionInfo,
   AlertChannelView,
@@ -30,14 +45,18 @@ import type {
   InsuranceQuestionResult,
   MeshCertResponse,
   MeshNodeConfig,
+  OidcIdentityView,
   PackageInventory,
   PasskeyAssertionRequest,
   PasskeyChallengeResponse,
+  PendingOidcLinkView,
   PrivateResource,
   ProtectionEvent,
   RolloutRing,
   SignedRemoteCommand,
   StoredCheckPack,
+  TenantListResponse,
+  TenantMembershipSummary,
   LogPage,
   LogSearchQuery,
   TelemetryPolicy,
@@ -53,16 +72,51 @@ export function useMdmApi() {
   const baseUrl = String(config.public.apiBase).replace(/\/$/, '')
   const csrfToken = useState<string | null>('mdm_csrf_token', () => null)
   const session = useState<AdminSessionInfo | null>('mdm_session', () => null)
+  const tenants = useState<TenantMembershipSummary[]>('mdm_tenants', () => [])
+  const activeTenantId = useState<string | null>('mdm_active_tenant_id', () => null)
 
   function updateSessionCsrf(info: AdminSessionInfo | null) {
     csrfToken.value = info?.csrf_token ?? null
     session.value = info
+    if (!info) {
+      tenants.value = []
+      activeTenantId.value = null
+    }
+  }
+
+  async function refreshTenants(): Promise<TenantListResponse | null> {
+    try {
+      const res = await apiFetch<TenantListResponse>('/api/v1/tenants')
+      tenants.value = res.tenants
+      activeTenantId.value = res.active_tenant_id
+      return res
+    } catch {
+      return null
+    }
+  }
+
+  async function selectTenant(tenantId: string): Promise<TenantMembershipSummary> {
+    const selected = await apiFetch<TenantMembershipSummary>('/api/v1/tenants/select', {
+      method: 'POST',
+      body: { tenant_id: tenantId },
+    })
+    activeTenantId.value = selected.id
+    return selected
   }
 
   async function apiFetch<T>(path: string, init: Record<string, unknown> = {}): Promise<T> {
     const method = String(init.method ?? 'GET').toUpperCase()
     const headers: Record<string, string> = {
       ...(init.headers as Record<string, string> | undefined),
+    }
+    if (
+      activeTenantId.value
+      && path !== '/api/v1/auth/me'
+      && path !== '/api/v1/tenants'
+      && path !== '/api/v1/tenants/select'
+      && !('X-Zorva-Tenant-Id' in headers)
+    ) {
+      headers['X-Zorva-Tenant-Id'] = activeTenantId.value
     }
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && csrfToken.value) {
       headers['X-CSRF-Token'] = csrfToken.value
@@ -78,6 +132,7 @@ export function useMdmApi() {
     try {
       const info = await apiFetch<AdminSessionInfo>('/api/v1/auth/me')
       updateSessionCsrf(info)
+      await refreshTenants()
       return info
     } catch (error) {
       updateSessionCsrf(null)
@@ -405,6 +460,104 @@ export function useMdmApi() {
     return apiFetch<MeshCertResponse[]>('/api/v1/mesh/certs')
   }
 
+  async function startOidcLink(): Promise<{ authorize_url: string; state: string }> {
+    return apiFetch('/api/v1/auth/oidc/link/start', { method: 'POST' })
+  }
+
+  async function listPendingOidcLinks(): Promise<PendingOidcLinkView[]> {
+    return apiFetch('/api/v1/auth/oidc/link/pending')
+  }
+
+  async function createOidcLinkChallenge(linkId: string): Promise<PasskeyChallengeResponse> {
+    return apiFetch('/api/v1/auth/oidc/link/challenge', {
+      method: 'POST',
+      body: { link_id: linkId },
+    })
+  }
+
+  async function confirmOidcLink(
+    linkId: string,
+    assertion: PasskeyAssertionRequest,
+  ): Promise<OidcIdentityView> {
+    return apiFetch('/api/v1/auth/oidc/link/confirm', {
+      method: 'POST',
+      body: { link_id: linkId, assertion },
+    })
+  }
+
+  async function listOidcIdentities(): Promise<OidcIdentityView[]> {
+    return apiFetch('/api/v1/auth/oidc/identities')
+  }
+
+  async function unlinkOidcIdentity(issuer: string, subject: string): Promise<void> {
+    await apiFetch('/api/v1/auth/oidc/identities', {
+      method: 'DELETE',
+      body: { issuer, subject },
+    })
+  }
+
+  const deepScanPath = '/api/v1/admin/deep-scan'
+
+  const deepScan = {
+    deepScanStatus: () => apiFetch<DeepScanStatus>(`${deepScanPath}/status`),
+    async deepScanVerdict(sha256: string): Promise<{ verdict: DeepScanVerdict } | null> {
+      try {
+        return await apiFetch<{ verdict: DeepScanVerdict }>(`${deepScanPath}/verdicts/${encodeURIComponent(sha256)}`)
+      } catch (error) {
+        if ((error as { statusCode?: number }).statusCode === 404) return null
+        throw error
+      }
+    },
+    deepScanRecipients: () => apiFetch<DeepScanRecipient[]>(`${deepScanPath}/recipients`),
+    submitDeepScan: (body: SubmissionRequest) =>
+      apiFetch<SubmissionResponse>(`${deepScanPath}/submissions`, { method: 'POST', body }),
+    confirmDeepScanUpload: (id: string) =>
+      apiFetch<{ job_id: string }>(`${deepScanPath}/submissions/${encodeURIComponent(id)}/uploaded`, { method: 'POST' }),
+    listDeepScanJobs: () => apiFetch<DeepScanJob[]>(`${deepScanPath}/jobs`),
+    getDeepScanJob: (id: string) => apiFetch<DeepScanJobDetail>(`${deepScanPath}/jobs/${encodeURIComponent(id)}`),
+    listWaitingSubmissions: (approval: 'pending' | 'requested') =>
+      apiFetch<WaitingSubmission[]>(`${deepScanPath}/submissions?approval=${approval}&limit=${WAITING_LIMIT}`),
+    requestSample: (submissionId: string) =>
+      apiFetch<{ expires_at: string }>(`${deepScanPath}/requests`, {
+        method: 'POST',
+        body: { submission_id: submissionId },
+      }),
+    changeVerdict: (sha256: string, verdict: DeepScanVerdict, reason: string) =>
+      apiFetch<{ previous_verdict: DeepScanVerdict }>(`${deepScanPath}/verdicts/${encodeURIComponent(sha256)}`, {
+        method: 'PUT',
+        body: { verdict, reason },
+      }),
+    getHashLists: () => apiFetch<HashLists>(`${deepScanPath}/lists`),
+    putHashListEntry: (sha256: string, entry: { kind: 'allow' | 'deny'; expires_at: string | null; note: string | null }) =>
+      apiFetch<void>(`${deepScanPath}/lists/${encodeURIComponent(sha256)}`, { method: 'PUT', body: entry }),
+    deleteHashListEntry: (sha256: string) =>
+      apiFetch<void>(`${deepScanPath}/lists/${encodeURIComponent(sha256)}`, { method: 'DELETE' }),
+    getDeepScanSettings: () => apiFetch<DeepScanSettingsView>(`${deepScanPath}/settings`),
+    putDeepScanSettings: (body: DeepScanSettingsUpdate) =>
+      apiFetch<DeepScanSettingsView>(`${deepScanPath}/settings`, { method: 'PUT', body }),
+    deleteDeepScanSettings: () => apiFetch<void>(`${deepScanPath}/settings`, { method: 'DELETE' }),
+    getBucketRules: (origin: string) =>
+      apiFetch<{ lifecycle: unknown; cors: unknown }>(
+        `${deepScanPath}/settings/bucket-rules?origin=${encodeURIComponent(origin)}`,
+      ),
+    listAnalysisServices: () => apiFetch<AnalysisServiceSummary[]>(`${deepScanPath}/services`),
+    createServiceCode: () =>
+      apiFetch<{ code: string; expires_at: string }>(`${deepScanPath}/services/codes`, { method: 'POST' }),
+    revokeAnalysisService: (id: string) =>
+      apiFetch<void>(`${deepScanPath}/services/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
+    updateDeepScanPolicy: (deviceId: string, policy: DeepScanPolicy | null) =>
+      apiFetch<DeviceSpec>(`/api/v1/devices/${encodeURIComponent(deviceId)}/deep-scan-policy`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(policy),
+      }),
+  }
+
+  /** Role in the active organization. */
+  const role = computed(() =>
+    tenants.value.find(tenant => tenant.id === activeTenantId.value)?.role ?? session.value?.user.role ?? null,
+  )
+
   async function checkHealth(): Promise<string> {
     return $fetch<string>(`${baseUrl}/healthz`, { responseType: 'text' })
   }
@@ -418,6 +571,12 @@ export function useMdmApi() {
     startPasskeyLogin,
     finishPasskeyLogin,
     startOidcLogin,
+    startOidcLink,
+    listPendingOidcLinks,
+    createOidcLinkChallenge,
+    confirmOidcLink,
+    listOidcIdentities,
+    unlinkOidcIdentity,
     logout,
     listDevices,
     getDevice,
@@ -474,5 +633,11 @@ export function useMdmApi() {
     deleteMeshGrant,
     listMeshCerts,
     checkHealth,
+    ...deepScan,
+    role,
+    tenants,
+    activeTenantId,
+    refreshTenants,
+    selectTenant,
   }
 }

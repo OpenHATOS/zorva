@@ -10,6 +10,7 @@ mod alert_digest;
 mod alert_schedule;
 mod alerts;
 mod api_schema;
+pub mod audit_integrity;
 mod audit_syslog;
 pub mod backup;
 pub mod bootstrap_alloc;
@@ -23,10 +24,15 @@ mod firewall_approval;
 mod fleet;
 mod isolation;
 pub mod mesh;
+mod oidc_binding;
+mod oidc_verify;
 mod packs;
 mod protection_events;
+pub mod rbac;
 mod reports;
+mod shutdown;
 mod telemetry;
+pub mod tenancy;
 mod tls;
 mod webhook_outbox;
 mod webhooks;
@@ -39,7 +45,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -192,6 +198,7 @@ struct MemoryStore {
     mesh: mesh::MemoryMeshState,
     device_reports: HashMap<DeviceId, Vec<device_reports::MemoryDeviceReport>>,
     browser_telemetry: telemetry::browser::BrowserTelemetryMemory,
+    tenancy: tenancy::MemoryTenancyState,
 }
 
 #[derive(Debug, Clone)]
@@ -208,7 +215,9 @@ pub struct AppState {
     signing_keys: Arc<RwLock<Vec<Arc<PolicySigningKey>>>>,
     device_ca: Arc<DeviceCa>,
     escrow_master_key: [u8; 32],
+    audit_integrity_key: [u8; 32],
     oidc: Option<OidcConfig>,
+    oidc_jwks_cache: Arc<oidc_verify::JwksCache>,
     relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
     public_enroll: Option<Arc<PublicEnrollConfig>>,
     wireguard_host: Arc<dyn bootstrap_alloc::WireGuardHostBackend>,
@@ -463,13 +472,17 @@ impl AppState {
         signing_key: Arc<PolicySigningKey>,
         device_ca: Arc<DeviceCa>,
     ) -> Self {
+        let escrow_master_key = load_escrow_master_key();
+        let audit_integrity_key = audit_integrity::derive_audit_integrity_key(&escrow_master_key);
         Self {
             store: DeviceStore::Memory(Arc::new(RwLock::new(MemoryStore::default()))),
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![signing_key])),
             device_ca,
-            escrow_master_key: load_escrow_master_key(),
+            escrow_master_key,
+            audit_integrity_key,
             oidc: OidcConfig::from_env(),
+            oidc_jwks_cache: oidc_verify::JwksCache::new(),
             relay_signer: None,
             public_enroll: None,
             wireguard_host: Arc::new(bootstrap_alloc::SystemWireGuardHostBackend::default()),
@@ -520,14 +533,18 @@ impl AppState {
 
         let active_key = signing_key.unwrap_or_else(generate_ephemeral_signing_key);
         let ca = device_ca.unwrap_or_else(generate_ephemeral_device_ca);
+        let escrow_master_key = load_escrow_master_key();
+        let audit_integrity_key = audit_integrity::derive_audit_integrity_key(&escrow_master_key);
 
         Ok(Self {
             store: DeviceStore::Postgres(pool),
             enrollment_token,
             signing_keys: Arc::new(RwLock::new(vec![active_key])),
             device_ca: ca,
-            escrow_master_key: load_escrow_master_key(),
+            escrow_master_key,
+            audit_integrity_key,
             oidc: OidcConfig::from_env(),
+            oidc_jwks_cache: oidc_verify::JwksCache::new(),
             relay_signer: None,
             public_enroll: None,
             wireguard_host: Arc::new(bootstrap_alloc::SystemWireGuardHostBackend::default()),
@@ -736,6 +753,10 @@ pub enum ApiError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A part of the server is not available now, so the client can try again later (`503`).
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+
     /// Internal database or serialization error (never leaked verbatim to clients).
     #[error("internal server error")]
     Internal,
@@ -781,6 +802,12 @@ impl IntoResponse for ApiError {
                 StatusCode::CONFLICT,
                 "https://openhatos.org/problems/conflict",
                 "Conflict",
+                msg,
+            ),
+            Self::Unavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "https://openhatos.org/problems/unavailable",
+                "Service Unavailable",
                 msg,
             ),
             Self::Internal => (
@@ -834,6 +861,7 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             header::AUTHORIZATION,
             header::HeaderName::from_static("x-enrollment-token"),
             header::HeaderName::from_static("x-csrf-token"),
+            header::HeaderName::from_static("x-zorva-tenant-id"),
         ]);
 
     let device_router = Router::new()
@@ -975,15 +1003,80 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             "/api/v1/auth/passkey/register/finish",
             post(admin_auth::passkey_register_finish),
         )
+        .route(
+            "/api/v1/auth/oidc/link/start",
+            post(oidc_binding::oidc_link_start),
+        )
+        .route(
+            "/api/v1/auth/oidc/link/pending",
+            get(oidc_binding::list_pending_oidc_links),
+        )
+        .route(
+            "/api/v1/auth/oidc/link/challenge",
+            post(oidc_binding::oidc_link_challenge),
+        )
+        .route(
+            "/api/v1/auth/oidc/link/confirm",
+            post(oidc_binding::oidc_link_confirm),
+        )
+        .route(
+            "/api/v1/auth/oidc/identities",
+            get(oidc_binding::list_oidc_identities).delete(oidc_binding::unlink_oidc_identity),
+        )
         .route("/api/v1/admin/users", get(admin_auth::list_admin_users))
         .route(
             "/api/v1/admin/users/{id}/role",
             post(admin_auth::update_admin_role),
         )
+        .route(
+            "/api/v1/admin/users/{id}/oidc-identities",
+            post(oidc_binding::admin_bind_oidc_identity),
+        )
         .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
         .route(
+            "/api/v1/admin/audit/verify",
+            get(audit_integrity::verify_admin_audit_handler),
+        )
+        .route(
             "/api/v1/admin/deep-scan/submissions",
-            post(deep_scan::submissions::submit_from_admin).layer(deep_scan_body_limit()),
+            post(deep_scan::submissions::submit_from_admin)
+                .layer(deep_scan_body_limit())
+                .get(deep_scan::requests::list_submissions),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/requests",
+            post(deep_scan::requests::request_sample).layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/status",
+            get(deep_scan::policy::deep_scan_status),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/settings",
+            get(deep_scan::settings::get_deep_scan_settings)
+                .put(deep_scan::settings::put_deep_scan_settings)
+                .delete(deep_scan::settings::delete_deep_scan_settings)
+                .layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/settings/bucket-rules",
+            get(deep_scan::settings::bucket_rules),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/lists",
+            get(deep_scan::lists::get_lists),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/lists/{sha256}",
+            put(deep_scan::lists::put_list_entry)
+                .delete(deep_scan::lists::delete_list_entry)
+                .layer(deep_scan_body_limit()),
+        )
+        .route(
+            "/api/v1/admin/deep-scan/verdicts/{sha256}",
+            get(deep_scan::policy::verdict_for_admin)
+                .put(deep_scan::lists::put_verdict)
+                .layer(deep_scan_body_limit()),
         )
         .route(
             "/api/v1/admin/deep-scan/submissions/{id}/uploaded",
@@ -1045,6 +1138,10 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
         .route(
             "/api/v1/devices/{id}/telemetry-policy",
             axum::routing::put(telemetry::policy::update),
+        )
+        .route(
+            "/api/v1/devices/{id}/deep-scan-policy",
+            axum::routing::put(deep_scan::policy::put_device_policy).layer(deep_scan_body_limit()),
         )
         .route(
             "/api/v1/devices/{id}/protection/events",
@@ -1207,6 +1304,18 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             axum::routing::delete(mesh::delete_grant),
         )
         .route("/api/v1/mesh/certs", get(mesh::list_mesh_certs))
+        .route(
+            "/api/v1/tenants",
+            get(tenancy::list_operator_tenants).post(tenancy::create_tenant),
+        )
+        .route(
+            "/api/v1/tenants/select",
+            post(tenancy::select_session_tenant),
+        )
+        .route(
+            "/api/v1/tenants/{id}/members",
+            post(tenancy::upsert_tenant_member),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin_auth::require_admin_session,
@@ -1389,6 +1498,9 @@ pub fn build_public_enroll_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+#[cfg(test)]
+mod console_tests;
+
 fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
     use tower_http::services::{ServeDir, ServeFile};
 
@@ -1399,6 +1511,10 @@ fn with_console(mut app: Router, directory: &std::path::Path) -> Router {
         ("/fleet", "fleet/index.html"),
         ("/mesh", "mesh/index.html"),
         ("/settings", "settings/index.html"),
+        ("/windows", "windows/index.html"),
+        ("/deep-scan", "deep-scan/index.html"),
+        ("/deep-scan/lists", "deep-scan/lists/index.html"),
+        ("/deep-scan/{id}", "200.html"),
         ("/devices/{id}", "200.html"),
     ] {
         let page = ServeFile::new(directory.join(file));
@@ -1525,16 +1641,15 @@ pub async fn serve(config: ApiConfig) -> Result<(), Box<dyn std::error::Error>> 
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     if let Some(tls_config) = tls_config {
         let listener = tls::TlsListener::new(listener, tls_config);
-        axum::serve(
+        let server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<tls::TlsPeer>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .with_graceful_shutdown(shutdown_signal());
+        shutdown::with_limit(server.into_future(), shutdown_signal(), shutdown::LIMIT).await?;
     } else {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
+        let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+        shutdown::with_limit(server.into_future(), shutdown_signal(), shutdown::LIMIT).await?;
     }
     Ok(())
 }
@@ -1633,6 +1748,19 @@ async fn telemetry_status(State(state): State<AppState>) -> Json<TelemetryStoreS
     deep_scan::jobs::fail_analysis_job,
     deep_scan::jobs::reject_analysis_job_sample,
     deep_scan::jobs::report_analysis_service_status,
+    deep_scan::policy::deep_scan_status,
+    deep_scan::policy::verdict_for_admin,
+    deep_scan::policy::put_device_policy,
+    deep_scan::settings::get_deep_scan_settings,
+    deep_scan::settings::put_deep_scan_settings,
+    deep_scan::settings::delete_deep_scan_settings,
+    deep_scan::settings::bucket_rules,
+    deep_scan::requests::list_submissions,
+    deep_scan::requests::request_sample,
+    deep_scan::lists::get_lists,
+    deep_scan::lists::put_list_entry,
+    deep_scan::lists::delete_list_entry,
+    deep_scan::lists::put_verdict,
     deep_scan::admin::list_jobs,
     deep_scan::admin::get_job,
     revoke_device,
@@ -1824,9 +1952,10 @@ async fn get_policy_keys(State(state): State<AppState>) -> Json<PolicyKeysRespon
 )]
 async fn list_devices(
     State(state): State<AppState>,
+    Extension(tenant): Extension<tenancy::TenantContext>,
     Query(query): Query<DevicesQuery>,
 ) -> Result<Json<DeviceListResponse>, ApiError> {
-    let mut devices = raw_devices(&state.store).await?;
+    let mut devices = raw_devices_for_tenant(&state.store, tenant.tenant_id).await?;
     if query.needs_security_patches {
         devices.retain(|d| d.status.package_summary.security_updates_count > 0);
     }
@@ -1867,6 +1996,38 @@ async fn list_devices(
     });
 
     Ok(Json(DeviceListResponse { devices }))
+}
+
+pub(crate) async fn raw_devices_for_tenant(
+    store: &DeviceStore,
+    tenant_id: Uuid,
+) -> Result<Vec<DeviceRecord>, ApiError> {
+    Ok(match store {
+        DeviceStore::Postgres(pool) => {
+            let rows = sqlx::query(
+                "SELECT id, hostname, platform, form_factor, enrollment, spec, status FROM devices WHERE tenant_id = $1",
+            )
+            .bind(tenant_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "failed to list tenant devices from PostgreSQL");
+                ApiError::Internal
+            })?;
+            rows.into_iter()
+                .map(|row| row_to_device_record(&row))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            guard
+                .devices
+                .iter()
+                .filter(|(id, _)| guard.tenancy.device_tenant(**id) == tenant_id)
+                .map(|(_, stored)| stored.record.clone())
+                .collect()
+        }
+    })
 }
 
 pub(crate) async fn raw_devices(store: &DeviceStore) -> Result<Vec<DeviceRecord>, ApiError> {
@@ -2759,6 +2920,9 @@ async fn sync_device(
         .into_iter()
         .filter(|command| effective.allows(command.payload.kind.required_capability()))
         .collect();
+    let hash_list =
+        deep_scan::lists::list_for_sync(&state, req.device_id, req.hash_list_version, synced_at)
+            .await?;
 
     Ok(Json(SyncResponse {
         enrollment,
@@ -2767,6 +2931,7 @@ async fn sync_device(
         signed_bundle: Some(bundle),
         pending_commands,
         protection_events_ack,
+        hash_list,
     }))
 }
 
@@ -3625,16 +3790,18 @@ pub(crate) async fn store_postgres_device_cert(
     identity_sha256: Option<&str>,
 ) -> Result<(), ApiError> {
     sqlx::query(
-                "INSERT INTO device_certificates (serial_hex, device_id, fingerprint_sha256, not_before, not_after, tpm_backed, identity_sha256) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(&cert.serial_hex)
-            .bind(device_id.as_uuid())
-            .bind(&cert.fingerprint_sha256)
-            .bind(cert.not_before)
-            .bind(cert.not_after)
-            .bind(tpm_backed)
-            .bind(identity_sha256)
-            .execute(connection)
+        "INSERT INTO device_certificates (serial_hex, device_id, tenant_id, fingerprint_sha256, not_before, not_after, tpm_backed, identity_sha256)
+         VALUES ($1, $2, COALESCE((SELECT tenant_id FROM devices WHERE id = $2), $8), $3, $4, $5, $6, $7)",
+    )
+    .bind(&cert.serial_hex)
+    .bind(device_id.as_uuid())
+    .bind(&cert.fingerprint_sha256)
+    .bind(cert.not_before)
+    .bind(cert.not_after)
+    .bind(tpm_backed)
+    .bind(identity_sha256)
+    .bind(tenancy::DEFAULT_TENANT_ID)
+    .execute(connection)
             .await
             .map_err(|_| ApiError::Internal)?;
     Ok(())
@@ -3928,6 +4095,7 @@ mod tests {
             .unwrap();
         let Json(list) = list_devices(
             State(state.clone()),
+            Extension(tenancy::TenantContext::default()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -3981,6 +4149,7 @@ mod tests {
             .unwrap();
         let Json(list) = list_devices(
             State(state),
+            Extension(tenancy::TenantContext::default()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -4036,6 +4205,7 @@ mod tests {
             .unwrap();
         let Json(list) = list_devices(
             State(state.clone()),
+            Extension(tenancy::TenantContext::default()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -4069,6 +4239,7 @@ mod tests {
             .unwrap();
         let Json(list) = list_devices(
             State(state.clone()),
+            Extension(tenancy::TenantContext::default()),
             Query(DevicesQuery {
                 needs_security_patches: false,
             }),
@@ -6555,7 +6726,7 @@ mod tests {
             serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
         }
         let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let payload = serde_json::json!({"command_id":"cmd","device_id":"00000000-0000-0000-0000-000000000001","kind":"lock","sequence":1,"issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-02T00:00:00Z","wipe_target_device":null,"issued_by_admin_id":null});
+        let payload = serde_json::json!({"command_id":"cmd","device_id":"00000000-0000-0000-0000-000000000001","kind":"lock","sequence":1,"issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-02T00:00:00Z","sample_sha256": "a".repeat(64), "wipe_target_device":null,"issued_by_admin_id":null});
         let cases = [
             (
                 "SyncCommandPayloadSchema",
@@ -6619,6 +6790,7 @@ mod tests {
                     zorva_core::RemoteCommandKind::IsolateHost,
                     zorva_core::RemoteCommandKind::ReleaseIsolation,
                     zorva_core::RemoteCommandKind::RerunChecks,
+                    zorva_core::RemoteCommandKind::RequestSample,
                 ])
                 .unwrap(),
             ),
@@ -7433,6 +7605,7 @@ mod tests {
                 firmware: None,
                 check_catalog: Vec::new(),
                 protection_events: None,
+                hash_list_version: None,
             };
             let resp = test_sync(&app, peer.clone(), &sync_req).await;
             assert_eq!(resp.status(), StatusCode::OK);
@@ -7519,6 +7692,7 @@ mod tests {
             firmware: None,
             check_catalog: Vec::new(),
             protection_events: None,
+            hash_list_version: None,
         };
         let peer = enroll_test_peer(&app, device_id, &sync_req.hostname).await;
         let resp = test_sync(&app, peer, &sync_req).await;
@@ -7571,6 +7745,7 @@ mod tests {
             firmware: None,
             check_catalog: Vec::new(),
             protection_events: None,
+            hash_list_version: None,
         }
     }
 
@@ -8925,6 +9100,7 @@ mod tests {
                 hash_token_hex(&raw_token),
                 admin_auth::StoredSession {
                     user_id: uid,
+                    tenant_id: tenancy::DEFAULT_TENANT_ID,
                     csrf_token: csrf.clone(),
                     expires_at: Utc::now() + ChronoDuration::minutes(30),
                 },
@@ -8933,6 +9109,9 @@ mod tests {
             sqlx::query("INSERT INTO admin_users (id, email, display_name, role, created_at) VALUES ($1, $2, 'Test Admin', $3, now())")
                 .bind(uid).bind(format!("{uid}@test.local")).bind(role.as_str())
                 .execute(pool).await.expect("insert test admin");
+            sqlx::query("INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at) VALUES ($1, $2, $3, now()) ON CONFLICT (tenant_id, user_id) DO NOTHING")
+                .bind(tenancy::DEFAULT_TENANT_ID).bind(uid).bind(role.as_str())
+                .execute(pool).await.expect("insert test admin membership");
             sqlx::query("INSERT INTO admin_sessions (session_token_hash, user_id, csrf_token, expires_at, created_at) VALUES ($1, $2, $3, now() + interval '30 minutes', now())")
                 .bind(hash_token_hex(&raw_token)).bind(uid).bind(&csrf)
                 .execute(pool).await.expect("insert test admin session");
@@ -9382,9 +9561,23 @@ mod tests {
     )]
     async fn oidc_login_against_mock_provider_creates_session() {
         use base64::Engine as _;
+        let key = Arc::new(crate::oidc_verify::test_support::TestEd25519OidcKey::generate("k1"));
         let seen_verifier = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let expected_nonce = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let issuer_cell = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let captured = seen_verifier.clone();
+        let nonce_for_token = expected_nonce.clone();
+        let issuer_for_token = issuer_cell.clone();
+        let key_for_token = Arc::clone(&key);
+        let key_for_jwks = Arc::clone(&key);
         let mock_app = Router::new()
+            .route(
+                "/jwks",
+                get(move || {
+                    let key_for_jwks = Arc::clone(&key_for_jwks);
+                    async move { Json(key_for_jwks.jwks()) }
+                }),
+            )
             .route(
                 "/token",
                 post(
@@ -9392,9 +9585,26 @@ mod tests {
                         std::collections::HashMap<String, String>,
                     >| {
                         let captured = captured.clone();
+                        let nonce_for_token = nonce_for_token.clone();
+                        let issuer_for_token = issuer_for_token.clone();
+                        let key_for_token = Arc::clone(&key_for_token);
                         async move {
                             *captured.lock().unwrap() = form.get("code_verifier").cloned();
-                            Json(serde_json::json!({ "access_token": "tok-123" }))
+                            let now = Utc::now().timestamp();
+                            let id_token = key_for_token.sign_jwt(&serde_json::json!({
+                                "iss": issuer_for_token.lock().unwrap().clone(),
+                                "sub": "sso-sub-1",
+                                "aud": "mdm + & client",
+                                "exp": now + 300,
+                                "iat": now,
+                                "nonce": nonce_for_token.lock().unwrap().clone(),
+                                "email": "sso-admin@example.com",
+                                "email_verified": true,
+                            }));
+                            Json(serde_json::json!({
+                                "access_token": "tok-123",
+                                "id_token": id_token
+                            }))
                         }
                     },
                 ),
@@ -9403,6 +9613,7 @@ mod tests {
                 "/userinfo",
                 get(|| async {
                     Json(serde_json::json!({
+                        "sub": "sso-sub-1",
                         "email": "sso-admin@example.com",
                         "email_verified": true,
                         "name": "SSO Admin"
@@ -9413,6 +9624,7 @@ mod tests {
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
+        *issuer_cell.lock().unwrap() = format!("http://{addr}");
         tokio::spawn(async move {
             let _ = axum::serve(listener, mock_app).await;
         });
@@ -9425,6 +9637,8 @@ mod tests {
             userinfo_url: format!("http://{addr}/userinfo"),
             redirect_uri: "https://mdm.example.com/api/v1/auth/oidc/callback?foo=1&bar=2"
                 .to_owned(),
+            issuer: Some(format!("http://{addr}")),
+            jwks_url: Some(format!("http://{addr}/jwks")),
         });
         let _ = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let app = build_router(state, &[]);
@@ -9471,6 +9685,7 @@ mod tests {
         assert_eq!(params.get("scope").unwrap(), "openid email profile");
         assert_eq!(params.get("state").unwrap(), state_nonce);
         assert_eq!(params.get("code_challenge_method").unwrap(), "S256");
+        *expected_nonce.lock().unwrap() = params.get("nonce").expect("nonce param").clone();
 
         let missing_cookie = app
             .clone()
@@ -9538,10 +9753,40 @@ mod tests {
         reason = "exercises multiple provider responses through the router"
     )]
     async fn oidc_rejects_unverified_email_and_userinfo_errors() {
+        let key = Arc::new(crate::oidc_verify::test_support::TestEd25519OidcKey::generate("k1"));
+        let nonce_cell = Arc::new(std::sync::Mutex::new(String::new()));
+        let issuer_cell = Arc::new(std::sync::Mutex::new(String::new()));
+        let k_jwks = Arc::clone(&key);
+        let k_tok = Arc::clone(&key);
+        let n_tok = Arc::clone(&nonce_cell);
+        let i_tok = Arc::clone(&issuer_cell);
         let mock = Router::new()
             .route(
+                "/jwks",
+                get(move || {
+                    let k_jwks = Arc::clone(&k_jwks);
+                    async move { Json(k_jwks.jwks()) }
+                }),
+            )
+            .route(
                 "/token",
-                post(|| async { Json(serde_json::json!({"access_token":"test"})) }),
+                post(move || {
+                    let k_tok = Arc::clone(&k_tok);
+                    let n_tok = Arc::clone(&n_tok);
+                    let i_tok = Arc::clone(&i_tok);
+                    async move {
+                        let now = Utc::now().timestamp();
+                        let id_token = k_tok.sign_jwt(&serde_json::json!({
+                            "iss": i_tok.lock().unwrap().clone(),
+                            "sub": "sub-owner",
+                            "aud": "client",
+                            "exp": now + 300,
+                            "iat": now,
+                            "nonce": n_tok.lock().unwrap().clone(),
+                        }));
+                        Json(serde_json::json!({"access_token":"test","id_token":id_token}))
+                    }
+                }),
             )
             .route(
                 "/token-redirect",
@@ -9554,23 +9799,23 @@ mod tests {
             .route(
                 "/valid",
                 get(|| async {
-                    Json(serde_json::json!({"email":"owner@example.test","email_verified":true}))
+                    Json(serde_json::json!({"sub":"sub-owner","email":"owner@example.test","email_verified":true}))
                 }),
             )
             .route("/large", get(|| async { "x".repeat(1024 * 1024 + 1) }))
             .route(
                 "/false",
                 get(|| async {
-                    Json(serde_json::json!({"email":"owner@example.test","email_verified":false}))
+                    Json(serde_json::json!({"sub":"sub-owner","email":"owner@example.test","email_verified":false}))
                 }),
             )
             .route(
                 "/missing",
-                get(|| async { Json(serde_json::json!({"email":"owner@example.test"})) }),
+                get(|| async { Json(serde_json::json!({"sub":"sub-owner","email":"owner@example.test"})) }),
             )
             .route(
                 "/empty",
-                get(|| async { Json(serde_json::json!({"email":"  ","email_verified":true})) }),
+                get(|| async { Json(serde_json::json!({"sub":"sub-owner","email":"  ","email_verified":true})) }),
             )
             .route(
                 "/error",
@@ -9578,13 +9823,14 @@ mod tests {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(
-                            serde_json::json!({"email":"owner@example.test","email_verified":true}),
+                            serde_json::json!({"sub":"sub-owner","email":"owner@example.test","email_verified":true}),
                         ),
                     )
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        *issuer_cell.lock().unwrap() = format!("http://{addr}");
         tokio::spawn(async move {
             let _ = axum::serve(listener, mock).await;
         });
@@ -9618,6 +9864,8 @@ mod tests {
                     }
                 ),
                 redirect_uri: "https://example.test/callback".into(),
+                issuer: Some(format!("http://{addr}")),
+                jwks_url: Some(format!("http://{addr}/jwks")),
             });
             if endpoint == "false" {
                 let DeviceStore::Memory(mem) = &state.store else {
@@ -9663,6 +9911,13 @@ mod tests {
                 .unwrap();
             let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let nonce = payload["state"].as_str().unwrap();
+            let auth_url = reqwest::Url::parse(payload["authorize_url"].as_str().unwrap()).unwrap();
+            let id_nonce = auth_url
+                .query_pairs()
+                .find(|(k, _)| k == "nonce")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            *nonce_cell.lock().unwrap() = id_nonce;
             let response = app
                 .oneshot(
                     Request::builder()
@@ -9699,6 +9954,8 @@ mod tests {
             token_url: "https://example.test/token".into(),
             userinfo_url: "https://example.test/userinfo".into(),
             redirect_uri: "https://example.test/callback".into(),
+            issuer: None,
+            jwks_url: None,
         });
         let response = build_router(state, &[])
             .oneshot(
@@ -9721,6 +9978,8 @@ mod tests {
             token_url: "https://identity.example.test/token".into(),
             userinfo_url: "https://identity.example.test/userinfo".into(),
             redirect_uri: "https://console.example.test/api/v1/auth/oidc/callback".into(),
+            issuer: Some("https://identity.example.test".into()),
+            jwks_url: Some("https://identity.example.test/jwks".into()),
         };
         for index in 0..4 {
             let mut config = valid.clone();
@@ -9773,22 +10032,58 @@ mod tests {
     )]
     async fn postgres_oidc_state_is_single_use_and_expires() {
         let email = format!("{}@example.test", Uuid::new_v4());
+        let sub = format!("sub-{}", Uuid::new_v4());
+        let key = Arc::new(crate::oidc_verify::test_support::TestEd25519OidcKey::generate("pg-k1"));
+        let nonce_cell = Arc::new(std::sync::Mutex::new(String::new()));
+        let issuer_cell = Arc::new(std::sync::Mutex::new(String::new()));
+        let k_jwks = Arc::clone(&key);
+        let k_tok = Arc::clone(&key);
+        let n_tok = Arc::clone(&nonce_cell);
+        let i_tok = Arc::clone(&issuer_cell);
+        let sub_tok = sub.clone();
+        let sub_ui = sub.clone();
         let mock_app = Router::new()
             .route(
+                "/jwks",
+                get(move || {
+                    let k_jwks = Arc::clone(&k_jwks);
+                    async move { Json(k_jwks.jwks()) }
+                }),
+            )
+            .route(
                 "/token",
-                post(|| async { Json(serde_json::json!({"access_token":"test"})) }),
+                post(move || {
+                    let k_tok = Arc::clone(&k_tok);
+                    let n_tok = Arc::clone(&n_tok);
+                    let i_tok = Arc::clone(&i_tok);
+                    let sub_tok = sub_tok.clone();
+                    async move {
+                        let now = Utc::now().timestamp();
+                        let id_token = k_tok.sign_jwt(&serde_json::json!({
+                            "iss": i_tok.lock().unwrap().clone(),
+                            "sub": sub_tok,
+                            "aud": "test",
+                            "exp": now + 300,
+                            "iat": now,
+                            "nonce": n_tok.lock().unwrap().clone(),
+                        }));
+                        Json(serde_json::json!({"access_token":"test","id_token":id_token}))
+                    }
+                }),
             )
             .route(
                 "/userinfo",
                 get(move || {
                     let email = email.clone();
+                    let sub_ui = sub_ui.clone();
                     async move {
-                        Json(serde_json::json!({"email":email,"email_verified":true,"name":"Test"}))
+                        Json(serde_json::json!({"sub":sub_ui,"email":email,"email_verified":true,"name":"Test"}))
                     }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        *issuer_cell.lock().unwrap() = format!("http://{addr}");
         let mock_task = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
         let mut state = AppState::connect_postgres(&url, None, None, None)
@@ -9802,6 +10097,8 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             userinfo_url: format!("http://{addr}/userinfo"),
             redirect_uri: "https://example.test/callback".into(),
+            issuer: Some(format!("http://{addr}")),
+            jwks_url: Some(format!("http://{addr}/jwks")),
         });
         let app = build_router(state.clone(), &[]);
         let start = app
@@ -9820,6 +10117,12 @@ mod tests {
             .unwrap();
         let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let nonce = data["state"].as_str().unwrap();
+        let auth_url = reqwest::Url::parse(data["authorize_url"].as_str().unwrap()).unwrap();
+        *nonce_cell.lock().unwrap() = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "nonce")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
         let callback = |nonce: &str| {
             Request::builder()
                 .uri(format!(

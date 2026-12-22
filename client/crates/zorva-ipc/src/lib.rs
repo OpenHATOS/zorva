@@ -1,5 +1,6 @@
 //! Local IPC protocol types and HTTP client for CLI/GUI <-> `mdm-service` communication.
 
+pub mod deep_scan;
 #[cfg(feature = "legacy-protection")]
 pub mod legacy_protection;
 pub mod secrets;
@@ -7,6 +8,7 @@ pub mod windows_enrollment;
 pub mod windows_firewall;
 pub mod windows_status;
 
+pub use deep_scan::{DeepScanLocalStatus, UploadRecord};
 pub use secrets::*;
 pub use zorva_core;
 
@@ -65,6 +67,9 @@ pub struct LocalServiceStatus {
     /// Configured local telemetry queue limit, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_spool_limit_bytes: Option<u64>,
+    /// What deep scan can send from this device. Absent when the agent has no deep scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_scan: Option<DeepScanLocalStatus>,
 }
 
 /// A user-requested local host sample. It is not uploaded by this request.

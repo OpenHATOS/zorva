@@ -12,6 +12,7 @@ pub mod checks;
 mod command_stream;
 pub mod commands;
 pub mod crypto_provider;
+mod deep_scan;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
 mod enrollment_code;
@@ -430,6 +431,8 @@ pub struct ServiceState {
     protection_event_sync: bool,
     mesh: Option<Arc<tokio::sync::Mutex<mesh_runtime::MeshRuntime>>>,
     isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Starts the deep scan queue before its next interval.
+    deep_scan_wake: Arc<tokio::sync::Notify>,
     enrollment_lock: Arc<tokio::sync::Mutex<()>>,
     bootstrap_recovery_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: Option<PathBuf>,
@@ -736,6 +739,7 @@ impl ServiceState {
                     )))
                 }),
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
+            deep_scan_wake: Arc::new(tokio::sync::Notify::new()),
             enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             bootstrap_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -834,6 +838,7 @@ impl ServiceState {
             if let Err(err) = protection.set_dns_bypass_policy(dns_bypass).await {
                 tracing::warn!(?err, "could not reconcile DNS bypass protection");
             }
+            protection.set_deep_scan_policy(guard.device.spec.deep_scan.as_ref());
         }
     }
 
@@ -1585,6 +1590,7 @@ where
     }
 
     let stream_shutdown_tx = spawn_background_sync_and_stream(&state, sync_interval);
+    deep_scan::spawn(state.clone());
 
     let management_state = state.clone();
     let shutdown_state = state.clone();
@@ -2102,6 +2108,7 @@ async fn get_status(State(state): State<ServiceState>) -> Json<LocalServiceStatu
             .map(|runtime| runtime.spool_limit_bytes()),
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         telemetry_spool_limit_bytes: None,
+        deep_scan: deep_scan::local_status(&state, guard.device.spec.deep_scan.as_ref()),
     })
 }
 
@@ -2830,6 +2837,7 @@ async fn enroll(
                 api_url: guard.api_url.clone(),
                 last_sync: guard.last_sync,
                 telemetry_spool_limit_bytes: None,
+                deep_scan: None,
             },
             endpoint_changed,
         )
@@ -3020,6 +3028,11 @@ async fn complete_local_unenroll(state: &ServiceState) -> (StatusCode, Json<Unen
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let cleanup_failed = false;
     state.apply_protection_policy().await;
+    if let Some(protection) = &state.protection
+        && let Err(error) = protection.clear_signed_hash_list().await
+    {
+        tracing::warn!(%error, "could not delete the hash list of the server");
+    }
     mesh_runtime::clear(state, false).await;
     if let Some(ref id_store) = state.identity_store {
         let _ = id_store.store_cert(None);
@@ -3133,6 +3146,11 @@ async fn sync_request(
     Ok(http.post(endpoint).json(payload))
 }
 
+fn hash_list_version(state: &ServiceState, api_url: &str) -> Option<u64> {
+    let protection = state.protection.as_ref()?;
+    Some(protection.hash_list_version(api_url))
+}
+
 async fn pending_protection_events(
     state: &ServiceState,
     api_url: &str,
@@ -3192,6 +3210,7 @@ async fn apply_successful_sync(
 ) -> Result<SyncOutcome, (StatusCode, ProblemDetails)> {
     let ack = response.protection_events_ack;
     let commands = std::mem::take(&mut response.pending_commands);
+    let hash_list = response.hash_list.take();
     let result = apply_signed_sync_response(
         state,
         api_url,
@@ -3212,6 +3231,20 @@ async fn apply_successful_sync(
         && let Err(err) = protection.acknowledge_event_page(api_url, ack)
     {
         tracing::warn!(%err, "failed to save acknowledged protection cursor");
+    }
+    if let (Some(protection), Some(list)) = (&state.protection, hash_list) {
+        let keyring = state.effective_policy_keyring().await;
+        if let Err(error) = protection
+            .apply_signed_hash_list(api_url, &keyring, &list)
+            .await
+        {
+            tracing::warn!(%error, "kept the last hash list");
+            if matches!(error, zorva_protect::hash_lists::HashListError::Invalid(_)) {
+                state
+                    .record_tamper_event(TamperEventKind::PolicyBundleTampered, error.to_string())
+                    .await;
+            }
+        }
     }
     if !commands.is_empty() {
         isolation_commands::process(state, api_url, payload.device_id, certificate, commands).await;
@@ -3370,6 +3403,7 @@ async fn sync_with_trial(
     )
     .await;
     payload.protection_events = pending_protection_events(state, &api_url).await;
+    payload.hash_list_version = hash_list_version(state, &api_url);
 
     let endpoint = format!("{api_url}/api/v1/sync");
     let request = sync_request(state, &endpoint, &payload, &cert).await?;
@@ -3506,7 +3540,8 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
             } else {
                 None
             },
-            agent: windows_native::agent_details(guard.device.platform, windows_snapshot.as_ref()),
+            agent: windows_native::agent_details(guard.device.platform, windows_snapshot.as_ref())
+                .or_else(|| deep_scan::linux_details(state, guard.device.platform)),
             // A Windows evaluation with no results is not a complete assessment.
             check_results_complete: Some(fresh && (!windows || !check_results.is_empty())),
             check_policy_fingerprint: if fresh {
@@ -3523,6 +3558,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         flatpak: visible_flatpak_inventory(&guard, Some(0)),
         firmware: guard.firmware.clone(),
         protection_events: None,
+        hash_list_version: None,
     };
     (
         payload,
@@ -5473,6 +5509,7 @@ mod tests {
             signed_bundle: None,
             pending_commands: Vec::new(),
             protection_events_ack: None,
+            hash_list: None,
         }])
         .await;
 
@@ -5495,6 +5532,76 @@ mod tests {
             .await
             .expect("call sync");
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn sync_applies_the_signed_hash_list_and_reports_an_old_one() {
+        use zorva_core::deep_scan::{HashListPayload, sign_hash_list};
+
+        let signing_key = zorva_core::PolicySigningKey::generate("k1").unwrap();
+        let config = ServiceConfig::default();
+        let probe = test_state(&config);
+        let device_id = probe.inner.read().await.device.id;
+        let response = |sequence, list_version| SyncResponse {
+            enrollment: EnrollmentState::Enrolled,
+            spec: DeviceSpec::default(),
+            synced_at: Utc::now(),
+            signed_bundle: Some(sign_test_bundle(
+                &signing_key,
+                device_id,
+                sequence,
+                DeviceSpec::default(),
+            )),
+            pending_commands: Vec::new(),
+            protection_events_ack: None,
+            hash_list: Some(
+                sign_hash_list(
+                    &signing_key,
+                    &HashListPayload {
+                        schema_version: 1,
+                        tenant_id: "default".to_owned(),
+                        version: list_version,
+                        issued_at: Utc::now(),
+                        entries: Vec::new(),
+                    },
+                )
+                .unwrap(),
+            ),
+        };
+        let (api_url, management_ca, _server) =
+            spawn_mock_sync_server(vec![response(1, 5), response(2, 4)]).await;
+        let config = ServiceConfig {
+            api_url: Some(api_url.clone()),
+            management_ca: Some(management_ca),
+            trusted_policy_keys: vec![signing_key.public_key()],
+            ..ServiceConfig::default()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let protection = zorva_protect::ServiceState::with_store(
+            &embedded_protection_config(&config, directory.path()),
+            zorva_protect::store::Store::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        let mut state = test_state(&config);
+        state.protection = Some(protection.clone());
+        state.inner.write().await.device.id = device_id;
+
+        assert!(perform_sync(&state).await.is_ok());
+        assert_eq!(protection.hash_list_version(&api_url), 5);
+        assert_eq!(
+            state.inner.read().await.device.status.tamper_events,
+            Vec::new()
+        );
+
+        assert!(
+            perform_sync(&state).await.is_ok(),
+            "the policy still applies"
+        );
+        assert_eq!(protection.hash_list_version(&api_url), 5);
+        assert_eq!(
+            state.inner.read().await.device.status.tamper_events.len(),
+            1
+        );
     }
 
     pub(super) fn sign_test_bundle(
@@ -5559,6 +5666,7 @@ mod tests {
             signed_bundle: Some(bundle),
             pending_commands: Vec::new(),
             protection_events_ack: None,
+            hash_list: None,
         };
         let mut invalid = sign_test_bundle(&signing, device, 1, enabled.clone());
         invalid.signature_b64 = "AAAA".to_owned();
@@ -5644,6 +5752,7 @@ mod tests {
                 synced_at: Utc::now(),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
+                hash_list: None,
             }
         };
         apply_signed_sync_response(&state, url, device, 0, response(3), None)
@@ -5696,6 +5805,7 @@ mod tests {
         let device_id = pre_state.inner.read().await.device.id;
 
         let valid_spec = DeviceSpec {
+            deep_scan: None,
             target_os_version: None,
             policies: BTreeMap::from([("agent".to_owned(), "zorvad".to_owned())]),
             packages: Vec::new(),
@@ -5717,6 +5827,7 @@ mod tests {
             device_id,
             1,
             DeviceSpec {
+                deep_scan: None,
                 target_os_version: Some("evil-os".to_owned()),
                 policies: BTreeMap::new(),
                 packages: Vec::new(),
@@ -5738,6 +5849,7 @@ mod tests {
                 signed_bundle: Some(valid_bundle.clone()),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
+                hash_list: None,
             },
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
@@ -5746,6 +5858,7 @@ mod tests {
                 signed_bundle: Some(tampered_bundle),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
+                hash_list: None,
             },
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
@@ -5754,6 +5867,7 @@ mod tests {
                 signed_bundle: Some(replayed_bundle),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
+                hash_list: None,
             },
         ])
         .await;
@@ -5834,6 +5948,7 @@ mod tests {
         let device_id = pre_state.inner.read().await.device.id;
 
         let drifted_spec = DeviceSpec {
+            deep_scan: None,
             target_os_version: None,
             policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
             packages: Vec::new(),
@@ -5863,6 +5978,7 @@ mod tests {
             signed_bundle: Some(bundle),
             pending_commands: Vec::new(),
             protection_events_ack: None,
+            hash_list: None,
         }])
         .await;
 
@@ -6157,6 +6273,7 @@ mod tests {
                             signed_bundle: Some(bundle),
                             pending_commands: Vec::new(),
                             protection_events_ack: None,
+                            hash_list: None,
                         })
                     },
                 ),

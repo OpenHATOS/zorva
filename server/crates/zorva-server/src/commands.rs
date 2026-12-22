@@ -19,7 +19,7 @@ use uuid::Uuid;
 use zorva_core::{
     AdminSessionInfo, CommandExecutionResultRequest, CommandLifecycle, DeviceId,
     EnqueueCommandRequest, RemoteCommandKind, RemoteCommandPayload, SignedRemoteCommand,
-    sign_remote_command,
+    deep_scan::Sha256Hex, sign_remote_command,
 };
 
 const COMMAND_STREAM_CHANNEL_CAPACITY: usize = 64;
@@ -113,16 +113,25 @@ struct CommandExecutionResultSchema {
               (status = 404, description = "Device not found"),
               (status = 422, description = "The device does not declare the capability this command requires"),
               (status = 500, description = "Store failure")))]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Validates capability and wipe re-auth, persists command, publishes to stream, and audits"
-)]
 pub(crate) async fn enqueue_device_command(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<crate::tenancy::TenantContext>,
     Path(id): Path<String>,
     Json(req): Json<EnqueueCommandRequest>,
 ) -> Result<(StatusCode, Json<SignedRemoteCommand>), ApiError> {
+    if !crate::rbac::role_allows_command(tenant.role, req.kind) {
+        return Err(ApiError::Forbidden(format!(
+            "role '{}' is not permitted to enqueue {:?} commands",
+            tenant.role.as_str(),
+            req.kind
+        )));
+    }
+    if req.kind == RemoteCommandKind::RequestSample {
+        return Err(ApiError::BadRequest(
+            "use /api/v1/admin/deep-scan/requests to ask for a sample".to_owned(),
+        ));
+    }
     let device_id = parse_device_id(&id)?;
     let hostname = lookup_device_hostname(&state.store, device_id).await?;
     let effective = agent_details::effective_capabilities(&state.store, device_id).await?;
@@ -169,47 +178,22 @@ pub(crate) async fn enqueue_device_command(
             .await?;
     }
 
-    let now = Utc::now();
     let ttl = req.expires_in_secs.unwrap_or(300).clamp(30, 86_400);
-    let cmd_id = Uuid::new_v4().to_string();
-    let payload = |sequence| RemoteCommandPayload {
-        command_id: cmd_id.clone(),
+    let (signed, _) = enqueue_command(
+        &state,
         device_id,
-        kind: req.kind,
-        sequence,
-        issued_at: now,
-        expires_at: now + ChronoDuration::seconds(ttl),
-        wipe_target_device: req.wipe_target_device.clone(),
-        issued_by_admin_id: Some(session.user.id.to_string()),
-    };
-
-    let active_key = {
-        let guard = state.signing_keys.read().await;
-        guard.last().cloned().ok_or(ApiError::Internal)?
-    };
-    let sign = |sequence| {
-        sign_remote_command(&active_key, payload(sequence))
-            .map_err(|err| ApiError::BadRequest(format!("failed to sign remote command: {err}")))
-    };
-    let signed = match &state.store {
-        DeviceStore::Postgres(pool) => enqueue_postgres(pool, device_id, sign).await?,
-        DeviceStore::Memory(mem) => {
-            let mut guard = mem.write().await;
-            let commands = guard.commands.entry(device_id).or_default();
-            let sequence = commands
-                .iter()
-                .map(|c| c.payload.sequence)
-                .max()
-                .unwrap_or_default()
-                + 1;
-            let signed = sign(sequence)?;
-            commands.push(signed.clone());
-            signed
-        }
-    };
+        &CommandRequest {
+            kind: req.kind,
+            ttl: ChronoDuration::seconds(ttl),
+            wipe_target_device: req.wipe_target_device.clone(),
+            sample_sha256: None,
+            admin_id: session.user.id.to_string(),
+        },
+    )
+    .await?;
+    let cmd_id = &signed.payload.command_id;
 
     let detail = format!("device={device_id} kind={:?} command_id={cmd_id}", req.kind);
-    state.command_hub.publish(device_id, signed.clone()).await;
     admin_auth::record_admin_audit(
         &state.store,
         Some(&session.user.email),
@@ -229,11 +213,143 @@ pub(crate) async fn enqueue_device_command(
     Ok((StatusCode::CREATED, Json(signed)))
 }
 
+/// Content of a new command.
+#[derive(Debug)]
+pub(crate) struct CommandRequest {
+    pub kind: RemoteCommandKind,
+    pub ttl: ChronoDuration,
+    pub wipe_target_device: Option<String>,
+    /// SHA-256 of the file for `RequestSample`. A device has at most one waiting command for
+    /// one file.
+    pub sample_sha256: Option<Sha256Hex>,
+    pub admin_id: String,
+}
+
+impl CommandRequest {
+    /// Whether a command in the queue does the same work, so that a new one is not necessary.
+    fn is_queued_as(&self, command: &SignedRemoteCommand, now: DateTime<Utc>) -> bool {
+        self.sample_sha256.is_some()
+            && command.payload.kind == self.kind
+            && command.payload.sample_sha256 == self.sample_sha256
+            && command.payload.expires_at > now
+            && matches!(
+                command.lifecycle,
+                CommandLifecycle::Queued | CommandLifecycle::Delivered | CommandLifecycle::Running
+            )
+    }
+}
+
+/// Signs a command, adds it to the queue of the device and sends it to a connected agent.
+///
+/// Returns `false` with the waiting command when a command for the same sample is in the queue.
+///
+/// # Errors
+///
+/// Returns [`ApiError`] when the device does not exist, or the signature or the store fails.
+pub(crate) async fn enqueue_command(
+    state: &AppState,
+    device_id: DeviceId,
+    request: &CommandRequest,
+) -> Result<(SignedRemoteCommand, bool), ApiError> {
+    let now = Utc::now();
+    let command_id = Uuid::new_v4().to_string();
+    let active_key = {
+        let guard = state.signing_keys.read().await;
+        guard.last().cloned().ok_or(ApiError::Internal)?
+    };
+    let sign = |sequence| {
+        let payload = RemoteCommandPayload {
+            command_id,
+            device_id,
+            kind: request.kind,
+            sequence,
+            issued_at: now,
+            expires_at: now + request.ttl,
+            wipe_target_device: request.wipe_target_device.clone(),
+            sample_sha256: request.sample_sha256.clone(),
+            issued_by_admin_id: Some(request.admin_id.clone()),
+        };
+        sign_remote_command(&active_key, payload)
+            .map_err(|err| ApiError::BadRequest(format!("failed to sign remote command: {err}")))
+    };
+    let same = |command: &SignedRemoteCommand| request.is_queued_as(command, now);
+    let (signed, new) = match &state.store {
+        DeviceStore::Postgres(pool) => enqueue_postgres(pool, device_id, sign, same).await?,
+        DeviceStore::Memory(mem) => {
+            let mut guard = mem.write().await;
+            let commands = guard.commands.entry(device_id).or_default();
+            if let Some(waiting) = commands.iter().find(|command| same(command)) {
+                return Ok((waiting.clone(), false));
+            }
+            let sequence = commands
+                .iter()
+                .map(|c| c.payload.sequence)
+                .max()
+                .unwrap_or_default()
+                + 1;
+            let signed = sign(sequence)?;
+            commands.push(signed.clone());
+            (signed, true)
+        }
+    };
+    if new {
+        state.command_hub.publish(device_id, signed.clone()).await;
+    }
+    Ok((signed, new))
+}
+
+/// Returns the newest `RequestSample` command for each file of the devices. The key has the
+/// device and the SHA-256 of the file.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn sample_commands(
+    store: &DeviceStore,
+    tenant: Uuid,
+    devices: &[Uuid],
+) -> Result<HashMap<(Uuid, String), SignedRemoteCommand>, ApiError> {
+    let commands: Vec<SignedRemoteCommand> = match store {
+        DeviceStore::Postgres(pool) => {
+            let rows: Vec<sqlx::types::Json<SignedRemoteCommand>> = sqlx::query_scalar(
+                "SELECT envelope FROM device_commands
+                 WHERE tenant_id = $1 AND device_id = ANY($2)
+                     AND envelope->'payload'->>'sample_sha256' IS NOT NULL
+                 ORDER BY sequence",
+            )
+            .bind(tenant)
+            .bind(devices)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter().map(|row| row.0).collect()
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            devices
+                .iter()
+                .filter_map(|device| guard.commands.get(&DeviceId::from_uuid(*device)))
+                .flatten()
+                .cloned()
+                .collect()
+        }
+    };
+    // A later command replaces an earlier one.
+    Ok(commands
+        .into_iter()
+        .filter_map(|command| {
+            let sha256 = command.payload.sample_sha256.as_ref()?.as_str().to_owned();
+            Some(((command.payload.device_id.as_uuid(), sha256), command))
+        })
+        .collect())
+}
+
 async fn enqueue_postgres(
     pool: &sqlx::PgPool,
     device_id: zorva_core::DeviceId,
     sign: impl FnOnce(u64) -> Result<SignedRemoteCommand, ApiError>,
-) -> Result<SignedRemoteCommand, ApiError> {
+    same: impl Fn(&SignedRemoteCommand) -> bool,
+) -> Result<(SignedRemoteCommand, bool), ApiError> {
     let mut tx = pool.begin().await.map_err(|_| ApiError::Internal)?;
     // Serialize sequence assignment and insertion for this device.
     sqlx::query("SELECT id FROM devices WHERE id = $1 FOR UPDATE")
@@ -242,6 +358,16 @@ async fn enqueue_postgres(
         .await
         .map_err(|_| ApiError::Internal)?
         .ok_or_else(|| ApiError::NotFound(format!("device {device_id} not found")))?;
+    let waiting: Vec<sqlx::types::Json<SignedRemoteCommand>> = sqlx::query_scalar(
+        "SELECT envelope FROM device_commands WHERE device_id = $1 AND lifecycle IN ('queued', 'delivered', 'running') ORDER BY sequence",
+    )
+    .bind(device_id.as_uuid())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    if let Some(waiting) = waiting.into_iter().find(|command| same(&command.0)) {
+        return Ok((waiting.0, false));
+    }
     let max: Option<i64> =
         sqlx::query_scalar("SELECT MAX(sequence) FROM device_commands WHERE device_id = $1")
             .bind(device_id.as_uuid())
@@ -254,7 +380,8 @@ async fn enqueue_postgres(
         .ok_or(ApiError::Internal)?;
     let signed = sign(u64::try_from(sequence).map_err(|_| ApiError::Internal)?)?;
     sqlx::query(
-        "INSERT INTO device_commands (command_id, device_id, sequence, envelope, lifecycle, updated_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO device_commands (command_id, device_id, tenant_id, sequence, envelope, lifecycle, updated_at)
+         VALUES ($1, $2, COALESCE((SELECT tenant_id FROM devices WHERE id = $2), $7), $3, $4, $5, $6)",
     )
     .bind(&signed.payload.command_id)
     .bind(device_id.as_uuid())
@@ -262,6 +389,7 @@ async fn enqueue_postgres(
     .bind(sqlx::types::Json(&signed))
     .bind(lifecycle_as_str(signed.lifecycle))
     .bind(signed.updated_at)
+    .bind(crate::tenancy::DEFAULT_TENANT_ID)
     .execute(&mut *tx)
     .await
     .map_err(|err| {
@@ -269,7 +397,7 @@ async fn enqueue_postgres(
         ApiError::Internal
     })?;
     tx.commit().await.map_err(|_| ApiError::Internal)?;
-    Ok(signed)
+    Ok((signed, true))
 }
 
 /// Lists signed remote commands for a device (admin session required).
@@ -1092,6 +1220,7 @@ mod tests {
                     challenge_b64,
                     user_id: Some(admin_id),
                     expires_at: Utc::now() + ChronoDuration::minutes(5),
+                    binding_link_id: None,
                 },
             );
         }

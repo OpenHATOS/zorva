@@ -36,6 +36,55 @@
       </template>
     </div>
 
+    <div class="card" aria-labelledby="oidc-identities-title">
+      <div class="heading">
+        <h2 id="oidc-identities-title">Linked OIDC identities</h2>
+        <button type="button" :disabled="oidcBusy" @click="beginOidcLink">
+          {{ oidcBusy ? 'Starting…' : 'Link OIDC identity' }}
+        </button>
+      </div>
+      <p class="muted">
+        Existing accounts are linked explicitly by verified issuer and subject. Never rely on email
+        address matching alone.
+      </p>
+      <p v-if="oidcMessage" :class="{ error: oidcError }" :role="oidcError ? 'alert' : 'status'">
+        {{ oidcMessage }}
+      </p>
+      <div v-if="pendingOidcLinks.length" class="pending-links">
+        <h3>Pending links awaiting sign-in key confirmation</h3>
+        <div v-for="link in pendingOidcLinks" :key="link.link_id" class="pending-item">
+          <div>
+            <strong>{{ link.issuer }}</strong> — <code>{{ link.subject }}</code>
+            <span v-if="link.email" class="muted"> ({{ link.email }})</span>
+          </div>
+          <p class="muted">
+            Link ID: <code>{{ link.link_id }}</code> · expires {{ formatTime(link.expires_at) }}.
+            Confirm with your registered sign-in key via
+            <code>POST /api/v1/auth/oidc/link/challenge</code> and
+            <code>POST /api/v1/auth/oidc/link/confirm</code>.
+          </p>
+        </div>
+      </div>
+      <p v-if="!oidcIdentities.length" class="muted">No OIDC identities linked to this account.</p>
+      <ul v-else class="identity-list">
+        <li v-for="ident in oidcIdentities" :key="`${ident.issuer}:${ident.subject}`">
+          <span>
+            <strong>{{ ident.issuer }}</strong> — <code>{{ ident.subject }}</code>
+            <span v-if="ident.email_at_link" class="muted"> ({{ ident.email_at_link }})</span>
+          </span>
+          <button
+            type="button"
+            :disabled="oidcBusy"
+            @click="removeOidcIdentity(ident.issuer, ident.subject)"
+          >
+            Unlink
+          </button>
+        </li>
+      </ul>
+    </div>
+
+    <DeepScanSettings v-if="api.role.value === 'owner'" />
+
     <div v-if="canView" class="card" aria-labelledby="browser-events-title">
       <div class="heading">
         <h2 id="browser-events-title">Recent console errors</h2>
@@ -85,7 +134,11 @@
 </template>
 
 <script setup lang="ts">
-import type { BrowserTelemetryEventView } from '~/types/mdm'
+import type {
+  BrowserTelemetryEventView,
+  OidcIdentityView,
+  PendingOidcLinkView,
+} from '~/types/mdm'
 
 const api = useMdmApi()
 const enabledState = useState<boolean>('browser_telemetry_enabled', () => false)
@@ -100,9 +153,17 @@ const failed = ref(false)
 const events = ref<BrowserTelemetryEventView[]>([])
 const loadingEvents = ref(false)
 const eventsError = ref('')
+const oidcIdentities = ref<OidcIdentityView[]>([])
+const pendingOidcLinks = ref<PendingOidcLinkView[]>([])
+const oidcBusy = ref(false)
+const oidcMessage = ref('')
+const oidcError = ref(false)
 
-const canEdit = computed(() => api.session.value?.user.role === 'owner' || api.session.value?.user.role === 'admin')
-const canView = computed(() => api.session.value?.user.role === 'owner' || api.session.value?.user.role === 'admin')
+const isAdminRole = computed(() =>
+  ['owner', 'admin', 'global_admin'].includes(api.session.value?.user.role ?? ''),
+)
+const canEdit = isAdminRole
+const canView = isAdminRole
 
 watch(settings, (value) => {
   enabledInput.value = value?.enabled ?? false
@@ -149,7 +210,58 @@ function formatTime(value: string) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
+async function loadOidcState() {
+  try {
+    const [idents, pending] = await Promise.all([
+      api.listOidcIdentities(),
+      api.listPendingOidcLinks(),
+    ])
+    oidcIdentities.value = idents
+    pendingOidcLinks.value = pending
+  } catch {
+    // OIDC linking UI stays quiet when unauthenticated or provider is unused.
+  }
+}
+
+async function beginOidcLink() {
+  if (oidcBusy.value) return
+  oidcBusy.value = true
+  oidcMessage.value = ''
+  oidcError.value = false
+  try {
+    const started = await api.startOidcLink()
+    if (import.meta.client) {
+      window.location.assign(started.authorize_url)
+    }
+  } catch (error) {
+    oidcError.value = true
+    oidcMessage.value =
+      error instanceof Error ? error.message : 'Could not start OIDC identity linking.'
+  } finally {
+    oidcBusy.value = false
+  }
+}
+
+async function removeOidcIdentity(issuer: string, subject: string) {
+  if (oidcBusy.value) return
+  oidcBusy.value = true
+  oidcMessage.value = ''
+  oidcError.value = false
+  try {
+    await api.unlinkOidcIdentity(issuer, subject)
+    oidcMessage.value = 'Removed OIDC identity binding.'
+    await loadOidcState()
+  } catch (error) {
+    oidcError.value = true
+    oidcMessage.value =
+      error instanceof Error ? error.message : 'Could not remove OIDC identity binding.'
+  } finally {
+    oidcBusy.value = false
+  }
+}
+
 onMounted(() => {
+  void loadOidcState()
   if (canView.value) void loadEvents()
 })
 </script>

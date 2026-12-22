@@ -57,8 +57,8 @@ pub(crate) async fn enqueue(
             });
         }
         DeviceStore::Postgres(pool) => {
-            sqlx::query("INSERT INTO alert_digest_queue (id, channel_id, payload, due_at, queued_at) SELECT $1, $2, $3, $4, $5 WHERE $6 <= 0 OR NOT EXISTS (SELECT 1 FROM alert_digest_queue WHERE channel_id = $2 AND payload->>'dedup_key' = $7 AND queued_at > $5 - ($6 * interval '1 second'))")
-                .bind(id).bind(channel_id).bind(sqlx::types::Json(payload)).bind(due_at).bind(now).bind(dedup_secs).bind(&payload.dedup_key)
+            sqlx::query("INSERT INTO alert_digest_queue (id, tenant_id, channel_id, payload, due_at, queued_at) SELECT $1, COALESCE((SELECT tenant_id FROM alert_channels WHERE channel_id = $2), $8), $2, $3, $4, $5 WHERE $6 <= 0 OR NOT EXISTS (SELECT 1 FROM alert_digest_queue WHERE channel_id = $2 AND payload->>'dedup_key' = $7 AND queued_at > $5 - ($6 * interval '1 second'))")
+                .bind(id).bind(channel_id).bind(sqlx::types::Json(payload)).bind(due_at).bind(now).bind(dedup_secs).bind(&payload.dedup_key).bind(crate::tenancy::DEFAULT_TENANT_ID)
                 .execute(pool).await.map_err(|e| format!("failed to queue alert digest: {e}"))?;
         }
     }

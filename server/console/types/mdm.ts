@@ -1,3 +1,5 @@
+import type { DeepScanPolicy } from '../utils/deepScan'
+
 export type Platform = 'hatos' | 'fedora' | 'windows' | 'macos' | 'ios' | 'android'
 export type FormFactor = 'mobile' | 'iot' | 'desktop' | 'server'
 export type EnrollmentState = 'standalone' | 'pending' | 'enrolled' | 'revoked'
@@ -119,6 +121,7 @@ export interface BrowserTelemetryEventsResponse {
 
 export interface DeviceSpec {
   telemetry?: TelemetryPolicy | null
+  deep_scan?: DeepScanPolicy | null
   target_os_version: string | null
   policies: Record<string, string>
   packages: string[]
@@ -362,7 +365,15 @@ export interface DeviceListResponse {
   devices: DeviceRecord[]
 }
 
-export type AdminRole = 'owner' | 'admin' | 'viewer'
+export type AdminRole =
+  | 'owner'
+  | 'admin'
+  | 'viewer'
+  | 'read_only'
+  | 'triage_analyst'
+  | 'reverse_engineer'
+  | 'incident_responder'
+  | 'global_admin'
 
 export interface AdminUser {
   id: string
@@ -376,6 +387,33 @@ export interface AdminSessionInfo {
   user: AdminUser
   csrf_token: string
   expires_at: string
+}
+
+export interface TenantMembershipSummary {
+  id: string
+  slug: string
+  display_name: string
+  role: AdminRole
+}
+
+export interface TenantListResponse {
+  active_tenant_id: string
+  tenants: TenantMembershipSummary[]
+}
+
+export interface PendingOidcLinkView {
+  link_id: string
+  issuer: string
+  subject: string
+  email?: string | null
+  expires_at: string
+}
+
+export interface OidcIdentityView {
+  issuer: string
+  subject: string
+  email_at_link?: string | null
+  created_at: string
 }
 
 export interface BootstrapCompleteRequest {

@@ -7,14 +7,15 @@
     "dev": "nuxt dev",
     "build": "nuxt build",
     "generate": "nuxt generate",
-  "test": "node --test tests/*.test.mjs",
-  "test:assignment": "node --test tests/assignment.test.mjs",
-  "test:windows": "node --test tests/windowsFleet.test.mjs",
-  "test:browser-telemetry": "node --test tests/browserTelemetry.test.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:assignment": "node --test tests/assignment.test.mjs",
+    "test:windows": "node --test tests/windowsFleet.test.mjs",
+    "test:browser-telemetry": "node --test tests/browserTelemetry.test.mjs",
     "preview": "nuxt preview",
     "postinstall": "nuxt prepare"
   },
   "dependencies": {
+    "age-encryption": "0.4.0",
     "nuxt": "^4.0.0",
     "vue": "^3.5.13",
     "vue-router": "^5.0.0"
