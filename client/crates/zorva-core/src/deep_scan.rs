@@ -392,6 +392,9 @@ pub struct ReportUnpackedFile {
     pub depth: u32,
     /// Tool that extracted the file.
     pub unpacker: String,
+    /// The file is a Linux program with compressed or encrypted code.
+    #[serde(default)]
+    pub packed: bool,
 }
 
 /// One YARA match.

@@ -10,9 +10,7 @@ use zorva_analyzer_guest::protocol::{
     AGENT_PORT, GuestMessage, HostMessage, RunRequest, read_message, write_message,
 };
 use zorva_analyzer_guest::results::StaticRunResult;
-use zorva_core::deep_scan::{
-    AnalysisJob, AnalysisReport, DEFAULT_MAX_UPLOAD_BYTES, NetworkProfile, Verdict,
-};
+use zorva_core::deep_scan::{AnalysisJob, AnalysisReport, NetworkProfile, Verdict};
 
 use super::{PipelineError, StaticPipeline};
 use crate::artifacts::{Artifact, MAX_ARTIFACT_BYTES, upload};
@@ -24,8 +22,8 @@ use crate::verdict::{RunContext, score_static};
 const UNPACK_MAX_DEPTH: u32 = 5;
 const UNPACK_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const UNPACK_MAX_FILES: u32 = 10_000;
-/// Space for the unpacked files, the sample and tool files. The disk is a
-/// sparse file.
+/// Space for the unpacked files and tool files, without the sample. The disk is
+/// a sparse file.
 const SCRATCH_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 const MAX_GUEST_ERROR_CHARS: usize = 300;
 
@@ -39,6 +37,11 @@ impl StaticPipeline {
         if !signatures.has_clamav {
             notes.push("signatures.missing: there is no ClamAV database".to_owned());
         }
+        if signatures.yara_incomplete {
+            notes.push(
+                "signatures.missing: the rules of a configured YARA source are missing".to_owned(),
+            );
+        }
 
         let run_dir = RunDir::create(&self.config.server.state_dir, job.job_id, job.attempt)?;
         let sample = fetch_and_prepare(
@@ -47,7 +50,6 @@ impl StaticPipeline {
             &self.identity,
             job,
             &run_dir,
-            DEFAULT_MAX_UPLOAD_BYTES,
         )
         .await?;
         let sandbox = &self.config.sandbox;
@@ -56,7 +58,8 @@ impl StaticPipeline {
             sample_disk: sample.disk,
             sample_size: sample.size,
             signatures_disk: signatures.path,
-            scratch_bytes: SCRATCH_BYTES,
+            // The guest and an unpacker can each make a copy of the sample.
+            scratch_bytes: SCRATCH_BYTES.saturating_add(sample.size.saturating_mul(2)),
             vcpus: sandbox.vm_vcpus,
             memory_mib: sandbox.vm_memory_mib,
             cpu_set: sandbox.cpus.clone(),
@@ -78,6 +81,7 @@ impl StaticPipeline {
             &result,
             RunContext {
                 yara_expected: signatures.has_yara,
+                yara_incomplete: signatures.yara_incomplete,
                 source_host: source.as_ref().and_then(|url| url.host_str()),
             },
         );
@@ -113,6 +117,7 @@ impl StaticPipeline {
             unpack_max_files: UNPACK_MAX_FILES,
             // One slow tool must not use all the time of the run.
             tool_timeout_secs: (self.config.sandbox.run_time_limit_secs / 2).max(1),
+            time_limit_secs: guest_time_limit(self.config.sandbox.run_time_limit_secs),
         }
     }
 
@@ -139,6 +144,12 @@ impl StaticPipeline {
         self.backend.destroy(handle).await;
         result
     }
+}
+
+/// The guest must end before the host stops the VM, because the host then has
+/// no result. The difference is for the VM start and the result.
+fn guest_time_limit(run_secs: u64) -> u64 {
+    run_secs.saturating_sub((run_secs / 6).clamp(1, 30)).max(1)
 }
 
 /// Sends the run to the guest agent and returns its result.

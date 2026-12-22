@@ -168,7 +168,7 @@ The certificate is valid for 365 days.
 ## Keep the signatures current
 
 The service updates the signatures at its start and then at the interval in
-`signatures.update_hours`. To update them now, use this command:
+`signatures.update_hours`. It gets no jobs until it has a ClamAV database. To update them now, use this command:
 
 ```sh
 sudo zorva-analyzer signatures update
@@ -196,8 +196,8 @@ A YARA rule changes the verdict only if it has the tag `malicious` or
 `suspicious`. The report shows the other matches for information.
 
 :::note
-If a rule file has an error, the YARA scan fails. The affected samples then
-cannot get the verdict `clean`. Look at `tool_errors` in the report.
+If a rule file has an error, or if the service could never download a file from
+`signatures.yara_urls`, the samples cannot get the verdict `clean`. Look at `tool_errors` in the report.
 :::
 
 ## Understand the verdict
@@ -207,17 +207,23 @@ cannot get the verdict `clean`. Look at `tool_errors` in the report.
 | `malicious` | ClamAV found malware, or a rule with the tag `malicious` matched. |
 | `suspicious` | A weaker rule matched. Examples are a packed Linux program, a script that downloads and starts a file, and an archive that is too large to examine fully. |
 | `clean` | All necessary scans finished and no rule matched. |
-| `unknown` | A necessary scan did not finish, or there is no analysis for the file type. |
+| `unknown` | A necessary scan did not finish, or there is no analysis for the file type. Examples are an encrypted or damaged archive, and a tool that reached its time limit. |
+
+ClamAV and YARA also scan each file in an archive. The type of such a file does
+not change the verdict. Thus, an archive with a PDF file can be `clean`, but a
+PDF file alone is `unknown`.
 
 A valid signature with a key from `trusted-keys` removes the effect of the
-`suspicious` rules. It does not change the verdict `malicious`.
+`suspicious` rules, if all scans finished. It does not change the verdict
+`malicious`.
 
 The list `reasons` in the report names each rule that decided the verdict, for
 example `clamav.Eicar-Test-Signature` or `script.download_execute`.
 
 If the hash of a sample does not agree with the submission, the service
-rejects the sample and deletes it from the object store. The submitter can
-then upload the file again.
+rejects the sample and deletes it from the object store. It does the same when
+it cannot decrypt the sample, or when the object store does not have it. The
+submitter can then upload the file again.
 
 ## See the status
 
@@ -226,12 +232,16 @@ The service sends its status to the server each 30 seconds. Send
 
 | Field | Meaning |
 |---|---|
-| `backend`, `backend_version` | VM monitor and its version. |
+| `backend`, `backend_version` | VM monitor and its version. If `backend` is `unavailable`, the service cannot run jobs, and `backend_version` shows the reason. |
 | `capacity`, `running` | Maximum and current number of runs. |
 | `cpu_set` | Value of `sandbox.cpus`. |
 | `cpu_set_isolated` | `true` when no other process can use a core of the VMs. |
 | `smt_exposure` | CPU weaknesses that the kernel reports for this host. |
 | `dynamic_runs_enabled` | Always `false` in this version. |
+
+A service that cannot run jobs tries again after one minute. The delay doubles
+after each failure, to a maximum of one hour. To try immediately, restart the
+service.
 
 The service writes its log to the systemd journal:
 
@@ -243,6 +253,7 @@ journalctl -u zorva-analyzer
 
 | Message | Correction |
 |---|---|
+| `there is no ClamAV database` | Make sure that the host can connect to `database.clamav.net`. Then restart the service. |
 | `cannot open /dev/kvm` | Turn on virtualization in the firmware, and load the KVM module. |
 | `must have the same version` | Install `firecracker` and `jailer` from the same release. |
 | `the state directory path is too long` | Use a shorter `server.state_dir`. |

@@ -14,7 +14,7 @@ use zorva_analyzer::images::verify_image;
 use zorva_analyzer::sandbox::firecracker::firecracker_config;
 use zorva_analyzer::sandbox::{
     BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, PreparedImage, RunOutcome,
-    RunSpec, SandboxBackend as _, SandboxError, detect_backend, host_state,
+    RunSpec, SandboxBackend as _, SandboxError, detect_backend, host_state, remove_stale_runs,
 };
 use zorva_analyzer_guest::protocol::{
     AGENT_PORT, GuestMessage, HostMessage, RunRequest, read_message, write_message,
@@ -371,8 +371,10 @@ fn sandbox_backend_removes_runs_of_an_earlier_process() {
     fs::create_dir_all(stale.join("root")).unwrap();
     fs::write(stale.join("root/sample.raw"), b"plaintext").unwrap();
     fs::create_dir(runs.join("not-a-run")).unwrap();
-    drop(fixture.backend());
+    // This does not need Firecracker or KVM.
+    remove_stale_runs(&fixture.path("jail"), &fixture.path("cgroup")).unwrap();
     assert_eq!(fixture.runs(), [runs.join("not-a-run")]);
+    remove_stale_runs(&fixture.path("missing"), &fixture.path("cgroup")).unwrap();
 }
 
 #[tokio::test]
@@ -543,6 +545,7 @@ async fn firecracker_boots_static_image() {
         unpack_max_bytes: 1 << 29,
         unpack_max_files: 1000,
         tool_timeout_secs: 60,
+        time_limit_secs: 100,
     };
     write_message(&mut stream, &HostMessage::Run { request })
         .await

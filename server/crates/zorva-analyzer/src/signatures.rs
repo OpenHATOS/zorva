@@ -157,6 +157,8 @@ pub struct SignaturesImage {
     pub has_clamav: bool,
     /// YARA rules are available.
     pub has_yara: bool,
+    /// Rules of a configured source are missing, because no download worked.
+    pub yara_incomplete: bool,
 }
 
 /// Manages the signature files and their disk image.
@@ -189,18 +191,46 @@ impl Signatures {
         })
     }
 
-    /// Returns `true` when the disk image is missing or older than
-    /// `signatures.update_hours`.
+    /// Returns `true` when the last update without an error is older than
+    /// `signatures.update_hours`, or when the disk image is missing.
     #[must_use]
     pub fn is_stale(&self) -> bool {
         let limit = Duration::from_secs(self.config.update_hours.saturating_mul(3600));
-        fs::metadata(&self.config.image_path)
-            .and_then(|metadata| metadata.modified())
-            .map_or(true, |modified| {
-                SystemTime::now()
-                    .duration_since(modified)
-                    .is_ok_and(|age| age >= limit)
+        !self.config.image_path.exists()
+            || fs::metadata(self.stamp())
+                .and_then(|metadata| metadata.modified())
+                .map_or(true, |modified| {
+                    SystemTime::now()
+                        .duration_since(modified)
+                        .is_ok_and(|age| age >= limit)
+                })
+    }
+
+    /// File with the time of the last update without an error. The time of the
+    /// disk image is not sufficient, because a partial update also changes it.
+    fn stamp(&self) -> PathBuf {
+        self.config.image_path.with_extension("updated")
+    }
+
+    /// Configured rule sources with different names.
+    fn sources(&self) -> Vec<(&str, Result<RuleSource, String>)> {
+        let mut names = BTreeSet::new();
+        self.config
+            .yara_urls
+            .iter()
+            .map(|text| {
+                let source = RuleSource::parse(text).map(|mut source| {
+                    let base = source.name.clone();
+                    let mut number = 2;
+                    while !names.insert(source.name.clone()) {
+                        source.name = format!("{base}-{number}");
+                        number += 1;
+                    }
+                    source
+                });
+                (text.as_str(), source)
             })
+            .collect()
     }
 
     /// Downloads all signatures and builds the disk image again.
@@ -219,22 +249,15 @@ impl Signatures {
             Err(error) => errors.push(format!("ClamAV: {error}")),
         }
         let mut names = BTreeSet::new();
-        for text in &self.config.yara_urls {
-            let source = match RuleSource::parse(text) {
-                Ok(mut source) => {
-                    let base = source.name.clone();
-                    let mut number = 2;
-                    while !names.insert(source.name.clone()) {
-                        source.name = format!("{base}-{number}");
-                        number += 1;
-                    }
-                    source
-                }
+        for (text, source) in self.sources() {
+            let source = match source {
+                Ok(source) => source,
                 Err(error) => {
                     errors.push(format!("{text}: {error}"));
                     continue;
                 }
             };
+            names.insert(source.name.clone());
             match self.download_rules(&source).await {
                 Ok(()) => updated = true,
                 Err(error) => errors.push(format!("{}: {error}", source.url)),
@@ -245,7 +268,8 @@ impl Signatures {
             self.build_image().await?;
         }
         if errors.is_empty() {
-            Ok(())
+            let stamp = self.stamp();
+            fs::write(&stamp, "").map_err(|error| io_error(&stamp, error))
         } else {
             Err(SignatureError::Update(errors))
         }
@@ -271,6 +295,12 @@ impl Signatures {
             has_yara: files_below(&self.config.dir.join(YARA_DIR))
                 .next()
                 .is_some(),
+            yara_incomplete: self.sources().iter().any(|(_, source)| {
+                source.as_ref().map_or(true, |source| {
+                    let dir = self.config.dir.join(YARA_DIR).join(&source.name);
+                    !dir.join(DOWNLOADED_RULES).exists()
+                })
+            }),
         })
     }
 

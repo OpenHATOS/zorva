@@ -35,7 +35,10 @@ pub enum FetchError {
     /// The download failed.
     #[error("sample download failed: {0}")]
     Transport(String),
-    /// The object or the plaintext is larger than permitted.
+    /// The object store has no object for the sample.
+    #[error("the object store does not have the sample")]
+    Missing,
+    /// The object or the plaintext is larger than the job says.
     #[error("the sample is larger than {limit} bytes")]
     TooLarge {
         /// Limit in bytes.
@@ -80,13 +83,14 @@ impl FetchError {
     /// sample.
     ///
     /// A different service can have the correct key, so a wrong recipient
-    /// rejects the sample only at the last attempt. After a rejection, the
+    /// rejects the sample only at the last attempt. The same is true for a
+    /// missing object, because the store can have a short failure. After a rejection, the
     /// submitter can upload the sample again for the current keys.
     #[must_use]
     pub fn rejects_sample(&self, attempt: u32) -> bool {
         match self {
             Self::TooLarge { .. } | Self::Decrypt(_) | Self::IntegrityMismatch { .. } => true,
-            Self::WrongRecipient => attempt >= MAX_ATTEMPTS,
+            Self::WrongRecipient | Self::Missing => attempt >= MAX_ATTEMPTS,
             Self::Api(_) | Self::Transport(_) | Self::Identity(_) | Self::Io { .. } => false,
         }
     }
@@ -183,8 +187,8 @@ impl ObjectClient {
     ///
     /// # Errors
     ///
-    /// Returns [`FetchError::Transport`] when the store does not accept the
-    /// request.
+    /// Returns [`FetchError::Missing`] when there is no object, and
+    /// [`FetchError::Transport`] when the store does not accept the request.
     pub async fn send(
         &self,
         request: &PresignedRequest,
@@ -205,6 +209,9 @@ impl ObjectClient {
             .await
             .map_err(|error| FetchError::Transport(error.without_url().to_string()))?;
         let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(FetchError::Missing);
+        }
         if !status.is_success() {
             return Err(FetchError::Transport(format!(
                 "the object store returned HTTP {status}"
@@ -226,13 +233,7 @@ pub async fn fetch_and_prepare(
     identity: &Identity,
     job: &AnalysisJob,
     run_dir: &RunDir,
-    max_upload_bytes: u64,
 ) -> Result<PreparedSample, FetchError> {
-    if job.encrypted_size > max_upload_bytes {
-        return Err(FetchError::TooLarge {
-            limit: max_upload_bytes,
-        });
-    }
     let encrypted = TempFile(run_dir.path().join(ENCRYPTED_FILE));
     let request = api.sample_url(job.job_id).await?;
     download(objects, &request, job, &encrypted.0).await?;

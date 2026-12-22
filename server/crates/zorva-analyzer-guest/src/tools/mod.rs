@@ -149,12 +149,21 @@ pub trait ToolRunner {
 pub struct SystemRunner {
     /// Time limit for each tool.
     pub timeout: Duration,
+    /// End of the time for all tools.
+    pub deadline: Instant,
     /// Writable directory for temporary files.
     pub temp_dir: PathBuf,
 }
 
 impl ToolRunner for SystemRunner {
     fn run(&mut self, command: &ToolCommand) -> std::io::Result<ToolOutput> {
+        let deadline = self.deadline.min(Instant::now() + self.timeout);
+        if Instant::now() >= deadline {
+            return Ok(ToolOutput {
+                timed_out: true,
+                ..ToolOutput::default()
+            });
+        }
         let mut child = Command::new(command.program)
             .args(&command.args)
             .env_clear()
@@ -177,7 +186,6 @@ impl ToolRunner for SystemRunner {
             .stderr
             .take()
             .map(|pipe| read_limited(pipe, MAX_STDERR_BYTES));
-        let deadline = Instant::now() + self.timeout;
         let mut timed_out = false;
         let mut dir_limit = None;
         let mut next_check = Instant::now();
@@ -337,10 +345,6 @@ pub fn analyze_sample(
         sample,
         &unpack_dir,
     );
-    if file_type.as_ref().is_some_and(filetype::is_executable) {
-        scanners::capa(&mut context, sample);
-        scanners::floss(&mut context, sample);
-    }
     let trusted_keys = signatures_dir.join("trusted-keys");
     signatures::check(
         &mut context,
@@ -359,6 +363,12 @@ pub fn analyze_sample(
         &files,
         &unpack_dir,
     );
+    // These tools are slow and only give information, so they get the time that
+    // the other tools did not use.
+    if file_type.as_ref().is_some_and(filetype::is_executable) {
+        scanners::capa(&mut context, sample);
+        scanners::floss(&mut context, sample);
+    }
     context.result.file_type = file_type;
     context.result.unpacked = files.into_iter().map(|file| file.record).collect();
     context.result.limit_size(MAX_RESULT_BYTES);
@@ -428,6 +438,7 @@ mod tests {
     fn runner(dir: &TempDir, timeout: Duration) -> SystemRunner {
         SystemRunner {
             timeout,
+            deadline: Instant::now() + Duration::from_mins(1),
             temp_dir: dir.0.clone(),
         }
     }
@@ -452,6 +463,55 @@ mod tests {
         let result = runner(&dir, Duration::from_secs(20)).run(&command).unwrap();
         assert_eq!(result.stdout, b"done\n");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn no_tool_runs_after_the_deadline() {
+        let dir = TempDir::new();
+        let mut runner = runner(&dir, Duration::from_secs(20));
+        runner.deadline = Instant::now() + Duration::from_millis(300);
+        let started = Instant::now();
+        let slow = runner
+            .run(&ToolCommand::new("sh", &["-c", "sleep 20"]))
+            .unwrap();
+        assert!(slow.timed_out);
+        let late = runner
+            .run(&ToolCommand::new("sh", &["-c", "touch ran"]))
+            .unwrap();
+        assert!(late.timed_out);
+        assert!(!dir.0.join("ran").exists());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn slow_information_tools_run_after_all_checks() {
+        let dir = TempDir::new();
+        let sample = dir.0.join("sample");
+        std::fs::copy("/bin/true", &sample).unwrap();
+        let mut runner = FakeRunner::new(|command| {
+            Ok(match command.program {
+                "file" => output(0, "application/x-executable\n"),
+                _ => output(0, "{}"),
+            })
+        });
+        let request = RunRequest {
+            job_id: String::new(),
+            sample_size: 1,
+            sample_device: PathBuf::new(),
+            signatures_device: None,
+            scratch_dir: dir.0.clone(),
+            interpreter: Some("sh".to_owned()),
+            file_type: None,
+            unpack_max_depth: 1,
+            unpack_max_bytes: 1000,
+            unpack_max_files: 10,
+            tool_timeout_secs: 1,
+            time_limit_secs: 1,
+        };
+        analyze_sample(&request, &sample, &dir.0, &mut runner);
+        let programs: Vec<&str> = runner.commands.iter().map(|c| c.program).collect();
+        assert!(programs.contains(&"clamscan"));
+        assert_eq!(programs[programs.len() - 2..], ["capa", "floss"]);
     }
 
     #[test]
@@ -544,6 +604,7 @@ mod tests {
             unpack_max_bytes: 1024 * 1024,
             unpack_max_files: 100,
             tool_timeout_secs: 30,
+            time_limit_secs: 100,
         };
         let result = analyze_sample(
             &request,

@@ -63,6 +63,9 @@ impl StaticRunResult {
                 result.signatures.truncate(MIN_KEPT_ENTRIES);
             },
             |result| {
+                result
+                    .yara_hits
+                    .sort_by_key(|hit| std::cmp::Reverse(hit.severity_hint));
                 result.yara_hits.truncate(MIN_KEPT_ENTRIES);
                 result.clamav_hits.truncate(MIN_KEPT_ENTRIES);
                 result.script_findings.truncate(MIN_KEPT_ENTRIES);
@@ -142,6 +145,9 @@ pub struct UnpackedFile {
     pub depth: u32,
     /// Tool that extracted the file.
     pub unpacker: String,
+    /// The file is an ELF file with compressed or encrypted code.
+    #[serde(default)]
+    pub packed: bool,
 }
 
 /// Severity of a rule match.
@@ -310,6 +316,25 @@ pub struct ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_result_keeps_the_most_severe_yara_match() {
+        let hit = |rule: &str, severity_hint| YaraHit {
+            rule: rule.to_owned(),
+            namespace: "n".repeat(200),
+            tags: vec![],
+            severity_hint,
+            path: "p".to_owned(),
+        };
+        let mut hits = vec![hit("info", Severity::Info); 500];
+        hits.push(hit("bad", Severity::Malicious));
+        let mut result = StaticRunResult {
+            yara_hits: hits,
+            ..StaticRunResult::default()
+        };
+        result.limit_size(10_000);
+        assert_eq!(result.yara_hits[0].rule, "bad");
+    }
 
     #[test]
     fn a_result_with_large_nested_data_fits_and_keeps_a_detection() {

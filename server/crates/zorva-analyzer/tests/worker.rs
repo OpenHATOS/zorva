@@ -196,3 +196,39 @@ fn status_stays_in_the_limits_of_the_server() {
     assert_eq!(status.smt_exposure[0], "x".repeat(127));
     assert_eq!(status.cpu_set.unwrap().len(), 128);
 }
+
+/// The service must show its problem to the administrator and must not lease
+/// jobs. Plaintext of an earlier process must go before all other steps.
+#[tokio::test]
+async fn service_that_cannot_run_vms_reports_the_reason() {
+    let server = TestServer::start().await;
+    let stale = server.state_dir().join("runs/old");
+    std::fs::create_dir_all(&stale).unwrap();
+    let job = server.add_sample(b"x", |_| {});
+    server.shared.lock().unwrap().queue.push_back(job);
+    // There is no guest image.
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let service = tokio::spawn({
+        let config = server.config.clone();
+        async move {
+            zorva_analyzer::run_cmd::serve(config, shutdown)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    for _ in 0..200 {
+        if server.calls("status").len() > 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let status = server.calls("status").last().cloned().expect("a status");
+    assert_eq!(status["backend"], "unavailable");
+    assert_eq!(status["capacity"], 0);
+    let reason = status["backend_version"].as_str().unwrap();
+    assert!(reason.contains("image"), "{reason}");
+    assert!(!stale.exists());
+    assert_eq!(server.shared.lock().unwrap().queue.len(), 1);
+    stop.send_replace(true);
+    assert_eq!(service.await.unwrap(), Ok(()));
+}

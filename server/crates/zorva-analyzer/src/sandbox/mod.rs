@@ -24,7 +24,7 @@ use zorva_core::deep_scan::{NetworkProfile, Sha256Hex};
 use crate::images::VerifiedImage;
 use jailer::SlotGuard;
 
-pub use firecracker::{BackendOptions, FirecrackerBackend};
+pub use firecracker::{BackendOptions, FirecrackerBackend, remove_stale_runs};
 pub use host::{FirecrackerBinaries, HostPaths, HostState, detect_backend, host_state};
 
 /// File in the run directory with the error output of the VM monitor.

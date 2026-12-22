@@ -85,7 +85,7 @@ async fn main() -> ExitCode {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(std::io::stderr)
         .init();
-    match run().await {
+    match execute(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -94,18 +94,19 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-    let config = Config::load(&cli.config)?;
+async fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    // The image build can run on a computer without the service.
+    let config = || Config::load(&cli.config);
     match cli.command {
         Command::Enroll { server, code } => {
+            let config = config()?;
             let response = enroll(&config, server.as_deref(), &code).await?;
             let identity = Identity::load(&config.server.state_dir)?;
             println!("Enrolled analysis service {}", response.service_id);
             println!("Age recipient: {}", identity.age_recipient());
             Ok(())
         }
-        Command::Run => zorva_analyzer::run_cmd::run(config).await,
+        Command::Run => zorva_analyzer::run_cmd::run(config()?).await,
         Command::Images {
             command:
                 ImagesCommand::Build {
@@ -118,7 +119,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Signatures {
             command: SignaturesCommand::Update,
         } => {
-            Signatures::new(config.signatures, SignatureTools::default())?
+            Signatures::new(config()?.signatures, SignatureTools::default())?
                 .update()
                 .await?;
             println!("The signatures are up to date.");
@@ -214,5 +215,25 @@ mod tests {
                 command: SignaturesCommand::Update
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn image_build_needs_no_configuration_file() {
+        let cli = Cli::try_parse_from([
+            "zorva-analyzer",
+            "images",
+            "build",
+            "--config",
+            "/nonexistent/config.toml",
+            "--name",
+            "other",
+            "--output",
+            "/tmp/images",
+            "--signing-key",
+            "/tmp/key",
+        ])
+        .unwrap();
+        let error = execute(cli).await.unwrap_err().to_string();
+        assert!(error.contains("no recipe"), "{error}");
     }
 }

@@ -4,9 +4,10 @@ use std::collections::VecDeque;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use super::filetype::{UNKNOWN_MIME, mime_types};
+use super::filetype::{UNKNOWN_MIME, classify, mime_types};
 use super::{DirLimit, ToolCommand, ToolContext, truncate};
 use crate::results::{BinaryFormat, FileTypeResult, Limit, UnpackedFile};
 
@@ -59,6 +60,17 @@ const CONTAINER_TYPES: &[&str] = &[
     "application/x-zstd",
     "application/zip",
     "application/zstd",
+];
+
+/// The report of `unblob` has one entry for each file that it examined.
+const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
+/// The entropy check reads the file into memory.
+const MAX_CLASSIFY_BYTES: u64 = 256 * 1024 * 1024;
+/// Reports of `unblob` about links and attributes, which no tool examines.
+const HARMLESS_REPORTS: &[&str] = &[
+    "MaliciousSymlinkRemoved",
+    "LinkExtractionProblem",
+    "ExtendedAttributeExtractionProblem",
 ];
 
 /// Returns `true` for an archive or package type.
@@ -149,6 +161,9 @@ impl Unpacker<'_> {
         format: BinaryFormat,
         depth: u32,
     ) {
+        let errors = context.result.tool_errors.len();
+        let limits = context.result.limits.len();
+        let report = self.root.with_extension("report.json");
         for tool in unpackers(mime, format) {
             let dir = self.root.join(self.next_dir.to_string());
             self.next_dir += 1;
@@ -156,10 +171,22 @@ impl Unpacker<'_> {
                 context.error(tool, &format!("cannot make the directory: {error}"));
                 return;
             }
-            // A partial extraction is useful, so the files decide the result.
-            let command = unpack_command(tool, source, &dir, self.remaining_bytes())
+            // Other files do not have to be archives, so a failure is normal.
+            let must_unpack =
+                is_container(mime) || (format == BinaryFormat::Pe && *tool != "unblob");
+            let accepted: &[i32] = if must_unpack { &[0] } else { &[0, 1, 2] };
+            let command = unpack_command(tool, source, &dir, self.remaining_bytes(), &report)
                 .dir_limit(self.dir_limit(source, &dir));
-            context.run(&command, &[0, 1, 2]);
+            let mut complete = context.run(&command, accepted).is_some();
+            if complete
+                && must_unpack
+                && *tool == "unblob"
+                && let Err(problem) = check_report(&report)
+            {
+                context.error(tool, &problem);
+                complete = false;
+            }
+            let _ = std::fs::remove_file(&report);
             let found = match regular_files(&dir) {
                 Ok(found) => found,
                 Err(error) => {
@@ -167,7 +194,13 @@ impl Unpacker<'_> {
                     return;
                 }
             };
+            // A partial extraction is useful, but its error stays in the
+            // result. A complete one corrects the failure of the first tool.
             if !found.is_empty() {
+                if complete {
+                    context.result.tool_errors.truncate(errors);
+                    context.result.limits.truncate(limits);
+                }
                 self.add(context, source, tool, depth, found);
                 return;
             }
@@ -235,6 +268,13 @@ impl Unpacker<'_> {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
+            let packed = match is_packed(&path, size) {
+                Ok(packed) => packed,
+                Err(error) => {
+                    context.error(tool, &format!("cannot read {name}: {error}"));
+                    false
+                }
+            };
             self.used_bytes += size;
             added.push(self.files.len());
             self.files.push(ExtractedFile {
@@ -246,6 +286,7 @@ impl Unpacker<'_> {
                     sha256,
                     depth,
                     unpacker: tool.to_owned(),
+                    packed,
                 },
             });
         }
@@ -281,6 +322,7 @@ fn unpack_command(
     source: &Path,
     dir: &Path,
     max_file_bytes: u64,
+    report: &Path,
 ) -> ToolCommand {
     // `prlimit` stops one large file. `Unpacker::dir_limit` stops many files.
     let command = ToolCommand::new("prlimit", &[])
@@ -292,7 +334,9 @@ fn unpack_command(
             .into_iter()
             .chain(["--process-num", "1", "--extract-dir"])
             .fold(command, ToolCommand::arg)
-            .arg(dir),
+            .arg(dir)
+            .arg("--report")
+            .arg(report),
         "dpkg-deb" => command
             .arg("dpkg-deb")
             .arg("--raw-extract")
@@ -314,6 +358,63 @@ fn unpack_command(
     } else {
         command.arg(source)
     }
+}
+
+/// Finds extraction problems in the report of `unblob`, which exits with 0 when
+/// it extracted only a part of an archive.
+fn check_report(path: &Path) -> Result<(), String> {
+    let mut json = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_REPORT_BYTES).read_to_end(&mut json))
+        .map_err(|error| format!("there is no report: {error}"))?;
+    let tasks: Vec<ReportTask> =
+        serde_json::from_slice(&json).map_err(|error| format!("invalid report: {error}"))?;
+    let problem = tasks
+        .iter()
+        .flat_map(|task| &task.reports)
+        // A failed search for an archive in the data is normal.
+        .filter(|report| report.severity.is_some() && !report.kind.starts_with("Calculate"))
+        .chain(
+            tasks
+                .iter()
+                .flat_map(|task| &task.reports)
+                .flat_map(|report| &report.extraction_reports),
+        )
+        .find(|report| !HARMLESS_REPORTS.contains(&report.kind.as_str()));
+    match problem {
+        Some(report) => Err(format!(
+            "the extraction is not complete: {} {}",
+            report.kind,
+            report.reason.as_deref().unwrap_or_default()
+        )),
+        None => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReportTask {
+    reports: Vec<UnblobReport>,
+}
+
+#[derive(Deserialize)]
+struct UnblobReport {
+    #[serde(rename = "__typename__")]
+    kind: String,
+    severity: Option<String>,
+    reason: Option<String>,
+    #[serde(default)]
+    extraction_reports: Vec<UnblobReport>,
+}
+
+/// Returns `true` for an ELF file with compressed or encrypted code.
+fn is_packed(path: &Path, size: u64) -> std::io::Result<bool> {
+    let mut magic = [0; 4];
+    let mut file = std::fs::File::open(path)?;
+    if !(4..=MAX_CLASSIFY_BYTES).contains(&size) {
+        return Ok(false);
+    }
+    file.read_exact(&mut magic)?;
+    Ok(magic == *b"\x7fELF" && classify(&std::fs::read(path)?).1)
 }
 
 /// Lists regular files in a fixed order and deletes links and special files.
@@ -409,6 +510,7 @@ mod tests {
             let position = args.iter().position(|value| value == "--extract-dir");
             if let Some(position) = position {
                 extract(Path::new(&args[position + 1]));
+                std::fs::write(&args[position + 3], "[]").unwrap();
             }
             Ok(ToolOutput {
                 code: Some(0),
@@ -528,6 +630,7 @@ mod tests {
                     .to_owned(),
                 depth: 1,
                 unpacker: "unblob".to_owned(),
+                packed: false,
             }
         );
     }
@@ -541,7 +644,13 @@ mod tests {
 
     #[test]
     fn a_failure_names_the_unpacker_and_not_its_wrapper() {
-        let command = unpack_command("unblob", Path::new("/a"), Path::new("/b"), 10);
+        let command = unpack_command(
+            "unblob",
+            Path::new("/a"),
+            Path::new("/b"),
+            10,
+            Path::new("/c"),
+        );
         let mut runner = FakeRunner::new(|_| Ok(output(127, "")));
         let mut context = ToolContext {
             runner: &mut runner,
@@ -557,5 +666,122 @@ mod tests {
             std::fs::write(out.join("copy.gz"), b"outer archive").unwrap();
         });
         assert_eq!(files, []);
+    }
+
+    /// Unpacks with `unblob` and `7z` programs that give fixed results. Each
+    /// value has the exit code, the report of `unblob` and the extracted files.
+    fn with_tools(
+        file_type: &FileTypeResult,
+        unblob: (i32, &'static str, &'static [&'static str]),
+        seven_zip: (i32, &'static [&'static str]),
+    ) -> StaticRunResult {
+        let dir = TempDir::new();
+        let sample = dir.0.join("sample");
+        std::fs::write(&sample, b"outer archive").unwrap();
+        let write = |out: &Path, files: &[&str]| {
+            for name in files {
+                std::fs::write(out.join(name), name).unwrap();
+            }
+        };
+        let mut runner = FakeRunner::new(move |command| {
+            let after = |name: &str| {
+                let position = command.args.iter().position(|value| value == name)?;
+                Some(PathBuf::from(&command.args[position + 1]))
+            };
+            match command.label {
+                "unblob" => {
+                    write(&after("--extract-dir").unwrap(), unblob.2);
+                    if let Some(report) = after("--report") {
+                        std::fs::write(report, unblob.1).unwrap();
+                    }
+                    Ok(output(unblob.0, ""))
+                }
+                "7z" => {
+                    let out = command
+                        .args
+                        .iter()
+                        .find_map(|value| value.to_str()?.strip_prefix("-o"));
+                    write(Path::new(out.unwrap()), seven_zip.1);
+                    Ok(output(seven_zip.0, ""))
+                }
+                _ => Ok(output(
+                    0,
+                    &"text/plain\n".repeat(command.args.len().saturating_sub(3)),
+                )),
+            }
+        });
+        let mut context = ToolContext {
+            runner: &mut runner,
+            result: StaticRunResult::default(),
+        };
+        let root = dir.0.join("unpacked");
+        unpack(&mut context, &sample, Some(file_type), &root, LIMITS);
+        assert!(!dir.0.join("unpacked.report.json").exists());
+        context.result
+    }
+
+    const COMPLETE: &str = r#"[{"reports":[{"__typename__":"ChunkReport","extraction_reports":[{"severity":"WARNING","__typename__":"MaliciousSymlinkRemoved"}]},{"severity":"ERROR","__typename__":"CalculateChunkExceptionReport"}]}]"#;
+    const DAMAGED: &str = r#"[{"reports":[{"__typename__":"ChunkReport","extraction_reports":[{"severity":"WARNING","exit_code":2,"__typename__":"ExtractCommandFailedReport"}]}]}]"#;
+    const SKIPPED: &str = r#"[{"reports":[{"__typename__":"ChunkReport","extraction_reports":[{"reason":"Encrypted file is not extracted.","__typename__":"ExtractionSkippedReport"}]}]}]"#;
+
+    #[test]
+    fn a_partial_extraction_is_an_error() {
+        let cases: [(_, _, &[&str]); 7] = [
+            ((0, COMPLETE, &["a"][..]), (0, &[][..]), &[]),
+            ((0, DAMAGED, &["a"]), (0, &[]), &["unblob"]),
+            ((0, "not JSON", &["a"]), (0, &[]), &["unblob"]),
+            ((1, COMPLETE, &["a"]), (0, &[]), &["unblob"]),
+            // An encrypted ZIP: `7z` makes an empty file.
+            ((0, SKIPPED, &[]), (2, &["a"]), &["unblob", "7z"]),
+            // `7z` corrects a failure of `unblob`.
+            ((0, DAMAGED, &[]), (0, &["a"]), &[]),
+            ((0, "[]", &[]), (0, &["a"]), &[]),
+        ];
+        for (unblob, seven_zip, expected) in cases {
+            let result = with_tools(&gzip(), unblob, seven_zip);
+            let tools: Vec<&str> = result.tool_errors.iter().map(|e| e.tool.as_str()).collect();
+            assert_eq!(tools, expected, "{unblob:?} {seven_zip:?}");
+        }
+    }
+
+    #[test]
+    fn data_in_an_executable_does_not_have_to_be_an_archive() {
+        let elf = FileTypeResult {
+            mime: "application/x-executable".to_owned(),
+            format: BinaryFormat::Elf,
+            packed: false,
+        };
+        let result = with_tools(&elf, (0, DAMAGED, &[]), (0, &[]));
+        assert_eq!(result.tool_errors, []);
+    }
+
+    #[test]
+    fn a_packed_program_in_an_archive_is_found() {
+        let (_dir, files, _) = run(LIMITS, |out| {
+            // The code segment has bytes with a high entropy.
+            let mut elf = vec![0_u8; 64 + 56];
+            elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            elf[16] = 2;
+            elf[18] = 62;
+            elf[20] = 1;
+            elf[32] = 64;
+            elf[52] = 64;
+            elf[54] = 56;
+            elf[56] = 1;
+            elf[64] = 1;
+            elf[68] = 5;
+            elf[72] = 120;
+            elf[96..100].copy_from_slice(&8192_u32.to_le_bytes());
+            elf[104..108].copy_from_slice(&8192_u32.to_le_bytes());
+            let mut state = 1_u32;
+            elf.extend((0..8192).map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                state.to_be_bytes()[0]
+            }));
+            std::fs::write(out.join("packed"), elf).unwrap();
+            std::fs::write(out.join("text"), b"text").unwrap();
+        });
+        let packed: Vec<bool> = files.iter().map(|file| file.record.packed).collect();
+        assert_eq!(packed, [true, false]);
     }
 }

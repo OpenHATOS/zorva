@@ -189,6 +189,34 @@ pub fn static_status(backend: &str, version: &str, host: &HostState) -> Analysis
     }
 }
 
+/// Makes the status of a service that cannot run VMs.
+#[must_use]
+pub fn unavailable_status(reason: &str) -> AnalysisServiceStatus {
+    static_status("unavailable", reason, &HostState::default())
+}
+
+/// Reports `status` at regular intervals until `work` ends.
+pub(crate) async fn report_while<T>(
+    api: &dyn AnalyzerApi,
+    status: &AnalysisServiceStatus,
+    interval: Duration,
+    work: impl Future<Output = T>,
+) -> T {
+    let reports = async {
+        let mut ticks = tokio::time::interval(interval);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = api.status(status).await {
+                tracing::warn!(%error, "cannot report the service status");
+            }
+        }
+    };
+    tokio::select! {
+        result = work => result,
+        () = reports => unreachable!("the reports have no end"),
+    }
+}
+
 fn limit(text: &str) -> String {
     let mut end = text.len().min(MAX_STATUS_BYTES);
     while !text.is_char_boundary(end) {

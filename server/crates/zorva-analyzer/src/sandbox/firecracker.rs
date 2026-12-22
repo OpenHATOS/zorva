@@ -68,11 +68,11 @@ pub struct FirecrackerBackend {
 }
 
 impl FirecrackerBackend {
-    /// Makes the backend and removes the runs that an earlier process left.
+    /// Makes the backend.
     ///
     /// # Errors
     ///
-    /// Returns [`SandboxError`] when the jail directory cannot be made or read.
+    /// Returns [`SandboxError`] when the jail directory cannot be made.
     pub fn new(
         binaries: FirecrackerBinaries,
         options: BackendOptions,
@@ -99,32 +99,57 @@ impl FirecrackerBackend {
             .mode(0o700)
             .create(&runs)
             .map_err(|error| io_error(&runs, error))?;
-        let backend = Self {
+        Ok(Self {
             slots: Slots::new(options.uid_base, options.slots),
             binaries,
             exec_name,
             options,
-        };
-        backend.remove_stale_runs(&runs)?;
-        Ok(backend)
-    }
-
-    fn remove_stale_runs(&self, runs: &Path) -> Result<(), SandboxError> {
-        for entry in fs::read_dir(runs).map_err(|error| io_error(runs, error))? {
-            let entry = entry.map_err(|error| io_error(runs, error))?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str().filter(|name| Uuid::try_parse(name).is_ok()) else {
-                continue;
-            };
-            tracing::warn!(run = id, "removing a run of an earlier process");
-            remove_cgroup(&self.cgroup(id));
-            fs::remove_dir_all(entry.path()).map_err(|error| io_error(&entry.path(), error))?;
-        }
-        Ok(())
+        })
     }
 
     fn cgroup(&self, id: &str) -> PathBuf {
         self.options.cgroup_root.join(PARENT_CGROUP).join(id)
+    }
+}
+
+/// Removes the VMs and files that an earlier process left.
+///
+/// This does not need Firecracker or KVM, so the service can do it before all
+/// other steps.
+///
+/// # Errors
+///
+/// Returns [`SandboxError`] when a directory cannot be read or removed.
+pub fn remove_stale_runs(jail_base: &Path, cgroup_root: &Path) -> Result<(), SandboxError> {
+    // The first level has the name of the Firecracker program.
+    for programs in read_dir_or_empty(jail_base)? {
+        if !programs.is_dir() {
+            continue;
+        }
+        for run in read_dir_or_empty(&programs)? {
+            let Some(id) = run
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| Uuid::try_parse(name).is_ok())
+            else {
+                continue;
+            };
+            tracing::warn!(run = id, "removing a run of an earlier process");
+            remove_cgroup(&cgroup_root.join(PARENT_CGROUP).join(id));
+            fs::remove_dir_all(&run).map_err(|error| io_error(&run, error))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_dir_or_empty(dir: &Path) -> Result<Vec<PathBuf>, SandboxError> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<_>>()
+            .map_err(|error| io_error(dir, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(io_error(dir, error)),
     }
 }
 

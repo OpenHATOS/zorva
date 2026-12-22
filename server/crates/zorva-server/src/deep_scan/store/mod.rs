@@ -224,6 +224,10 @@ pub(crate) fn profile_for(source: SubmissionSource) -> NetworkProfile {
     }
 }
 
+pub(crate) fn conflict_deleted() -> ApiError {
+    ApiError::Conflict("the sample was deleted, so a new submission is necessary".to_owned())
+}
+
 pub(crate) fn conflict_not_leased() -> ApiError {
     ApiError::Conflict("the job is not leased by this service, or the lease expired".to_owned())
 }

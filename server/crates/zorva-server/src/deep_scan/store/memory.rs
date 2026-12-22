@@ -11,8 +11,8 @@ use zorva_core::deep_scan::{
 
 use super::{
     BeginOutcome, Decision, JobDetail, JobState, JobSummary, StoredReport, SubmissionInfo,
-    Submitter, UploadState, conflict_not_leased, decide_submission, profile_for, rejected_report,
-    unknown_report, upload_expiry,
+    Submitter, UploadState, conflict_deleted, conflict_not_leased, decide_submission, profile_for,
+    rejected_report, unknown_report, upload_expiry,
 };
 use crate::ApiError;
 
@@ -188,6 +188,9 @@ impl DeepScanMemory {
             .samples
             .get_mut(&submission.sha256)
             .ok_or(ApiError::Internal)?;
+        if sample.upload_state == UploadState::Deleted {
+            return Err(conflict_deleted());
+        }
         sample.upload_state = UploadState::Uploaded;
         sample.upload_expires_at = None;
         let job_id = Uuid::new_v4();
@@ -672,6 +675,23 @@ mod tests {
         assert_eq!(store.latest_verdict(&sha).unwrap().1, Verdict::Unknown);
         let detail = store.get_job(TENANT, job_id).unwrap();
         assert_eq!(detail.last_error.as_deref(), Some("vm did not boot"));
+    }
+
+    #[test]
+    fn a_deleted_sample_needs_a_new_submission() {
+        let mut store = DeepScanMemory::default();
+        let job_id = queued(&mut store, "a", now());
+        let service = Uuid::new_v4();
+        store.lease_job(service, now()).unwrap();
+        store
+            .reject_job(job_id, service, "mismatch", now())
+            .unwrap();
+        let old = store.submissions[0].id;
+        assert!(matches!(
+            store.mark_uploaded(old, &admin(), None, now()),
+            Err(ApiError::Conflict(_))
+        ));
+        assert_eq!(store.jobs.len(), 1);
     }
 
     #[test]

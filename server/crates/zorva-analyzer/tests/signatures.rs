@@ -116,7 +116,7 @@ async fn signatures_update_builds_a_read_only_disk() {
     assert!(!signatures.is_stale());
     let image = signatures.image().await.unwrap();
     assert_eq!(image.path, fixture.image());
-    assert!(image.has_clamav && image.has_yara);
+    assert!(image.has_clamav && image.has_yara && !image.yara_incomplete);
     let mode = fs::metadata(&image.path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o444);
     assert_eq!(fixture.read("/yara/good/downloaded.yar"), RULE);
@@ -137,9 +137,9 @@ async fn signatures_update_builds_a_read_only_disk() {
         "no temporary file stays"
     );
 
-    // An old image needs an update.
+    // An old update needs a repeat.
     let old = SystemTime::now() - Duration::from_hours(25);
-    fs::File::open(fixture.image())
+    fs::File::open(fixture.path("signatures.updated"))
         .unwrap()
         .set_modified(old)
         .unwrap();
@@ -193,6 +193,8 @@ async fn signatures_with_one_bad_source_update_the_other_sources() {
     );
     let image = signatures.image().await.unwrap();
     assert!(image.has_clamav && !image.has_yara);
+    assert!(image.yara_incomplete);
+    assert!(signatures.is_stale(), "the next check must try again");
 }
 
 #[tokio::test]

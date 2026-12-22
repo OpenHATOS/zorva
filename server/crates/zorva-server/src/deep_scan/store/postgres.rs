@@ -14,8 +14,8 @@ use zorva_core::deep_scan::{
 
 use super::{
     BeginOutcome, Decision, JobDetail, JobState, JobSummary, StoredReport, SubmissionInfo,
-    Submitter, UploadState, conflict_not_leased, decide_submission, profile_for, rejected_report,
-    unknown_report, upload_expiry,
+    Submitter, UploadState, conflict_deleted, conflict_not_leased, decide_submission, profile_for,
+    rejected_report, unknown_report, upload_expiry,
 };
 use crate::ApiError;
 
@@ -230,13 +230,17 @@ pub(super) async fn mark_uploaded(
     if let Some(row) = existing {
         return row.try_get("job_id").map_err(|e| db(&e));
     }
-    sqlx::query(
-        "UPDATE analysis_samples SET upload_state = 'uploaded', upload_expires_at = NULL WHERE sha256 = $1",
+    let updated = sqlx::query(
+        "UPDATE analysis_samples SET upload_state = 'uploaded', upload_expires_at = NULL
+         WHERE sha256 = $1 AND upload_state <> 'deleted'",
     )
     .bind(&sha256)
     .execute(&mut *tx)
     .await
     .map_err(|e| db(&e))?;
+    if updated.rows_affected() == 0 {
+        return Err(conflict_deleted());
+    }
     let job_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO analysis_jobs (job_id, tenant_id, sha256, submission_id, state, network_profile, attempts, created_at, updated_at)
@@ -751,6 +755,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rejected, sha256);
+            // The object is gone, so the old submission cannot start a job.
+            assert!(matches!(
+                mark_uploaded(&pool, submission_id, &admin, None, now).await,
+                Err(ApiError::Conflict(_))
+            ));
             let detail = get_job(&pool, "default", job_id).await.unwrap().unwrap();
             assert_eq!(detail.summary.state, JobState::Failed);
             assert_eq!(

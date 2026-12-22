@@ -291,6 +291,28 @@ jobs:
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
           cargo test --locked -p zorva-analyzer --test firecracker_config --test kvm_static -- --ignored --nocapture --test-threads=1
 
+      - name: Analyze samples with the restrictions of the systemd unit
+        working-directory: server
+        run: |
+          test_program="$(cargo test --locked -p zorva-analyzer --test kvm_static --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "kvm_static") | .executable')"
+          sudo install -m 0755 "$test_program" /usr/local/bin/zorva-kvm-test
+          sudo cp -r "$RUNNER_TEMP/image" /opt/zorva-image
+          sudo cp "$RUNNER_TEMP/image.pub" /opt/zorva-image.pub
+          sudo install -m 0644 deploy/systemd/zorva-analyzer.service /etc/systemd/system/
+          sudo mkdir -p /etc/systemd/system/zorva-analyzer.service.d
+          printf '%s\n' '[Service]' 'Type=oneshot' 'Restart=no' 'ExecStart=' \
+            'ExecStart=/usr/local/bin/zorva-kvm-test --ignored --nocapture' \
+            'Environment=TMPDIR=/var/lib/zorva-analyzer' \
+            'Environment=ZORVA_TEST_ANALYZER_IMAGE=/opt/zorva-image' \
+            'Environment=ZORVA_TEST_IMAGE_KEY=/opt/zorva-image.pub' \
+            | sudo tee /etc/systemd/system/zorva-analyzer.service.d/test.conf
+          sudo systemctl daemon-reload
+          result=0
+          sudo systemctl start zorva-analyzer || result=$?
+          sudo journalctl -u zorva-analyzer --no-pager -o cat | tail -n 200
+          exit "$result"
+
   rust-windows:
     name: Rust client on Windows
     # Builds and tests the client crates that run on Windows. Linux-only

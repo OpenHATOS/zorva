@@ -13,6 +13,7 @@ use zorva_core::deep_scan::{StaticReport, Verdict};
 
 const HOST: RunContext<'static> = RunContext {
     yara_expected: true,
+    yara_incomplete: false,
     source_host: None,
 };
 
@@ -322,6 +323,7 @@ fn unpacked() -> UnpackedFile {
         sha256: "a".repeat(64),
         depth: 1,
         unpacker: "7z".to_owned(),
+        packed: false,
     }
 }
 
@@ -437,4 +439,92 @@ fn verdict_is_not_clean_when_the_script_rules_did_not_finish() {
         verdict(&result, HOST),
         (Verdict::Unknown, "run.scan_incomplete".to_owned())
     );
+}
+
+#[test]
+fn verdict_is_clean_only_when_every_check_was_complete() {
+    let limit = |limit, subject: &str| LimitHit {
+        limit,
+        subject: subject.to_owned(),
+    };
+    let mut incomplete: Vec<StaticRunResult> = ["unblob", "7z", "unpack", "file", "goblin", "new"]
+        .into_iter()
+        .map(|tool| StaticRunResult {
+            tool_errors: vec![error(tool)],
+            ..elf()
+        })
+        .collect();
+    incomplete.push(StaticRunResult {
+        limits: vec![limit(Limit::ToolTimeout, "unblob")],
+        ..elf()
+    });
+    incomplete.push(StaticRunResult {
+        limits: vec![limit(Limit::ResultSize, "result")],
+        ..elf()
+    });
+    for result in incomplete {
+        assert_eq!(
+            verdict(&result, HOST),
+            (Verdict::Unknown, "run.scan_incomplete".to_owned()),
+            "{result:?}"
+        );
+    }
+    for tool in ["capa", "floss", "shellcheck", "rpm", "osslsigncode", "gpgv"] {
+        let result = StaticRunResult {
+            tool_errors: vec![error(tool)],
+            ..elf()
+        };
+        assert_eq!(verdict(&result, HOST).0, Verdict::Clean, "{tool}");
+    }
+    let missing_rules = RunContext {
+        yara_incomplete: true,
+        ..HOST
+    };
+    assert_eq!(verdict(&elf(), missing_rules).0, Verdict::Unknown);
+}
+
+#[test]
+fn verdict_ignores_a_trusted_signature_when_an_unpack_limit_was_reached() {
+    let result = StaticRunResult {
+        limits: vec![LimitHit {
+            limit: Limit::MaxFiles,
+            subject: "sample".to_owned(),
+        }],
+        signatures: vec![trusted_rpm()],
+        ..elf()
+    };
+    assert_eq!(verdict(&result, HOST).0, Verdict::Suspicious);
+}
+
+#[test]
+fn verdict_finds_a_packed_program_in_an_archive() {
+    let result = StaticRunResult {
+        unpacked: vec![UnpackedFile {
+            packed: true,
+            ..unpacked()
+        }],
+        ..with_type("application/gzip", BinaryFormat::Other)
+    };
+    assert_eq!(
+        verdict(&result, HOST),
+        (Verdict::Suspicious, "elf.packed".to_owned())
+    );
+}
+
+#[test]
+fn report_has_no_control_characters() {
+    let result = StaticRunResult {
+        script_findings: vec![script(
+            ScriptRule::DownloadExecute,
+            Severity::Suspicious,
+            &["bad\0host"],
+        )],
+        ..with_type("text/x-shellscript", BinaryFormat::Other)
+    };
+    let mut trace = score_static(&result, HOST);
+    trace.reasons[0].message.push('\0');
+    let report = build_report(&trace, Some(&result), &RunInfo::default());
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains("\\u0000"), "{json}");
+    assert!(json.contains("bad\u{fffd}host"), "{json}");
 }

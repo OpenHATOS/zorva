@@ -1,7 +1,7 @@
 //! Verdict rules for a static run (RFC-0010 section 6.10).
 
 use zorva_analyzer_guest::results::{
-    BinaryFormat, Limit, ScriptFinding, ScriptRule, Severity, StaticRunResult,
+    BinaryFormat, Limit, LimitHit, ScriptFinding, ScriptRule, Severity, StaticRunResult,
 };
 use zorva_analyzer_guest::tools::unpack::is_container;
 use zorva_core::deep_scan::{RuleReason, Verdict};
@@ -9,12 +9,16 @@ use zorva_core::deep_scan::{RuleReason, Verdict};
 const MAX_REASONS: usize = 50;
 /// Name of the sample in the guest results.
 const SAMPLE_PATH: &str = "sample";
+/// A failure of these tools hides information, but no detection.
+const INFORMATION_TOOLS: &[&str] = &["capa", "floss", "shellcheck", "rpm", "osslsigncode", "gpgv"];
 
 /// What the analysis service knows about a run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunContext<'a> {
     /// The configuration has YARA rule sources, so the YARA scan must work.
     pub yara_expected: bool,
+    /// Rules of a configured YARA source are missing.
+    pub yara_incomplete: bool,
     /// Host from which the submitter got a script.
     pub source_host: Option<&'a str>,
 }
@@ -54,7 +58,9 @@ pub fn score_static(result: &StaticRunResult, context: RunContext<'_>) -> Verdic
 
     let verdict = if has(&reasons, Verdict::Malicious) {
         Verdict::Malicious
-    } else if has(&reasons, Verdict::Suspicious) && (trusted.is_none() || !incomplete.is_empty()) {
+    } else if has(&reasons, Verdict::Suspicious)
+        && (trusted.is_none() || !incomplete.is_empty() || unpack_limit(result).is_some())
+    {
         Verdict::Suspicious
     } else if incomplete.is_empty() {
         Verdict::Clean
@@ -129,13 +135,14 @@ fn detections(result: &StaticRunResult, context: RunContext<'_>) -> Vec<RuleReas
             "the executable code is packed".to_owned(),
         ));
     }
-    let unpack_limit = result.limits.iter().find(|hit| {
-        matches!(
-            hit.limit,
-            Limit::MaxDepth | Limit::MaxBytes | Limit::MaxFiles
-        )
-    });
-    if let Some(hit) = unpack_limit {
+    if let Some(file) = result.unpacked.iter().find(|file| file.packed) {
+        reasons.push(reason(
+            "elf.packed",
+            Verdict::Suspicious,
+            format!("the executable code of {} is packed", file.path),
+        ));
+    }
+    if let Some(hit) = unpack_limit(result) {
         reasons.push(reason(
             "run.limit_reached",
             Verdict::Suspicious,
@@ -149,35 +156,54 @@ fn detections(result: &StaticRunResult, context: RunContext<'_>) -> Vec<RuleReas
     reasons
 }
 
+/// Returns a limit that left files without a check.
+fn unpack_limit(result: &StaticRunResult) -> Option<&LimitHit> {
+    result.limits.iter().find(|hit| {
+        matches!(
+            hit.limit,
+            Limit::MaxDepth | Limit::MaxBytes | Limit::MaxFiles
+        )
+    })
+}
+
 /// Reasons that make a `clean` verdict impossible.
 fn incomplete_reasons(result: &StaticRunResult, context: RunContext<'_>) -> Vec<RuleReason> {
     let mut reasons = Vec::new();
     let mut unknown = |id: &str, message: String| {
         reasons.push(reason(id, Verdict::Unknown, message));
     };
-    let failed = |tool: &str| {
-        result.tool_errors.iter().any(|error| error.tool == tool)
-            || result
-                .limits
-                .iter()
-                .any(|hit| hit.limit == Limit::ToolTimeout && hit.subject == tool)
-    };
-    if failed("clamscan") {
-        unknown(
-            "run.scan_incomplete",
-            "the ClamAV scan did not finish".to_owned(),
-        );
+    // Each tool blocks `clean`, unless it only gives information. Thus, a new
+    // tool or a new limit cannot give a wrong `clean` verdict.
+    let is_necessary =
+        |tool: &str| !INFORMATION_TOOLS.contains(&tool) && (tool != "yr" || context.yara_expected);
+    let mut tools: Vec<&str> = Vec::new();
+    for error in &result.tool_errors {
+        if is_necessary(&error.tool) && !tools.contains(&error.tool.as_str()) {
+            tools.push(&error.tool);
+            unknown(
+                "run.scan_incomplete",
+                format!("{} did not check all data: {}", error.tool, error.message),
+            );
+        }
     }
-    if context.yara_expected && failed("yr") {
-        unknown(
-            "run.scan_incomplete",
-            "the YARA scan did not finish".to_owned(),
-        );
+    for hit in &result.limits {
+        match hit.limit {
+            Limit::ToolTimeout if is_necessary(&hit.subject) => unknown(
+                "run.scan_incomplete",
+                format!("{} reached its time limit", hit.subject),
+            ),
+            Limit::ResultSize => unknown(
+                "run.scan_incomplete",
+                "the results were too large, so some are missing".to_owned(),
+            ),
+            // The other limits support `suspicious`.
+            _ => {}
+        }
     }
-    if failed("scripts") {
+    if context.yara_incomplete {
         unknown(
             "run.scan_incomplete",
-            "the script rules did not check all scripts".to_owned(),
+            "the rules of a configured YARA source are missing".to_owned(),
         );
     }
     match &result.file_type {

@@ -121,6 +121,9 @@ cleanup_containers() {
 trap 'cleanup_containers; rm -rf "$CONTEXT"' EXIT
 
 podman create --name "$KERNEL_CONTAINER" "$KERNEL_TAG" >/dev/null
+# The analyzer makes verified files read-only, so remove the files of an
+# earlier build.
+rm -f "$OUTPUT"/{vmlinux,static-rootfs.ext4,static.manifest.json}
 podman cp "$KERNEL_CONTAINER:/vmlinux" "$OUTPUT/vmlinux"
 podman create --name "$ROOTFS_CONTAINER" "$ROOTFS_TAG" >/dev/null
 podman cp "$ROOTFS_CONTAINER:/static-rootfs.ext4" "$OUTPUT/static-rootfs.ext4"

@@ -11,6 +11,24 @@ use super::{ToolCommand, ToolContext, truncate};
 use crate::results::{CapaResult, Capability, FlossResult, Severity, YaraHit};
 
 const MAX_FLOSS_STRINGS: usize = 1000;
+/// With its default limits, `clamscan` skips a file above 100 MB and does not
+/// say so. The limits of the run replace them: 2000 MB is the largest file size
+/// that `clamscan` accepts, and the time limit is that of the tool.
+const CLAMSCAN_OPTIONS: &[&str] = &[
+    "--recursive",
+    "--no-summary",
+    "--infected",
+    "--max-filesize=2000M",
+    "--max-scansize=4000M",
+    "--pcre-max-filesize=2000M",
+    "--max-files=20000",
+    "--max-recursion=20",
+    "--max-scantime=0",
+    "--alert-exceeds-max=yes",
+    "--alert-encrypted=yes",
+];
+/// These alerts are not malware. They show data that `clamscan` did not scan.
+const NOT_SCANNED_ALERTS: &[&str] = &["Heuristics.Limits.Exceeded", "Heuristics.Encrypted"];
 
 /// Scans the sample and the unpacked files with each YARA rule source.
 ///
@@ -108,7 +126,11 @@ pub fn clamav(
     sample: &Path,
     unpack_dir: &Path,
 ) {
-    let mut command = ToolCommand::new("clamscan", &["--recursive", "--no-summary", "--infected"])
+    let mut command = CLAMSCAN_OPTIONS
+        .iter()
+        .fold(ToolCommand::new("clamscan", &[]), |command, option| {
+            command.arg(*option)
+        })
         // The guest has unpacked the archives and applied its limits.
         .arg("--database")
         .arg(database_dir)
@@ -118,7 +140,15 @@ pub fn clamav(
     }
     // Exit code 1 means that a signature matched.
     if let Some(output) = context.run(&command, &[0, 1]) {
-        let mut names = parse_clamav(&output.stdout);
+        let (not_scanned, mut names): (Vec<_>, Vec<_>) =
+            parse_clamav(&output.stdout).into_iter().partition(|name| {
+                NOT_SCANNED_ALERTS
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            });
+        for name in not_scanned {
+            context.error("clamscan", &format!("some data was not scanned: {name}"));
+        }
         names.sort();
         names.dedup();
         context.result.clamav_hits = names;
@@ -321,6 +351,36 @@ mod tests {
                 .message
                 .contains("syntax error")
         );
+    }
+
+    #[test]
+    fn clamav_scans_large_files_and_reports_what_it_did_not_scan() {
+        let (result, commands) = with_output(
+            1,
+            "/work/a: Eicar-Test FOUND\n\
+             /work/b: Heuristics.Encrypted.Zip FOUND\n\
+             /work/c: Heuristics.Limits.Exceeded.MaxFileSize FOUND\n",
+            |context| {
+                clamav(
+                    context,
+                    Path::new("/db"),
+                    Path::new("/work/a"),
+                    Path::new("/none"),
+                );
+            },
+        );
+        assert_eq!(result.clamav_hits, ["Eicar-Test"]);
+        let tools: Vec<&str> = result.tool_errors.iter().map(|e| e.tool.as_str()).collect();
+        assert_eq!(tools, ["clamscan", "clamscan"]);
+        for option in [
+            "--alert-encrypted=yes",
+            "--alert-exceeds-max=yes",
+            "--max-filesize=2000M",
+            "--max-scansize=4000M",
+            "--max-scantime=0",
+        ] {
+            assert!(commands[0].args.iter().any(|arg| arg == option), "{option}");
+        }
     }
 
     #[test]

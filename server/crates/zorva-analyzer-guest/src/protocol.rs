@@ -119,6 +119,9 @@ pub struct RunRequest {
     pub unpack_max_files: u32,
     /// Time limit for each tool.
     pub tool_timeout_secs: u64,
+    /// Time limit for all tools together. The guest sends its result after it,
+    /// also when a tool did not finish.
+    pub time_limit_secs: u64,
 }
 
 /// Reads one message. Returns `None` when the peer closed the connection
@@ -195,6 +198,7 @@ mod tests {
             unpack_max_bytes: 1 << 30,
             unpack_max_files: 10_000,
             tool_timeout_secs: 60,
+            time_limit_secs: 100,
         }
     }
 

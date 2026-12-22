@@ -45,6 +45,8 @@ pub struct Shared {
     pub failed_leases: u32,
     /// The object store refuses each `PUT` request.
     pub refuse_uploads: bool,
+    /// The object store refuses each `GET` request.
+    pub refuse_downloads: bool,
     /// Actions that return `409`.
     pub conflicts: Vec<String>,
     origin: String,
@@ -315,9 +317,11 @@ async fn job_action(
 }
 
 async fn get_object(State(state): State<AppState>, UrlPath(key): UrlPath<String>) -> Response {
-    match state.lock().unwrap().objects.get(&key) {
+    let shared = state.lock().unwrap();
+    match shared.objects.get(&key) {
+        _ if shared.refuse_downloads => StatusCode::FORBIDDEN.into_response(),
         Some(object) => object.clone().into_response(),
-        None => StatusCode::FORBIDDEN.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

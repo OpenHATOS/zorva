@@ -103,15 +103,23 @@ fn json_size(value: &Value) -> usize {
 }
 
 fn truncate(text: &str) -> String {
-    text.chars().take(MAX_STRING_CHARS).collect()
+    text.chars()
+        .take(MAX_STRING_CHARS)
+        .map(|c| {
+            // PostgreSQL cannot store a NUL character in JSON.
+            if c.is_control() && !matches!(c, '\n' | '\t') {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn truncate_strings(value: &mut Value) {
     match value {
         Value::String(text) => {
-            if text.chars().count() > MAX_STRING_CHARS {
-                *text = truncate(text);
-            }
+            *text = truncate(text);
         }
         Value::Array(items) => items.iter_mut().for_each(truncate_strings),
         Value::Object(fields) => fields.values_mut().for_each(truncate_strings),

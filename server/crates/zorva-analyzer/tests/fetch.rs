@@ -11,8 +11,6 @@ use zorva_analyzer::fetch::{
     FetchError, ObjectClient, RunDir, fetch_and_prepare, reject_and_delete,
 };
 
-const LIMIT: u64 = 1024 * 1024;
-
 #[tokio::test]
 async fn fetch_writes_the_plaintext_to_a_private_disk() {
     let server = TestServer::start().await;
@@ -25,7 +23,6 @@ async fn fetch_writes_the_plaintext_to_a_private_disk() {
         server.identity(),
         &job,
         &run,
-        LIMIT,
     )
     .await
     .unwrap();
@@ -54,7 +51,7 @@ async fn fetch_rejects_samples_that_do_not_match_the_job() {
     let run = |job: &zorva_core::deep_scan::AnalysisJob| {
         RunDir::create(server.state_dir(), job.job_id, 1).unwrap()
     };
-    let fetch = async |job: &zorva_core::deep_scan::AnalysisJob, limit| {
+    let fetch = async |job: &zorva_core::deep_scan::AnalysisJob| {
         let run = run(job);
         let error = fetch_and_prepare(
             &server.api(),
@@ -62,7 +59,6 @@ async fn fetch_rejects_samples_that_do_not_match_the_job() {
             server.identity(),
             job,
             &run,
-            limit,
         )
         .await
         .unwrap_err();
@@ -75,7 +71,7 @@ async fn fetch_rejects_samples_that_do_not_match_the_job() {
     };
 
     let job = server.add_sample(&plain, |job| job.sample_sha256 = other);
-    let error = fetch(&job, LIMIT).await;
+    let error = fetch(&job).await;
     assert!(
         matches!(&error, FetchError::IntegrityMismatch { actual_size: 12, actual_hash, .. }
             if *actual_hash == sha256_hex(&plain)),
@@ -84,7 +80,7 @@ async fn fetch_rejects_samples_that_do_not_match_the_job() {
     assert!(error.rejects_sample(1));
 
     let job = server.add_sample(&plain, |job| job.sample_size = 13);
-    let error = fetch(&job, LIMIT).await;
+    let error = fetch(&job).await;
     assert!(
         matches!(error, FetchError::IntegrityMismatch { .. }),
         "{error}"
@@ -92,7 +88,7 @@ async fn fetch_rejects_samples_that_do_not_match_the_job() {
 
     // The plaintext is larger than the job says.
     let job = server.add_sample(&plain, |job| job.sample_size = 11);
-    let error = fetch(&job, LIMIT).await;
+    let error = fetch(&job).await;
     assert!(
         matches!(error, FetchError::TooLarge { limit: 11 }),
         "{error}"
@@ -100,17 +96,9 @@ async fn fetch_rejects_samples_that_do_not_match_the_job() {
 
     // The object is larger than the job says.
     let job = server.add_sample(&plain, |job| job.encrypted_size -= 1);
-    let error = fetch(&job, LIMIT).await;
+    let error = fetch(&job).await;
     assert!(matches!(error, FetchError::TooLarge { .. }), "{error}");
     assert!(error.rejects_sample(1));
-
-    // The job is larger than the limit of the service.
-    let job = server.add_sample(&plain, |_| {});
-    let error = fetch(&job, 10).await;
-    assert!(
-        matches!(error, FetchError::TooLarge { limit: 10 }),
-        "{error}"
-    );
 }
 
 #[tokio::test]
@@ -124,7 +112,6 @@ async fn fetch_separates_retries_from_rejections() {
             server.identity(),
             job,
             &run,
-            LIMIT,
         )
         .await
         .unwrap_err()
@@ -159,6 +146,14 @@ async fn fetch_separates_retries_from_rejections() {
     assert!(matches!(error, FetchError::Transport(_)), "{error}");
     assert!(!error.rejects_sample(3));
 
+    // The object store has no object. The submitter must upload it again.
+    let job = job_for(b"missing", &encrypt(other.age_recipient(), b"missing"));
+    let error = fetch(&job).await;
+    assert!(matches!(error, FetchError::Missing), "{error}");
+    assert!(!error.rejects_sample(1));
+    assert!(error.rejects_sample(3));
+
+    server.shared.lock().unwrap().refuse_downloads = true;
     let job = job_for(b"missing", &encrypt(other.age_recipient(), b"missing"));
     let error = fetch(&job).await;
     assert!(matches!(error, FetchError::Transport(_)), "{error}");

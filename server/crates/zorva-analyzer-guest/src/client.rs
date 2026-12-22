@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -58,6 +58,7 @@ impl Analyzer for StaticAnalyzer {
         request: &RunRequest,
         progress: &mut dyn FnMut(Stage),
     ) -> Result<StaticRunResult, String> {
+        let started = Instant::now();
         progress(Stage::CopySample);
         let sample = copy_sample(
             &request.sample_device,
@@ -74,8 +75,10 @@ impl Analyzer for StaticAnalyzer {
         let temp_dir = request.scratch_dir.join("tmp");
         std::fs::create_dir_all(&temp_dir)
             .map_err(|error| format!("cannot make {}: {error}", temp_dir.display()))?;
+        let deadline = started + Duration::from_secs(request.time_limit_secs);
         let mut runner = SystemRunner {
             timeout: Duration::from_secs(request.tool_timeout_secs),
+            deadline,
             temp_dir,
         };
         Ok(analyze_sample(
@@ -261,6 +264,7 @@ mod tests {
             unpack_max_bytes: 1024,
             unpack_max_files: 10,
             tool_timeout_secs: 5,
+            time_limit_secs: 100,
         }
     }
 
