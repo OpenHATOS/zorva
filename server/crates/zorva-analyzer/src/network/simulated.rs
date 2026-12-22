@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HOST};
 use hyper::{Request, Response, StatusCode};
@@ -17,6 +16,7 @@ use super::ca::RunCa;
 use super::web::{self, Body};
 
 const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+const UPLOAD_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_MAIL_LINE_BYTES: u64 = 4096;
 const MAX_MAIL_BYTES: u64 = 16 * 1024 * 1024;
 const MAIL_TIMEOUT: Duration = Duration::from_mins(1);
@@ -151,9 +151,7 @@ async fn answer(
     let url = format!("{scheme}://{host}{}", web::path(request.uri()));
     let method = request.method().to_string();
     let (kind, text) = content(request.uri().path());
-    let _ = Limited::new(request.into_body(), MAX_UPLOAD_BYTES)
-        .collect()
-        .await;
+    web::discard(request.into_body(), MAX_UPLOAD_BYTES, UPLOAD_TIMEOUT).await;
     recorder.request(&method, &url, Some(200), 0, None);
     let mut response = web::text(StatusCode::OK, text);
     response

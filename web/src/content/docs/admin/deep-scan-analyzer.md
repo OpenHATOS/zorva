@@ -178,6 +178,9 @@ program cannot get the verdict `clean`.
 
 5. Copy `image.pub` to `/etc/zorva-analyzer/image.pub`.
 
+Make new images each time you update the service. An old image can have a guest
+agent that does not agree with the service, and the jobs then fail.
+
 The service checks the signature and the SHA-256 of each file before each run.
 If a file has changed, the service does not start the VM.
 
@@ -241,8 +244,9 @@ packages, and shell, Python and Perl scripts. For all other types, the static ru
 decides the verdict. If the static run gives `malicious`, there is no dynamic
 run.
 
-The sample runs as a user who can use `sudo` without a password. A package is
-installed with its scripts. The home directory has a set of documents, so the
+The sample runs as a user who can use `sudo` without a password. This root user
+cannot change the clock, mount a disk or load a kernel module, because a sample
+could then hide its behavior. A package is installed with its scripts. The home directory has a set of documents, so the
 service can find a program that encrypts files.
 
 The report has these parts:
@@ -306,11 +310,11 @@ the dynamic run are:
 |---|---|
 | `dynamic.encrypts_files` | At least 10 of the prepared documents have encrypted data. |
 | `dynamic.preload` | The sample changed the list of libraries that each program loads. |
-| `dynamic.persistence` | A program starts again later. A systemd unit from the files of a package does not count. |
+| `dynamic.persistence` | A program starts again later. A systemd unit, a cron job or an autostart entry that is in the file list of a package does not count. |
 | `dynamic.known_address` | The sample connected to an address that is in its code. |
 | `dynamic.stopped_early` | A signal stopped the sample, or the VM stopped. |
-| `dynamic.not_run` | The service could not start the sample. The message has the reason. |
-| `dynamic.incomplete` | The record of the run is not complete, or the sample still ran at the time limit. |
+| `dynamic.not_run` | The service could not start the sample or install the package. The message has the reason. |
+| `dynamic.incomplete` | The record of the run is not complete, or the sample still ran at the time limit. Programs that stay in the background for more than 30 seconds have the same effect. |
 
 If the hash of a sample does not agree with the submission, the service
 rejects the sample and deletes it from the object store. It does the same when

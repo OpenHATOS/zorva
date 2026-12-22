@@ -1,23 +1,26 @@
 //! Start of the sample and collection of its behavior.
 
-use std::collections::BTreeSet;
-use std::io::{BufRead as _, BufReader, Read};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{PermissionsExt as _, chown};
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::launch::{SampleCommand, command};
-use super::results::{DynamicRunResult, Persistence, SampleExit, SampleKind, Tracer};
+use super::results::{
+    ChangedFile, DynamicRunResult, Persistence, PersistenceKind, ProcessEvent, SampleExit,
+    SampleKind, Tracer,
+};
+use super::sandbox::SETPRIV;
 use super::scan::{ScanLimits, changed_files};
 use super::trace::{parse_bpftrace, parse_strace};
 use super::tracer::Bpftrace;
-use super::{documents, network, persistence};
+use super::{documents, network, payload, persistence, sandbox};
 use crate::client::{Analyzer, copy_sample};
 use crate::init::{GUEST_PATH, OVERLAY_UPPER_DIR};
 use crate::protocol::{DynamicRequest, RunRequest, Stage};
-use crate::results::{MAX_RESULT_BYTES, StaticRunResult, ToolError};
+use crate::results::{Limit, LimitHit, MAX_RESULT_BYTES, StaticRunResult, ToolError};
 
 /// User of the sample in the guest image.
 const SAMPLE_USER: &str = "sample";
@@ -27,6 +30,7 @@ const CGROUP: &str = "/sys/fs/cgroup/sample";
 const STRACE_LOG: &str = "/work/strace.log";
 /// Time for the processes that stay after the main process ends.
 const BACKGROUND_TIME: Duration = Duration::from_secs(30);
+const START_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 /// The clock for file times is behind the system clock by one timer tick.
 const CLOCK_STEP: Duration = Duration::from_millis(50);
@@ -79,7 +83,7 @@ impl Analyzer for SampleAnalyzer {
             }
         };
         let mut result = DynamicRunResult::default();
-        let payload = payload(request.kind, &sample, &mut result);
+        let payload = payload::list(request.kind, &sample, &mut result);
         std::fs::create_dir_all(CGROUP)
             .map_err(|error| format!("cannot make the control group: {error}"))?;
 
@@ -88,34 +92,26 @@ impl Analyzer for SampleAnalyzer {
                 result.tool_errors.push(tool_error("bpftrace", message));
             })
             .ok();
-        progress(Stage::Execute);
+        let mut sample = start(&command, request, bpftrace.is_none())?;
         let since = SystemTime::now();
         std::thread::sleep(CLOCK_STEP);
-        let mut child = start(&command, request, bpftrace.is_none())
-            .map_err(|error| format!("cannot start the sample: {error}"))?;
-        result.exit = wait(&mut child, end);
-        if let SampleExit::Code(code @ (126 | 127)) = result.exit
-            && matches!(request.kind, SampleKind::Elf | SampleKind::AppImage)
-        {
-            result.exit =
-                SampleExit::NotStarted(format!("the VM cannot run the program (exit code {code})"));
+        progress(Stage::Execute);
+        sample.go();
+        let (exit, background) = sample.wait(end);
+        if background {
+            // These processes can do more after the analysis.
+            result.limits.push(LimitHit {
+                limit: Limit::ToolTimeout,
+                subject: "background processes".to_owned(),
+            });
         }
-        record_trace(bpftrace, command.root, &mut result);
+        result.exit = check_exit(exit, request.kind);
+        record_trace(bpftrace, &mut result);
 
         progress(Stage::Scan);
         let scan = changed_files(Path::new(OVERLAY_UPPER_DIR), since, &payload, SCAN_LIMITS);
         result.encrypted_documents = documents::encrypted(&documents, &scan.files);
-        result.persistence = scan
-            .files
-            .iter()
-            .filter(|file| !file.from_package)
-            .filter_map(|file| {
-                Some(Persistence {
-                    kind: persistence::classify(&file.path)?,
-                    path: file.path.clone(),
-                })
-            })
-            .collect();
+        result.persistence = persistence(&scan.files);
         result.files = scan.files;
         result.limits.extend(scan.limits);
         result.tool_errors.extend(
@@ -129,12 +125,48 @@ impl Analyzer for SampleAnalyzer {
     }
 }
 
+/// A program that the VM cannot run, and a package that is not installed, showed
+/// no behavior.
+fn check_exit(exit: SampleExit, kind: SampleKind) -> SampleExit {
+    match (exit, kind) {
+        (SampleExit::Code(code @ (126 | 127)), SampleKind::Elf | SampleKind::AppImage) => {
+            SampleExit::NotStarted(format!("the VM cannot run the program (exit code {code})"))
+        }
+        (SampleExit::Code(code), SampleKind::Rpm | SampleKind::Deb) if code != 0 => {
+            SampleExit::NotStarted(format!("the package manager failed (exit code {code})"))
+        }
+        (exit, _) => exit,
+    }
+}
+
+/// Finds the changes that start a program again later. A package normally has
+/// unit files and scheduled jobs. No package has a reason for the other changes.
+fn persistence(files: &[ChangedFile]) -> Vec<Persistence> {
+    files
+        .iter()
+        .filter_map(|file| {
+            let kind = persistence::classify(&file.path)?;
+            let normal = file.from_package
+                && matches!(
+                    kind,
+                    PersistenceKind::SystemdUnit
+                        | PersistenceKind::Cron
+                        | PersistenceKind::Autostart
+                );
+            (!normal).then(|| Persistence {
+                kind,
+                path: file.path.clone(),
+            })
+        })
+        .collect()
+}
+
 /// The scan and the result need the rest of the time.
 fn sample_time(limit_secs: u64) -> Duration {
     Duration::from_secs(limit_secs - (limit_secs / 5).min(30))
 }
 
-fn tool_error(tool: &str, message: String) -> ToolError {
+pub(super) fn tool_error(tool: &str, message: String) -> ToolError {
     ToolError {
         tool: tool.to_owned(),
         message,
@@ -149,89 +181,27 @@ fn prepare_documents(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(documents)
 }
 
-/// Lists the files in a package. Their installation is normal.
-fn payload(kind: SampleKind, sample: &Path, result: &mut DynamicRunResult) -> BTreeSet<String> {
-    let (program, arguments, read): (_, &[&str], fn(ChildStdout) -> _) = match kind {
-        SampleKind::Rpm => (
-            "rpm",
-            &["--query", "--list", "--nosignature", "--package"],
-            |output| BufReader::new(output).lines().collect(),
-        ),
-        SampleKind::Deb => ("dpkg-deb", &["--fsys-tarfile"], |output| tar_names(output)),
-        _ => return BTreeSet::new(),
-    };
-    list_payload(program, arguments, sample, read).unwrap_or_else(|error| {
-        result
-            .tool_errors
-            .push(tool_error(program, error.to_string()));
-        BTreeSet::new()
-    })
+/// Processes of the sample.
+struct Sample {
+    child: Child,
+    lines: Receiver<String>,
 }
 
-fn list_payload(
-    program: &str,
-    arguments: &[&str],
-    sample: &Path,
-    read: fn(ChildStdout) -> std::io::Result<BTreeSet<String>>,
-) -> std::io::Result<BTreeSet<String>> {
-    let mut child = Command::new(program)
-        .args(arguments)
-        .arg(sample)
-        .env_clear()
-        .env("PATH", GUEST_PATH)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let output = child.stdout.take().map(read);
-    let status = child.wait()?;
-    let names = output.unwrap_or_else(|| Ok(BTreeSet::new()))?;
-    if status.success() {
-        Ok(names)
-    } else {
-        Err(std::io::Error::other(format!("{status}")))
-    }
-}
-
-/// Reads the names of a tar archive as absolute paths. Fedora has links from
-/// `/lib` and `/bin` to `/usr`, so both names are in the result.
-fn tar_names(archive: impl Read) -> std::io::Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    for entry in tar::Archive::new(archive).entries()? {
-        let entry = entry?;
-        let path = entry.path()?;
-        let name = path.to_string_lossy();
-        let name = name.trim_start_matches("./").trim_end_matches('/');
-        if name.is_empty() {
-            continue;
-        }
-        if ["bin/", "sbin/", "lib/", "lib64/"]
-            .iter()
-            .any(|dir| name.starts_with(dir))
-        {
-            names.insert(format!("/usr/{name}"));
-        }
-        names.insert(format!("/{name}"));
-    }
-    Ok(names)
-}
-
-/// Starts the sample in its control group.
+/// Prepares the namespaces of the sample. The sample does not run yet.
 fn start(
     command: &SampleCommand,
     request: &DynamicRequest,
     use_strace: bool,
-) -> std::io::Result<Child> {
-    // The shell joins the control group before it starts the sample, so the
-    // tracer sees the first program also.
+) -> Result<Sample, String> {
+    // The shell joins the control group, so the agent can stop all processes.
     let mut arguments = vec![
         "-c".to_owned(),
         format!("echo $$ > {CGROUP}/cgroup.procs && exec \"$@\""),
         "sh".to_owned(),
     ];
-    let mut add = |words: &[&str]| arguments.extend(words.iter().map(|word| (*word).to_owned()));
     if use_strace {
-        add(&[
+        // `strace` is outside of the namespaces, so the sample cannot stop it.
+        let words = [
             "strace",
             "-f",
             "-qq",
@@ -239,25 +209,12 @@ fn start(
             "200",
             "-e",
             "trace=execve,connect",
-        ]);
-        add(&["-o", STRACE_LOG]);
-        if !command.root {
-            // `strace` keeps root, so `sudo` works in the sample.
-            add(&["-u", SAMPLE_USER]);
-        }
-        add(&["--"]);
-    } else if !command.root {
-        let uid = SAMPLE_UID.to_string();
-        add(&[
-            "setpriv",
-            "--reuid",
-            &uid,
-            "--regid",
-            &uid,
-            "--init-groups",
-            "--",
-        ]);
+        ];
+        arguments.extend(words.map(str::to_owned));
+        arguments.extend(["-o", STRACE_LOG, "--"].map(str::to_owned));
     }
+    let uid = (!command.root).then_some(SAMPLE_UID);
+    arguments.extend(sandbox::command(uid, &command.argv));
     let (user, home) = if command.root {
         ("root", "/root")
     } else {
@@ -266,7 +223,6 @@ fn start(
     let mut process = Command::new("/bin/sh");
     process
         .args(arguments)
-        .args(&command.argv)
         .current_dir(home)
         .env_clear()
         .env("PATH", GUEST_PATH)
@@ -275,8 +231,8 @@ fn start(
         .env("LOGNAME", user)
         .env("LANG", "C.UTF-8")
         .env("TERM", "dumb")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if request.kind == SampleKind::AppImage {
         // The guest has no FUSE.
@@ -285,56 +241,91 @@ fn start(
     if let Some(settings) = &request.network {
         process.envs(network::environment(settings));
     }
-    process.spawn()
-}
-
-/// Waits for the main process and for a short time for its other processes.
-/// Then kills all processes of the sample.
-fn wait(child: &mut Child, end: Instant) -> SampleExit {
-    let mut status = None;
-    let mut end = end;
-    while Instant::now() < end {
-        if status.is_none()
-            && let Ok(Some(exit)) = child.try_wait()
-        {
-            status = Some(exit);
-            end = end.min(Instant::now() + BACKGROUND_TIME);
-        }
-        if status.is_some() && !has_processes() {
-            break;
-        }
-        std::thread::sleep(POLL);
+    let mut child = process
+        .spawn()
+        .map_err(|error| format!("cannot start the sample: {error}"))?;
+    let (sender, lines) = mpsc::channel();
+    if let Some(output) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                let _ = sender.send(line);
+            }
+        });
     }
-    // A failure here has no effect on the result, because the VM stops soon.
-    let _ = std::fs::write(Path::new(CGROUP).join("cgroup.kill"), "1");
-    let _ = child.kill();
-    let _ = child.wait();
-    status.map_or(SampleExit::TimeLimit, sample_exit)
+    let mut sample = Sample { child, lines };
+    match sample.lines.recv_timeout(START_TIMEOUT) {
+        Ok(line) if line == sandbox::READY => Ok(sample),
+        other => {
+            sample.kill();
+            let reason = other.unwrap_or_else(|error| error.to_string());
+            Err(format!("cannot isolate the sample: {reason}"))
+        }
+    }
 }
 
-fn has_processes() -> bool {
-    std::fs::read_to_string(Path::new(CGROUP).join("cgroup.events"))
-        .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
+impl Sample {
+    fn go(&mut self) {
+        // A failure here also ends the output, so `wait` finds it.
+        if let Some(mut input) = self.child.stdin.take() {
+            let _ = input.write_all(b"\n");
+        }
+    }
+
+    /// Waits for the main process and for a short time for its other processes.
+    /// Then stops all processes. Returns `true` when other processes still ran.
+    fn wait(&mut self, end: Instant) -> (SampleExit, bool) {
+        let mut exit = None;
+        let mut end = end;
+        let mut ended = false;
+        while !ended && Instant::now() < end {
+            // The process ends after the last process of the sample.
+            ended = !matches!(self.child.try_wait(), Ok(None));
+            if exit.is_none()
+                && let Ok(line) = self.lines.recv_timeout(POLL)
+            {
+                exit = sandbox::parse_end(&line);
+                end = end.min(Instant::now() + BACKGROUND_TIME);
+            } else if exit.is_some() {
+                std::thread::sleep(POLL);
+            }
+        }
+        self.kill();
+        let background = exit.is_some() && !ended;
+        let exit = exit.unwrap_or_else(|| {
+            if ended {
+                SampleExit::NotStarted("the start of the sample failed".to_owned())
+            } else {
+                SampleExit::TimeLimit
+            }
+        });
+        (exit, background)
+    }
+
+    fn kill(&mut self) {
+        // A failure here has no effect on the result, because the VM stops soon.
+        let _ = std::fs::write(Path::new(CGROUP).join("cgroup.kill"), "1");
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
-fn sample_exit(status: ExitStatus) -> SampleExit {
-    match (status.code(), status.signal()) {
-        (Some(code), _) => SampleExit::Code(code),
-        (None, Some(signal)) => SampleExit::Signal(signal),
-        (None, None) => SampleExit::Code(-1),
+/// Removes the programs of the agent that start the sample.
+fn remove_start(processes: &mut Vec<ProcessEvent>) {
+    let last = processes
+        .iter()
+        .position(|process| process.argv.first().is_some_and(|name| name == SETPRIV));
+    if let Some(last) = last {
+        processes.drain(..=last);
     }
 }
 
 /// Adds the records of the tracer. Records with a gap do not count as a trace,
 /// because the sample can hide its behavior there.
-fn record_trace(bpftrace: Option<Bpftrace>, root: bool, result: &mut DynamicRunResult) {
+fn record_trace(bpftrace: Option<Bpftrace>, result: &mut DynamicRunResult) {
     if let Some(bpftrace) = bpftrace {
         let output = bpftrace.finish();
         (result.processes, result.connections) = parse_bpftrace(&output.text);
-        // The first program is `setpriv` from `start`, not from the sample.
-        if !root && !result.processes.is_empty() {
-            result.processes.remove(0);
-        }
+        remove_start(&mut result.processes);
         result.tracer = Tracer::Bpftrace;
         if let Some(problem) = output.problem {
             result.tracer = Tracer::None;
@@ -344,9 +335,9 @@ fn record_trace(bpftrace: Option<Bpftrace>, root: bool, result: &mut DynamicRunR
     }
     match std::fs::read(STRACE_LOG) {
         Ok(log) => {
-            let uid = if root { 0 } else { SAMPLE_UID };
             (result.processes, result.connections) =
-                parse_strace(&String::from_utf8_lossy(&log), uid);
+                parse_strace(&String::from_utf8_lossy(&log), SAMPLE_UID);
+            remove_start(&mut result.processes);
             result.tracer = Tracer::Strace;
         }
         Err(error) => result
@@ -367,35 +358,63 @@ mod tests {
     }
 
     #[test]
-    fn the_names_of_a_debian_package_are_absolute() {
-        let mut archive = tar_archive(&["./", "./usr/bin/tool", "./lib/systemd/system/x.service"]);
-        archive.extend([0; 1024]);
-        let names = tar_names(archive.as_slice()).unwrap();
-        for name in [
-            "/usr/bin/tool",
-            "/lib/systemd/system/x.service",
-            "/usr/lib/systemd/system/x.service",
+    fn a_package_that_is_not_installed_did_not_run() {
+        let exit = SampleExit::Code;
+        for (code, kind) in [
+            (1, SampleKind::Rpm),
+            (2, SampleKind::Deb),
+            (126, SampleKind::Elf),
         ] {
-            assert!(names.contains(name), "{name}: {names:?}");
+            let result = check_exit(exit(code), kind);
+            assert!(matches!(result, SampleExit::NotStarted(_)), "{kind:?}");
         }
-        assert!(!names.contains("/usr/usr/bin/tool"));
+        for (code, kind) in [
+            (0, SampleKind::Rpm),
+            (1, SampleKind::Elf),
+            (127, SampleKind::Script),
+        ] {
+            assert_eq!(check_exit(exit(code), kind), exit(code));
+        }
     }
 
-    fn tar_archive(names: &[&str]) -> Vec<u8> {
-        names
-            .iter()
-            .flat_map(|name| {
-                let mut header = [0u8; 512];
-                header[..name.len()].copy_from_slice(name.as_bytes());
-                header[100..107].copy_from_slice(b"0000644");
-                header[124..135].copy_from_slice(b"00000000000");
-                header[156] = b'0';
-                header[257..263].copy_from_slice(b"ustar\0");
-                header[148..156].fill(b' ');
-                let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
-                header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-                header
-            })
-            .collect()
+    #[test]
+    fn a_package_can_have_jobs_but_not_keys_or_preloaded_libraries() {
+        let file = |path: &str, from_package| ChangedFile {
+            path: path.to_owned(),
+            size: 1,
+            sha256: String::new(),
+            executable: false,
+            high_entropy: false,
+            from_package,
+        };
+        let files = [
+            file("/etc/cron.d/a", true),
+            file("/usr/lib/systemd/system/a.service", true),
+            file("/etc/ld.so.preload", true),
+            file("/root/.ssh/authorized_keys", true),
+            file("/etc/cron.d/b", false),
+        ];
+        let paths: Vec<_> = persistence(&files).into_iter().map(|p| p.path).collect();
+        assert_eq!(
+            paths,
+            [
+                "/etc/ld.so.preload",
+                "/root/.ssh/authorized_keys",
+                "/etc/cron.d/b"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_start_programs_are_not_in_the_report() {
+        let process = |name: &str| ProcessEvent {
+            pid: 1,
+            parent_pid: 0,
+            uid: 0,
+            argv: vec![name.to_owned()],
+        };
+        let mut processes = vec![process("agent"), process(SETPRIV), process("sample")];
+        remove_start(&mut processes);
+        assert_eq!(processes, [process("sample")]);
     }
 }

@@ -98,7 +98,7 @@ pub fn run(options: &HelperOptions) -> Result<(), NetworkError> {
         .build()
         .map_err(io_error("start the runtime"))?;
     let proxied = options.host_namespace.is_some();
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let recorder = Recorder::default();
         let result = async {
             let ca = Arc::new(RunCa::new()?);
@@ -119,7 +119,10 @@ pub fn run(options: &HelperOptions) -> Result<(), NetworkError> {
             .map_err(io::Error::other)
             .map_err(io_error("write the record"))?;
         std::fs::write(RECORD_FILE, record).map_err(io_error("write the record"))
-    })
+    });
+    // A search for a name can still wait for its server.
+    runtime.shutdown_background();
+    result
 }
 
 fn print(start: &Start) -> Result<(), NetworkError> {

@@ -9,7 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest as _, Sha256};
 
-use super::results::ChangedFile;
+use super::payload::contains;
+use super::persistence::classify;
+use super::results::{ChangedFile, PersistenceKind};
 use crate::results::{Limit, LimitHit};
 use crate::tools::filetype::ByteCounts;
 
@@ -102,7 +104,7 @@ pub fn changed_files(
                 sha256: content.sha256,
                 executable: metadata.is_file() && metadata.mode() & 0o111 != 0,
                 high_entropy: content.high_entropy,
-                from_package: content.from_package || payload.contains(&guest_path),
+                from_package: content.from_package || contains(payload, &guest_path),
                 path: guest_path,
             }),
             Err(error) => result.errors.push(format!("{guest_path}: {error}")),
@@ -153,7 +155,10 @@ impl Content {
         })
     }
 
+    /// A package script makes a link to a unit file of the package to start it.
+    /// All other links count as changes of the sample.
     fn link(target: &Path, link: &str, payload: &BTreeSet<String>) -> Self {
+        let is_unit = classify(link) == Some(PersistenceKind::SystemdUnit);
         let absolute = Path::new(link)
             .parent()
             .unwrap_or(Path::new("/"))
@@ -171,7 +176,7 @@ impl Content {
         Self {
             sha256: hex(&Sha256::digest(target.as_os_str().as_encoded_bytes())),
             high_entropy: false,
-            from_package: payload.contains(&format!("/{}", parts.join("/"))),
+            from_package: is_unit && contains(payload, &format!("/{}", parts.join("/"))),
         }
     }
 }
@@ -253,24 +258,46 @@ mod tests {
         let random: Vec<u8> = (0..=255).cycle().take(4096).collect();
         upper.write("home/sample/a.txt", &random);
         std::os::unix::fs::symlink("/usr/bin/tool", upper.0.join("home/sample/link")).unwrap();
-        let payload = BTreeSet::from(["/usr/bin/tool".to_owned()]);
+        let unit = upper.write("usr/lib/systemd/system/x.service", b"x");
+        std::fs::create_dir_all(upper.0.join("etc/systemd/system")).unwrap();
+        for link in ["a.service", "b.service"] {
+            let target = if link == "a.service" { "x" } else { "other" };
+            std::os::unix::fs::symlink(
+                format!("/lib/systemd/system/{target}.service"),
+                upper.0.join("etc/systemd/system").join(link),
+            )
+            .unwrap();
+        }
+        std::fs::remove_file(unit).unwrap();
+        let payload = BTreeSet::from([
+            "/usr/bin/tool".to_owned(),
+            "/usr/lib/systemd/system/x.service".to_owned(),
+        ]);
 
         let result = changed_files(&upper.0, SystemTime::UNIX_EPOCH, &payload, LIMITS);
         assert_eq!(
             paths(&result),
-            ["/home/sample/a.txt", "/home/sample/link", "/usr/bin/tool"]
+            [
+                "/etc/systemd/system/a.service",
+                "/etc/systemd/system/b.service",
+                "/home/sample/a.txt",
+                "/home/sample/link",
+                "/usr/bin/tool"
+            ]
         );
         let flags: Vec<_> = result
             .files
             .iter()
             .map(|file| (file.executable, file.high_entropy, file.from_package))
             .collect();
-        // The link of a package script to a payload file is from the package.
+        // Only the link that starts a unit file of the package is from it.
         assert_eq!(
             flags,
             [
-                (false, true, false),
                 (false, false, true),
+                (false, false, false),
+                (false, true, false),
+                (false, false, false),
                 (true, false, true)
             ]
         );

@@ -42,6 +42,24 @@ pub(super) fn from_channel(channel: Channel<Bytes, io::Error>) -> Body {
     channel.boxed()
 }
 
+/// Reads and drops a body until its end, `limit` or the end of `time`.
+pub(super) async fn discard<B>(body: B, limit: usize, time: Duration)
+where
+    B: hyper::body::Body<Data = Bytes>,
+{
+    let mut body = std::pin::pin!(body);
+    let read = async {
+        let mut bytes = 0;
+        while let Some(Ok(frame)) = body.frame().await {
+            bytes += frame.data_ref().map_or(0, Bytes::len);
+            if bytes > limit {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(time, read).await;
+}
+
 /// Accepts connections and limits their number.
 pub(super) async fn accept<F>(listener: TcpListener, serve: impl Fn(TcpStream) -> F)
 where
@@ -140,4 +158,69 @@ pub(super) fn authority(host: &str, port: u16, default_port: u16) -> String {
 /// Returns the path and the query of a request.
 pub(super) fn path(uri: &http::Uri) -> &str {
     uri.path_and_query().map_or("/", |path| path.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use hyper::body::Frame;
+
+    use super::*;
+
+    /// Gives `frames` blocks of 1 KiB and then no data and no end.
+    struct Stalled {
+        frames: usize,
+        live: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+    }
+
+    struct Block(Arc<AtomicUsize>, [u8; 1024]);
+
+    impl AsRef<[u8]> for Block {
+        fn as_ref(&self) -> &[u8] {
+            &self.1
+        }
+    }
+
+    impl Drop for Block {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl hyper::body::Body for Stalled {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            if self.frames == 0 {
+                return Poll::Pending;
+            }
+            self.frames -= 1;
+            let live = self.live.fetch_add(1, Ordering::Relaxed) + 1;
+            self.most.fetch_max(live, Ordering::Relaxed);
+            let block = Block(self.live.clone(), [0; 1024]);
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(block)))))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_does_not_stay_in_memory_and_has_a_time_limit() {
+        let most = Arc::new(AtomicUsize::new(0));
+        let body = Stalled {
+            frames: 100,
+            live: Arc::default(),
+            most: most.clone(),
+        };
+        let discard = discard(body, 1 << 20, Duration::from_millis(50));
+        let ended = tokio::time::timeout(Duration::from_secs(5), discard).await;
+        assert!(ended.is_ok(), "the time limit has no effect");
+        assert!(most.load(Ordering::Relaxed) <= 2, "{most:?}");
+    }
 }

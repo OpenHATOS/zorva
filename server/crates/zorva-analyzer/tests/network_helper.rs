@@ -149,6 +149,45 @@ async fn proxied_network_downloads_from_public_addresses_only() {
     assert_capture(&result);
 }
 
+/// The test needs its own mount namespace.
+#[tokio::test]
+#[ignore = "needs root or a user namespace"]
+async fn helper_stops_while_a_name_server_does_not_answer() {
+    let dir = TempDir::new();
+    let _origin = Origin::start(&dir.0).await;
+    let _silent = tokio::net::UdpSocket::bind((HOST, 53)).await.unwrap();
+    for (name, text) in [
+        (
+            "resolv.conf",
+            format!("nameserver {HOST}\noptions timeout:30 attempts:3\n"),
+        ),
+        ("nsswitch.conf", "hosts: dns\n".to_owned()),
+    ] {
+        let source = dir.0.join(name);
+        fs::write(&source, text).unwrap();
+        let status = std::process::Command::new("mount")
+            .arg("--bind")
+            .arg(&source)
+            .arg(fs::canonicalize(Path::new("/etc").join(name)).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let network = start(NetworkProfile::Proxied, &dir.0).await;
+    let proxy = network.guest.proxy_url.clone().unwrap();
+    let request = format!("curl -sS -m 1 -x {proxy} http://slow.example.com/");
+    let (success, text) = run_in(&network.attachment.namespace, &request);
+    assert!(!success, "{text}");
+    let started = std::time::Instant::now();
+    let result = network.finish().await;
+    for name in ["resolv.conf", "nsswitch.conf"] {
+        let path = fs::canonicalize(Path::new("/etc").join(name)).unwrap();
+        let _ = std::process::Command::new("umount").arg(path).status();
+    }
+    result.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
 #[tokio::test]
 #[ignore = "needs root or a user namespace"]
 async fn helper_stops_with_the_service_and_reports_a_bad_start() {

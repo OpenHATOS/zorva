@@ -3,8 +3,9 @@
 use super::results::{Connection, ProcessEvent};
 use crate::tools::truncate;
 
-/// The program prints one record on each line. The control group selects the
-/// sample and all its child processes, also after a change of the user.
+/// The program prints one record on each line. The sample has its
+/// own process namespace, and a process cannot leave it. Thus, the level of the
+/// namespace selects the sample and all its child processes.
 ///
 /// The arguments come from the new process image. At the entry of `execve`, a
 /// page that the process did not use before is not readable, so a sample could
@@ -14,14 +15,14 @@ use crate::tools::truncate;
 pub(super) const BPFTRACE_PROGRAM: &str = r#"
 BEGIN { printf("ready\n"); }
 tracepoint:sched:sched_process_exec
-/cgroup == cgroupid("/sys/fs/cgroup/sample")/
+/curtask->thread_pid->level > 0/
 {
   $m = curtask->mm;
   printf("E %d %d %d %rx\n", pid, curtask->real_parent->tgid, uid,
     buf(uptr($m->arg_start), $m->arg_end - $m->arg_start));
 }
 tracepoint:syscalls:sys_enter_connect
-/cgroup == cgroupid("/sys/fs/cgroup/sample")/
+/curtask->thread_pid->level > 0/
 {
   $s = (struct sockaddr *)uptr(args.uservaddr);
   if ($s->sa_family == 2) {
@@ -35,7 +36,7 @@ tracepoint:syscalls:sys_enter_connect
 }
 "#;
 
-/// Reads the output of [`BPFTRACE_PROGRAM`]. Unknown lines are ignored.
+/// Reads the output of the `bpftrace` program. Unknown lines are ignored.
 #[must_use]
 pub fn parse_bpftrace(output: &str) -> (Vec<ProcessEvent>, Vec<Connection>) {
     let mut processes = Vec::new();

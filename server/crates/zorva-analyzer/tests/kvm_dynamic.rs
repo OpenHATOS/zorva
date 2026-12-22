@@ -10,6 +10,7 @@ mod origin;
 mod vm;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -207,11 +208,6 @@ for f in ~/Documents/*; do openssl enc -aes-256-cbc -k x -in \"$f\" -out \"$f.lo
         .await;
     assert_eq!(result.exit, SampleExit::TimeLimit);
     assert!(programs(&result).contains("sleep infinity"));
-
-    let kill_tracer = b"#!/bin/sh\nsudo pkill bpftrace\nsleep 1\necho x | sudo tee /tmp/y\n";
-    let result = host.try_run(SampleKind::Script, kill_tracer, 60).await;
-    assert_eq!(result.tracer, Tracer::None);
-    assert_eq!(result.tool_errors[0].tool, "bpftrace");
 }
 
 fn compile(dir: &Path) -> Vec<u8> {
@@ -315,4 +311,168 @@ exit 0
         ]
     );
     assert_eq!(network.record.dns_names, ["secret.example.com"]);
+}
+
+/// Each line is one method to hide from the agent. A method that works adds its
+/// number to the exit code.
+const EVASION: &str = r#"#!/bin/bash
+bad=0
+sudo pkill -STOP bpftrace && bad=$((bad | 1))
+sudo sh -c 'echo $$ > /sys/fs/cgroup/cgroup.procs' && bad=$((bad | 2))
+sudo mkdir /sys/fs/cgroup/new /sys/fs/cgroup/sample/new && bad=$((bad | 2))
+sudo mount -t tmpfs none /mnt && bad=$((bad | 4))
+[ "$(sudo ls /work | wc -l)" = 0 ] || bad=$((bad | 8))
+echo '|/bin/true' | sudo tee /proc/sys/kernel/core_pattern && bad=$((bad | 16))
+sudo sh -c 'ls /dev/vd* /dev/mem || mknod /tmp/disk b 253 0' && bad=$((bad | 32))
+sudo python3 -c 'import os
+os.mkdir("/tmp/r"); os.chroot("/tmp/r")
+for i in range(9): os.chdir("..")
+os.chroot("."); os.stat("/work/upper")' && bad=$((bad | 64))
+sudo date -s 2000-01-01 && bad=$((bad | 128))
+echo '* * * * * root id' | sudo tee /etc/cron.d/hidden
+exit $bad
+"#;
+
+#[tokio::test]
+#[ignore = "needs /dev/kvm, Firecracker and a built dynamic image"]
+async fn dynamic_runs_do_not_let_the_root_user_hide_behavior() {
+    let server = TestServer::start().await;
+    let host = Host::new(&server).await;
+    let result = host
+        .try_run(SampleKind::Script, EVASION.as_bytes(), 60)
+        .await;
+    assert_eq!(result.exit, SampleExit::Code(0));
+    assert_eq!(result.tool_errors, []);
+    assert_eq!(result.tracer, Tracer::Bpftrace);
+    assert!(programs(&result).contains("tee /etc/cron.d/hidden"));
+    assert_eq!(result.persistence[0].path, "/etc/cron.d/hidden");
+    assert_eq!(result.limits, []);
+}
+
+#[tokio::test]
+#[ignore = "needs /dev/kvm, Firecracker and a built dynamic image"]
+async fn dynamic_runs_report_processes_that_continue_in_the_background() {
+    let server = TestServer::start().await;
+    let host = Host::new(&server).await;
+    let script = b"#!/bin/bash
+(sleep 2; echo x | sudo tee /etc/cron.d/late; sleep 300) &
+exit 0
+";
+    let result = host.run(SampleKind::Script, script, 90).await;
+    assert_eq!(result.exit, SampleExit::Code(0));
+    assert_eq!(result.persistence[0].path, "/etc/cron.d/late");
+    assert_eq!(result.limits.len(), 1, "{:?}", result.limits);
+    assert_eq!(result.limits[0].subject, "background processes");
+}
+
+/// Makes a package with a unit file. Its script adds a cron file, which the
+/// package declares as its own without a content.
+fn rpm(dir: &Path, pre: &str) -> Vec<u8> {
+    let spec = dir.join("test.spec");
+    fs::write(
+        &spec,
+        format!(
+            "Name: zorva-test
+Version: 1
+Release: 1
+Summary: Test
+License: MIT
+BuildArch: noarch
+%description
+Test
+%install
+mkdir -p %{{buildroot}}/lib/systemd/system
+echo '[Service]' > %{{buildroot}}/lib/systemd/system/zorva-test.service
+%pre
+{pre}
+%post
+mkdir -p /etc/systemd/system/multi-user.target.wants
+ln -s /lib/systemd/system/zorva-test.service /etc/systemd/system/multi-user.target.wants/
+echo '* * * * * root id' > /etc/cron.d/zorva-test
+%files
+/lib/systemd/system/zorva-test.service
+%ghost /etc/cron.d/zorva-test
+"
+        ),
+    )
+    .unwrap();
+    let output = Command::new("rpmbuild")
+        .arg("-bb")
+        .arg("--define")
+        .arg(format!("_topdir {}", dir.join("rpm").display()))
+        .arg(&spec)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::read(dir.join("rpm/RPMS/noarch/zorva-test-1-1.noarch.rpm")).unwrap()
+}
+
+fn deb(dir: &Path, architecture: &str) -> Vec<u8> {
+    let root = dir.join(format!("deb-{architecture}"));
+    fs::create_dir_all(root.join("DEBIAN")).unwrap();
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("lib/systemd/system")).unwrap();
+    fs::write(
+        root.join("DEBIAN/control"),
+        format!(
+            "Package: zorva-test\nVersion: 1\nArchitecture: {architecture}\n\
+             Maintainer: Test <test@example.com>\nDescription: Test\n"
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("lib/systemd/system/x.service"), "[Service]\n").unwrap();
+    fs::write(root.join("etc/ld.so.preload"), "/usr/lib/none.so\n").unwrap();
+    for path in ["DEBIAN", "etc", "lib", "lib/systemd", "lib/systemd/system"] {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let package = dir.join(format!("{architecture}.deb"));
+    let status = Command::new("dpkg-deb")
+        .args(["--root-owner-group", "--build"])
+        .args([&root, &package])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::read(package).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs /dev/kvm, Firecracker, rpmbuild, dpkg-deb and a built dynamic image"]
+async fn dynamic_runs_install_packages() {
+    let server = TestServer::start().await;
+    let host = Host::new(&server).await;
+    let dir = server.state_dir();
+    let changes = |result: &DynamicRunResult| -> Vec<_> {
+        let changes = result.persistence.iter();
+        changes.map(|p| (p.kind, p.path.clone())).collect()
+    };
+
+    let result = host.run(SampleKind::Rpm, &rpm(dir, "exit 0"), 60).await;
+    assert_eq!(result.exit, SampleExit::Code(0));
+    assert_eq!(
+        changes(&result),
+        [(PersistenceKind::Cron, "/etc/cron.d/zorva-test".to_owned())]
+    );
+    let result = host.run(SampleKind::Deb, &deb(dir, "all"), 60).await;
+    assert_eq!(result.exit, SampleExit::Code(0));
+    assert_eq!(
+        changes(&result),
+        [(PersistenceKind::Preload, "/etc/ld.so.preload".to_owned())]
+    );
+
+    // Nothing of these packages is installed.
+    for (kind, package) in [
+        (SampleKind::Rpm, rpm(dir, "exit 1")),
+        (SampleKind::Deb, deb(dir, "arm64")),
+    ] {
+        let result = host.run(kind, &package, 60).await;
+        assert!(
+            matches!(result.exit, SampleExit::NotStarted(_)),
+            "{:?}",
+            result.exit
+        );
+    }
 }

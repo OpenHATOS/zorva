@@ -86,15 +86,19 @@ impl Bpftrace {
     pub fn finish(mut self) -> TracerOutput {
         // The sample can get root in the VM and stop the tracer.
         let stopped_early = !matches!(self.child.try_wait(), Ok(None));
+        let mut ended = false;
         if !stopped_early {
             let pid = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw);
             if let Some(pid) = pid {
                 let _ = kill_process(pid, Signal::INT);
             }
             let deadline = Instant::now() + STOP_TIMEOUT;
-            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            let mut status = self.child.try_wait();
+            while matches!(status, Ok(None)) && Instant::now() < deadline {
                 std::thread::sleep(POLL);
+                status = self.child.try_wait();
             }
+            ended = matches!(status, Ok(Some(status)) if status.success());
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -104,19 +108,23 @@ impl Bpftrace {
         let text = text(&self.output);
         let errors = self::text(&self.errors);
         TracerOutput {
-            problem: problem(stopped_early, text.len(), &errors),
+            problem: problem(stopped_early, ended, text.len(), &errors),
             text,
         }
     }
 }
 
 /// Finds out if the records are complete.
-fn problem(stopped_early: bool, bytes: usize, errors: &str) -> Option<String> {
+fn problem(stopped_early: bool, ended: bool, bytes: usize, errors: &str) -> Option<String> {
     if stopped_early {
         return Some(format!(
             "bpftrace stopped before the sample: {}",
             errors.trim()
         ));
+    }
+    // A stopped process keeps the signal for later.
+    if !ended {
+        return Some("bpftrace did not end normally, so records can be missing".to_owned());
     }
     if bytes >= MAX_OUTPUT_BYTES {
         return Some("the sample made too many records".to_owned());
@@ -154,13 +162,20 @@ mod tests {
 
     #[test]
     fn records_with_a_gap_are_not_complete() {
-        assert_eq!(problem(false, 100, "Attached 4 probes\n"), None);
-        for (stopped, bytes, errors, text) in [
-            (true, 100, "", "stopped before the sample"),
-            (false, MAX_OUTPUT_BYTES, "", "too many"),
-            (false, 100, "WARNING: Lost 12 events\n", "Lost 12 events"),
+        assert_eq!(problem(false, true, 100, "Attached 4 probes\n"), None);
+        for (stopped, ended, bytes, errors, text) in [
+            (true, false, 100, "", "stopped before the sample"),
+            (false, false, 100, "", "did not end"),
+            (false, true, MAX_OUTPUT_BYTES, "", "too many"),
+            (
+                false,
+                true,
+                100,
+                "WARNING: Lost 12 events\n",
+                "Lost 12 events",
+            ),
         ] {
-            let problem = problem(stopped, bytes, errors).unwrap();
+            let problem = problem(stopped, ended, bytes, errors).unwrap();
             assert!(problem.contains(text), "{problem}");
         }
     }

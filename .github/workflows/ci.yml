@@ -295,8 +295,10 @@ jobs:
           # The jailer needs root.
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
           cargo test --locked -p zorva-analyzer --test firecracker_config --test kvm_static -- --ignored --nocapture --test-threads=1
-          # These tests add network devices, so they have their own namespace.
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E unshare --net"
+          # These tests add network devices and change the name server, so they
+          # have their own namespaces. They also make test packages.
+          sudo apt-get install --yes --no-install-recommends rpm
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E unshare --net --mount"
           cargo test --locked -p zorva-analyzer --test network_helper --test kvm_dynamic -- --ignored --nocapture --test-threads=1
 
       - name: Analyze samples with the restrictions of the systemd unit

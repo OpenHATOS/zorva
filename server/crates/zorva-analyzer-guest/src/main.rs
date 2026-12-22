@@ -4,9 +4,23 @@ use std::process::{Command, ExitCode};
 
 use zorva_analyzer_guest::client::{self, StaticAnalyzer};
 use zorva_analyzer_guest::dynamic::run::SampleAnalyzer;
+use zorva_analyzer_guest::dynamic::sandbox;
 use zorva_analyzer_guest::init::{self, GUEST_PATH, InitStep, LinuxGuest};
 
 fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if let [mode, argv @ ..] = words.as_slice()
+        && mode == "--start-sample"
+    {
+        return match sandbox::run(argv) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                // The agent reads the first line.
+                println!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut arguments = std::env::args().skip(1);
     let outcome = match (arguments.next().as_deref(), arguments.next()) {
         (Some("--init"), None) => run_init(init::init_steps(), "--agent"),

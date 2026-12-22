@@ -119,10 +119,8 @@ pub struct FileTypeResult {
     /// The executable code looks compressed or encrypted.
     pub packed: bool,
     /// The ELF file is a program, not a library or an object file.
-    #[serde(default)]
     pub program: bool,
     /// The ELF file is an `AppImage`.
-    #[serde(default)]
     pub appimage: bool,
 }
 
@@ -402,5 +400,26 @@ mod tests {
         let before = result.clone();
         result.limit_size(MAX_RESULT_BYTES);
         assert_eq!(result, before);
+    }
+
+    #[test]
+    fn a_result_from_an_older_image_is_refused() {
+        let file_type = FileTypeResult {
+            mime: "application/x-executable".to_owned(),
+            format: BinaryFormat::Elf,
+            packed: false,
+            program: true,
+            appimage: false,
+        };
+        let complete = serde_json::to_value(file_type).unwrap();
+        // Without these fields, the service would not start the sample.
+        for field in ["program", "appimage"] {
+            let mut old = complete.clone();
+            old.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<FileTypeResult>(old).is_err(),
+                "{field}"
+            );
+        }
     }
 }

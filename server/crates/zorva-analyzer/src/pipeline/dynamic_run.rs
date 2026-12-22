@@ -8,7 +8,7 @@ use uuid::Uuid;
 use zorva_analyzer_guest::dynamic::results::{DynamicRunResult, SampleKind};
 use zorva_analyzer_guest::protocol::{AGENT_PORT, DynamicRequest, HostMessage};
 use zorva_analyzer_guest::results::StaticRunResult;
-use zorva_core::deep_scan::{AnalysisJob, DynamicReport, NetworkProfile};
+use zorva_core::deep_scan::{AnalysisJob, DynamicReport, NetworkProfile, ReportLimit};
 
 use super::static_run::json_artifact;
 use super::vm::{VmResult, guest_time_limit};
@@ -16,7 +16,7 @@ use super::{PipelineError, StaticPipeline};
 use crate::artifacts::{Artifact, Content, MAX_ARTIFACT_BYTES, MAX_FILE_BYTES};
 use crate::fetch::PreparedSample;
 use crate::images::ImageName;
-use crate::network::{NetworkRecord, NetworkResult, RunNetwork};
+use crate::network::{NetworkError, NetworkRecord, NetworkResult, RunNetwork};
 use crate::report::dynamic_report;
 use crate::sandbox::{RunSpec, SandboxError};
 use crate::verdict::DynamicOutcome;
@@ -102,10 +102,12 @@ impl DynamicRun {
             return artifacts;
         };
         artifacts.push(json_artifact("network.json", &limited(network.record)));
-        artifacts.push(Artifact {
-            name: "network.pcap".to_owned(),
-            content: Content::File(network.capture),
-        });
+        if network.capture.is_file() {
+            artifacts.push(Artifact {
+                name: "network.pcap".to_owned(),
+                content: Content::File(network.capture),
+            });
+        }
         let count = network.downloads.len();
         let downloads: Vec<Artifact> = network
             .downloads
@@ -125,6 +127,25 @@ impl DynamicRun {
         artifacts.extend(downloads);
         artifacts
     }
+}
+
+/// The sample can disturb the helper. A lost record prevents the verdict
+/// `clean`, but the results of the two runs stay.
+fn or_lost(result: Result<NetworkResult, NetworkError>) -> NetworkResult {
+    result.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the network record of a run is lost");
+        NetworkResult {
+            record: NetworkRecord {
+                limits: vec![ReportLimit {
+                    limit: "network_record".to_owned(),
+                    subject: error.to_string(),
+                }],
+                ..NetworkRecord::default()
+            },
+            capture: PathBuf::new(),
+            downloads: Vec::new(),
+        }
+    })
 }
 
 fn record(network: Option<&NetworkResult>) -> &NetworkRecord {
@@ -219,7 +240,7 @@ impl StaticPipeline {
             .run_vm(spec, HostMessage::RunDynamic { request })
             .await?;
         let network = match network {
-            Some(network) => Some(network.finish().await?),
+            Some(network) => Some(or_lost(network.finish().await)),
             None => None,
         };
         drop(slot);
@@ -236,5 +257,26 @@ impl StaticPipeline {
             }),
             VmResult::Static(_) => Err(PipelineError::wrong_result()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_network_record_is_a_limit_and_not_a_failed_job() {
+        let result = or_lost(Err(NetworkError::Helper("it did not stop".to_owned())));
+        assert_eq!(result.record.limits[0].limit, "network_record");
+        let run = DynamicRun::Stopped {
+            reason: String::new(),
+            network: Some(result),
+        };
+        let names: Vec<String> = run
+            .artifacts(&mut Vec::new())
+            .into_iter()
+            .map(|artifact| artifact.name)
+            .collect();
+        assert_eq!(names, ["network.json"]);
     }
 }
