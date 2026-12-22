@@ -62,6 +62,8 @@ pub struct DynamicRunResult {
     pub connections: Vec<Connection>,
     /// Changes that start a program again later.
     pub persistence: Vec<Persistence>,
+    /// Number of prepared documents that now have encrypted data.
+    pub encrypted_documents: u32,
     /// Tracer that recorded the processes until the end of the run.
     pub tracer: Tracer,
     /// End of the sample.
@@ -79,6 +81,7 @@ impl Default for DynamicRunResult {
             files: Vec::new(),
             connections: Vec::new(),
             persistence: Vec::new(),
+            encrypted_documents: 0,
             tracer: Tracer::None,
             exit: SampleExit::NotStarted(String::new()),
             limits: Vec::new(),

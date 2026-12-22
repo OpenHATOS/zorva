@@ -142,25 +142,48 @@ fn has_upx_marker(bytes: &[u8]) -> bool {
     bytes.windows(4).any(|window| window == b"UPX!")
 }
 
-/// Shannon entropy in bits for each byte.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "sizes are far below 2^52, and the result is a heuristic"
-)]
-fn entropy(bytes: &[u8]) -> f64 {
-    let mut counts = [0u64; 256];
-    for byte in bytes {
-        counts[usize::from(*byte)] += 1;
+/// Number of times that each byte value occurs.
+pub(crate) struct ByteCounts([u64; 256]);
+
+impl Default for ByteCounts {
+    fn default() -> Self {
+        Self([0; 256])
     }
-    let total = bytes.len() as f64;
-    counts
-        .iter()
-        .filter(|count| **count > 0)
-        .map(|count| {
-            let share = *count as f64 / total;
-            -share * share.log2()
-        })
-        .sum()
+}
+
+impl ByteCounts {
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0[usize::from(*byte)] += 1;
+        }
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.0.iter().sum()
+    }
+
+    /// Shannon entropy in bits for each byte.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sizes are far below 2^52, and the result is a heuristic"
+    )]
+    pub(crate) fn entropy(&self) -> f64 {
+        let total = self.total() as f64;
+        self.0
+            .iter()
+            .filter(|count| **count > 0)
+            .map(|count| {
+                let share = *count as f64 / total;
+                -share * share.log2()
+            })
+            .sum()
+    }
+}
+
+fn entropy(bytes: &[u8]) -> f64 {
+    let mut counts = ByteCounts::default();
+    counts.add(bytes);
+    counts.entropy()
 }
 
 #[cfg(test)]

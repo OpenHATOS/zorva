@@ -166,8 +166,8 @@ where
 ///
 /// Returns [`AgentError`] when the connection, the protocol or the analysis
 /// fails.
-pub async fn run() -> Result<(), AgentError> {
-    serve(connect().await?, StaticAnalyzer).await
+pub async fn run(analyzer: impl Analyzer) -> Result<(), AgentError> {
+    serve(connect().await?, analyzer).await
 }
 
 /// Tells the host that the guest failed before the agent started.
