@@ -289,6 +289,7 @@ mod tests {
                 issued_at: now,
                 expires_at: now + ChronoDuration::minutes(5),
                 wipe_target_device: None,
+                sample_sha256: None,
                 issued_by_admin_id: Some("admin".to_owned()),
             },
         )

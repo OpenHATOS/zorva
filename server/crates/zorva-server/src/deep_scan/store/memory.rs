@@ -19,8 +19,8 @@ use crate::ApiError;
 #[derive(Debug, Clone)]
 struct Sample {
     size: u64,
-    encrypted_sha256: String,
-    encrypted_size: u64,
+    encrypted_sha256: Option<Sha256Hex>,
+    encrypted_size: Option<u64>,
     file_type: Option<String>,
     upload_state: UploadState,
     upload_expires_at: Option<DateTime<Utc>>,
@@ -118,7 +118,7 @@ impl DeepScanMemory {
         );
         let fresh_sample = || Sample {
             size: req.size,
-            encrypted_sha256: req.encrypted_sha256.to_string(),
+            encrypted_sha256: req.encrypted_sha256.clone(),
             encrypted_size: req.encrypted_size,
             file_type: req.file_type.clone(),
             upload_state: UploadState::AwaitingUpload,
@@ -284,8 +284,8 @@ impl DeepScanMemory {
             job_id: job.id,
             sample_sha256: job.sha256.parse().ok()?,
             sample_size: sample.size,
-            encrypted_sha256: sample.encrypted_sha256.parse().ok()?,
-            encrypted_size: sample.encrypted_size,
+            encrypted_sha256: sample.encrypted_sha256.clone()?,
+            encrypted_size: sample.encrypted_size?,
             file_type: sample.file_type.clone(),
             source: submission.source,
             network_profile: job.network_profile,
@@ -502,8 +502,8 @@ mod tests {
         SubmissionRequest {
             sha256: Sha256Hex::from_str(&hash_char.repeat(64)).unwrap(),
             size: 10,
-            encrypted_sha256: Sha256Hex::from_str(&"e".repeat(64)).unwrap(),
-            encrypted_size: 100,
+            encrypted_sha256: Some(Sha256Hex::from_str(&"e".repeat(64)).unwrap()),
+            encrypted_size: Some(100),
             file_type: None,
             source: SubmissionSource::Manual,
             source_url: None,

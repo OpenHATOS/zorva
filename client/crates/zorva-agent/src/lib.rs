@@ -3523,6 +3523,7 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
         flatpak: visible_flatpak_inventory(&guard, Some(0)),
         firmware: guard.firmware.clone(),
         protection_events: None,
+        hash_list_version: None,
     };
     (
         payload,
@@ -5473,6 +5474,7 @@ mod tests {
             signed_bundle: None,
             pending_commands: Vec::new(),
             protection_events_ack: None,
+            hash_list: None,
         }])
         .await;
 
@@ -5559,6 +5561,7 @@ mod tests {
             signed_bundle: Some(bundle),
             pending_commands: Vec::new(),
             protection_events_ack: None,
+            hash_list: None,
         };
         let mut invalid = sign_test_bundle(&signing, device, 1, enabled.clone());
         invalid.signature_b64 = "AAAA".to_owned();
@@ -5644,6 +5647,7 @@ mod tests {
                 synced_at: Utc::now(),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
+                hash_list: None,
             }
         };
         apply_signed_sync_response(&state, url, device, 0, response(3), None)
@@ -5696,6 +5700,7 @@ mod tests {
         let device_id = pre_state.inner.read().await.device.id;
 
         let valid_spec = DeviceSpec {
+            deep_scan: None,
             target_os_version: None,
             policies: BTreeMap::from([("agent".to_owned(), "zorvad".to_owned())]),
             packages: Vec::new(),
@@ -5717,6 +5722,7 @@ mod tests {
             device_id,
             1,
             DeviceSpec {
+                deep_scan: None,
                 target_os_version: Some("evil-os".to_owned()),
                 policies: BTreeMap::new(),
                 packages: Vec::new(),
@@ -5738,6 +5744,7 @@ mod tests {
                 signed_bundle: Some(valid_bundle.clone()),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
+                hash_list: None,
             },
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
@@ -5746,6 +5753,7 @@ mod tests {
                 signed_bundle: Some(tampered_bundle),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
+                hash_list: None,
             },
             SyncResponse {
                 enrollment: EnrollmentState::Enrolled,
@@ -5754,6 +5762,7 @@ mod tests {
                 signed_bundle: Some(replayed_bundle),
                 pending_commands: Vec::new(),
                 protection_events_ack: None,
+                hash_list: None,
             },
         ])
         .await;
@@ -5834,6 +5843,7 @@ mod tests {
         let device_id = pre_state.inner.read().await.device.id;
 
         let drifted_spec = DeviceSpec {
+            deep_scan: None,
             target_os_version: None,
             policies: BTreeMap::from([("firewall".to_owned(), "enabled".to_owned())]),
             packages: Vec::new(),
@@ -5863,6 +5873,7 @@ mod tests {
             signed_bundle: Some(bundle),
             pending_commands: Vec::new(),
             protection_events_ack: None,
+            hash_list: None,
         }])
         .await;
 
@@ -6157,6 +6168,7 @@ mod tests {
                             signed_bundle: Some(bundle),
                             pending_commands: Vec::new(),
                             protection_events_ack: None,
+                            hash_list: None,
                         })
                     },
                 ),

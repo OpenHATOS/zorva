@@ -104,8 +104,8 @@ pub(super) async fn begin_submission(
     )
     .bind(sha256)
     .bind(to_i64(req.size))
-    .bind(req.encrypted_sha256.as_str())
-    .bind(to_i64(req.encrypted_size))
+    .bind(req.encrypted_sha256.as_ref().map(Sha256Hex::as_str))
+    .bind(req.encrypted_size.map(to_i64))
     .bind(&req.file_type)
     .bind(upload_expiry(now))
     .bind(now)
@@ -138,8 +138,8 @@ pub(super) async fn begin_submission(
             )
             .bind(sha256)
             .bind(to_i64(req.size))
-            .bind(req.encrypted_sha256.as_str())
-            .bind(to_i64(req.encrypted_size))
+            .bind(req.encrypted_sha256.as_ref().map(Sha256Hex::as_str))
+            .bind(req.encrypted_size.map(to_i64))
             .bind(&req.file_type)
             .bind(upload_expiry(now))
             .execute(&mut *tx)
@@ -665,8 +665,8 @@ mod tests {
         let req = SubmissionRequest {
             sha256: sha256.clone(),
             size: 10,
-            encrypted_sha256: Sha256Hex::from_str(&"e".repeat(64)).unwrap(),
-            encrypted_size: 100,
+            encrypted_sha256: Some(Sha256Hex::from_str(&"e".repeat(64)).unwrap()),
+            encrypted_size: Some(100),
             file_type: None,
             source: SubmissionSource::Script,
             source_url: Some("https://example.org/i.sh".into()),

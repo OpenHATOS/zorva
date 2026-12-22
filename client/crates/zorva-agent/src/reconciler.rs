@@ -253,6 +253,7 @@ mod tests {
     fn engine_detects_convergence_and_drift_across_domains() {
         let engine = ReconciliationEngine::with_defaults();
         let spec = DeviceSpec {
+            deep_scan: None,
             target_os_version: Some("Fedora Linux 45".to_owned()),
             policies: BTreeMap::from([
                 ("firewall".to_owned(), "enabled".to_owned()),

@@ -4434,15 +4434,21 @@
       "SubmissionRequestSchema": {
         "properties": {
           "encrypted_sha256": {
-            "description": "SHA-256 of the encrypted object, 64 lowercase hexadecimal characters.",
+            "description": "SHA-256 of the encrypted object, 64 lowercase hexadecimal characters.\nNecessary to get an upload URL. Present only together with `encrypted_size`.",
             "pattern": "^[0-9a-f]{64}$",
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "encrypted_size": {
             "description": "Encrypted object size in bytes.",
             "format": "int64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "file_type": {
             "type": [
@@ -4487,8 +4493,6 @@
         "required": [
           "sha256",
           "size",
-          "encrypted_sha256",
-          "encrypted_size",
           "source"
         ],
         "type": "object"
@@ -4765,7 +4769,8 @@
           "cryptographic_wipe",
           "isolate_host",
           "release_isolation",
-          "rerun_checks"
+          "rerun_checks",
+          "request_sample"
         ],
         "type": "string"
       },
@@ -4806,6 +4811,13 @@
           "kind": {
             "$ref": "#/components/schemas/SyncCommandKindSchema"
           },
+          "sample_sha256": {
+            "description": "SHA-256 of the file for `request_sample`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sequence": {
             "format": "int64",
             "minimum": 0,
@@ -4828,6 +4840,51 @@
         ],
         "type": "object"
       },
+      "SyncDeepScanPolicySchema": {
+        "description": "Deep scan settings of a device. Missing values have their default.",
+        "properties": {
+          "max_upload_mib": {
+            "description": "The default is 200.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "script_verdict_wait_secs": {
+            "description": "The default is 300.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unknown_script": {
+            "description": "`allow`, `ask_user` or `block`. The default is `ask_user`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upload_quarantined": {
+            "description": "`off`, `ask_admin` or `auto`. The default is `off`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upload_unknown_executables": {
+            "description": "The default is `false`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SyncDeviceSpecSchema": {
         "description": "Desired device policy returned by sync.",
         "properties": {
@@ -4836,6 +4893,17 @@
               "$ref": "#/components/schemas/ResolvedCheckSchema"
             },
             "type": "array"
+          },
+          "deep_scan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncDeepScanPolicySchema",
+                "description": "Deep scan settings. Without them, the agent uploads no file."
+              }
+            ]
           },
           "flatpak": {
             "oneOf": [
@@ -5999,6 +6067,15 @@
             "$ref": "#/components/schemas/SyncFormFactorSchema",
             "description": "Device form factor as defined by the shared protocol."
           },
+          "hash_list_version": {
+            "description": "Version of the hash list on the device.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "hostname": {
             "type": "string"
           },
@@ -6053,6 +6130,17 @@
         "properties": {
           "enrollment": {
             "$ref": "#/components/schemas/SyncEnrollmentSchema"
+          },
+          "hash_list": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SyncSignedHashListSchema",
+                "description": "Signed hash lists, when the version on the device is not the current version."
+              }
+            ]
           },
           "pending_commands": {
             "description": "Signed command envelopes.",
@@ -6163,6 +6251,28 @@
           "key_id",
           "signature_b64",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "SyncSignedHashListSchema": {
+        "description": "Signed hash lists of the tenant.",
+        "properties": {
+          "key_id": {
+            "type": "string"
+          },
+          "payload_b64": {
+            "description": "Base64 form of the JSON payload.",
+            "type": "string"
+          },
+          "signature_b64": {
+            "description": "Base64 form of the Ed25519 signature.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "payload_b64",
+          "signature_b64"
         ],
         "type": "object"
       },

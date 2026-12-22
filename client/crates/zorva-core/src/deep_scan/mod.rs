@@ -14,6 +14,10 @@ use uuid::Uuid;
 
 use crate::DeviceId;
 
+mod hash_list;
+
+pub use hash_list::*;
+
 /// Lifetime of a presigned object store URL in seconds (15 minutes or less).
 pub const PRESIGN_TTL_SECS: u64 = 900;
 /// Lifetime of an analysis job lease in seconds (10 minutes).
@@ -121,10 +125,13 @@ pub struct SubmissionRequest {
     pub sha256: Sha256Hex,
     /// Plaintext sample size in bytes.
     pub size: u64,
-    /// SHA-256 of the encrypted object.
-    pub encrypted_sha256: Sha256Hex,
-    /// Encrypted object size in bytes.
-    pub encrypted_size: u64,
+    /// SHA-256 of the encrypted object. Without it, the submitter only asks for a verdict
+    /// or for the approval of an administrator, and gets no upload URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_sha256: Option<Sha256Hex>,
+    /// Encrypted object size in bytes. Present only together with `encrypted_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_size: Option<u64>,
     /// Optional file type hint.
     pub file_type: Option<String>,
     /// Reason for the submission.
@@ -138,6 +145,12 @@ pub struct SubmissionRequest {
 }
 
 impl SubmissionRequest {
+    /// Returns the hash and the size of the encrypted object, if the request has both.
+    #[must_use]
+    pub fn encrypted_object(&self) -> Option<(&Sha256Hex, u64)> {
+        self.encrypted_sha256.as_ref().zip(self.encrypted_size)
+    }
+
     /// Validates the request against the maximum encrypted upload size.
     ///
     /// # Errors
@@ -147,13 +160,18 @@ impl SubmissionRequest {
         if self.size == 0 {
             return Err(DeepScanError::EmptySample);
         }
-        if self.encrypted_size > max_upload_bytes {
+        if self.encrypted_sha256.is_some() != self.encrypted_size.is_some() {
+            return Err(DeepScanError::IncompleteEncryptedObject);
+        }
+        // Encryption makes a sample larger, so the plaintext size is the lower limit.
+        let upload_size = self.encrypted_size.unwrap_or(self.size);
+        if upload_size > max_upload_bytes {
             return Err(DeepScanError::TooLarge {
-                size: self.encrypted_size,
+                size: upload_size,
                 max: max_upload_bytes,
             });
         }
-        if self.encrypted_size < self.size {
+        if upload_size < self.size {
             return Err(DeepScanError::EncryptedSmallerThanPlain);
         }
         if self.source_url.is_some() && self.source != SubmissionSource::Script {
@@ -185,6 +203,60 @@ impl SubmissionRequest {
             return Err(DeepScanError::FieldTooLong("interpreter"));
         }
         Ok(())
+    }
+}
+
+/// When the agent uploads files that the local engines put in quarantine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadMode {
+    /// Never.
+    #[default]
+    Off,
+    /// After an administrator requests the file.
+    AskAdmin,
+    /// Immediately.
+    Auto,
+}
+
+/// What `zorva-cli run-script` does with a script that is on no list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownScriptAction {
+    /// Starts the script.
+    Allow,
+    /// Asks the user.
+    #[default]
+    AskUser,
+    /// Does not start the script.
+    Block,
+}
+
+/// Deep scan section of the device policy. Without this section, the agent uploads nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeepScanPolicy {
+    /// Upload of quarantined files.
+    pub upload_quarantined: UploadMode,
+    /// Upload of executable files that no package owns and that are on no list.
+    pub upload_unknown_executables: bool,
+    /// Largest file that the agent uploads, in MiB.
+    pub max_upload_mib: u32,
+    /// Action for a script that is on no list.
+    pub unknown_script: UnknownScriptAction,
+    /// How long `zorva-cli run-script` waits for a verdict, in seconds.
+    pub script_verdict_wait_secs: u32,
+}
+
+impl Default for DeepScanPolicy {
+    fn default() -> Self {
+        Self {
+            upload_quarantined: UploadMode::Off,
+            upload_unknown_executables: false,
+            max_upload_mib: 200,
+            unknown_script: UnknownScriptAction::AskUser,
+            script_verdict_wait_secs: 300,
+        }
     }
 }
 
@@ -683,6 +755,9 @@ pub enum DeepScanError {
         /// Configured maximum.
         max: u64,
     },
+    /// Only one of `encrypted_sha256` and `encrypted_size` is present.
+    #[error("encrypted_sha256 and encrypted_size must be present together")]
+    IncompleteEncryptedObject,
     /// The encrypted size is smaller than the plaintext size.
     #[error("encrypted sample size is smaller than the plaintext size")]
     EncryptedSmallerThanPlain,
@@ -705,8 +780,8 @@ mod tests {
         SubmissionRequest {
             sha256: Sha256Hex::from_str(&"a".repeat(64)).unwrap(),
             size: 1000,
-            encrypted_sha256: Sha256Hex::from_str(&"b".repeat(64)).unwrap(),
-            encrypted_size: 1200,
+            encrypted_sha256: Some(Sha256Hex::from_str(&"b".repeat(64)).unwrap()),
+            encrypted_size: Some(1200),
             file_type: Some("application/pdf".into()),
             source: SubmissionSource::Manual,
             source_url: None,
@@ -722,6 +797,70 @@ mod tests {
         assert!(Sha256Hex::from_str(&"a".repeat(63)).is_err());
         assert!(Sha256Hex::from_str(&"g".repeat(64)).is_err());
         assert!(serde_json::from_str::<Sha256Hex>("\"ABC\"").is_err());
+    }
+
+    #[test]
+    fn a_complete_submission_keeps_its_json_format() {
+        let json = serde_json::json!({
+            "sha256": "a".repeat(64), "size": 1000,
+            "encrypted_sha256": "b".repeat(64), "encrypted_size": 1200,
+            "file_type": "application/pdf", "source": "manual", "source_url": null,
+            "path": "/tmp/sample.pdf", "interpreter": null,
+        });
+        let request: SubmissionRequest = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(request, sample_request());
+        assert_eq!(serde_json::to_value(request).unwrap(), json);
+    }
+
+    #[test]
+    fn a_submission_with_only_one_encrypted_field_is_refused() {
+        let both = SubmissionRequest {
+            encrypted_sha256: None,
+            encrypted_size: None,
+            ..sample_request()
+        };
+        assert_eq!(both.validate(10_000), Ok(()));
+        assert_eq!(both.encrypted_object(), None);
+        for request in [
+            SubmissionRequest {
+                encrypted_sha256: None,
+                ..sample_request()
+            },
+            SubmissionRequest {
+                encrypted_size: None,
+                ..sample_request()
+            },
+        ] {
+            assert_eq!(
+                request.validate(10_000),
+                Err(DeepScanError::IncompleteEncryptedObject)
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused_before_encryption() {
+        let request = SubmissionRequest {
+            encrypted_sha256: None,
+            encrypted_size: None,
+            ..sample_request()
+        };
+        assert_eq!(
+            request.validate(999),
+            Err(DeepScanError::TooLarge {
+                size: 1000,
+                max: 999
+            })
+        );
+    }
+
+    #[test]
+    fn a_policy_permits_no_upload_by_default() {
+        assert_eq!(crate::DeviceSpec::default().deep_scan, None);
+        let policy: DeepScanPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(policy, DeepScanPolicy::default());
+        assert_eq!(policy.upload_quarantined, UploadMode::Off);
+        assert!(!policy.upload_unknown_executables);
     }
 
     #[test]
@@ -759,7 +898,7 @@ mod tests {
         );
         assert_eq!(
             SubmissionRequest {
-                encrypted_size: 20_000,
+                encrypted_size: Some(20_000),
                 ..ok.clone()
             }
             .validate(10_000),
@@ -770,7 +909,7 @@ mod tests {
         );
         assert_eq!(
             SubmissionRequest {
-                encrypted_size: 999,
+                encrypted_size: Some(999),
                 ..ok.clone()
             }
             .validate(10_000),

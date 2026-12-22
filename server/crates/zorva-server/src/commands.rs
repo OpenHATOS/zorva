@@ -180,6 +180,7 @@ pub(crate) async fn enqueue_device_command(
         issued_at: now,
         expires_at: now + ChronoDuration::seconds(ttl),
         wipe_target_device: req.wipe_target_device.clone(),
+        sample_sha256: None,
         issued_by_admin_id: Some(session.user.id.to_string()),
     };
 

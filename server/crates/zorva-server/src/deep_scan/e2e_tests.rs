@@ -83,8 +83,8 @@ fn request_for(encrypted: &[u8], plain_marker: &str) -> SubmissionRequest {
     SubmissionRequest {
         sha256: sha256(format!("plain-{plain_marker}").as_bytes()),
         size: 100,
-        encrypted_sha256: sha256(encrypted),
-        encrypted_size: u64::try_from(encrypted.len()).unwrap(),
+        encrypted_sha256: Some(sha256(encrypted)),
+        encrypted_size: Some(u64::try_from(encrypted.len()).unwrap()),
         file_type: Some("application/x-sh".into()),
         source: SubmissionSource::Manual,
         source_url: None,
@@ -212,7 +212,7 @@ async fn deep_scan_round_trip_against_s3_store() {
     assert_eq!(response.status(), StatusCode::OK);
     let job: AnalysisJob = json(response).await;
     assert_eq!(job.job_id, uploaded.job_id);
-    assert_eq!(job.encrypted_sha256, request.encrypted_sha256);
+    assert_eq!(Some(job.encrypted_sha256), request.encrypted_sha256);
 
     // The sample URL downloads the exact bytes.
     let response = service_call(format!("/api/v1/analysis/jobs/{}/sample-url", job.job_id)).await;

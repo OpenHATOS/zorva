@@ -380,6 +380,9 @@ impl CommandQueueProcessor {
             RemoteCommandKind::IsolateHost => exec.isolate_host(),
             RemoteCommandKind::ReleaseIsolation => exec.release_isolation(),
             RemoteCommandKind::RerunChecks => exec.rerun_checks(),
+            RemoteCommandKind::RequestSample => {
+                Err("deep scan uploads are not available on this computer".to_owned())
+            }
         };
 
         match outcome {
@@ -515,6 +518,7 @@ mod tests {
                 issued_at: now,
                 expires_at: now + Duration::minutes(5),
                 wipe_target_device: None,
+                sample_sha256: None,
                 issued_by_admin_id: None,
             },
         )
@@ -545,6 +549,7 @@ mod tests {
                 issued_at: now - Duration::minutes(10),
                 expires_at: now - Duration::minutes(1),
                 wipe_target_device: None,
+                sample_sha256: None,
                 issued_by_admin_id: None,
             },
         )

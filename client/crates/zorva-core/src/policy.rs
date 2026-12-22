@@ -509,6 +509,7 @@ mod tests {
                 protection: None,
                 host_isolation: None,
                 telemetry: None,
+                deep_scan: None,
             },
         }
     }

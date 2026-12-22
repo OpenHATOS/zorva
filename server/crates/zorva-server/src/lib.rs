@@ -2767,6 +2767,7 @@ async fn sync_device(
         signed_bundle: Some(bundle),
         pending_commands,
         protection_events_ack,
+        hash_list: None,
     }))
 }
 
@@ -6619,6 +6620,7 @@ mod tests {
                     zorva_core::RemoteCommandKind::IsolateHost,
                     zorva_core::RemoteCommandKind::ReleaseIsolation,
                     zorva_core::RemoteCommandKind::RerunChecks,
+                    zorva_core::RemoteCommandKind::RequestSample,
                 ])
                 .unwrap(),
             ),
@@ -7433,6 +7435,7 @@ mod tests {
                 firmware: None,
                 check_catalog: Vec::new(),
                 protection_events: None,
+                hash_list_version: None,
             };
             let resp = test_sync(&app, peer.clone(), &sync_req).await;
             assert_eq!(resp.status(), StatusCode::OK);
@@ -7519,6 +7522,7 @@ mod tests {
             firmware: None,
             check_catalog: Vec::new(),
             protection_events: None,
+            hash_list_version: None,
         };
         let peer = enroll_test_peer(&app, device_id, &sync_req.hostname).await;
         let resp = test_sync(&app, peer, &sync_req).await;
@@ -7571,6 +7575,7 @@ mod tests {
             firmware: None,
             check_catalog: Vec::new(),
             protection_events: None,
+            hash_list_version: None,
         }
     }
 

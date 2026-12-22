@@ -187,8 +187,8 @@ mod tests {
         let request = SubmissionRequest {
             sha256: Sha256Hex::from_str(&hash_char.repeat(64)).unwrap(),
             size: 10,
-            encrypted_sha256: Sha256Hex::from_str(&"e".repeat(64)).unwrap(),
-            encrypted_size: 100,
+            encrypted_sha256: Some(Sha256Hex::from_str(&"e".repeat(64)).unwrap()),
+            encrypted_size: Some(100),
             file_type: None,
             source: SubmissionSource::Script,
             source_url: Some("https://example.org/install.sh".into()),

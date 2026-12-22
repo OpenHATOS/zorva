@@ -20,6 +20,8 @@ pub enum RemoteCommandKind {
     ReleaseIsolation,
     /// Trigger an immediate re-evaluation of all registered check providers.
     RerunChecks,
+    /// Upload a quarantined file to deep scan, if the policy of the device permits it.
+    RequestSample,
 }
 
 /// Lifecycle state of a queued remote command.
@@ -59,6 +61,10 @@ pub struct RemoteCommandPayload {
     /// Target block device for `CryptographicWipe` (e.g., `/dev/nvme0n1p3`).
     #[serde(default)]
     pub wipe_target_device: Option<String>,
+    /// SHA-256 of the file for `RequestSample`. Other commands do not have this field, so
+    /// older agents can verify their signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_sha256: Option<crate::deep_scan::Sha256Hex>,
     /// Optional admin user ID who issued this command (for audit trail).
     #[serde(default)]
     pub issued_by_admin_id: Option<String>,
@@ -169,4 +175,17 @@ pub fn verify_remote_command(
     let bytes = serde_json::to_vec(&cmd.payload)
         .map_err(|err| PolicyBundleError::InvalidPayload(err.to_string()))?;
     keyring.verify_raw(&cmd.key_id, &bytes, &cmd.signature_b64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_commands_keep_their_signed_bytes() {
+        let json = r#"{"command_id":"c1","device_id":"00000000-0000-0000-0000-000000000001","kind":"lock","sequence":4,"issued_at":"2026-12-22T00:00:00Z","expires_at":"2026-12-23T00:00:00Z","wipe_target_device":null,"issued_by_admin_id":null}"#;
+        let payload: RemoteCommandPayload = serde_json::from_str(json).unwrap();
+        assert_eq!(payload.sample_sha256, None);
+        assert_eq!(serde_json::to_string(&payload).unwrap(), json);
+    }
 }

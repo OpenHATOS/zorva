@@ -58,9 +58,10 @@ struct SubmissionRequestSchema {
     size: u64,
     /// SHA-256 of the encrypted object, 64 lowercase hexadecimal characters.
     #[schema(pattern = "^[0-9a-f]{64}$")]
-    encrypted_sha256: String,
+    /// Necessary to get an upload URL. Present only together with `encrypted_size`.
+    encrypted_sha256: Option<String>,
     /// Encrypted object size in bytes.
-    encrypted_size: u64,
+    encrypted_size: Option<u64>,
     file_type: Option<String>,
     source: SubmissionSourceSchema,
     /// HTTPS source of a script. Only for the source `script`.
@@ -180,6 +181,11 @@ async fn submit(
         Err(error @ DeepScanError::TooLarge { .. }) => return Ok(rejected(&error.to_string())),
         Err(error) => return Err(ApiError::BadRequest(error.to_string())),
     }
+    let Some((encrypted_sha256, encrypted_size)) = request.encrypted_object() else {
+        return Err(ApiError::BadRequest(
+            "encrypted_sha256 and encrypted_size are necessary".to_owned(),
+        ));
+    };
     let now = Utc::now();
     let outcome =
         store::begin_submission(&state.store, DEFAULT_TENANT, submitter, request, now).await?;
@@ -198,8 +204,8 @@ async fn submit(
             upload: presign_put(
                 &config.target,
                 &sample_key(&request.sha256),
-                request.encrypted_size,
-                &sha256_hex_to_b64(&request.encrypted_sha256),
+                encrypted_size,
+                &sha256_hex_to_b64(encrypted_sha256),
                 now,
                 PRESIGN_TTL_SECS,
             ),
@@ -404,8 +410,8 @@ mod tests {
         SubmissionRequest {
             sha256: "a".repeat(64).parse().unwrap(),
             size: 1000,
-            encrypted_sha256: "b".repeat(64).parse().unwrap(),
-            encrypted_size: 1200,
+            encrypted_sha256: Some("b".repeat(64).parse().unwrap()),
+            encrypted_size: Some(1200),
             file_type: None,
             source,
             source_url: (source == SubmissionSource::Script)
@@ -468,7 +474,7 @@ mod tests {
         assert_eq!(upload.headers["content-length"], "1200");
         assert_eq!(
             upload.headers["x-amz-checksum-sha256"],
-            sha256_hex_to_b64(&request.encrypted_sha256)
+            sha256_hex_to_b64(request.encrypted_sha256.as_ref().unwrap())
         );
         assert!(upload.url.starts_with(&format!(
             "http://127.0.0.1:39000/deep-scan/samples/{}.age?",
@@ -662,12 +668,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_submission_without_encrypted_object_gets_no_upload_url() {
+        let state = AppState::default().with_deep_scan(config());
+        let auth = create_test_admin_session(&state, AdminRole::Admin).await;
+        let app = build_router(state, &[]);
+        let mut request = submission(SubmissionSource::Manual);
+        request.encrypted_sha256 = None;
+        request.encrypted_size = None;
+        let response = admin_post(
+            &app,
+            "/api/v1/admin/deep-scan/submissions",
+            &auth,
+            Some(&request),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn sample_larger_than_the_limit_is_rejected_with_reason() {
         let state = AppState::default().with_deep_scan(config());
         let auth = create_test_admin_session(&state, AdminRole::Admin).await;
         let app = build_router(state, &[]);
         let mut request = submission(SubmissionSource::Manual);
-        request.encrypted_size = 2 * 1024 * 1024;
+        request.encrypted_size = Some(2 * 1024 * 1024);
         let response = admin_post(
             &app,
             "/api/v1/admin/deep-scan/submissions",

@@ -306,6 +306,9 @@ pub fn merge_device_spec(group_spec: &DeviceSpec, device_spec: &DeviceSpec) -> D
     if device_spec.telemetry.is_some() {
         merged.telemetry.clone_from(&device_spec.telemetry);
     }
+    if device_spec.deep_scan.is_some() {
+        merged.deep_scan.clone_from(&device_spec.deep_scan);
+    }
     merged
 }
 
@@ -314,6 +317,30 @@ mod tests {
     use super::*;
     use crate::{CheckId, CheckMode};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_device_policy_can_turn_inherited_deep_scan_uploads_off() {
+        use crate::deep_scan::{DeepScanPolicy, UploadMode};
+        let parent = DeviceSpec {
+            deep_scan: Some(DeepScanPolicy {
+                upload_quarantined: UploadMode::Auto,
+                ..DeepScanPolicy::default()
+            }),
+            ..DeviceSpec::default()
+        };
+        assert_eq!(
+            merge_device_spec(&parent, &DeviceSpec::default()).deep_scan,
+            parent.deep_scan
+        );
+        let child = DeviceSpec {
+            deep_scan: Some(DeepScanPolicy::default()),
+            ..DeviceSpec::default()
+        };
+        assert_eq!(
+            merge_device_spec(&parent, &child).deep_scan,
+            child.deep_scan
+        );
+    }
 
     #[test]
     fn telemetry_override_can_disable_inherited_signals() {

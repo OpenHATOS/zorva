@@ -24,6 +24,8 @@ pub const MAX_CAPABILITY_TOKEN_LEN: usize = 64;
 
 /// Report capability: evaluate registered checks and send the results.
 pub const CAPABILITY_CHECKS_EVALUATE: &str = "checks.evaluate";
+/// Report capability: send quarantined files to deep scan (`RequestSample` command).
+pub const CAPABILITY_DEEP_SCAN_SUBMIT: &str = "deep_scan.submit";
 /// Enforcement capability: lock the user session (`Lock` command).
 pub const CAPABILITY_SESSION_LOCK: &str = "session.lock";
 /// Enforcement capability: restart the device (`Reboot` command).
@@ -180,6 +182,7 @@ impl RemoteCommandKind {
                 RequiredCapability::Enforcement(CAPABILITY_HOST_ISOLATION)
             }
             Self::RerunChecks => RequiredCapability::Report(CAPABILITY_CHECKS_EVALUATE),
+            Self::RequestSample => RequiredCapability::Report(CAPABILITY_DEEP_SCAN_SUBMIT),
         }
     }
 }

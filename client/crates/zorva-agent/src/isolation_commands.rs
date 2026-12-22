@@ -205,6 +205,10 @@ async fn execute_verified_command(
                 "Scheduled immediate check re-evaluation".to_owned(),
             )
         }
+        RemoteCommandKind::RequestSample => (
+            CommandLifecycle::Failed,
+            "Refused: deep scan uploads are not available on this computer.".to_owned(),
+        ),
         RemoteCommandKind::Lock
         | RemoteCommandKind::Reboot
         | RemoteCommandKind::VtLockdown
@@ -221,7 +225,8 @@ async fn execute_verified_command(
                 },
                 RemoteCommandKind::IsolateHost
                 | RemoteCommandKind::ReleaseIsolation
-                | RemoteCommandKind::RerunChecks => unreachable!(),
+                | RemoteCommandKind::RerunChecks
+                | RemoteCommandKind::RequestSample => unreachable!(),
             })
             .await
             .unwrap_or_else(|err| Err(format!("command worker failed: {err}")));
@@ -396,6 +401,7 @@ mod tests {
                 expires_at: Utc::now() + chrono::Duration::minutes(5),
                 sequence: seq,
                 wipe_target_device: wipe_target,
+                sample_sha256: None,
             };
             let _signed = sign_remote_command(&key, payload.clone()).expect("sign");
             let (lifecycle, _) = execute_verified_command(
@@ -429,6 +435,7 @@ mod tests {
             expires_at: Utc::now() + chrono::Duration::minutes(5),
             sequence: 1,
             wipe_target_device: None,
+            sample_sha256: None,
         };
         let (lifecycle, _) =
             execute_verified_command(&state, "https://mdm.example.com", &payload, exec.clone())
