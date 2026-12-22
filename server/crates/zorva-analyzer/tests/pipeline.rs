@@ -191,6 +191,8 @@ fn clean_elf() -> StaticRunResult {
             mime: "application/x-executable".to_owned(),
             format: BinaryFormat::Elf,
             packed: false,
+            program: false,
+            appimage: false,
         }),
         ..StaticRunResult::default()
     }
@@ -277,6 +279,8 @@ async fn pipeline_compares_download_hosts_with_the_script_source() {
             mime: "text/x-shellscript".to_owned(),
             format: BinaryFormat::Other,
             packed: false,
+            program: false,
+            appimage: false,
         }),
         script_findings: vec![ScriptFinding {
             rule: ScriptRule::DownloadExecute,

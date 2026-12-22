@@ -23,6 +23,8 @@ fn with_type(mime: &str, format: BinaryFormat) -> StaticRunResult {
             mime: mime.to_owned(),
             format,
             packed: false,
+            program: false,
+            appimage: false,
         }),
         ..StaticRunResult::default()
     }
@@ -121,6 +123,8 @@ fn verdict_rules_have_stable_identifiers() {
                     mime: "application/x-executable".to_owned(),
                     format: BinaryFormat::Elf,
                     packed: true,
+                    program: false,
+                    appimage: false,
                 }),
                 ..StaticRunResult::default()
             },

@@ -176,6 +176,11 @@ async fn talk(stream: UnixStream, request: RunRequest) -> Result<StaticRunResult
                 }
                 return Ok(*result);
             }
+            GuestMessage::DynamicResult { .. } => {
+                return Err(PipelineError::Guest(
+                    "it sent a dynamic result in a static run".to_owned(),
+                ));
+            }
             GuestMessage::Error { message } => {
                 return Err(PipelineError::Guest(
                     message

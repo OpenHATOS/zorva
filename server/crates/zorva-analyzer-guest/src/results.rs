@@ -118,6 +118,12 @@ pub struct FileTypeResult {
     pub format: BinaryFormat,
     /// The executable code looks compressed or encrypted.
     pub packed: bool,
+    /// The ELF file is a program, not a library or an object file.
+    #[serde(default)]
+    pub program: bool,
+    /// The ELF file is an `AppImage`.
+    #[serde(default)]
+    pub appimage: bool,
 }
 
 /// Executable format.

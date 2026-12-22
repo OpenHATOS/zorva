@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use goblin::elf::Elf;
-use goblin::elf::program_header::{PF_X, PT_LOAD};
+use goblin::elf::dynamic::DF_1_PIE;
+use goblin::elf::header::{ET_DYN, ET_EXEC};
+use goblin::elf::program_header::{PF_X, PT_INTERP, PT_LOAD};
 
 use super::{ToolCommand, ToolContext, truncate};
 use crate::results::{BinaryFormat, FileTypeResult};
@@ -31,7 +33,36 @@ pub fn identify(context: &mut ToolContext<'_>, sample: &Path) -> Option<FileType
         mime,
         format,
         packed,
+        program: is_program(&bytes),
+        appimage: is_appimage(&bytes),
     })
+}
+
+/// Returns `true` for an ELF file that Linux can start. `file` gives the same
+/// type for a library and for some programs.
+fn is_program(bytes: &[u8]) -> bool {
+    let Ok(header) = Elf::parse_header(bytes) else {
+        return false;
+    };
+    match header.e_type {
+        ET_EXEC => true,
+        // A file that the parser cannot read can still start, so it is a
+        // program. The dynamic run then shows its behavior.
+        ET_DYN => Elf::parse(bytes).map_or(true, |elf| {
+            elf.program_headers
+                .iter()
+                .any(|segment| segment.p_type == PT_INTERP)
+                || elf
+                    .dynamic
+                    .is_some_and(|dynamic| dynamic.info.flags_1 & DF_1_PIE != 0)
+        }),
+        _ => false,
+    }
+}
+
+/// Returns `true` for an `AppImage` of type 1 or 2.
+fn is_appimage(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF") && matches!(bytes.get(8..11), Some(b"AI\x01" | b"AI\x02"))
 }
 
 /// Returns `true` for a file that capa and FLOSS can examine.
@@ -175,6 +206,31 @@ mod tests {
             classify(&elf_with_code(b"....UPX!....")),
             (BinaryFormat::Elf, true)
         );
+    }
+
+    #[test]
+    fn a_program_is_not_a_library_or_an_object_file() {
+        let mut elf = elf_with_code(b"code");
+        assert!(is_program(&elf));
+        // ET_REL, then ET_DYN without an interpreter and without the PIE flag.
+        for kind in [1u8, 3] {
+            elf[16] = kind;
+            assert!(!is_program(&elf), "{kind}");
+        }
+        // PT_INTERP.
+        elf[64] = 3;
+        assert!(is_program(&elf));
+        assert!(is_program(&std::fs::read("/proc/self/exe").unwrap()));
+        assert!(!is_program(b"#!/bin/sh\n"));
+    }
+
+    #[test]
+    fn an_appimage_has_its_own_magic() {
+        let mut elf = elf_with_code(b"code");
+        assert!(!is_appimage(&elf));
+        elf[8..11].copy_from_slice(b"AI\x02");
+        assert!(is_appimage(&elf));
+        assert!(!is_appimage(b"12345678AI\x02"));
     }
 
     #[test]

@@ -11,10 +11,11 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
+use crate::dynamic::results::DynamicRunResult;
 use crate::init::SIGNATURES_DIR;
 use crate::protocol::{
-    AGENT_PORT, GuestMessage, HostMessage, ProtocolError, RunRequest, Stage, read_message,
-    write_message,
+    AGENT_PORT, DynamicRequest, GuestMessage, HostMessage, ProtocolError, RunRequest, Stage,
+    read_message, write_message,
 };
 use crate::results::StaticRunResult;
 use crate::tools::{SystemRunner, analyze_sample};
@@ -46,6 +47,21 @@ pub trait Analyzer: Send + 'static {
         request: &RunRequest,
         progress: &mut dyn FnMut(Stage),
     ) -> Result<StaticRunResult, String>;
+
+    /// Starts the sample of `request` and records its behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when there is no usable result. The static image
+    /// always returns an error, because it never starts a sample.
+    fn run_sample(
+        &mut self,
+        request: &DynamicRequest,
+        progress: &mut dyn FnMut(Stage),
+    ) -> Result<DynamicRunResult, String> {
+        let _ = (request, progress);
+        Err("this image does not start samples".to_owned())
+    }
 }
 
 /// Static analysis of a sample. The analyzer never starts the sample.
@@ -185,18 +201,33 @@ where
     };
     write_message(stream, &ready).await?;
 
-    let request = match read_message(stream).await? {
-        Some(HostMessage::Run { request }) => request,
+    let run = match read_message(stream).await? {
         Some(HostMessage::Shutdown) => return Ok(()),
+        Some(run @ (HostMessage::Run { .. } | HostMessage::RunDynamic { .. })) => run,
         Some(other) => return Err(unexpected(&other, "the guest waits for a run")),
         None => return Err(disconnected()),
     };
     let (sender, mut stages) = mpsc::unbounded_channel();
     let analysis = tokio::task::spawn_blocking(move || {
-        analyzer.analyze(&request, &mut |stage| {
+        let mut progress = |stage| {
             // The receiver is closed only when the session failed.
             let _ = sender.send(stage);
-        })
+        };
+        match run {
+            HostMessage::Run { request } => {
+                analyzer
+                    .analyze(&request, &mut progress)
+                    .map(|result| GuestMessage::Result {
+                        result: Box::new(result),
+                    })
+            }
+            HostMessage::RunDynamic { request } => analyzer
+                .run_sample(&request, &mut progress)
+                .map(|result| GuestMessage::DynamicResult {
+                    result: Box::new(result),
+                }),
+            HostMessage::Hello | HostMessage::Shutdown => Err("there is no run".to_owned()),
+        }
     });
     while let Some(stage) = stages.recv().await {
         write_message(stream, &GuestMessage::Progress { stage }).await?;
@@ -205,13 +236,7 @@ where
         .await
         .map_err(|error| AgentError::Analysis(format!("the analysis stopped: {error}")))?
         .map_err(AgentError::Analysis)?;
-    write_message(
-        stream,
-        &GuestMessage::Result {
-            result: Box::new(result),
-        },
-    )
-    .await?;
+    write_message(stream, &result).await?;
 
     match read_message(stream).await? {
         Some(HostMessage::Shutdown) | None => Ok(()),
@@ -223,6 +248,7 @@ fn unexpected(message: &HostMessage, state: &'static str) -> AgentError {
     let message = match message {
         HostMessage::Hello => "hello",
         HostMessage::Run { .. } => "run",
+        HostMessage::RunDynamic { .. } => "run_dynamic",
         HostMessage::Shutdown => "shutdown",
     };
     ProtocolError::UnexpectedMessage { message, state }.into()
@@ -235,6 +261,7 @@ fn disconnected() -> AgentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamic::results::SampleKind;
     use tokio::io::DuplexStream;
 
     struct FakeAnalyzer(Result<StaticRunResult, String>);
@@ -312,6 +339,72 @@ mod tests {
         );
         send(&mut host, HostMessage::Shutdown).await;
         session.await.unwrap().unwrap();
+    }
+
+    fn dynamic_message() -> HostMessage {
+        HostMessage::RunDynamic {
+            request: DynamicRequest {
+                job_id: "job-1".to_owned(),
+                sample_size: 0,
+                sample_device: PathBuf::from("/dev/null"),
+                kind: SampleKind::Elf,
+                interpreter: None,
+                time_limit_secs: 10,
+                network: None,
+            },
+        }
+    }
+
+    struct FakeDynamic;
+
+    impl Analyzer for FakeDynamic {
+        fn analyze(
+            &mut self,
+            _request: &RunRequest,
+            _progress: &mut dyn FnMut(Stage),
+        ) -> Result<StaticRunResult, String> {
+            Err("static".to_owned())
+        }
+
+        fn run_sample(
+            &mut self,
+            _request: &DynamicRequest,
+            progress: &mut dyn FnMut(Stage),
+        ) -> Result<DynamicRunResult, String> {
+            progress(Stage::Execute);
+            Ok(DynamicRunResult::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dynamic_run_reports_its_result() {
+        let (host, guest) = tokio::io::duplex(4096);
+        let session = tokio::spawn(serve(guest, FakeDynamic));
+        let mut host = BufReader::new(host);
+        send(&mut host, HostMessage::Hello).await;
+        receive(&mut host).await;
+        send(&mut host, dynamic_message()).await;
+        let stage = Stage::Execute;
+        assert_eq!(receive(&mut host).await, GuestMessage::Progress { stage });
+        assert_eq!(
+            receive(&mut host).await,
+            GuestMessage::DynamicResult {
+                result: Box::default()
+            }
+        );
+        drop(host);
+        session.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_static_image_refuses_to_start_a_sample() {
+        let (mut host, session) = start(Ok(StaticRunResult::default()));
+        send(&mut host, HostMessage::Hello).await;
+        receive(&mut host).await;
+        send(&mut host, dynamic_message()).await;
+        let message = "this image does not start samples".to_owned();
+        assert_eq!(receive(&mut host).await, GuestMessage::Error { message });
+        session.await.unwrap().unwrap_err();
     }
 
     #[tokio::test]
