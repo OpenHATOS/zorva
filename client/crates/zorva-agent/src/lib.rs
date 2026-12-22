@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backup_provider;
 pub mod browser_provider;
 pub mod checks;
+mod command_stream;
 pub mod commands;
 pub mod crypto_provider;
 pub mod desktop_provider;
@@ -1583,17 +1584,7 @@ where
         });
     }
 
-    if sync_interval > 0 {
-        let bg_state = state.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(sync_interval));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let _ = perform_sync(&bg_state).await;
-            }
-        });
-    }
+    let stream_shutdown_tx = spawn_background_sync_and_stream(&state, sync_interval);
 
     let management_state = state.clone();
     let shutdown_state = state.clone();
@@ -1613,8 +1604,29 @@ where
     let mesh_owns_teardown =
         shutdown_state.mesh.is_some() && (protection.is_none() || !config.protection_ip_filter);
     let result = serve_ipc(config, app, &shutdown_state, shutdown).await;
+    let _ = stream_shutdown_tx.send(true);
     shutdown_runtime(&shutdown_state, protection, mesh_owns_teardown).await;
     result
+}
+
+fn spawn_background_sync_and_stream(
+    state: &ServiceState,
+    sync_interval: u64,
+) -> tokio::sync::watch::Sender<bool> {
+    let (stream_shutdown_tx, stream_shutdown_rx) = tokio::sync::watch::channel(false);
+    if sync_interval > 0 {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(sync_interval));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let _ = perform_sync(&bg_state).await;
+            }
+        });
+        command_stream::spawn_background_stream(state.clone(), stream_shutdown_rx);
+    }
+    stream_shutdown_tx
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -3062,6 +3074,32 @@ async fn device_http_client(
         return Ok(state.http.clone());
     }
     let mut builder = management_http_builder(state.management_ca.as_ref());
+    if let Some(pin) = pin {
+        builder = builder
+            .no_proxy()
+            .resolve_to_addrs(&pin.host, &pin.addresses);
+    }
+    if let Some(cert) = certificate {
+        let pem = format!("{}\n{}", cert.cert_pem, state.identity_key.pkcs8_pem());
+        builder = builder.identity(Identity::from_pem(pem.as_bytes())?);
+    }
+    builder.build()
+}
+
+pub(crate) async fn device_stream_http_client(
+    state: &ServiceState,
+    certificate: Option<&ClientCertBundle>,
+) -> Result<Client, reqwest::Error> {
+    let pin = state.inner.read().await.management_pin.clone();
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(45));
+    if let Some(ca) = state.management_ca.as_ref() {
+        builder = builder.add_root_certificate(ca.clone());
+    }
     if let Some(pin) = pin {
         builder = builder
             .no_proxy()

@@ -81,6 +81,15 @@ pub struct SignedRemoteCommand {
     pub result_message: Option<String>,
     /// Last lifecycle transition timestamp.
     pub updated_at: DateTime<Utc>,
+    /// Timestamp when the server first delivered the command to the device agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<DateTime<Utc>>,
+    /// Timestamp when the device agent acknowledged accepting the command for execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<DateTime<Utc>>,
+    /// Timestamp when the command reached a terminal execution state (`succeeded`, `failed`, or `expired`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_at: Option<DateTime<Utc>>,
 }
 
 /// Administrative request to enqueue a remote command on `mdm-api`.
@@ -131,6 +140,9 @@ pub fn sign_remote_command(
         lifecycle: CommandLifecycle::Queued,
         result_message: None,
         updated_at: now,
+        delivered_at: None,
+        accepted_at: None,
+        executed_at: None,
     })
 }
 
