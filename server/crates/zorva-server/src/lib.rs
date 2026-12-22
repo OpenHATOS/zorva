@@ -24,6 +24,8 @@ mod firewall_approval;
 mod fleet;
 mod isolation;
 pub mod mesh;
+mod oidc_binding;
+mod oidc_verify;
 mod packs;
 mod protection_events;
 pub mod rbac;
@@ -214,6 +216,7 @@ pub struct AppState {
     escrow_master_key: [u8; 32],
     audit_integrity_key: [u8; 32],
     oidc: Option<OidcConfig>,
+    oidc_jwks_cache: Arc<oidc_verify::JwksCache>,
     relay_signer: Option<zorva_core::relay::RelayTicketSigner>,
     public_enroll: Option<Arc<PublicEnrollConfig>>,
     wireguard_host: Arc<dyn bootstrap_alloc::WireGuardHostBackend>,
@@ -478,6 +481,7 @@ impl AppState {
             escrow_master_key,
             audit_integrity_key,
             oidc: OidcConfig::from_env(),
+            oidc_jwks_cache: oidc_verify::JwksCache::new(),
             relay_signer: None,
             public_enroll: None,
             wireguard_host: Arc::new(bootstrap_alloc::SystemWireGuardHostBackend::default()),
@@ -539,6 +543,7 @@ impl AppState {
             escrow_master_key,
             audit_integrity_key,
             oidc: OidcConfig::from_env(),
+            oidc_jwks_cache: oidc_verify::JwksCache::new(),
             relay_signer: None,
             public_enroll: None,
             wireguard_host: Arc::new(bootstrap_alloc::SystemWireGuardHostBackend::default()),
@@ -987,10 +992,34 @@ pub fn build_router(state: AppState, cors_origins: &[String]) -> Router {
             "/api/v1/auth/passkey/register/finish",
             post(admin_auth::passkey_register_finish),
         )
+        .route(
+            "/api/v1/auth/oidc/link/start",
+            post(oidc_binding::oidc_link_start),
+        )
+        .route(
+            "/api/v1/auth/oidc/link/pending",
+            get(oidc_binding::list_pending_oidc_links),
+        )
+        .route(
+            "/api/v1/auth/oidc/link/challenge",
+            post(oidc_binding::oidc_link_challenge),
+        )
+        .route(
+            "/api/v1/auth/oidc/link/confirm",
+            post(oidc_binding::oidc_link_confirm),
+        )
+        .route(
+            "/api/v1/auth/oidc/identities",
+            get(oidc_binding::list_oidc_identities).delete(oidc_binding::unlink_oidc_identity),
+        )
         .route("/api/v1/admin/users", get(admin_auth::list_admin_users))
         .route(
             "/api/v1/admin/users/{id}/role",
             post(admin_auth::update_admin_role),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/oidc-identities",
+            post(oidc_binding::admin_bind_oidc_identity),
         )
         .route("/api/v1/admin/audit", get(admin_auth::list_admin_audit))
         .route(
@@ -9458,9 +9487,23 @@ mod tests {
     )]
     async fn oidc_login_against_mock_provider_creates_session() {
         use base64::Engine as _;
+        let key = Arc::new(crate::oidc_verify::test_support::TestEd25519OidcKey::generate("k1"));
         let seen_verifier = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let expected_nonce = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let issuer_cell = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let captured = seen_verifier.clone();
+        let nonce_for_token = expected_nonce.clone();
+        let issuer_for_token = issuer_cell.clone();
+        let key_for_token = Arc::clone(&key);
+        let key_for_jwks = Arc::clone(&key);
         let mock_app = Router::new()
+            .route(
+                "/jwks",
+                get(move || {
+                    let key_for_jwks = Arc::clone(&key_for_jwks);
+                    async move { Json(key_for_jwks.jwks()) }
+                }),
+            )
             .route(
                 "/token",
                 post(
@@ -9468,9 +9511,26 @@ mod tests {
                         std::collections::HashMap<String, String>,
                     >| {
                         let captured = captured.clone();
+                        let nonce_for_token = nonce_for_token.clone();
+                        let issuer_for_token = issuer_for_token.clone();
+                        let key_for_token = Arc::clone(&key_for_token);
                         async move {
                             *captured.lock().unwrap() = form.get("code_verifier").cloned();
-                            Json(serde_json::json!({ "access_token": "tok-123" }))
+                            let now = Utc::now().timestamp();
+                            let id_token = key_for_token.sign_jwt(&serde_json::json!({
+                                "iss": issuer_for_token.lock().unwrap().clone(),
+                                "sub": "sso-sub-1",
+                                "aud": "mdm + & client",
+                                "exp": now + 300,
+                                "iat": now,
+                                "nonce": nonce_for_token.lock().unwrap().clone(),
+                                "email": "sso-admin@example.com",
+                                "email_verified": true,
+                            }));
+                            Json(serde_json::json!({
+                                "access_token": "tok-123",
+                                "id_token": id_token
+                            }))
                         }
                     },
                 ),
@@ -9479,6 +9539,7 @@ mod tests {
                 "/userinfo",
                 get(|| async {
                     Json(serde_json::json!({
+                        "sub": "sso-sub-1",
                         "email": "sso-admin@example.com",
                         "email_verified": true,
                         "name": "SSO Admin"
@@ -9489,6 +9550,7 @@ mod tests {
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
+        *issuer_cell.lock().unwrap() = format!("http://{addr}");
         tokio::spawn(async move {
             let _ = axum::serve(listener, mock_app).await;
         });
@@ -9501,6 +9563,8 @@ mod tests {
             userinfo_url: format!("http://{addr}/userinfo"),
             redirect_uri: "https://mdm.example.com/api/v1/auth/oidc/callback?foo=1&bar=2"
                 .to_owned(),
+            issuer: Some(format!("http://{addr}")),
+            jwks_url: Some(format!("http://{addr}/jwks")),
         });
         let _ = create_test_admin_session(&state, zorva_core::AdminRole::Owner).await;
         let app = build_router(state, &[]);
@@ -9547,6 +9611,7 @@ mod tests {
         assert_eq!(params.get("scope").unwrap(), "openid email profile");
         assert_eq!(params.get("state").unwrap(), state_nonce);
         assert_eq!(params.get("code_challenge_method").unwrap(), "S256");
+        *expected_nonce.lock().unwrap() = params.get("nonce").expect("nonce param").clone();
 
         let missing_cookie = app
             .clone()
@@ -9614,10 +9679,40 @@ mod tests {
         reason = "exercises multiple provider responses through the router"
     )]
     async fn oidc_rejects_unverified_email_and_userinfo_errors() {
+        let key = Arc::new(crate::oidc_verify::test_support::TestEd25519OidcKey::generate("k1"));
+        let nonce_cell = Arc::new(std::sync::Mutex::new(String::new()));
+        let issuer_cell = Arc::new(std::sync::Mutex::new(String::new()));
+        let k_jwks = Arc::clone(&key);
+        let k_tok = Arc::clone(&key);
+        let n_tok = Arc::clone(&nonce_cell);
+        let i_tok = Arc::clone(&issuer_cell);
         let mock = Router::new()
             .route(
+                "/jwks",
+                get(move || {
+                    let k_jwks = Arc::clone(&k_jwks);
+                    async move { Json(k_jwks.jwks()) }
+                }),
+            )
+            .route(
                 "/token",
-                post(|| async { Json(serde_json::json!({"access_token":"test"})) }),
+                post(move || {
+                    let k_tok = Arc::clone(&k_tok);
+                    let n_tok = Arc::clone(&n_tok);
+                    let i_tok = Arc::clone(&i_tok);
+                    async move {
+                        let now = Utc::now().timestamp();
+                        let id_token = k_tok.sign_jwt(&serde_json::json!({
+                            "iss": i_tok.lock().unwrap().clone(),
+                            "sub": "sub-owner",
+                            "aud": "client",
+                            "exp": now + 300,
+                            "iat": now,
+                            "nonce": n_tok.lock().unwrap().clone(),
+                        }));
+                        Json(serde_json::json!({"access_token":"test","id_token":id_token}))
+                    }
+                }),
             )
             .route(
                 "/token-redirect",
@@ -9630,23 +9725,23 @@ mod tests {
             .route(
                 "/valid",
                 get(|| async {
-                    Json(serde_json::json!({"email":"owner@example.test","email_verified":true}))
+                    Json(serde_json::json!({"sub":"sub-owner","email":"owner@example.test","email_verified":true}))
                 }),
             )
             .route("/large", get(|| async { "x".repeat(1024 * 1024 + 1) }))
             .route(
                 "/false",
                 get(|| async {
-                    Json(serde_json::json!({"email":"owner@example.test","email_verified":false}))
+                    Json(serde_json::json!({"sub":"sub-owner","email":"owner@example.test","email_verified":false}))
                 }),
             )
             .route(
                 "/missing",
-                get(|| async { Json(serde_json::json!({"email":"owner@example.test"})) }),
+                get(|| async { Json(serde_json::json!({"sub":"sub-owner","email":"owner@example.test"})) }),
             )
             .route(
                 "/empty",
-                get(|| async { Json(serde_json::json!({"email":"  ","email_verified":true})) }),
+                get(|| async { Json(serde_json::json!({"sub":"sub-owner","email":"  ","email_verified":true})) }),
             )
             .route(
                 "/error",
@@ -9654,13 +9749,14 @@ mod tests {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(
-                            serde_json::json!({"email":"owner@example.test","email_verified":true}),
+                            serde_json::json!({"sub":"sub-owner","email":"owner@example.test","email_verified":true}),
                         ),
                     )
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        *issuer_cell.lock().unwrap() = format!("http://{addr}");
         tokio::spawn(async move {
             let _ = axum::serve(listener, mock).await;
         });
@@ -9694,6 +9790,8 @@ mod tests {
                     }
                 ),
                 redirect_uri: "https://example.test/callback".into(),
+                issuer: Some(format!("http://{addr}")),
+                jwks_url: Some(format!("http://{addr}/jwks")),
             });
             if endpoint == "false" {
                 let DeviceStore::Memory(mem) = &state.store else {
@@ -9739,6 +9837,13 @@ mod tests {
                 .unwrap();
             let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let nonce = payload["state"].as_str().unwrap();
+            let auth_url = reqwest::Url::parse(payload["authorize_url"].as_str().unwrap()).unwrap();
+            let id_nonce = auth_url
+                .query_pairs()
+                .find(|(k, _)| k == "nonce")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            *nonce_cell.lock().unwrap() = id_nonce;
             let response = app
                 .oneshot(
                     Request::builder()
@@ -9775,6 +9880,8 @@ mod tests {
             token_url: "https://example.test/token".into(),
             userinfo_url: "https://example.test/userinfo".into(),
             redirect_uri: "https://example.test/callback".into(),
+            issuer: None,
+            jwks_url: None,
         });
         let response = build_router(state, &[])
             .oneshot(
@@ -9797,6 +9904,8 @@ mod tests {
             token_url: "https://identity.example.test/token".into(),
             userinfo_url: "https://identity.example.test/userinfo".into(),
             redirect_uri: "https://console.example.test/api/v1/auth/oidc/callback".into(),
+            issuer: Some("https://identity.example.test".into()),
+            jwks_url: Some("https://identity.example.test/jwks".into()),
         };
         for index in 0..4 {
             let mut config = valid.clone();
@@ -9849,22 +9958,58 @@ mod tests {
     )]
     async fn postgres_oidc_state_is_single_use_and_expires() {
         let email = format!("{}@example.test", Uuid::new_v4());
+        let sub = format!("sub-{}", Uuid::new_v4());
+        let key = Arc::new(crate::oidc_verify::test_support::TestEd25519OidcKey::generate("pg-k1"));
+        let nonce_cell = Arc::new(std::sync::Mutex::new(String::new()));
+        let issuer_cell = Arc::new(std::sync::Mutex::new(String::new()));
+        let k_jwks = Arc::clone(&key);
+        let k_tok = Arc::clone(&key);
+        let n_tok = Arc::clone(&nonce_cell);
+        let i_tok = Arc::clone(&issuer_cell);
+        let sub_tok = sub.clone();
+        let sub_ui = sub.clone();
         let mock_app = Router::new()
             .route(
+                "/jwks",
+                get(move || {
+                    let k_jwks = Arc::clone(&k_jwks);
+                    async move { Json(k_jwks.jwks()) }
+                }),
+            )
+            .route(
                 "/token",
-                post(|| async { Json(serde_json::json!({"access_token":"test"})) }),
+                post(move || {
+                    let k_tok = Arc::clone(&k_tok);
+                    let n_tok = Arc::clone(&n_tok);
+                    let i_tok = Arc::clone(&i_tok);
+                    let sub_tok = sub_tok.clone();
+                    async move {
+                        let now = Utc::now().timestamp();
+                        let id_token = k_tok.sign_jwt(&serde_json::json!({
+                            "iss": i_tok.lock().unwrap().clone(),
+                            "sub": sub_tok,
+                            "aud": "test",
+                            "exp": now + 300,
+                            "iat": now,
+                            "nonce": n_tok.lock().unwrap().clone(),
+                        }));
+                        Json(serde_json::json!({"access_token":"test","id_token":id_token}))
+                    }
+                }),
             )
             .route(
                 "/userinfo",
                 get(move || {
                     let email = email.clone();
+                    let sub_ui = sub_ui.clone();
                     async move {
-                        Json(serde_json::json!({"email":email,"email_verified":true,"name":"Test"}))
+                        Json(serde_json::json!({"sub":sub_ui,"email":email,"email_verified":true,"name":"Test"}))
                     }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        *issuer_cell.lock().unwrap() = format!("http://{addr}");
         let mock_task = tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
         let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("test database URL");
         let mut state = AppState::connect_postgres(&url, None, None, None)
@@ -9878,6 +10023,8 @@ mod tests {
             token_url: format!("http://{addr}/token"),
             userinfo_url: format!("http://{addr}/userinfo"),
             redirect_uri: "https://example.test/callback".into(),
+            issuer: Some(format!("http://{addr}")),
+            jwks_url: Some(format!("http://{addr}/jwks")),
         });
         let app = build_router(state.clone(), &[]);
         let start = app
@@ -9896,6 +10043,12 @@ mod tests {
             .unwrap();
         let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let nonce = data["state"].as_str().unwrap();
+        let auth_url = reqwest::Url::parse(data["authorize_url"].as_str().unwrap()).unwrap();
+        *nonce_cell.lock().unwrap() = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "nonce")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
         let callback = |nonce: &str| {
             Request::builder()
                 .uri(format!(

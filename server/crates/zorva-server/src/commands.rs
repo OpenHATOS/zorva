@@ -1103,6 +1103,7 @@ mod tests {
                     challenge_b64,
                     user_id: Some(admin_id),
                     expires_at: Utc::now() + ChronoDuration::minutes(5),
+                    binding_link_id: None,
                 },
             );
         }

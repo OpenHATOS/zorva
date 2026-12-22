@@ -630,6 +630,48 @@ from `MDM_ESCROW_MASTER_KEY`). Call `GET /api/v1/admin/audit/verify` as a
 `global_admin` or `owner` to verify the active tenant's audit chain and detect
 modified, deleted, or reordered records.
 
+### OIDC ID-token verification and account linking
+
+When OIDC sign-in is enabled (`MDM_OIDC_CLIENT_ID`, `MDM_OIDC_CLIENT_SECRET`,
+`MDM_OIDC_AUTH_URL`, `MDM_OIDC_TOKEN_URL`, `MDM_OIDC_USERINFO_URL`, and
+`MDM_OIDC_REDIRECT_URI`), configure `MDM_OIDC_ISSUER` to match the provider's
+exact `iss` claim and optionally set `MDM_OIDC_JWKS_URL` (otherwise the server
+discovers `jwks_uri` from `{issuer}/.well-known/openid-configuration`).
+
+On every callback, the server verifies the ID-token signature (`RS256`, `ES256`,
+`ES384`, or `EdDSA` against the provider JWKS, refreshing on key rotation),
+exact `iss`, `aud`, `azp`, `exp`, bounded `iat` (10-minute maximum age),
+single-use `nonce`, and that the UserInfo `sub` matches the ID-token `sub`.
+
+Existing administrator accounts are never auto-linked by email address. To link
+an existing account across the `SameSite=Strict` admin session cookie boundary:
+
+1. Start linking from an authenticated session with `POST /api/v1/auth/oidc/link/start`
+   (with `X-CSRF-Token`) and complete the provider redirect.
+2. The callback records a short-lived pending link without saving the binding or
+   issuing a new session.
+3. On the same-origin console session, inspect `GET /api/v1/auth/oidc/link/pending`,
+   request a link-bound sign-in-key challenge with `POST /api/v1/auth/oidc/link/challenge`,
+   and confirm with `POST /api/v1/auth/oidc/link/confirm` using the fresh sign-in-key
+   assertion.
+4. Manage linked identities with `GET` and `DELETE /api/v1/auth/oidc/identities`.
+   Removing a binding requires at least one registered sign-in key so account
+   recovery stays available.
+
+Before upgrading a server that already has OIDC-only accounts without sign-in
+keys, identify those accounts in PostgreSQL:
+
+```sql
+SELECT u.id, u.email, u.role
+FROM admin_users u
+LEFT JOIN admin_passkeys p ON p.user_id = u.id
+WHERE p.credential_id IS NULL;
+```
+
+Ask each listed operator to register a sign-in key before upgrading, or after
+upgrade have a `global_admin` or `owner` explicitly bind their verified
+`(issuer, subject)` with `POST /api/v1/admin/users/{id}/oidc-identities`.
+
 ### Register a mesh node
 
 To enable the agent’s mesh, set `ZORVA_MESH_ENDPOINT` in the systemd

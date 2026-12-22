@@ -101,7 +101,10 @@ pub fn classify_admin_action(method: &Method, path: &str) -> Option<ActionGroup>
 
 fn classify_read_action(tail: &[&str]) -> Option<ActionGroup> {
     match tail {
-        ["auth", "me"] | ["tenants"] => Some(ActionGroup::SelfService),
+        ["auth", "me"]
+        | ["auth", "oidc", "link", "pending"]
+        | ["auth", "oidc", "identities"]
+        | ["tenants"] => Some(ActionGroup::SelfService),
         ["admin", "users"] | ["audit", "sinks"] | ["alerts", "channels"] | ["enrollment-codes"] => {
             Some(ActionGroup::ManageEnrollmentUsersMeshDestinations)
         }
@@ -145,10 +148,14 @@ fn classify_write_action(method: &Method, tail: &[&str]) -> Option<ActionGroup> 
     match tail {
         ["auth", "logout"]
         | ["auth", "passkey", "register", "start" | "finish"]
+        | ["auth", "oidc", "link", "start" | "challenge" | "confirm"]
         | ["tenants", "select"]
         | ["telemetry", "browser"]
             if *method == Method::POST =>
         {
+            Some(ActionGroup::SelfService)
+        }
+        ["auth", "oidc", "identities"] if *method == Method::DELETE => {
             Some(ActionGroup::SelfService)
         }
         ["devices", _, "logs", "search"] if *method == Method::POST => {
@@ -197,7 +204,7 @@ fn classify_write_action(method: &Method, tail: &[&str]) -> Option<ActionGroup> 
         }
         ["tenants" | "enrollment-codes"]
         | ["tenants", _, "members"]
-        | ["admin", "users", _, "role"]
+        | ["admin", "users", _, "role" | "oidc-identities"]
         | ["audit", "sinks"]
         | ["admin", "deep-scan", "services", "codes"]
         | ["admin", "deep-scan", "services", _, "revoke"]
