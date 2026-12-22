@@ -12,9 +12,10 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use nix::sys::termios::{FlushArg, tcflush};
 use reqwest::Url;
 use sha2::{Digest as _, Sha256};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout, timeout_at};
 use zorva_core::deep_scan::{ScriptDownload, Sha256Hex, UnknownScriptAction, Verdict};
 use zorva_ipc::LocalServiceClient;
 use zorva_ipc::scripts::{ScriptAnswer, ScriptList, ScriptSubmission};
@@ -52,12 +53,15 @@ fn show(text: &str) {
     eprintln!("{}", printable(text));
 }
 
-/// Removes characters that can change the terminal or the order of the text.
+/// Removes characters that can change the terminal, the order of the text or the lines.
 fn printable(text: &str) -> String {
     text.chars()
         .map(|c| match c {
-            '\n' => '\n',
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' => '?',
+            '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => '?',
             c if c.is_control() => '?',
             c => c,
         })
@@ -86,7 +90,17 @@ pub(crate) async fn run(client: &LocalServiceClient, args: RunScriptArgs) -> Res
         size(content.len())
     ));
 
-    let facts = examine(client, &args, &content, &sha256).await;
+    let mut facts = examine(client, &args, &content, &sha256).await;
+    let good = facts.list == ScriptList::Allow || facts.verdict == Some(Verdict::Clean);
+    if good && !is_default_interpreter(&interpreter, &content) {
+        show(&format!(
+            "The good result is for the interpreter that the script selects. It does not apply to {}.",
+            interpreter.join(" ")
+        ));
+        show_findings(&content);
+        facts.list = ScriptList::None;
+        facts.verdict = None;
+    }
     let refuse = |reason: &str| {
         show(&format!("Blocked: {reason}. The script did not start."));
         Ok(NOT_STARTED)
@@ -111,6 +125,25 @@ pub(crate) async fn run(client: &LocalServiceClient, args: RunScriptArgs) -> Res
             Ok(NOT_STARTED)
         }
     }
+}
+
+/// Tells if the analysis starts the script with the same interpreter. The analysis does not
+/// know the option of the user, because its result is for the complete organization.
+fn is_default_interpreter(selected: &[String], content: &[u8]) -> bool {
+    let Ok(default) = interpreter::select(None, content) else {
+        return false;
+    };
+    // An option such as `-n` in the first line changes what the script does.
+    let has_option = match default.as_slice() {
+        [_] => false,
+        [_, name] => name.contains(char::is_whitespace) || interpreter::program(&default) != name,
+        _ => true,
+    };
+    let name = |argv: &[String]| {
+        let program = interpreter::program(argv);
+        program.rsplit('/').next().unwrap_or(program).to_owned()
+    };
+    selected == default || !has_option && name(selected) == name(&default)
 }
 
 /// Reads the lists, gets a verdict if the policy permits it, and shows the results.
@@ -177,17 +210,16 @@ async fn analyse(
         sha256: sha256.clone(),
         content_b64: STANDARD.encode(content),
         source_url: Some(args.url.clone()),
-        interpreter: args.shell.clone(),
     };
     let end = Instant::now() + wait;
-    let mut answer = match client.submit_script(&submission).await {
-        Ok(ScriptAnswer::NotSent { reason }) => {
+    let mut answer = match timeout_at(end, client.submit_script(&submission)).await {
+        Ok(Ok(ScriptAnswer::NotSent { reason })) => {
             show(&format!("The analysis is not possible: {reason}."));
             return None;
         }
-        Ok(answer) => answer,
+        Ok(Ok(answer)) => answer,
         // The agent continues after a time limit of the connection.
-        Err(_) => ScriptAnswer::Waiting,
+        Ok(Err(_)) | Err(_) => ScriptAnswer::Waiting,
     };
     loop {
         if let ScriptAnswer::Verdict { verdict, downloads } = answer {
@@ -200,10 +232,11 @@ async fn analyse(
             return None;
         }
         tokio::time::sleep(POLL.min(end - now)).await;
-        answer = client
-            .script_verdict(sha256.clone())
-            .await
-            .unwrap_or(ScriptAnswer::Waiting);
+        // The last question is at the end of the wait, so it has its own short limit.
+        answer = match timeout(POLL, client.script_verdict(sha256.clone())).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => ScriptAnswer::Waiting,
+        };
     }
 }
 
@@ -266,6 +299,8 @@ fn ask(interpreter: &str) -> std::io::Result<bool> {
         .write(true)
         .open("/dev/tty")?;
     let question = printable(&format!("Start the script now with {interpreter}? [y/N] "));
+    // Text from before the question is not an answer to it.
+    tcflush(&terminal, FlushArg::TCIFLUSH)?;
     terminal.write_all(question.as_bytes())?;
     let mut answer = String::new();
     BufReader::new(terminal).read_line(&mut answer)?;
@@ -320,6 +355,28 @@ mod tests {
             file_name(&format!("https://a/{}", "a".repeat(99)).parse().unwrap()).len(),
             64
         );
+    }
+
+    #[test]
+    fn a_result_is_only_for_the_interpreter_of_the_script() {
+        for (script, selected, expected) in [
+            ("#!/bin/bash\n", "bash", true),
+            ("#!/usr/bin/env bash\n", "/usr/bin/bash", true),
+            ("echo", "sh", true),
+            ("echo", "bash", false),
+            ("#!/bin/true\n", "sh", false),
+            // The analysis only reads this script. It does not start it.
+            ("#!/bin/bash -n\n", "bash", false),
+            ("#!/usr/bin/env -S bash -n\n", "bash", false),
+            ("#!/usr/bin/env bash -n\n", "bash", false),
+        ] {
+            let script = script.as_bytes();
+            let found = is_default_interpreter(&[selected.to_owned()], script);
+            assert_eq!(found, expected, "{script:?} {selected}");
+            // Without the option, both use the first line.
+            let default = interpreter::select(None, script).unwrap();
+            assert!(is_default_interpreter(&default, script));
+        }
     }
 
     #[test]

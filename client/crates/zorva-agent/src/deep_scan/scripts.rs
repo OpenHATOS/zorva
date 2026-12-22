@@ -3,13 +3,18 @@
 //! The command line runs with the account of the user. Only the agent has the device
 //! certificate and the lists, so it checks and sends the script. It never starts a script.
 
-use axum::extract::{DefaultBodyLimit, State};
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, FromRequest as _, Request, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::{Mutex, Semaphore};
+use tower_http::timeout::TimeoutLayer;
 use zorva_core::deep_scan::{ListKind, Sha256Hex, SubmissionSource, VerdictResponse};
 use zorva_ipc::scripts::{
     MAX_SCRIPT_BYTES, ScriptAnswer, ScriptCheck, ScriptList, ScriptQuery, ScriptSubmission,
@@ -26,14 +31,40 @@ const MAX_SCRIPTS_PER_HOUR: u32 = 20;
 const MAX_BODY_BYTES: usize = MAX_SCRIPT_BYTES / 3 * 4 + 64 * 1024;
 const NOT_PERMITTED: &str = "the policy of this computer does not permit the upload of scripts";
 
-type Refusal = (StatusCode, String);
+/// Largest number of scripts in the memory of the agent. Each user can send scripts.
+const MAX_SCRIPTS_IN_MEMORY: usize = 4;
+/// Longest time for one request, as for the other local routes.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Limits for all users of the computer together.
+#[derive(Debug)]
+pub(crate) struct Limits {
+    memory: Arc<Semaphore>,
+    /// One submission at a time, so that each one sees the count of the others.
+    submission: Mutex<()>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            memory: Arc::new(Semaphore::new(MAX_SCRIPTS_IN_MEMORY)),
+            submission: Mutex::new(()),
+        }
+    }
+}
 
 pub(crate) fn routes() -> Router<ServiceState> {
     Router::new()
+        .route(
+            "/v1/scripts/submit",
+            post(submit).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
         .route("/v1/scripts/check", post(check))
-        .route("/v1/scripts/submit", post(submit))
         .route("/v1/scripts/verdict", post(verdict))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ))
 }
 
 async fn check(
@@ -76,8 +107,19 @@ async fn check(
 
 async fn submit(
     State(state): State<ServiceState>,
-    Json(submission): Json<ScriptSubmission>,
-) -> Result<Json<ScriptAnswer>, Refusal> {
+    request: Request,
+) -> Result<Json<ScriptAnswer>, Response> {
+    // Wait here before the agent reads the script into its memory.
+    let permit = state
+        .script_limits
+        .memory
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()))?;
+    let Json(submission) = Json::<ScriptSubmission>::from_request(request, &state)
+        .await
+        .map_err(IntoResponse::into_response)?;
     let content = STANDARD
         .decode(&submission.content_b64)
         .map_err(|_| refuse(StatusCode::BAD_REQUEST, "the script is not valid Base64"))?;
@@ -96,19 +138,19 @@ async fn submit(
     let script = Script {
         content,
         source_url: submission.source_url.as_deref().and_then(public_url),
-        interpreter: submission.interpreter,
     };
     // The upload continues when the user stops the command, so that the records are complete.
-    tokio::spawn(
-        async move { submit_script(&state, &submission.sha256, &script, Utc::now()).await },
-    )
+    tokio::spawn(async move {
+        let _permit = permit;
+        submit_script(&state, &submission.sha256, &script).await
+    })
     .await
     .map(Json)
     .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()))
 }
 
-fn refuse(status: StatusCode, reason: &str) -> Refusal {
-    (status, reason.to_owned())
+fn refuse(status: StatusCode, reason: &str) -> Response {
+    (status, reason.to_owned()).into_response()
 }
 
 /// Removes the parts of an address that can contain secrets.
@@ -130,12 +172,9 @@ fn not_sent(reason: impl Into<String>) -> ScriptAnswer {
     }
 }
 
-async fn submit_script(
-    state: &ServiceState,
-    sha256: &Sha256Hex,
-    script: &Script,
-    now: DateTime<Utc>,
-) -> ScriptAnswer {
+async fn submit_script(state: &ServiceState, sha256: &Sha256Hex, script: &Script) -> ScriptAnswer {
+    let _one = state.script_limits.submission.lock().await;
+    let now = Utc::now();
     let link = link(state).await.filter(|link| link.policy.upload_scripts);
     let (Some(link), Some(protection)) = (link, &state.protection) else {
         return not_sent(NOT_PERMITTED);

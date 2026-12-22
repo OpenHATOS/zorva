@@ -51,8 +51,6 @@ pub struct ScriptSubmission {
     pub content_b64: String,
     /// Address of the script. The agent removes the parts that can contain secrets.
     pub source_url: Option<String>,
-    /// Interpreter that the user selected. Without it, the first line of the script decides.
-    pub interpreter: Option<String>,
 }
 
 /// State of the analysis of a script.

@@ -36,7 +36,7 @@ pub(super) struct Seen {
     pub(super) recipients: Vec<String>,
     /// Answers for the next submissions. Without one, the mock acts like the server.
     pub(super) answers: VecDeque<(StatusCode, Value)>,
-    put_status: Option<StatusCode>,
+    pub(super) put_status: Option<StatusCode>,
     /// The policy that becomes active while the server handles a submission.
     pub(super) policy_after_submission: Option<NewPolicy>,
     /// Answer for a verdict request. Without one, the server has no verdict.

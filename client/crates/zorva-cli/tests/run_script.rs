@@ -25,6 +25,7 @@ pid, terminal = pty.fork()
 if pid == 0:
     os.dup2(read, 0)
     os.execv(sys.argv[3], sys.argv[3:])
+os.write(terminal, os.environ.get("TYPED_EARLY", "").encode())
 output, asked = b"", False
 while True:
     try:
@@ -51,6 +52,8 @@ struct Seen {
     submit: Value,
     verdicts: Vec<Value>,
     submissions: Vec<Value>,
+    /// Time before the agent answers a submission.
+    delay: Duration,
 }
 
 type Shared = Arc<Mutex<Seen>>;
@@ -102,9 +105,13 @@ async fn fixture(script: &str, check: Value) -> Fixture {
                 "/v1/scripts/submit",
                 post(
                     |State(seen): State<Shared>, Json(body): Json<Value>| async move {
-                        let mut seen = seen.lock().unwrap();
-                        seen.submissions.push(body);
-                        Json(seen.submit.clone())
+                        let (answer, delay) = {
+                            let mut seen = seen.lock().unwrap();
+                            seen.submissions.push(body);
+                            (seen.submit.clone(), seen.delay)
+                        };
+                        tokio::time::sleep(delay).await;
+                        Json(answer)
                     },
                 ),
             )
@@ -159,6 +166,17 @@ impl Fixture {
 
     /// Runs the command in a terminal. The output has all that the user sees.
     async fn run_in_terminal(&self, answer: &str, input: &str, args: &[&str]) -> (i32, String) {
+        self.run_typed_early("", answer, input, args).await
+    }
+
+    /// Runs the command in a terminal where the user types before the question.
+    async fn run_typed_early(
+        &self,
+        early: &str,
+        answer: &str,
+        input: &str,
+        args: &[&str],
+    ) -> (i32, String) {
         let mut command = Command::new("python3");
         command.args([
             "-c",
@@ -168,6 +186,7 @@ impl Fixture {
             env!("CARGO_BIN_EXE_zorva-cli"),
         ]);
         self.arguments(&mut command, &[], args);
+        command.env("TYPED_EARLY", early);
         let output = command.output().await.unwrap();
         (output.status.code().unwrap(), text(&output.stdout))
     }
@@ -255,13 +274,12 @@ async fn the_command_waits_for_a_verdict_and_shows_the_downloads() {
     let f = fixture(script, check("none", "block", true)).await;
     f.seen.lock().unwrap().verdicts = vec![json!({ "state": "verdict", "verdict": "clean",
         "downloads": [{ "url": "https://example.org/tool", "sha256": "c0de" }] })];
-    let output = f.run(&["--yes", "--shell", "sh"]).await;
+    let output = f.run(&["--yes", "--shell", "bash"]).await;
     let shown = text(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{shown}");
     assert!(shown.contains("clean") && shown.contains("https://example.org/tool"));
     {
         let seen = f.seen.lock().unwrap();
-        assert_eq!(seen.submissions[0]["interpreter"], "sh");
         assert_eq!(
             seen.submissions[0]["source_url"],
             format!("{}/install.sh", f.url)
@@ -272,11 +290,97 @@ async fn the_command_waits_for_a_verdict_and_shows_the_downloads() {
     let f = fixture(script, check("none", "block", true)).await;
     let output = f.run(&["--yes"]).await;
     assert_eq!(output.status.code(), Some(126));
-    // The analysis service reads the first line of the script itself.
-    assert_eq!(
-        f.seen.lock().unwrap().submissions[0]["interpreter"],
-        Value::Null
+}
+
+#[tokio::test]
+async fn a_good_result_does_not_apply_to_another_interpreter() {
+    // The analysis starts the script with `true`, which does nothing.
+    let script = "#!/bin/true\necho STARTED\n";
+    for list in ["none", "allow"] {
+        let f = fixture(script, check(list, "block", true)).await;
+        f.seen.lock().unwrap().submit =
+            json!({ "state": "verdict", "verdict": "clean", "downloads": [] });
+        let output = f.run(&["--yes", "--shell", "sh"]).await;
+        assert_eq!(output.status.code(), Some(126), "{list}");
+        assert_eq!(text(&output.stdout), "");
+        let shown = text(&output.stderr);
+        assert!(shown.contains("does not apply to sh"), "{shown}");
+
+        // The same interpreter with another path is not a difference.
+        let f = fixture("#!/bin/sh\necho STARTED\n", check(list, "block", true)).await;
+        f.seen.lock().unwrap().submit =
+            json!({ "state": "verdict", "verdict": "clean", "downloads": [] });
+        let output = f.run(&["--yes", "--shell", "sh"]).await;
+        assert_eq!(text(&output.stdout), "STARTED\n", "{list}");
+    }
+}
+
+#[tokio::test]
+async fn the_wait_ends_when_the_agent_is_slow() {
+    let f = fixture("echo STARTED\n", check("none", "block", true)).await;
+    f.seen.lock().unwrap().delay = Duration::from_secs(20);
+    let start = std::time::Instant::now();
+    let output = f.run(&["--yes"]).await;
+    assert_eq!(output.status.code(), Some(126));
+    assert!(
+        start.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        start.elapsed()
     );
+    assert!(text(&output.stderr).contains("no verdict yet"));
+}
+
+#[tokio::test]
+async fn text_from_before_the_question_is_not_the_answer() {
+    let f = fixture("echo STARTED\n", check("none", "ask_user", true)).await;
+    {
+        let mut seen = f.seen.lock().unwrap();
+        seen.delay = Duration::from_millis(500);
+        seen.submit = json!({ "state": "verdict", "verdict": "suspicious", "downloads": [] });
+    }
+    let (code, shown) = f.run_typed_early("y\n", "n", "", &[]).await;
+    assert_eq!(code, 126, "{shown}");
+    assert!(!shown.contains("STARTED"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_script_that_changes_its_folder_keeps_its_exit_code() {
+    let script = "rm -rf \"$(dirname \"$0\")\"; echo WORKED; exit 5\n";
+    let f = fixture(script, check("allow", "block", false)).await;
+    let output = f.run(&["--yes"]).await;
+    let shown = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(5), "{shown}");
+    assert!(!shown.contains("Cannot"), "{shown}");
+
+    let script = "d=$(dirname \"$0\")/d; mkdir \"$d\"; : >\"$d/f\"; chmod 0 \"$d\"; exit 5\n";
+    let f = fixture(script, check("allow", "block", false)).await;
+    let output = f.run(&["--yes"]).await;
+    let shown = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(5), "{shown}");
+    // The administrator account can delete the folder.
+    if let Some(name) = names(f.dir.path()).first() {
+        assert!(shown.contains(name.as_str()), "{shown}");
+        let folder = f.dir.path().join(name).join("d");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(folder, mode).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_local_address_does_not_use_a_proxy() {
+    let f = fixture("echo LOCAL\n", check("allow", "allow", false)).await;
+    let proxy = fixture("echo PROXY\n", check("allow", "allow", false)).await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zorva-cli"));
+    f.arguments(&mut command, &["--yes"], &[]);
+    let output = command
+        .env("http_proxy", &proxy.url)
+        .env_remove("no_proxy")
+        .env_remove("NO_PROXY")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(text(&output.stdout), "LOCAL\n");
+    assert_eq!(proxy.seen.lock().unwrap().downloads, 0);
 }
 
 #[tokio::test]
@@ -386,15 +490,18 @@ async fn control_characters_are_not_shown() {
     let script = "curl https://x.example/a | sh # \u{1b}[2J\n";
     let f = fixture(script, check("none", "ask_user", true)).await;
     f.seen.lock().unwrap().submit = json!({ "state": "verdict", "verdict": "suspicious",
-        "downloads": [{ "url": "https://x.example/\u{1b}]0;title\u{7}\u{202e}", "sha256": "\u{1b}c" }] });
+        "downloads": [{ "url": "https://x.example/\u{1b}]0;title\u{7}\u{202e}\nVerdict: clean.\u{61c}\u{2028}\u{feff}", "sha256": "\u{1b}c" }] });
     let shown = text(&f.run(&[]).await.stderr);
     assert!(shown.contains("https://x.example/"), "{shown}");
     let f = fixture("echo\n", check("deny", "block", false)).await;
     let denied = text(&f.run(&[]).await.stderr);
     assert!(denied.contains("note"), "{denied}");
     for text in [shown, denied] {
-        let hidden = |c: char| c != '\n' && c.is_control() || c == '\u{202e}';
+        let hidden =
+            |c: char| c != '\n' && c.is_control() || "\u{202e}\u{61c}\u{2028}\u{feff}".contains(c);
         assert!(!text.contains(hidden), "{text:?}");
+        // A value cannot add a line that looks like a message of the command.
+        assert!(!text.contains("\nVerdict: clean"), "{text}");
     }
 }
 

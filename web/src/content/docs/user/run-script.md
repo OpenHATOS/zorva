@@ -41,7 +41,9 @@ Start the script now with sh? [y/N]
 ```
 
 You can use the command on a computer that is not enrolled, and also without a
-Zorva server. The command then uses the local lists and the local rules.
+Zorva server. The command then uses the local lists and the local rules. The
+Zorva agent (`zorvad`) reads the lists. If the agent does not run, the command
+tells you this, reads no list and asks you.
 
 ## Results
 
@@ -61,12 +63,13 @@ when the verdict is `clean`.
 
 | Option | Effect |
 |---|---|
-| `--shell bash` | Starts the script with this interpreter. Without the option, the first line of the script decides. If it has no such line, the command uses `sh`. |
+| `--shell bash` | Starts the script with this interpreter. Without the option, the first line of the script decides. If it has no such line, the command uses `sh`. An allow list entry or the verdict `clean` applies only to the interpreter that the script selects. With a different one, the script has no verdict. |
 | `--yes` | Does not ask you when the script is on an allow list or has the verdict `clean`. |
 | `-- <arguments>` | Gives the arguments after `--` to the script. |
 
 The exit code is the exit code of the script. It is 126 if the script did not
-start, and 1 if the download failed.
+start, and 1 if the download failed. A script can also give these numbers
+itself.
 
 If you use the command without a terminal, for example in a scheduled task,
 nobody can answer the question. The script then starts only with `--yes` and a

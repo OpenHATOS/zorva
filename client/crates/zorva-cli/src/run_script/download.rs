@@ -43,7 +43,14 @@ fn client(url: &Url) -> Result<Client, String> {
     let first = url.clone();
     let settings = || -> ClientBuilder {
         let first = first.clone();
-        Client::builder()
+        let builder = Client::builder();
+        // HTTP is permitted only because the data does not leave this computer.
+        let builder = if first.scheme() == "http" {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        builder
             .use_rustls_tls()
             .connect_timeout(READ_TIMEOUT)
             .read_timeout(READ_TIMEOUT)

@@ -56,8 +56,9 @@ pub fn command(request: &DynamicRequest, path: &Path) -> Result<SampleCommand, S
 /// Finds the interpreter in the job, then in the first line, as `zorva-cli run-script`.
 fn interpreter(from_job: Option<&str>, path: &Path) -> Result<Vec<String>, String> {
     let mut start = Vec::new();
+    // `select` counts the bytes after `#!`.
     std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_FIRST_LINE as u64).read_to_end(&mut start))
+        .and_then(|file| file.take(MAX_FIRST_LINE as u64 + 2).read_to_end(&mut start))
         .map_err(|error| format!("cannot read the sample: {error}"))?;
     let argv = select(from_job, &start)?;
     let program = program(&argv);
@@ -175,5 +176,16 @@ mod tests {
             argv(SampleKind::Script, None, &option.0).unwrap(),
             ["/bin/bash", "-e", &path]
         );
+    }
+
+    /// `zorva-cli run-script` has the complete script in memory. Both must use the same program.
+    #[test]
+    fn a_long_first_line_gives_the_same_interpreter_as_the_command_line() {
+        for length in 250..262 {
+            let line = format!("#!/bin/sh {}", "x".repeat(length - 10));
+            let script = Script::new(&format!("{line}\necho\n"));
+            let expected = select(None, line.as_bytes()).unwrap();
+            assert_eq!(interpreter(None, &script.0).unwrap(), expected, "{length}");
+        }
     }
 }

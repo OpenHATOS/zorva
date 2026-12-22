@@ -31,7 +31,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["signal"] }
+nix = { workspace = true, features = ["signal", "term"] }
 
 [dev-dependencies]
 axum.workspace = true

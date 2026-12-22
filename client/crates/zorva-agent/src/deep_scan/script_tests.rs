@@ -1,6 +1,11 @@
 //! Tests of the routes for `zorva-cli run-script`, with the mock server of the queue tests.
 
-use axum::body::Body;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
+use axum::body::{Body, Bytes, HttpBody};
 use axum::http::{Request, StatusCode};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -27,8 +32,7 @@ fn scripts_on() -> DeepScanPolicy {
 
 fn submission(content: &[u8]) -> Value {
     json!({ "sha256": hash(content), "content_b64": STANDARD.encode(content),
-        "source_url": "https://user:secret@example.org/install.sh?token=abc#part",
-        "interpreter": "bash" })
+        "source_url": "https://user:secret@example.org/install.sh?token=abc#part" })
 }
 
 impl Fixture {
@@ -120,7 +124,7 @@ async fn a_script_is_not_sent_without_permission() {
 }
 
 #[tokio::test]
-async fn a_script_is_sent_with_its_interpreter_and_a_url_without_secrets() {
+async fn a_script_is_sent_with_a_url_without_secrets() {
     let mut f = fixture(Some(scripts_on())).await;
     let (status, answer) = f.post("submit", &submission(SCRIPT)).await;
     assert_eq!(
@@ -132,7 +136,8 @@ async fn a_script_is_sent_with_its_interpreter_and_a_url_without_secrets() {
         let sent = &seen.submissions[0];
         assert_eq!(sent["source"], "script");
         assert_eq!(sent["source_url"], "https://example.org/install.sh");
-        assert_eq!(sent["interpreter"], "bash");
+        // The analysis reads the first line. A user cannot select a harmless interpreter.
+        assert!(sent["interpreter"].is_null());
         assert!(sent["path"].is_null());
         assert_eq!(
             age::decrypt(&f.identity, &seen.objects[0].1).unwrap(),
@@ -236,4 +241,90 @@ async fn script_21_in_one_hour_is_not_sent() {
     f.quarantine(b"a strange program");
     f.run_after(0).await;
     assert_eq!(f.counts(), (21, 21));
+}
+
+#[tokio::test]
+async fn parallel_scripts_cannot_pass_the_limit() {
+    let f = fixture(Some(scripts_on())).await;
+    let bodies: Vec<Value> = (0..30)
+        .map(|n| submission(format!("echo {n}\n").as_bytes()))
+        .collect();
+    let answers =
+        futures_util::future::join_all(bodies.iter().map(|body| f.post("submit", body))).await;
+    let sent = answers
+        .iter()
+        .filter(|(_, answer)| answer["state"] == "waiting")
+        .count();
+    assert_eq!(sent, 20);
+    assert_eq!(f.counts(), (20, 20));
+}
+
+#[tokio::test]
+async fn a_second_try_after_a_failed_upload_is_complete() {
+    let mut f = fixture(Some(scripts_on())).await;
+    f.seen().put_status = Some(StatusCode::BAD_GATEWAY);
+    for _ in 0..2 {
+        let (_, answer) = f.post("submit", &submission(SCRIPT)).await;
+        assert_eq!(answer["state"], "not_sent");
+    }
+    let waiting =
+        |f: &Fixture| local_status(&f.state, Some(&scripts_on())).map(|status| status.waiting);
+    assert_eq!(waiting(&f), Some(0));
+    f.seen().put_status = None;
+    let (_, answer) = f.post("submit", &submission(SCRIPT)).await;
+    assert_eq!(answer["state"], "waiting");
+    assert_eq!(waiting(&f), Some(0));
+    // The queue has no work for a script.
+    f.run_after(60).await;
+    assert_eq!(f.counts(), (3, 3));
+}
+
+/// A body that never sends data. It counts the requests that the agent reads.
+struct Silent {
+    counted: bool,
+    readers: Arc<AtomicUsize>,
+}
+
+impl HttpBody for Silent {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        if !self.counted {
+            self.counted = true;
+            self.readers.fetch_add(1, Ordering::Relaxed);
+        }
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_sends_nothing_ends_and_uses_little_memory() {
+    let f = fixture(Some(scripts_on())).await;
+    let router = crate::build_router(f.state.clone());
+    let readers = Arc::new(AtomicUsize::new(0));
+    // Time goes forward by itself when no task has work.
+    tokio::time::pause();
+    let requests = (0..10).map(|_| {
+        let body = Silent {
+            counted: false,
+            readers: readers.clone(),
+        };
+        let request = Request::post("/v1/scripts/submit")
+            .header("content-type", "application/json")
+            .body(Body::new(body))
+            .unwrap();
+        router.clone().oneshot(request)
+    });
+    let limit = std::time::Duration::from_secs(120);
+    let answers = tokio::time::timeout(limit, futures_util::future::join_all(requests))
+        .await
+        .expect("each request must end");
+    for answer in answers {
+        assert_eq!(answer.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+    }
+    assert_eq!(readers.load(Ordering::Relaxed), 4);
 }

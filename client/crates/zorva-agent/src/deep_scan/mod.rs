@@ -77,7 +77,6 @@ fn permit(policy: Option<&DeepScanPolicy>, sample: &QueuedSample) -> Permit {
 struct Script {
     content: Vec<u8>,
     source_url: Option<String>,
-    interpreter: Option<String>,
 }
 
 /// Returns the declaration of a Linux agent that can run `RequestSample`.
@@ -311,7 +310,8 @@ async fn send(
         source: sample.source,
         source_url: script.and_then(|script| script.source_url.clone()),
         path: script.is_none().then(|| sample.path.clone()),
-        interpreter: script.and_then(|script| script.interpreter.clone()),
+        // The first line of the script decides, because the verdict is for all users.
+        interpreter: None,
     };
     request
         .validate(u64::MAX)
@@ -392,11 +392,14 @@ async fn upload_file(
             .map_err(|error| retry(&error))?;
         sample.event_recorded = true;
     }
-    sample.state = QueueState::Uploading;
-    protection
-        .store()
-        .update_deep_scan(sample)
-        .map_err(|error| retry(&error))?;
+    // The queue does not have the content of a script, so it cannot continue the upload.
+    if sample.source != SubmissionSource::Script {
+        sample.state = QueueState::Uploading;
+        protection
+            .store()
+            .update_deep_scan(sample)
+            .map_err(|error| retry(&error))?;
+    }
     upload::put(encrypted, request, state.management_ca.as_ref())
         .await
         .map_err(|error| retry(&error))?;

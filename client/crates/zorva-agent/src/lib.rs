@@ -433,6 +433,8 @@ pub struct ServiceState {
     isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
     /// Starts the deep scan queue before its next interval.
     deep_scan_wake: Arc<tokio::sync::Notify>,
+    /// Limits for the scripts of `zorva-cli run-script`.
+    script_limits: Arc<deep_scan::scripts::Limits>,
     enrollment_lock: Arc<tokio::sync::Mutex<()>>,
     bootstrap_recovery_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: Option<PathBuf>,
@@ -740,6 +742,7 @@ impl ServiceState {
                 }),
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
             deep_scan_wake: Arc::new(tokio::sync::Notify::new()),
+            script_limits: Arc::default(),
             enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             bootstrap_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(target_os = "linux", target_os = "windows"))]

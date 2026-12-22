@@ -372,7 +372,8 @@ impl Store {
                  submitted_at, event_recorded, uploaded_at)
              VALUES (?1, 'script', ?2, ?3, 'done', ?4, ?4, ?5, ?6)
              ON CONFLICT(sha256) DO UPDATE SET path = ?2, created_at = ?4, submitted_at = ?4,
-                 event_recorded = ?5, uploaded_at = coalesce(?6, uploaded_at)
+                 event_recorded = ?5, uploaded_at = coalesce(?6, uploaded_at),
+                 state = 'done', error = NULL
              WHERE source = 'script'",
             params![
                 sample.sha256,

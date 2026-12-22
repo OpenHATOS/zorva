@@ -266,8 +266,11 @@ pub(crate) async fn submit_from_device(
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
     body: Bytes,
 ) -> Result<Json<SubmissionResponse>, ApiError> {
-    let submission: DeviceSubmission = parse_body(&body)?;
+    let mut submission: DeviceSubmission = parse_body(&body)?;
     require_device_tls_identity(&state.store, submission.device_id, peer).await?;
+    // The verdict is for all users of the organization. One user must not select a program
+    // that does nothing with the script.
+    submission.request.interpreter = None;
     let tenant = device_tenant(&state, submission.device_id).await?;
     let submitter = Submitter::Device(submission.device_id);
     Ok(Json(
@@ -536,6 +539,45 @@ mod tests {
         assert!(upload.url.contains(
             "X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bx-amz-checksum-sha256"
         ));
+    }
+
+    /// The verdict is for all users of the organization. With a harmless interpreter, one user
+    /// could make a `clean` verdict for a bad script.
+    #[tokio::test]
+    async fn a_device_cannot_select_the_interpreter() {
+        let state = AppState::default().with_deep_scan(config());
+        let app = build_router(state.clone(), &[]);
+        let device = DeviceId::new();
+        let peer = enroll_test_peer(&app, device, "deep-scan-host").await;
+        let mut request = submission(SubmissionSource::Script);
+        request.interpreter = Some("true".to_owned());
+        let response = post_json_with_peer(
+            &app,
+            "/api/v1/deep-scan/submissions",
+            &DeviceSubmission {
+                device_id: device,
+                request,
+            },
+            Some(peer.clone()),
+        )
+        .await;
+        let SubmissionResponse::Upload { submission_id, .. } = body_json(response).await else {
+            panic!("expected an upload response");
+        };
+        let response = post_json_with_peer(
+            &app,
+            &format!("/api/v1/deep-scan/submissions/{submission_id}/uploaded"),
+            &DeviceUploaded { device_id: device },
+            Some(peer),
+        )
+        .await;
+        let uploaded: UploadedResponse = body_json(response).await;
+        let job = store::lease_job(&state.store, Uuid::new_v4(), Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.job_id, uploaded.job_id);
+        assert_eq!(job.interpreter, None);
     }
 
     #[tokio::test]

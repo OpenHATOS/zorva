@@ -240,6 +240,11 @@ downloads the script one time, checks it and starts the same bytes. See
   user.
 - To permit only known scripts, also set `unknown_script` to `block`. A script
   then starts only if it is on an `allow` list or has the verdict `clean`.
+- With `unknown_script` set to `allow`, the command still asks the user when the
+  verdict is `suspicious`.
+- The verdict is for the interpreter in the first line of the script, or for
+  `sh`. If a user selects a different one with `--shell`, a good result does not
+  apply.
 - To permit or block one script on all devices, add its SHA-256 hash to the
   [hash list](/zorva/admin/hash-lists/).
 

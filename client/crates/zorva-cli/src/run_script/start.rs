@@ -68,7 +68,13 @@ pub(super) async fn start(
             let _ = kill(pid, signal);
         }
     };
-    dir.close()?;
+    // The script did start, so a problem with the folder does not change the result.
+    let path = dir.path().to_owned();
+    if let Err(error) = dir.close()
+        && path.exists()
+    {
+        super::show(&format!("Could not delete {}: {error}", path.display()));
+    }
     // A shell uses the same number for a program that a signal stopped.
     let code = status
         .code()
