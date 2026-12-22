@@ -7,6 +7,7 @@
 //! - On-download file scanning (`inotify`) and restricted quarantine vault
 
 pub mod auth;
+pub mod deep_scan;
 pub mod detection;
 pub mod feed_store;
 pub mod feeds;
@@ -359,6 +360,7 @@ pub struct ServiceState {
     btrfs: Arc<recovery::btrfs::BtrfsManager>,
     store: Store,
     quarantine_dir: PathBuf,
+    sample_folder: Arc<deep_scan::SampleFolder>,
     hash_list_dir: PathBuf,
     /// Local entries in use. The lock also puts all list updates in order.
     local_hash_entries: Arc<tokio::sync::Mutex<Vec<HashListEntry>>>,
@@ -605,6 +607,9 @@ impl ServiceState {
                 last_sync_at: None,
             })),
             threats: Arc::new(RwLock::new(threats)),
+            sample_folder: Arc::new(deep_scan::SampleFolder::new(
+                config.data_dir.join("deep-scan"),
+            )),
             hash_list_dir: config.hash_list_dir.clone(),
             local_hash_entries: Arc::new(tokio::sync::Mutex::new(local_hash_entries)),
             yara_rules,
@@ -978,6 +983,26 @@ impl ServiceState {
         })
         .await
         .map_err(|error| ServiceError::Internal(format!("USB preview task failed: {error}")))?
+    }
+
+    /// Sets the deep scan policy. The agent uploads nothing without a policy.
+    pub fn set_deep_scan_policy(&self, policy: Option<&zorva_core::deep_scan::DeepScanPolicy>) {
+        if self.sample_folder.set_policy(policy) {
+            // A cached verdict hides the start of a program from the capture.
+            self.policy_generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the private folder for deep scan files.
+    #[must_use]
+    pub fn sample_folder(&self) -> &deep_scan::SampleFolder {
+        &self.sample_folder
+    }
+
+    /// Returns the local database.
+    #[must_use]
+    pub const fn store(&self) -> &Store {
+        &self.store
     }
 
     /// Returns the version of the hash list from this server, or 0.
@@ -2373,6 +2398,7 @@ fn start_fanotify_guard(
         Arc::clone(&state.yara_rules),
         state.store.clone(),
         state.quarantine_dir.clone(),
+        Arc::clone(&state.sample_folder),
         Arc::clone(&state.policy_generation),
         &state.fanotify_active,
         &state.fanotify_coverage_degraded,

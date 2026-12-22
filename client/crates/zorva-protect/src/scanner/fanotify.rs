@@ -259,6 +259,7 @@ mod linux_impl {
         MAX_CONCURRENT_SCANS, MAX_PENDING_AUDIT_EVENTS, Ordering, Path, PathBuf, VerdictCache,
         evaluate_timed_scan, is_within_watched_dirs,
     };
+    use crate::deep_scan::SampleFolder;
     use crate::feeds::ThreatIndex;
     use crate::hash_lists::HASH_LIST_RULE;
     use crate::scanner::engine::{has_non_exec_extension, scan_reader_with_yara};
@@ -319,6 +320,7 @@ mod linux_impl {
         yara_rules: Arc<YaraRuleSet>,
         store: Store,
         quarantine_dir: PathBuf,
+        samples: Arc<SampleFolder>,
         policy_gen: Arc<AtomicU64>,
         active_flag: &Arc<AtomicBool>,
         coverage_degraded: &Arc<AtomicBool>,
@@ -344,7 +346,8 @@ mod linux_impl {
 
         let (audit_tx, audit_rx) =
             std::sync::mpsc::sync_channel::<SecurityEvent>(MAX_PENDING_AUDIT_EVENTS);
-        let audit_store = store;
+        let audit_store = store.clone();
+        let samples = Arc::new((samples, store));
         let audit_thread = std::thread::Builder::new()
             .name("eep-fanotify-audit".to_owned())
             .spawn(move || {
@@ -384,6 +387,7 @@ mod linux_impl {
                     &threats,
                     &yara_rules,
                     &audit_tx,
+                    &samples,
                     &policy_gen,
                     &runtime_handle,
                     &shutdown_worker,
@@ -582,6 +586,7 @@ mod linux_impl {
         threats: &Arc<RwLock<ThreatIndex>>,
         yara_rules: &Arc<YaraRuleSet>,
         audit_tx: &std::sync::mpsc::SyncSender<SecurityEvent>,
+        samples: &Arc<(Arc<SampleFolder>, Store)>,
         policy_gen: &Arc<AtomicU64>,
         runtime_handle: &tokio::runtime::Handle,
         shutdown: &AtomicBool,
@@ -622,6 +627,7 @@ mod linux_impl {
                     threats,
                     yara_rules,
                     audit_tx,
+                    samples,
                     policy_gen,
                     runtime_handle,
                 );
@@ -668,6 +674,7 @@ mod linux_impl {
         threats: &Arc<RwLock<ThreatIndex>>,
         yara_rules: &Arc<YaraRuleSet>,
         audit_tx: &std::sync::mpsc::SyncSender<SecurityEvent>,
+        samples: &Arc<(Arc<SampleFolder>, Store)>,
         policy_gen: &Arc<AtomicU64>,
         runtime_handle: &tokio::runtime::Handle,
     ) {
@@ -762,6 +769,12 @@ mod linux_impl {
         let threats_c = Arc::clone(threats);
         let yara_c = Arc::clone(yara_rules);
         let audit_tx_c = audit_tx.clone();
+        let samples_c = Arc::clone(samples);
+        let sample_file = samples
+            .0
+            .captures()
+            .then(|| file.try_clone().ok())
+            .flatten();
         let file_size = meta.len();
         let deadline = tokio::time::Instant::now() + policy.timeout;
 
@@ -779,9 +792,12 @@ mod linux_impl {
             })
             .await;
 
+            let mut sample = None;
+            let mut sample_index = None;
             let (decision, cacheable) = match timed {
                 Some((result, index)) => {
                     let report = result.as_ref().ok();
+                    sample = sample_file.zip(report.cloned());
                     if let Some(event) = report.and_then(crate::scanner::package_exception_event)
                         && let Err(error) = audit_tx_c.try_send(event)
                     {
@@ -793,6 +809,9 @@ mod linux_impl {
                         evaluate_timed_scan(Some(result), &policy, &|sha| {
                             index.is_hash_allowlisted(sha)
                         });
+                    if decision == FanotifyDecision::Allow {
+                        sample_index = Some(index);
+                    }
                     (decision, cacheable && !expires)
                 }
                 None => evaluate_timed_scan(None, &policy, &|_| false),
@@ -808,6 +827,15 @@ mod linux_impl {
                 policy.audit_only,
                 &audit_tx_c,
             );
+            // The program has its answer now, so the copy does not delay its start.
+            if let (Some((file, report)), Some(index)) = (sample, sample_index) {
+                tokio::task::spawn_blocking(move || {
+                    let (folder, store) = &*samples_c;
+                    if let Err(error) = folder.capture(&file, &report, &index, store) {
+                        warn!(%error, path = %report.path, "could not copy an unknown executable");
+                    }
+                });
+            }
         });
     }
 
@@ -1088,6 +1116,7 @@ pub fn start_fanotify_monitor(
     _yara_rules: Arc<crate::scanner::yara::YaraRuleSet>,
     _store: crate::store::Store,
     _quarantine_dir: PathBuf,
+    _samples: Arc<crate::deep_scan::SampleFolder>,
     _policy_gen: Arc<std::sync::atomic::AtomicU64>,
     _active_flag: &Arc<AtomicBool>,
     _coverage_degraded: &Arc<AtomicBool>,

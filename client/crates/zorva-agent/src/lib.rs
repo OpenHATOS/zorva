@@ -12,6 +12,7 @@ pub mod checks;
 mod command_stream;
 pub mod commands;
 pub mod crypto_provider;
+mod deep_scan;
 pub mod desktop_provider;
 pub mod dns_trust_provider;
 mod enrollment_code;
@@ -430,6 +431,8 @@ pub struct ServiceState {
     protection_event_sync: bool,
     mesh: Option<Arc<tokio::sync::Mutex<mesh_runtime::MeshRuntime>>>,
     isolation_command_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Starts the deep scan queue before its next interval.
+    deep_scan_wake: Arc<tokio::sync::Notify>,
     enrollment_lock: Arc<tokio::sync::Mutex<()>>,
     bootstrap_recovery_lock: Arc<tokio::sync::Mutex<()>>,
     state_path: Option<PathBuf>,
@@ -736,6 +739,7 @@ impl ServiceState {
                     )))
                 }),
             isolation_command_lock: Arc::new(tokio::sync::Mutex::new(())),
+            deep_scan_wake: Arc::new(tokio::sync::Notify::new()),
             enrollment_lock: Arc::new(tokio::sync::Mutex::new(())),
             bootstrap_recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -834,6 +838,7 @@ impl ServiceState {
             if let Err(err) = protection.set_dns_bypass_policy(dns_bypass).await {
                 tracing::warn!(?err, "could not reconcile DNS bypass protection");
             }
+            protection.set_deep_scan_policy(guard.device.spec.deep_scan.as_ref());
         }
     }
 
@@ -1585,6 +1590,7 @@ where
     }
 
     let stream_shutdown_tx = spawn_background_sync_and_stream(&state, sync_interval);
+    deep_scan::spawn(state.clone());
 
     let management_state = state.clone();
     let shutdown_state = state.clone();
@@ -3532,7 +3538,8 @@ async fn build_sync_payload(state: &ServiceState) -> (SyncRequest, u64, Option<C
             } else {
                 None
             },
-            agent: windows_native::agent_details(guard.device.platform, windows_snapshot.as_ref()),
+            agent: windows_native::agent_details(guard.device.platform, windows_snapshot.as_ref())
+                .or_else(|| deep_scan::linux_details(state, guard.device.platform)),
             // A Windows evaluation with no results is not a complete assessment.
             check_results_complete: Some(fresh && (!windows || !check_results.is_empty())),
             check_policy_fingerprint: if fresh {

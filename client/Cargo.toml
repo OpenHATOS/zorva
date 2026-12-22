@@ -82,6 +82,8 @@ nix = { version = "0.32", default-features = false, features = ["fanotify", "pol
 notify = { version = "9.0", default-features = false, features = ["macos_kqueue"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 sha2 = "0.11"
+# `legacy` is necessary for X25519 recipients, which the analysis service uses.
+age = { version = "0.13", default-features = false, features = ["legacy"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 tempfile = "3.15"
 url = { version = "2.5", features = ["serde"] }

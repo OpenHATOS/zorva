@@ -30,7 +30,7 @@ pub enum StoreError {
 /// Thread-safe handle to the local SQLite database.
 #[derive(Debug, Clone)]
 pub struct Store {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl Store {
@@ -232,6 +232,7 @@ impl Store {
 
     fn init_schema(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute_batch(crate::deep_scan::SCHEMA)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -248,8 +249,7 @@ impl Store {
             );
 
             CREATE TABLE IF NOT EXISTS usb_policy_config (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                config_json TEXT NOT NULL
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1), config_json TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS events (
@@ -711,6 +711,7 @@ impl Store {
                 entry.quarantined_at.to_string(),
             ],
         )?;
+        crate::deep_scan::queue_quarantined(&conn, entry)?;
         Ok(())
     }
 

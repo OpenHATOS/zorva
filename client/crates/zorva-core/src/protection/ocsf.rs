@@ -85,11 +85,13 @@ const fn activity_name(class: OcsfClass, activity_id: u32, kind: EventKind) -> &
             EventKind::NetworkFqdnBlocked => "DNS Blocked",
             EventKind::FileQuarantined => "Quarantine",
             EventKind::FileRestored => "Restore",
+            EventKind::SampleUploaded => "Upload",
             _ => "Other",
         },
         (OcsfClass::FileSystem, 99) => match kind {
             EventKind::FileQuarantined => "Quarantine",
             EventKind::FileRestored => "Restore",
+            EventKind::SampleUploaded => "Upload",
             _ => "Other",
         },
         (OcsfClass::FileSystem | OcsfClass::Api, 3) => "Update",
@@ -105,7 +107,9 @@ const fn class_and_activity(kind: EventKind) -> (OcsfClass, u32) {
     match kind {
         EventKind::NetworkIpBlocked => (OcsfClass::Network, 6),
         EventKind::NetworkFqdnBlocked => (OcsfClass::Dns, 1),
-        EventKind::FileQuarantined | EventKind::FileRestored => (OcsfClass::FileSystem, 99),
+        EventKind::FileQuarantined | EventKind::FileRestored | EventKind::SampleUploaded => {
+            (OcsfClass::FileSystem, 99)
+        }
         EventKind::FeedUpdated | EventKind::FeedRollback => (OcsfClass::Base, 99),
         EventKind::RansomwareCanaryTripped
         | EventKind::RansomwareEntropyBurst
@@ -167,7 +171,9 @@ const fn status(kind: EventKind) -> Option<(u32, &'static str)> {
         | EventKind::IntegrityChanged
         | EventKind::UsbDeviceAttached
         | EventKind::PersistenceChanged
-        | EventKind::ExecutionBlocked => None,
+        | EventKind::ExecutionBlocked
+        // The event is recorded before the upload, so the result is not known.
+        | EventKind::SampleUploaded => None,
     }
 }
 
@@ -649,6 +655,7 @@ mod tests {
             EventKind::FileMalicious,
             EventKind::FileQuarantined,
             EventKind::FileRestored,
+            EventKind::SampleUploaded,
             EventKind::FeedUpdated,
             EventKind::FeedRollback,
             EventKind::SuspiciousProcessChain,

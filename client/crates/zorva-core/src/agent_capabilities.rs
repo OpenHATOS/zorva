@@ -25,7 +25,7 @@ pub const MAX_CAPABILITY_TOKEN_LEN: usize = 64;
 /// Report capability: evaluate registered checks and send the results.
 pub const CAPABILITY_CHECKS_EVALUATE: &str = "checks.evaluate";
 /// Report capability: send quarantined files to deep scan (`RequestSample` command).
-pub const CAPABILITY_DEEP_SCAN_SUBMIT: &str = "deep_scan.submit";
+pub const CAPABILITY_DEEP_SCAN_SUBMIT: &str = "deep-scan.submit";
 /// Enforcement capability: lock the user session (`Lock` command).
 pub const CAPABILITY_SESSION_LOCK: &str = "session.lock";
 /// Enforcement capability: restart the device (`Reboot` command).
@@ -107,6 +107,24 @@ pub enum AgentDetailsError {
 }
 
 impl AgentDetails {
+    /// Returns the declaration of a Linux agent that can send files to deep scan.
+    ///
+    /// The declaration includes each capability that a Linux agent without details has.
+    #[must_use]
+    pub fn linux_with_deep_scan(observed_at: DateTime<Utc>) -> Self {
+        let tokens = |list: &[&str]| list.iter().map(|token| (*token).to_owned()).collect();
+        Self {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            observed_at,
+            edition: None,
+            build: None,
+            revision: None,
+            architecture: None,
+            report_capabilities: tokens(&[CAPABILITY_CHECKS_EVALUATE, CAPABILITY_DEEP_SCAN_SUBMIT]),
+            enforcement_capabilities: tokens(&LEGACY_ENFORCEMENT),
+        }
+    }
+
     /// Checks bounds and character sets so that malformed input is rejected before storage.
     ///
     /// # Errors
@@ -257,6 +275,29 @@ mod tests {
     use crate::{DeviceStatus, Platform, RemoteCommandKind};
     use chrono::{TimeZone as _, Utc};
     use serde_json::json;
+
+    #[test]
+    fn a_linux_agent_with_deep_scan_keeps_its_other_capabilities() {
+        let details = AgentDetails::linux_with_deep_scan(observed());
+        details.validate().unwrap();
+        let declared = EffectiveCapabilities::for_device(Platform::Fedora, Some(&details));
+        let legacy = EffectiveCapabilities::for_device(Platform::Fedora, None);
+        for kind in [
+            RemoteCommandKind::Lock,
+            RemoteCommandKind::Reboot,
+            RemoteCommandKind::VtLockdown,
+            RemoteCommandKind::CryptographicWipe,
+            RemoteCommandKind::IsolateHost,
+            RemoteCommandKind::ReleaseIsolation,
+            RemoteCommandKind::RerunChecks,
+        ] {
+            assert!(legacy.allows(kind.required_capability()));
+            assert!(declared.allows(kind.required_capability()), "{kind:?}");
+        }
+        let sample = RemoteCommandKind::RequestSample.required_capability();
+        assert!(declared.allows(sample));
+        assert!(!legacy.allows(sample));
+    }
 
     fn observed() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap()

@@ -12,7 +12,7 @@ use zorva_core::{
 };
 
 use crate::commands::{RemoteCommandExecutor, SystemRemoteCommandExecutor};
-use crate::{ServiceState, device_http_client, guardrails, set_protection_isolation};
+use crate::{ServiceState, deep_scan, device_http_client, guardrails, set_protection_isolation};
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
@@ -205,10 +205,13 @@ async fn execute_verified_command(
                 "Scheduled immediate check re-evaluation".to_owned(),
             )
         }
-        RemoteCommandKind::RequestSample => (
-            CommandLifecycle::Failed,
-            "Refused: deep scan uploads are not available on this computer.".to_owned(),
-        ),
+        RemoteCommandKind::RequestSample => {
+            let sha256 = payload
+                .sample_sha256
+                .as_ref()
+                .map(zorva_core::deep_scan::Sha256Hex::as_str);
+            command_result(deep_scan::request_sample(state, sha256).await)
+        }
         RemoteCommandKind::Lock
         | RemoteCommandKind::Reboot
         | RemoteCommandKind::VtLockdown
@@ -230,19 +233,24 @@ async fn execute_verified_command(
             })
             .await
             .unwrap_or_else(|err| Err(format!("command worker failed: {err}")));
-            match outcome {
-                Ok(message) => (CommandLifecycle::Succeeded, message),
-                Err(error) => (CommandLifecycle::Failed, error),
-            }
+            command_result(outcome)
         }
     }
 }
 
 /// Returns the platform and effective capabilities of this computer (`#60`, `#86`).
+fn command_result(outcome: Result<String, String>) -> (CommandLifecycle, String) {
+    match outcome {
+        Ok(message) => (CommandLifecycle::Succeeded, message),
+        Err(error) => (CommandLifecycle::Failed, error),
+    }
+}
+
 async fn host_capabilities(state: &ServiceState) -> (Platform, EffectiveCapabilities) {
     let guard = state.inner.read().await;
     let platform = guard.device.platform;
-    let agent = guard.device.status.agent.as_ref();
+    let linux = deep_scan::linux_details(state, platform);
+    let agent = guard.device.status.agent.as_ref().or(linux.as_ref());
     (platform, EffectiveCapabilities::for_device(platform, agent))
 }
 
@@ -345,6 +353,45 @@ mod tests {
                 .map(|t| (*t).to_owned())
                 .collect(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_accepts_a_sample_request_only_with_protection() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = ServiceConfig {
+            platform: Platform::Fedora,
+            ..Default::default()
+        };
+        let mut state = ServiceState::new(&config);
+        let kind = RemoteCommandKind::RequestSample;
+        let allowed =
+            |capabilities: EffectiveCapabilities| capabilities.allows(kind.required_capability());
+        assert!(!allowed(host_capabilities(&state).await.1));
+        state.protection = Some(
+            zorva_protect::ServiceState::with_store(
+                &crate::embedded_protection_config(&config, directory.path()),
+                zorva_protect::store::Store::open_in_memory().unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(allowed(host_capabilities(&state).await.1));
+        let payload = RemoteCommandPayload {
+            command_id: uuid::Uuid::new_v4().to_string(),
+            device_id: state.inner.read().await.device.id,
+            kind,
+            issued_by_admin_id: None,
+            issued_at: Utc::now(),
+            expires_at: Utc::now() + chrono::Duration::minutes(5),
+            sequence: 1,
+            wipe_target_device: None,
+            sample_sha256: Some("a".repeat(64).parse().unwrap()),
+        };
+        let executor: Arc<dyn RemoteCommandExecutor> = Arc::new(RecordingExec::default());
+        let (lifecycle, message) =
+            execute_verified_command(&state, "https://mdm.example.com", &payload, executor).await;
+        assert_eq!(lifecycle, CommandLifecycle::Failed);
+        assert!(message.contains("does not permit the upload"), "{message}");
     }
 
     #[tokio::test]

@@ -131,6 +131,31 @@ Devices and the console get the recipient keys from
 `GET /api/v1/deep-scan/recipients` (device) and
 `GET /api/v1/admin/deep-scan/recipients` (administrator).
 
+## What a device sends
+
+A Linux device sends files only when it is enrolled, endpoint protection is on
+and the signed policy permits it. The policy has these values:
+
+| Setting | Effect | Default |
+|---|---|---|
+| `upload_quarantined` | `off`: the device sends nothing. `ask_admin`: the device sends the hash, the size and the path of a quarantined file. It sends the file after an administrator requests it. `auto`: the device sends each quarantined file. | `off` |
+| `upload_unknown_executables` | `true`: the device sends a program that starts in a watched folder, if no RPM package owns it and it is on no hash list. This needs on-access scans. | `false` |
+| `max_upload_mib` | Largest file that the device sends. | `200` |
+
+These rules always apply:
+
+- The device encrypts the file before the upload. Only an enrolled analysis
+  service can read it.
+- The device records the event `sample_uploaded` in its local event log before
+  the upload starts. If it cannot record the event, it does not send the file.
+- The device examines the policy again immediately before the upload.
+- The device sends no more than 20 files or hashes in one hour. A file that an
+  administrator requested does not count.
+- If the server is not available, the files wait. If an upload fails, the device
+  tries again after 1, 5 and 30 minutes, and then stops.
+- If you turn a setting on, the device does not send files from before the
+  change. In quarantine, an administrator can still request them.
+
 ## See the jobs
 
 Any administrator role can read the job list and the job detail:
