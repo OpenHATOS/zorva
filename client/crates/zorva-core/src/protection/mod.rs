@@ -89,6 +89,12 @@ pub struct EngineHealth {
     /// Absent when the guard is inactive or the agent predates this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fanotify_coverage_degraded: Option<bool>,
+    /// Whether local per-process network attribution is enabled (RFC-0009-R1).
+    #[serde(default)]
+    pub network_attribution_active: bool,
+    /// Whether the network attribution collector has observed errors or coverage gaps (RFC-0009-R4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_attribution_degraded: Option<bool>,
     /// Directories currently watched for downloaded files.
     pub watched_dirs: Vec<String>,
 }
@@ -101,6 +107,20 @@ impl EngineHealth {
             match self.fanotify_coverage_degraded {
                 Some(true) => "active; coverage degraded (check agent journal)",
                 Some(false) => "active; no coverage gap reported",
+                None => "active; coverage unknown",
+            }
+        } else {
+            "inactive"
+        }
+    }
+
+    /// Human-readable local process network attribution state (RFC-0009-R1, R4).
+    #[must_use]
+    pub fn network_attribution_summary(&self) -> &'static str {
+        if self.network_attribution_active {
+            match self.network_attribution_degraded {
+                Some(true) => "active; degraded (incomplete coverage or collector error)",
+                Some(false) => "active",
                 None => "active; coverage unknown",
             }
         } else {
@@ -383,6 +403,8 @@ pub enum RuleKind {
     Url,
     /// Hex-encoded SHA-256 file digest.
     Sha256,
+    /// Absolute executable path for per-application local egress rules (RFC-0009).
+    Executable,
 }
 
 /// Enforcement action for a local policy rule.
@@ -417,12 +439,30 @@ pub struct PolicyRule {
 pub struct CreateRuleRequest {
     /// Indicator type.
     pub kind: RuleKind,
-    /// Raw indicator value (IP/CIDR, FQDN, URL, or SHA-256).
+    /// Raw indicator value (IP/CIDR, FQDN, URL, SHA-256, or absolute executable path).
     pub value: String,
     /// Enforcement action.
     pub action: RuleAction,
     /// Optional human-readable reason.
     pub reason: Option<String>,
+}
+
+/// Read-only preview describing the scope and affected active processes of a proposed rule (RFC-0009-R13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRulePreview {
+    /// Indicator type.
+    pub kind: RuleKind,
+    /// Normalized indicator value.
+    pub value: String,
+    /// Proposed enforcement action.
+    pub action: RuleAction,
+    /// Currently tracked local processes matching this rule (when applicable).
+    #[serde(default)]
+    pub affected_active_processes: Vec<String>,
+    /// Summary of where the rule applies.
+    pub enforcement_scope: String,
+    /// Explicit note on attribution and coverage limits.
+    pub coverage_note: String,
 }
 
 /// Category of security event recorded in the local SQLite log.
@@ -903,6 +943,8 @@ mod tests {
                 persistence_auditor_active: true,
                 fanotify_active: true,
                 fanotify_coverage_degraded: Some(false),
+                network_attribution_active: false,
+                network_attribution_degraded: None,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

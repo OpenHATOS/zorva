@@ -45,6 +45,8 @@ pub enum CliRuleKind {
     Url,
     /// Hex-encoded SHA-256 file digest.
     Sha256,
+    /// Absolute executable path for per-application local egress rules.
+    Executable,
 }
 
 impl From<CliRuleKind> for RuleKind {
@@ -54,6 +56,7 @@ impl From<CliRuleKind> for RuleKind {
             CliRuleKind::Fqdn => Self::Fqdn,
             CliRuleKind::Url => Self::Url,
             CliRuleKind::Sha256 => Self::Sha256,
+            CliRuleKind::Executable => Self::Executable,
         }
     }
 }
@@ -820,6 +823,8 @@ mod tests {
                 persistence_auditor_active: true,
                 fanotify_active: true,
                 fanotify_coverage_degraded: Some(false),
+                network_attribution_active: false,
+                network_attribution_degraded: None,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {

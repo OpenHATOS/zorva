@@ -244,6 +244,8 @@ mod tests {
                 persistence_auditor_active: healthy,
                 fanotify_active: healthy,
                 fanotify_coverage_degraded: Some(false),
+                network_attribution_active: healthy,
+                network_attribution_degraded: Some(false),
                 watched_dirs: Vec::new(),
             },
             feed_stats: FeedStats::default(),

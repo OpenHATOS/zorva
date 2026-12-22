@@ -295,6 +295,8 @@ fn configure_protection(config: &mut ServiceConfig) -> Result<(), Box<dyn std::e
     }
     config.protection_process_monitor = std::env::var("ZORVA_PROTECTION_PROCESS_MONITOR")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    config.protection_network_attribution = std::env::var("ZORVA_PROTECTION_NETWORK_ATTRIBUTION")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     if let Ok(raw) = std::env::var("ZORVA_PROTECTION_INJECTION_ALLOWLIST") {
         config.protection_injection_allowlist = raw
             .split(',')

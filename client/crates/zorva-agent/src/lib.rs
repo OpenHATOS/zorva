@@ -168,6 +168,8 @@ pub struct ServiceConfig {
     pub protection_snapshot_paths: Option<(PathBuf, PathBuf)>,
     /// Observe local execution and process lineage through Linux tracefs.
     pub protection_process_monitor: bool,
+    /// Enable local per-process outbound network attribution (RFC-0009).
+    pub protection_network_attribution: bool,
     /// Additional debugger or JIT runtime names/paths allowlisted for injection/fileless alerts.
     pub protection_injection_allowlist: Vec<String>,
     /// Reject direct DNS and known encrypted DNS bypass traffic.
@@ -233,6 +235,7 @@ impl Default for ServiceConfig {
             protection_canary_dirs: Vec::new(),
             protection_snapshot_paths: None,
             protection_process_monitor: false,
+            protection_network_attribution: false,
             protection_injection_allowlist: Vec::new(),
             protection_block_dns_bypass: false,
             protection_feed_public_key: None,
@@ -1441,6 +1444,7 @@ fn embedded_protection_config(
     let mut protection =
         zorva_protect::ServiceConfig::embedded(data_dir.to_owned(), config.hostname.clone());
     protection.enable_process_monitor = config.protection_process_monitor;
+    protection.enable_network_attribution = config.protection_network_attribution;
     protection
         .injection_allowlist
         .clone_from(&config.protection_injection_allowlist);
