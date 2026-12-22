@@ -512,7 +512,7 @@ async fn firecracker_boots_static_image() {
     let mut handle = backend.start(spec.clone()).await.unwrap();
     let process = PathBuf::from(format!("/proc/{}", handle.pid().unwrap()));
     let console = handle.run_dir().join("serial.log");
-    let connection = tokio::time::timeout(Duration::from_secs(30), handle.accept()).await;
+    let connection = tokio::time::timeout(Duration::from_secs(30), handle.connect()).await;
     let Ok(Ok(stream)) = connection else {
         panic!(
             "no guest connection: {}\n{}",

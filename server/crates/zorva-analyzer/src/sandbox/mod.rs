@@ -277,9 +277,16 @@ impl RunHandle {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error when the socket fails.
-    pub async fn accept(&self) -> io::Result<UnixStream> {
-        Ok(self.listener.accept().await?.0)
+    /// Returns an I/O error when the socket fails or the VM monitor stops
+    /// before the connection.
+    pub async fn connect(&mut self) -> io::Result<UnixStream> {
+        tokio::select! {
+            connection = self.listener.accept() => Ok(connection?.0),
+            status = self.process.0.wait() => Err(io::Error::other(format!(
+                "it stopped before the guest connected: {}",
+                status?
+            ))),
+        }
     }
 
     /// Returns the end of the VM monitor error output. The guest cannot write

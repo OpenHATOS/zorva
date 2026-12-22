@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::signatures::RuleSource;
+
 /// Default path of the analyzer configuration file.
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/zorva-analyzer/config.toml";
 /// Default state directory of the analyzer service.
@@ -84,7 +86,7 @@ pub struct SandboxConfig {
     pub cpus: Option<String>,
     /// Maximum number of analysis VMs that run at the same time.
     pub max_parallel_runs: u32,
-    /// Memory of each analysis VM in MiB.
+    /// Memory of each analysis VM in MiB. `ClamAV` alone uses about 1 GiB.
     pub vm_memory_mib: u32,
     /// vCPU count of each analysis VM.
     pub vm_vcpus: u32,
@@ -121,7 +123,7 @@ pub struct SignaturesConfig {
     pub image_path: PathBuf,
     /// Update interval in hours.
     pub update_hours: u64,
-    /// YARA rule source URLs.
+    /// URLs of YARA rule files. A URL can end with `#sha256=<hash>`.
     pub yara_urls: Vec<String>,
 }
 
@@ -164,7 +166,7 @@ impl Default for RawSandbox {
             backend: BackendChoice::Auto,
             cpus: None,
             max_parallel_runs: 2,
-            vm_memory_mib: 1024,
+            vm_memory_mib: 2048,
             vm_vcpus: 2,
             run_time_limit_secs: 180,
             uid_base: DEFAULT_UID_BASE,
@@ -343,14 +345,9 @@ fn resolve_signatures(
         None => state_dir.join("signatures.img"),
     };
     for (index, url) in raw.yara_urls.iter().enumerate() {
-        let parsed = reqwest::Url::parse(url).map_err(|error| {
+        RuleSource::parse(url).map_err(|error| {
             ConfigError::Invalid(format!("signatures.yara_urls[{index}]: {error}"))
         })?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "signatures.yara_urls[{index}] must be an HTTP or HTTPS URL"
-            )));
-        }
     }
     Ok(SignaturesConfig {
         dir,
@@ -434,7 +431,7 @@ mod tests {
         assert_eq!(config.sandbox.backend, BackendChoice::Auto);
         assert_eq!(config.sandbox.cpus, None);
         assert_eq!(config.sandbox.max_parallel_runs, 2);
-        assert_eq!(config.sandbox.vm_memory_mib, 1024);
+        assert_eq!(config.sandbox.vm_memory_mib, 2048);
         assert_eq!(config.sandbox.vm_vcpus, 2);
         assert_eq!(config.sandbox.run_time_limit_secs, 180);
         assert_eq!(config.sandbox.uid_base, 90_000);

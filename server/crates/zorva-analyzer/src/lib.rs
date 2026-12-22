@@ -4,14 +4,17 @@
 //! the static tools in a virtual machine without a network. The host code does
 //! not parse the sample.
 
+pub mod artifacts;
 pub mod client;
 pub mod config;
 pub mod enroll;
 pub mod fetch;
 pub mod identity;
 pub mod images;
+pub mod pipeline;
 pub mod report;
 pub mod sandbox;
+pub mod signatures;
 pub mod verdict;
 
 pub use config::{BackendChoice, Config, ConfigError};
