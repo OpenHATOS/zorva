@@ -141,8 +141,9 @@ the missing variable.
 Use `ZORVA_DEEP_SCAN_S3_REGION=garage` for a default Garage setup. Use `auto`
 for R2.
 
-If deep scan is off, a submission gets the answer `rejected` with the reason
-`deep scan is not configured on this server`. A submission that is larger than
+If deep scan is off, a submission of an administrator gets the answer `rejected`
+with the reason `deep scan is not configured on this server`. A device gets
+`503`. It keeps its files in the queue and sends them after you turn on deep scan. A submission that is larger than
 the limit also gets `rejected`, with the size in the reason.
 
 ## Enrol an analysis service
@@ -241,6 +242,10 @@ use the command for 7 days. The command cannot change the policy: if the policy
 of the device is `off`, the device refuses the command. The device user sees
 each upload.
 
+The table shows the result of each request until the server has the file. If the
+device cannot send the file, you see its reason. After a failed or an expired
+request, you can click **Request again**.
+
 If the agent on the device is too old to send files, the server answers 409.
 Update the agent, and send the request again.
 
@@ -256,8 +261,12 @@ The API request is `PUT /api/v1/admin/deep-scan/verdicts/{sha256}` with a
 `verdict` (`clean`, `suspicious`, `malicious` or `unknown`) and a `reason`.
 
 The server changes the [hash list](/zorva/admin/hash-lists/) of your
-organization. `malicious` blocks the file, and `clean` permits it.
-`suspicious` and `unknown` remove the entry of the analysis.
+organization. `malicious` blocks the file, unless it belongs to an installed
+package. `clean` removes the block of the analysis. `suspicious` and `unknown`
+remove the entry of the analysis.
+
+`clean` does not turn off the local scans of a device. To permit a file that a
+local scan detects, click **Allow in policy** in the job.
 
 The report of the analysis does not change. The job list and the job detail show
 your verdict. The job detail also shows your reason. A later analysis does not replace your verdict.

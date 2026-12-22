@@ -183,7 +183,11 @@ async fn submit(
     request: &SubmissionRequest,
 ) -> Result<SubmissionResponse, ApiError> {
     let Some(config) = state.deep_scan_config().await? else {
-        return Ok(rejected(NOT_CONFIGURED));
+        return match submitter {
+            Submitter::Admin(_) => Ok(rejected(NOT_CONFIGURED)),
+            // An agent keeps the file in its queue and sends it after the setup.
+            Submitter::Device(_) => Err(ApiError::Unavailable(NOT_CONFIGURED.to_owned())),
+        };
     };
     match request.validate(config.max_upload_bytes) {
         Ok(()) => {}
@@ -246,7 +250,8 @@ async fn submit(
               (status = 401, description = "Device identity not accepted"),
               (status = 403, description = "Certificate belongs to another device or is revoked"),
               (status = 413, description = "Request body is larger than 64 KiB"),
-              (status = 500, description = "Store failure")))]
+              (status = 500, description = "Store failure"),
+              (status = 503, description = "Deep scan is not configured on this server, so try again later")))]
 pub(crate) async fn submit_from_device(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<tls::TlsPeer>>>,
@@ -691,6 +696,25 @@ mod tests {
                 reason: NOT_CONFIGURED.to_owned()
             }
         );
+    }
+
+    /// An agent does not try again after `rejected`, but the setup can be complete later.
+    #[tokio::test]
+    async fn device_submission_when_deep_scan_off_is_503() {
+        let app = build_router(AppState::default(), &[]);
+        let device = DeviceId::new();
+        let peer = enroll_test_peer(&app, device, "deep-scan-host").await;
+        let response = post_json_with_peer(
+            &app,
+            "/api/v1/deep-scan/submissions",
+            &DeviceSubmission {
+                device_id: device,
+                request: submission(SubmissionSource::Quarantine),
+            },
+            Some(peer),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

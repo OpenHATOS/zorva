@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zorva_core::{AdminSessionInfo, DeviceId, RemoteCommandKind};
 
-use super::store::{self, Approval, ApprovalInfo};
+use super::store::{self, Approval, ApprovalInfo, RequestState};
 use super::submissions::{SubmissionSourceSchema, parse_body};
-use crate::commands::{CommandRequest, enqueue_command};
+use crate::commands::{CommandRequest, enqueue_command, sample_commands};
 use crate::tenancy::TenantContext;
 use crate::{ApiError, AppState, admin_auth, agent_details, rbac};
 
@@ -50,6 +50,17 @@ pub(crate) struct ApprovalInfoSchema {
     requested_by: Option<String>,
     #[schema(format = DateTime)]
     created_at: String,
+    request: Option<RequestStateSchema>,
+}
+
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "describes the state of a sample request")]
+pub(crate) struct RequestStateSchema {
+    /// `queued`, `delivered`, `running`, `succeeded`, `failed` or `expired`.
+    state: String,
+    message: Option<String>,
+    #[schema(format = DateTime)]
+    expires_at: String,
 }
 
 /// Query of the submission list.
@@ -114,9 +125,19 @@ pub(crate) async fn list_submissions(
     Query(query): Query<ApprovalsQuery>,
 ) -> Result<Json<Vec<ApprovalInfo>>, ApiError> {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    Ok(Json(
-        store::list_approvals(&state.store, tenant.tenant_id, query.approval, limit).await?,
-    ))
+    let mut found =
+        store::list_approvals(&state.store, tenant.tenant_id, query.approval, limit).await?;
+    if query.approval == Approval::Requested {
+        let devices: Vec<Uuid> = found.iter().map(|item| item.device_id).collect();
+        let commands = sample_commands(&state.store, tenant.tenant_id, &devices).await?;
+        let now = Utc::now();
+        for item in &mut found {
+            item.request = commands
+                .get(&(item.device_id, item.sha256.as_str().to_owned()))
+                .map(|command| RequestState::of(command, now));
+        }
+    }
+    Ok(Json(found))
 }
 
 /// Asks a device to send the sample of a submission (Incident Responder, Admin or Owner).
@@ -161,6 +182,14 @@ pub(crate) async fn request_sample(
             "the agent on this device cannot send samples, so update the agent first".to_owned(),
         ));
     }
+    // This is first, because a device must not get a command that the server did not record.
+    store::request_sample(
+        &state.store,
+        tenant.tenant_id,
+        request.submission_id,
+        &session.user.email,
+    )
+    .await?;
     let (command, new) = enqueue_command(
         &state,
         device_id,
@@ -171,13 +200,6 @@ pub(crate) async fn request_sample(
             sample_sha256: Some(sha256.clone()),
             admin_id: session.user.id.to_string(),
         },
-    )
-    .await?;
-    store::request_sample(
-        &state.store,
-        tenant.tenant_id,
-        request.submission_id,
-        &session.user.email,
     )
     .await?;
     admin_auth::record_admin_audit_for_tenant(

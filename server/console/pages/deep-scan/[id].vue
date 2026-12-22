@@ -32,14 +32,18 @@
           <h3>Change verdict</h3>
           <label>Verdict
             <select v-model="verdict">
-              <option value="malicious">malicious (blocks the file)</option>
+              <option value="malicious">malicious (blocks the file, but not a file of an installed package)</option>
               <option value="suspicious">suspicious (removes the analysis entry)</option>
-              <option value="clean">clean (permits the file)</option>
+              <option value="clean">clean (removes the block of the analysis)</option>
               <option value="unknown">unknown (removes the analysis entry)</option>
             </select>
           </label>
           <label>Reason <input v-model.trim="reason" required maxlength="500"></label>
           <button type="submit" :disabled="busy || !reason">Change verdict</button>
+          <p class="muted">
+            The verdict clean does not turn off the local scans of a device. To permit a file that a local scan
+            detects, click <strong>Allow in policy</strong>.
+          </p>
         </form>
         <p v-if="message" :class="{ error: failed }" :role="failed ? 'alert' : 'status'">{{ message }}</p>
       </div>

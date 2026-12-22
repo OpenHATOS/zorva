@@ -20,7 +20,7 @@
         <label>End (optional) <input v-model="end" type="datetime-local"></label>
         <label>Note (optional) <input v-model.trim="note" maxlength="500"></label>
         <p v-if="kind === 'deny'" class="warning">
-          This entry blocks the file on all Linux devices of your organization. Do not add the hash of a system program.
+          This entry applies to all Linux devices of your organization. A device blocks the start of the file in its watched folders, if on-access scans are on. Other scans put the file into quarantine. Do not add the hash of a system program.
         </p>
         <button type="submit" :disabled="busy">Add entry</button>
       </form>

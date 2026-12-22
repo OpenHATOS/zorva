@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { Decrypter, generateIdentity, identityToRecipient } from 'age-encryption'
-import { encryptFor, errorText, hostNames, policySummary, reportSections, sha256Hex, submitFile } from '../utils/deepScan.ts'
+import { canRequestAgain, encryptFor, errorText, hostNames, policySummary, reportSections, requestText, sha256Hex, submitFile } from '../utils/deepScan.ts'
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const CONTENT = new TextEncoder().encode('a strange program')
@@ -141,6 +141,30 @@ test('other answers have a clear result', async () => {
   const refused = await fakes({ send: async () => new Response(null, { status: 403 }) })
   await assert.rejects(refused.run(file()), /403/)
   assert.deepEqual(refused.calls.confirmed, [])
+})
+
+test('a file with the verdict unknown can be submitted again', async () => {
+  const { calls, run } = await fakes({ api: { deepScanVerdict: async () => ({ verdict: 'unknown' }) } })
+  assert.deepEqual(await run(file()), { kind: 'queued', jobId: 'job' })
+  assert.equal(calls.puts.length, 1)
+})
+
+test('a sample request shows its result and can repeat after its end', () => {
+  const item = (state, message = null) => ({
+    approval: 'requested',
+    requested_by: 'sam@example.org',
+    request: state && { state, message, expires_at: '2026-12-29T12:00:00Z' },
+  })
+  assert.match(requestText(item('queued')), /^Requested by sam@example.org\. The device has until .+ to send the file\.$/)
+  assert.equal(requestText(item('failed', 'The file is not in quarantine.')), 'The request failed: The file is not in quarantine.')
+  assert.equal(requestText(item('expired')), 'The device did not get the request in time.')
+  assert.equal(requestText(item('succeeded')), 'The device accepted the request, but the server does not have the file yet.')
+  assert.equal(requestText(item(null)), 'Requested by sam@example.org.')
+  assert.equal(requestText({ approval: 'pending', request: null }), 'Waiting')
+  assert.deepEqual(
+    [item('queued'), item('delivered'), item('running'), item('succeeded'), item('failed'), item('expired'), item(null), { approval: 'pending' }].map(canRequestAgain),
+    [false, false, false, true, true, true, true, true],
+  )
 })
 
 test('the hash agrees with a known value', async () => {

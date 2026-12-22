@@ -494,6 +494,7 @@ impl DeepScanMemory {
                     approval,
                     requested_by: submission.requested_by.clone(),
                     created_at: submission.created_at,
+                    request: None,
                 })
             })
             .take(usize::try_from(limit).unwrap_or(usize::MAX))

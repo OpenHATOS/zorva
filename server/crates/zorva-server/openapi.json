@@ -512,6 +512,16 @@
               "null"
             ]
           },
+          "request": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RequestStateSchema"
+              }
+            ]
+          },
           "requested_by": {
             "type": [
               "string",
@@ -4322,6 +4332,29 @@
           }
         ],
         "description": "A package inventory response and its report availability."
+      },
+      "RequestStateSchema": {
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`queued`, `delivered`, `running`, `succeeded`, `failed` or `expired`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "expires_at"
+        ],
+        "type": "object"
       },
       "RequiredMeshStateSchema": {
         "enum": [
@@ -9853,6 +9886,9 @@
           },
           "500": {
             "description": "Store failure"
+          },
+          "503": {
+            "description": "Deep scan is not configured on this server, so try again later"
           }
         },
         "security": [

@@ -3,7 +3,7 @@
 //! Each change of the entries of a tenant adds 1 to the version of its list, in the same
 //! transaction. An agent gets the list when its version is different.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -127,19 +127,15 @@ fn no_verdict(sha256: &Sha256Hex) -> ApiError {
     ApiError::NotFound(format!("no verdict for {sha256}"))
 }
 
-/// Gives one live entry for each hash. An administrator entry comes before the others.
-fn effective(
-    entries: impl Iterator<Item = HashListEntry>,
-    now: DateTime<Utc>,
-) -> Vec<HashListEntry> {
-    let mut result: BTreeMap<String, HashListEntry> = BTreeMap::new();
-    for entry in entries.filter(|entry| is_live(entry, now)) {
-        let key = entry.sha256.as_str().to_owned();
-        if entry.source == ListSource::Admin || !result.contains_key(&key) {
-            result.insert(key, entry);
-        }
-    }
-    result.into_values().collect()
+/// Gives the live entries of all sources, in a fixed order. The agent selects the entry that
+/// applies. It needs all entries, because an entry can expire while the version stays the same.
+fn live(entries: impl Iterator<Item = HashListEntry>, now: DateTime<Utc>) -> Vec<HashListEntry> {
+    let mut entries: Vec<_> = entries.filter(|entry| is_live(entry, now)).collect();
+    entries.sort_by(|a, b| {
+        let key = |entry: &HashListEntry| entry.source != ListSource::Admin;
+        (a.sha256.as_str(), key(a)).cmp(&(b.sha256.as_str(), key(b)))
+    });
+    entries
 }
 
 fn payload(
@@ -693,7 +689,7 @@ pub(crate) async fn list_document(
             Ok(payload(
                 tenant,
                 version.map_or(0, to_u64),
-                effective(entries.into_iter(), now),
+                live(entries.into_iter(), now),
                 now,
             ))
         }
@@ -703,7 +699,7 @@ pub(crate) async fn list_document(
                 return Ok(payload(tenant, 0, Vec::new(), now));
             };
             let entries = lists.entries.values().map(|listed| listed.entry.clone());
-            Ok(payload(tenant, lists.version, effective(entries, now), now))
+            Ok(payload(tenant, lists.version, live(entries, now), now))
         }
     }
 }

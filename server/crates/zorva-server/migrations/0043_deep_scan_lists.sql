@@ -1,5 +1,11 @@
 -- Hash lists, verdict changes, sample requests and tenant separation for deep scan (RFC-0010).
 
+-- The object key of a sample gets the tenant, so the analysis service cannot find an object from
+-- before this migration. Remove the jobs that did not end. Their files need a new upload.
+UPDATE analysis_samples SET upload_state = 'deleted'
+    WHERE sha256 IN (SELECT sha256 FROM analysis_jobs WHERE state IN ('queued', 'leased'));
+DELETE FROM analysis_jobs WHERE state IN ('queued', 'leased');
+
 -- Each tenant has its own samples, jobs and reports (RFC-0010-R28, R37). Thus a tenant cannot
 -- learn from a hash that another tenant submitted the same file. All existing rows belong to
 -- the default tenant, because deep scan had only one tenant before this migration.

@@ -53,6 +53,8 @@ export type SubmitResult =
   | { kind: 'pending' }
 
 const MIB = 1024 * 1024
+/** Number of waiting files in one answer. This is the maximum of the server. */
+export const WAITING_LIMIT = 200
 
 /** The browser sets these headers itself and refuses them from a script. */
 const BROWSER_HEADERS = new Set(['host', 'content-length'])
@@ -132,7 +134,8 @@ export async function submitFile(
   onState('hashing')
   const sha256 = await sha256Hex(file)
   const known = await api.deepScanVerdict(sha256)
-  if (known) return { kind: 'known', verdict: known.verdict }
+  // The server decides if a file with the verdict `unknown` needs a new upload.
+  if (known && known.verdict !== 'unknown') return { kind: 'known', verdict: known.verdict }
 
   onState('encrypting')
   // A stream has no media type. A type adds a header that is not part of the signature.
@@ -294,6 +297,34 @@ export interface WaitingSubmission {
   approval: 'pending' | 'requested' | 'uploaded'
   requested_by: string | null
   created_at: string
+  request?: SampleRequestState | null
+}
+
+/** State of the last command that asked the device for the file. */
+export interface SampleRequestState {
+  state: 'queued' | 'delivered' | 'running' | 'succeeded' | 'failed' | 'expired'
+  message: string | null
+  expires_at: string
+}
+
+type RequestItem = Pick<WaitingSubmission, 'approval'> & Partial<Pick<WaitingSubmission, 'requested_by' | 'request'>>
+
+/** Tells what occurred with the request for a file. */
+export function requestText(item: RequestItem): string {
+  if (item.approval !== 'requested') return 'Waiting'
+  const by = `Requested by ${item.requested_by ?? 'an administrator'}.`
+  switch (item.request?.state) {
+    case undefined: return by
+    case 'failed': return `The request failed: ${item.request?.message ?? 'the device gave no reason.'}`
+    case 'expired': return 'The device did not get the request in time.'
+    case 'succeeded': return 'The device accepted the request, but the server does not have the file yet.'
+    default: return `${by} The device has until ${localTime(item.request?.expires_at)} to send the file.`
+  }
+}
+
+/** Tells if a new request for the file is useful. */
+export function canRequestAgain(item: RequestItem): boolean {
+  return !['queued', 'delivered', 'running'].includes(item.request?.state ?? '')
 }
 
 export interface HashListEntry {

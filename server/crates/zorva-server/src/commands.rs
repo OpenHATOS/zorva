@@ -298,6 +298,52 @@ pub(crate) async fn enqueue_command(
     Ok((signed, new))
 }
 
+/// Returns the newest `RequestSample` command for each file of the devices. The key has the
+/// device and the SHA-256 of the file.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn sample_commands(
+    store: &DeviceStore,
+    tenant: Uuid,
+    devices: &[Uuid],
+) -> Result<HashMap<(Uuid, String), SignedRemoteCommand>, ApiError> {
+    let commands: Vec<SignedRemoteCommand> = match store {
+        DeviceStore::Postgres(pool) => {
+            let rows: Vec<sqlx::types::Json<SignedRemoteCommand>> = sqlx::query_scalar(
+                "SELECT envelope FROM device_commands
+                 WHERE tenant_id = $1 AND device_id = ANY($2)
+                     AND envelope->'payload'->>'sample_sha256' IS NOT NULL
+                 ORDER BY sequence",
+            )
+            .bind(tenant)
+            .bind(devices)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            rows.into_iter().map(|row| row.0).collect()
+        }
+        DeviceStore::Memory(mem) => {
+            let guard = mem.read().await;
+            devices
+                .iter()
+                .filter_map(|device| guard.commands.get(&DeviceId::from_uuid(*device)))
+                .flatten()
+                .cloned()
+                .collect()
+        }
+    };
+    // A later command replaces an earlier one.
+    Ok(commands
+        .into_iter()
+        .filter_map(|command| {
+            let sha256 = command.payload.sample_sha256.as_ref()?.as_str().to_owned();
+            Some(((command.payload.device_id.as_uuid(), sha256), command))
+        })
+        .collect())
+}
+
 async fn enqueue_postgres(
     pool: &sqlx::PgPool,
     device_id: zorva_core::DeviceId,

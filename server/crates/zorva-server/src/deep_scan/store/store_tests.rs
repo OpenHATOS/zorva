@@ -37,7 +37,7 @@ macro_rules! scenarios {
 scenarios!(
     malicious_adds_a_deny_entry_and_clean_adds_an_allow_entry_for_seven_days,
     suspicious_and_unknown_add_no_entry,
-    an_administrator_entry_comes_before_an_analysis_entry,
+    the_document_has_the_entries_of_all_sources,
     each_change_increases_the_version_one_time,
     an_expired_entry_is_not_in_the_document,
     a_verdict_change_of_one_tenant_does_not_change_another_tenant,
@@ -244,13 +244,16 @@ async fn suspicious_and_unknown_add_no_entry(env: Env) {
     assert_eq!(env.document(tenant).await, (0, Vec::new()));
 }
 
-async fn an_administrator_entry_comes_before_an_analysis_entry(env: Env) {
+/// An administrator entry can expire while the device has no new list. Then the entry of the
+/// analysis must be on the device.
+async fn the_document_has_the_entries_of_all_sources(env: Env) {
     let tenant = env.tenant().await;
     let allow = entry(&hash(1), ListKind::Allow, ListSource::Admin);
     let deny = entry(&hash(1), ListKind::Deny, ListSource::Analysis);
     env.put(tenant, &allow).await;
     env.analysed(tenant, &hash(1), Verdict::Malicious).await;
-    assert_eq!(env.document(tenant).await, (2, vec![allow.clone()]));
+    let both = vec![allow.clone(), deny.clone()];
+    assert_eq!(env.document(tenant).await, (2, both));
 
     // The administrator sees both entries.
     let listed = list_entries(&env.store, tenant).await.unwrap();
@@ -267,20 +270,20 @@ async fn an_administrator_entry_comes_before_an_analysis_entry(env: Env) {
         ]
     );
 
-    // An administrator entry that expired does not hide the analysis entry.
+    // An administrator entry that expired is not in the document.
     let expired = HashListEntry {
         expires_at: Some(env.now),
         ..allow
     };
     env.put(tenant, &expired).await;
-    assert_eq!(env.document(tenant).await, (3, vec![deny]));
+    assert_eq!(env.document(tenant).await, (3, vec![deny.clone()]));
 
     // The order of the entries has no effect.
     let tenant = env.tenant().await;
     env.analysed(tenant, &hash(1), Verdict::Malicious).await;
     let allow = entry(&hash(1), ListKind::Allow, ListSource::Admin);
     env.put(tenant, &allow).await;
-    assert_eq!(env.document(tenant).await, (2, vec![allow]));
+    assert_eq!(env.document(tenant).await, (2, vec![allow, deny]));
 }
 
 async fn each_change_increases_the_version_one_time(env: Env) {
@@ -610,4 +613,73 @@ async fn postgres_two_changes_at_the_same_time_cannot_exceed_the_limit() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     first.commit().await.unwrap();
     assert!(matches!(second.await.unwrap(), Err(ApiError::Conflict(_))));
+}
+
+/// Samples from before the migration have a different object key, so their jobs cannot end.
+#[tokio::test]
+#[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_migration_drops_unfinished_jobs() {
+    let url = std::env::var("ZORVA_TEST_DATABASE_URL").expect("ZORVA_TEST_DATABASE_URL");
+    let admin = PgPool::connect(&url).await.unwrap();
+    let name = format!("migration_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = sqlx::postgres::PgConnectOptions::from_str(&url).unwrap();
+    let pool = PgPool::connect_with(options.database(&name).options([("search_path", "public")]))
+        .await
+        .unwrap();
+    let all = sqlx::migrate!("./migrations");
+    let old = all.iter().filter(|step| step.version < 43).cloned();
+    sqlx::migrate::Migrator::with_migrations(old.collect())
+        .run(&pool)
+        .await
+        .unwrap();
+    for (sha256, job_state) in [("a", "queued"), ("b", "leased"), ("c", "done")] {
+        let (submission, sha256) = (Uuid::new_v4(), sha256.repeat(64));
+        sqlx::query(
+            "INSERT INTO analysis_samples VALUES ($1, 1, $1, 1, NULL, 'uploaded', NULL, now())",
+        )
+        .bind(&sha256)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO analysis_submissions (submission_id, sha256, source, created_at)
+             VALUES ($1, $2, 'manual', now())",
+        )
+        .bind(submission)
+        .bind(&sha256)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO analysis_jobs (job_id, sha256, submission_id, state, network_profile, created_at, updated_at)
+             VALUES ($1, $2, $1, $3, 'none', now(), now())",
+        )
+        .bind(submission)
+        .bind(&sha256)
+        .bind(job_state)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    all.run(&pool).await.unwrap();
+    let jobs: Vec<String> = sqlx::query_scalar("SELECT state FROM analysis_jobs")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let samples: Vec<String> =
+        sqlx::query_scalar("SELECT upload_state FROM analysis_samples ORDER BY sha256")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    assert_eq!(jobs, ["done"]);
+    assert_eq!(samples, ["deleted", "deleted", "uploaded"]);
 }

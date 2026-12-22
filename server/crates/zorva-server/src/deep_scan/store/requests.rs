@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
-use zorva_core::DeviceId;
 use zorva_core::deep_scan::{Sha256Hex, SubmissionSource};
+use zorva_core::{CommandLifecycle, DeviceId, SignedRemoteCommand};
 
 use super::postgres::{db, parse, sha, text, to_u64};
 use crate::{ApiError, DeviceStore};
@@ -44,6 +44,37 @@ pub(crate) struct ApprovalInfo {
     pub requested_by: Option<String>,
     /// Time of the submission.
     pub created_at: DateTime<Utc>,
+    /// Last command to the device, for a requested sample.
+    pub request: Option<RequestState>,
+}
+
+/// State of the command that asks a device for a sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RequestState {
+    /// State of the command. A command after its end time is `expired`.
+    pub state: CommandLifecycle,
+    /// Answer of the device.
+    pub message: Option<String>,
+    /// The device ignores the command after this time.
+    pub expires_at: DateTime<Utc>,
+}
+
+impl RequestState {
+    pub(crate) fn of(command: &SignedRemoteCommand, now: DateTime<Utc>) -> Self {
+        let ended = matches!(
+            command.lifecycle,
+            CommandLifecycle::Succeeded | CommandLifecycle::Failed
+        );
+        Self {
+            state: if !ended && command.payload.expires_at <= now {
+                CommandLifecycle::Expired
+            } else {
+                command.lifecycle
+            },
+            message: command.result_message.clone(),
+            expires_at: command.payload.expires_at,
+        }
+    }
 }
 
 fn not_found(submission_id: Uuid) -> ApiError {
@@ -61,6 +92,7 @@ fn from_row(row: &PgRow) -> Result<ApprovalInfo, ApiError> {
         approval: parse(&row.try_get::<String, _>("approval").map_err(|e| db(&e))?)?,
         requested_by: row.try_get("requested_by").map_err(|e| db(&e))?,
         created_at: row.try_get("created_at").map_err(|e| db(&e))?,
+        request: None,
     })
 }
 

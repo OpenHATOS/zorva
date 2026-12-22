@@ -272,6 +272,61 @@ async fn one_command_for_two_requests(server: Server) {
 }
 
 #[tokio::test]
+async fn a_failed_request_shows_the_reason_and_can_repeat() {
+    failed_request_can_repeat(Server::new().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_a_failed_request_shows_the_reason_and_can_repeat() {
+    failed_request_can_repeat(Server::postgres().await).await;
+}
+
+async fn failed_request_can_repeat(server: Server) {
+    let (device, peer) = server.device(true).await;
+    let submission_id = server.waiting(DEFAULT_TENANT_ID, device).await;
+    let body = json!({ "submission_id": submission_id });
+    let shown = async || {
+        let list = server
+            .owner(Method::GET, "submissions?approval=requested", None)
+            .await;
+        read::<Vec<Value>>(list)
+            .await
+            .into_iter()
+            .find(|item| item["submission_id"] == json!(submission_id))
+            .unwrap()
+    };
+    let first: Value = read(
+        server
+            .owner(Method::POST, "requests", Some(body.clone()))
+            .await,
+    )
+    .await;
+    let request = shown().await["request"].clone();
+    assert_eq!(request["state"], "queued");
+    assert_eq!(request["expires_at"], first["expires_at"]);
+
+    server.sync(device, &peer, true, None).await;
+    let result = zorva_core::CommandExecutionResultRequest {
+        lifecycle: zorva_core::CommandLifecycle::Failed,
+        message: Some("The file is not in quarantine.".to_owned()),
+    };
+    let uri = format!(
+        "/api/v1/devices/{device}/commands/{}/result",
+        first["command_id"].as_str().unwrap()
+    );
+    let response = post_json_with_peer(&server.app, &uri, &result, Some(peer.clone())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let request = shown().await["request"].clone();
+    assert_eq!(request["state"], "failed");
+    assert_eq!(request["message"], "The file is not in quarantine.");
+
+    let second = server.owner(Method::POST, "requests", Some(body)).await;
+    assert_eq!(second.status(), StatusCode::CREATED);
+    assert_eq!(shown().await["request"]["state"], "queued");
+}
+
+#[tokio::test]
 async fn viewer_cannot_change_lists_or_verdicts() {
     let server = Server::new().await;
     let viewer = create_test_admin_session(&server.state, AdminRole::Viewer).await;

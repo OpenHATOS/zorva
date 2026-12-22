@@ -516,7 +516,7 @@ export function useMdmApi() {
     listDeepScanJobs: () => apiFetch<DeepScanJob[]>(`${deepScanPath}/jobs`),
     getDeepScanJob: (id: string) => apiFetch<DeepScanJobDetail>(`${deepScanPath}/jobs/${encodeURIComponent(id)}`),
     listWaitingSubmissions: (approval: 'pending' | 'requested') =>
-      apiFetch<WaitingSubmission[]>(`${deepScanPath}/submissions?approval=${approval}`),
+      apiFetch<WaitingSubmission[]>(`${deepScanPath}/submissions?approval=${approval}&limit=${WAITING_LIMIT}`),
     requestSample: (submissionId: string) =>
       apiFetch<{ expires_at: string }>(`${deepScanPath}/requests`, {
         method: 'POST',

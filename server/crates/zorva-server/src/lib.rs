@@ -753,6 +753,10 @@ pub enum ApiError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A part of the server is not available now, so the client can try again later (`503`).
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+
     /// Internal database or serialization error (never leaked verbatim to clients).
     #[error("internal server error")]
     Internal,
@@ -798,6 +802,12 @@ impl IntoResponse for ApiError {
                 StatusCode::CONFLICT,
                 "https://openhatos.org/problems/conflict",
                 "Conflict",
+                msg,
+            ),
+            Self::Unavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "https://openhatos.org/problems/unavailable",
+                "Service Unavailable",
                 msg,
             ),
             Self::Internal => (

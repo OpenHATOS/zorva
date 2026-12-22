@@ -26,7 +26,9 @@ pub(crate) use lists::{
     list_version, override_verdict, put_entry,
 };
 pub(crate) use memory::DeepScanMemory;
-pub(crate) use requests::{Approval, ApprovalInfo, approval_of, list_approvals, request_sample};
+pub(crate) use requests::{
+    Approval, ApprovalInfo, RequestState, approval_of, list_approvals, request_sample,
+};
 pub(crate) use services::{
     ServiceRecipient, ServiceRecord, ServiceSummary, active_recipients, add_service, consume_code,
     create_code, list_services, revoke_service, service_by_fingerprint, update_status,

@@ -33,6 +33,7 @@
       <p>These devices sent only the hash and the path of a file. A device sends the file after you request it.</p>
       <p v-if="requestMessage" :class="{ error: requestFailed }" :role="requestFailed ? 'alert' : 'status'">{{ requestMessage }}</p>
       <p v-if="!waiting.length" class="muted">No files wait.</p>
+      <p v-if="moreWaiting" role="status">More files wait. The table shows the newest {{ WAITING_LIMIT }} of each state.</p>
       <div v-else class="table-scroll" role="region" aria-label="Files that wait for a request" tabindex="0">
         <table>
           <thead><tr><th scope="col">File</th><th scope="col">Device</th><th scope="col">Size</th><th scope="col">Time</th><th scope="col">Action</th></tr></thead>
@@ -43,9 +44,10 @@
               <td>{{ formatSize(item.size) }}</td>
               <td>{{ localTime(item.created_at) }}</td>
               <td>
-                <span v-if="item.approval === 'requested'">Requested by {{ item.requested_by ?? '—' }}</span>
-                <button v-else-if="canRequest" type="button" :disabled="requesting" @click="request(item)">Request sample</button>
-                <span v-else>Waiting</span>
+                <p v-if="item.approval === 'requested' || !canRequest">{{ requestText(item) }}</p>
+                <button v-if="canRequest && canRequestAgain(item)" type="button" :disabled="requesting" @click="request(item)">
+                  {{ item.approval === 'requested' ? 'Request again' : 'Request sample' }}
+                </button>
               </td>
             </tr>
           </tbody>
@@ -97,6 +99,7 @@ const REFRESH_MS = 10_000
 const api = useMdmApi()
 const status = ref<DeepScanStatus | null>(null)
 const jobs = ref<DeepScanJob[]>([])
+const moreWaiting = ref(false)
 const names = ref<Record<string, string>>({})
 const waiting = ref<WaitingSubmission[]>([])
 const loadError = ref('')
@@ -125,6 +128,7 @@ async function load() {
     status.value = newStatus
     jobs.value = newJobs
     waiting.value = [...pending, ...requested]
+    moreWaiting.value = [pending, requested].some(list => list.length >= WAITING_LIMIT)
     if (waiting.value.some(item => !names.value[item.device_id])) names.value = await hostNames(api)
     loadError.value = ''
   } catch (error) {
