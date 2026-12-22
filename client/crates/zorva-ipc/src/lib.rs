@@ -3,6 +3,7 @@
 pub mod deep_scan;
 #[cfg(feature = "legacy-protection")]
 pub mod legacy_protection;
+pub mod scripts;
 pub mod secrets;
 pub mod windows_enrollment;
 pub mod windows_firewall;

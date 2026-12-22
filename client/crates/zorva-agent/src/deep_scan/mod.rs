@@ -3,8 +3,10 @@
 //! Nothing leaves the device unless the active signed policy permits it for that source.
 //! The local event log shows each upload before the upload starts.
 
+pub(crate) mod scripts;
 mod upload;
 
+use std::fs::File;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
@@ -66,8 +68,16 @@ fn permit(policy: Option<&DeepScanPolicy>, sample: &QueuedSample) -> Permit {
             UploadMode::AskAdmin | UploadMode::Auto => Permit::File,
         },
         SubmissionSource::UnknownExecutable if policy.upload_unknown_executables => Permit::File,
+        SubmissionSource::Script if policy.upload_scripts => Permit::File,
         _ => Permit::Nothing,
     }
+}
+
+/// A script that `zorva-cli run-script` examines. It is only in the memory of the agent.
+struct Script {
+    content: Vec<u8>,
+    source_url: Option<String>,
+    interpreter: Option<String>,
 }
 
 /// Returns the declaration of a Linux agent that can run `RequestSample`.
@@ -218,7 +228,7 @@ async fn run_queue(
         {
             continue;
         }
-        let result = send(state, &link, &mut sample, now).await;
+        let result = send(state, &link, &mut sample, None, now).await;
         finish(&mut sample, result, now);
         if sample.state.is_final()
             && let Some(copy) = sample.copy_path.take()
@@ -274,6 +284,7 @@ async fn send(
     state: &ServiceState,
     link: &Link,
     sample: &mut QueuedSample,
+    script: Option<&Script>,
     now: DateTime<Utc>,
 ) -> Result<QueueState, Failure> {
     if sample.file_size > u64::from(link.policy.max_upload_mib) * MIB {
@@ -284,7 +295,7 @@ async fn send(
         .map_err(|error| Failure::Retry(error.to_string()))?;
     let encrypted = if permit(Some(&link.policy), sample) == Permit::File {
         let recipients = recipients(&http, link).await?;
-        Some(encrypt(state, sample, recipients).await?)
+        Some(encrypt(state, sample, script, recipients).await?)
     } else {
         None
     };
@@ -298,9 +309,9 @@ async fn send(
         encrypted_size: encrypted.as_ref().map(|object| object.size),
         file_type: None,
         source: sample.source,
-        source_url: None,
-        path: Some(sample.path.clone()),
-        interpreter: None,
+        source_url: script.and_then(|script| script.source_url.clone()),
+        path: script.is_none().then(|| sample.path.clone()),
+        interpreter: script.and_then(|script| script.interpreter.clone()),
     };
     request
         .validate(u64::MAX)
@@ -397,6 +408,7 @@ fn upload_event(sample: &QueuedSample) -> zorva_core::ProtectionEvent {
     use zorva_core::protection::{AlertSeverity, EventKind, event_techniques};
     let reason = match sample.source {
         SubmissionSource::UnknownExecutable => "no list and no package knows this program",
+        SubmissionSource::Script => "a user started it with `zorva-cli run-script`",
         _ if sample.requested => "an administrator requested the quarantined file",
         _ => "the policy sends quarantined files",
     };
@@ -439,30 +451,43 @@ async fn recipients(http: &Client, link: &Link) -> Result<Vec<Recipient>, Failur
     Ok(recipients)
 }
 
-/// Encrypts the file from the quarantine or from the private copy.
+/// Plaintext of a sample.
+enum Source {
+    File(PathBuf),
+    Memory(Vec<u8>),
+}
+
+/// Encrypts the script, or the file from the quarantine or from the private copy.
 async fn encrypt(
     state: &ServiceState,
     sample: &QueuedSample,
+    script: Option<&Script>,
     recipients: Vec<Recipient>,
 ) -> Result<EncryptedSample, Failure> {
     let Some(protection) = state.protection.clone() else {
         return Err(Failure::Final("endpoint protection is off".to_owned()));
     };
-    let source = match &sample.copy_path {
-        Some(copy) => copy.clone(),
-        None => protection
+    let source = match (script, &sample.copy_path) {
+        (Some(script), _) => Source::Memory(script.content.clone()),
+        (None, Some(copy)) => Source::File(copy.clone()),
+        (None, None) => protection
             .store()
             .list_quarantine()
             .map_err(|error| Failure::Retry(error.to_string()))?
             .into_iter()
             .find(|entry| entry.sha256 == sample.sha256)
-            .map(|entry| PathBuf::from(entry.quarantine_path))
+            .map(|entry| Source::File(PathBuf::from(entry.quarantine_path)))
             .ok_or_else(|| Failure::Final("the file is not in quarantine".to_owned()))?,
     };
     let sha256 = sample.sha256.clone();
     tokio::task::spawn_blocking(move || {
         let dir = protection.sample_folder().prepare()?;
-        upload::encrypt(&source, &sha256, &recipients, dir)
+        match source {
+            Source::File(path) => upload::encrypt(File::open(path)?, &sha256, &recipients, dir),
+            Source::Memory(content) => {
+                upload::encrypt(content.as_slice(), &sha256, &recipients, dir)
+            }
+        }
     })
     .await
     .map_err(|error| Failure::Retry(error.to_string()))?
@@ -474,6 +499,13 @@ async fn encrypt(
 
 /// Sends a request to the server and reads the JSON response.
 async fn call<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, Failure> {
+    call_optional(request)
+        .await?
+        .ok_or_else(|| Failure::Retry("the server answered 404 Not Found".to_owned()))
+}
+
+/// Sends a request to the server. Returns `None` when the server does not have the object.
+async fn call_optional<T: DeserializeOwned>(request: RequestBuilder) -> Result<Option<T>, Failure> {
     let response = request
         .send()
         .await
@@ -482,14 +514,20 @@ async fn call<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, Failure
     if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
         return Err(Failure::Offline(format!("the server answered {status}")));
     }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !status.is_success() {
         return Err(Failure::Retry(format!("the server answered {status}")));
     }
     response
         .json()
         .await
+        .map(Some)
         .map_err(|error| Failure::Retry(error.to_string()))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod script_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

@@ -1439,6 +1439,8 @@ pub fn build_router(state: ServiceState) -> Router {
             Duration::from_secs(60),
         ))
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
+        // A script is larger than the limit of the other routes.
+        .merge(deep_scan::scripts::routes())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
