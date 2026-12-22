@@ -673,6 +673,10 @@ criteria = "safe-to-deploy"
 version = "0.5.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.goblin]]
+version = "0.10.7"
+criteria = "safe-to-deploy"
+
 [[exemptions.gpu-alloc]]
 version = "0.6.2"
 criteria = "safe-to-deploy"
@@ -1309,6 +1313,10 @@ criteria = "safe-to-deploy"
 version = "0.11.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.plain]]
+version = "0.2.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.polling]]
 version = "3.12.0"
 criteria = "safe-to-deploy"
@@ -1513,6 +1521,14 @@ criteria = "safe-to-deploy"
 
 [[exemptions.scopeguard]]
 version = "1.2.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.scroll]]
+version = "0.13.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.scroll_derive]]
+version = "0.13.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.scrypt]]

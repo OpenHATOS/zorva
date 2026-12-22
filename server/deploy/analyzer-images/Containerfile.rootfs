@@ -14,7 +14,7 @@ RUN cd /tmp/external && sha256sum -c checksums.txt \
     && dnf -y --installroot=/rootfs --releasever=45 --setopt=install_weak_deps=False install \
         bash coreutils util-linux e2fsprogs file file-libs 7zip rpm rpm2cpio \
         dpkg msitools clamav ShellCheck strace bpftrace python3 curl \
-        ca-certificates gnupg2 osslsigncode \
+        ca-certificates gnupg2 osslsigncode lz4 lzop unar zstd \
     && dnf clean all --installroot=/rootfs \
     && install -D -m 0755 /tmp/zorva-analyzer-guest /rootfs/usr/libexec/zorva-analyzer-guest \
     && mkdir -p /rootfs/usr/local/bin /tmp/yara-x \

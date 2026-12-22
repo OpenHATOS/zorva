@@ -1,0 +1,21 @@
+{
+ "analysis": {},
+ "metadata": {},
+ "strings": {
+  "static_strings": [
+   {
+    "encoding": "ASCII",
+    "offset": 828,
+    "string": "/lib64/ld-linux-x86-64.so.2"
+   }
+  ],
+  "stack_strings": [],
+  "tight_strings": [],
+  "decoded_strings": [
+   {
+    "string": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+   }
+  ],
+  "language_strings": []
+ }
+}

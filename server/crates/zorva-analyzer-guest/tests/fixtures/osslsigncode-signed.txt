@@ -1,0 +1,18 @@
+PE checksum   : 000212A1
+
+Signature Index: 0  (Primary Signature)
+
+Message digest algorithm  : SHA256
+Current message digest    : 787BD609A886BADE192950E3B3FE322BFB2161919385F0B72009C042AD0565DB 
+Calculated message digest : 787BD609A886BADE192950E3B3FE322BFB2161919385F0B72009C042AD0565DB 
+
+Signer's certificate:
+	------------------
+	Signer #0:
+		Subject: CN=Zorva Test
+		Issuer : CN=Zorva Test
+		Serial : 47AB22CF3F5AF4966D1A9946C12ABD1D6B56FCE1
+		Certificate expiration date:
+			notBefore : Dec 22 04:04:31 2026 GMT
+			notAfter : Dec 24 04:04:31 2026 GMT
+

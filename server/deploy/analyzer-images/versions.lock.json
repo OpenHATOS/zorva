@@ -26,6 +26,8 @@
     "file",
     "file-libs",
     "gnupg2",
+    "lz4",
+    "lzop",
     "msitools",
     "osslsigncode",
     "python3",
@@ -33,7 +35,9 @@
     "rpm2cpio",
     "ShellCheck",
     "strace",
-    "util-linux"
+    "unar",
+    "util-linux",
+    "zstd"
   ],
   "external": [
     {

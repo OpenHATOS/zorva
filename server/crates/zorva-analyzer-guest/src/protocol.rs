@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use crate::results::StaticRunResult;
+
 /// Maximum size of one JSON line, without the newline.
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Vsock port on which the host listens for the guest agent.
@@ -72,7 +74,7 @@ pub enum GuestMessage {
     /// The analysis finished.
     Result {
         /// Normalized tool results.
-        result: StaticRunResult,
+        result: Box<StaticRunResult>,
     },
     /// The guest failed. The guest agent stops after this message.
     Error {
@@ -116,23 +118,6 @@ pub struct RunRequest {
     pub unpack_max_files: u32,
     /// Time limit for each tool.
     pub tool_timeout_secs: u64,
-}
-
-/// Normalized results of the static tools.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StaticRunResult {
-    /// Tools that failed.
-    pub tool_errors: Vec<ToolError>,
-}
-
-/// Failure of one tool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolError {
-    /// Tool name.
-    pub tool: String,
-    /// Reason for the failure.
-    pub message: String,
 }
 
 /// Reads one message. Returns `None` when the peer closed the connection
@@ -194,6 +179,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::results::ToolError;
 
     fn request() -> RunRequest {
         RunRequest {
@@ -250,12 +236,13 @@ mod tests {
                 stage: Stage::CopySample,
             },
             GuestMessage::Result {
-                result: StaticRunResult {
+                result: Box::new(StaticRunResult {
                     tool_errors: vec![ToolError {
                         tool: "file".to_owned(),
                         message: "line one\nline two".to_owned(),
                     }],
-                },
+                    ..StaticRunResult::default()
+                }),
             },
             GuestMessage::Error {
                 message: "bad device".to_owned(),

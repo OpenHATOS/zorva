@@ -4,16 +4,20 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
+use crate::init::SIGNATURES_DIR;
 use crate::protocol::{
-    AGENT_PORT, GuestMessage, HostMessage, ProtocolError, RunRequest, Stage, StaticRunResult,
-    read_message, write_message,
+    AGENT_PORT, GuestMessage, HostMessage, ProtocolError, RunRequest, Stage, read_message,
+    write_message,
 };
+use crate::results::StaticRunResult;
+use crate::tools::{SystemRunner, analyze_sample};
 
 /// Name of the sample copy in the scratch directory.
 pub const SAMPLE_FILE: &str = "sample";
@@ -55,7 +59,7 @@ impl Analyzer for StaticAnalyzer {
         progress: &mut dyn FnMut(Stage),
     ) -> Result<StaticRunResult, String> {
         progress(Stage::CopySample);
-        copy_sample(
+        let sample = copy_sample(
             &request.sample_device,
             request.sample_size,
             &request.scratch_dir,
@@ -67,7 +71,19 @@ impl Analyzer for StaticAnalyzer {
             )
         })?;
         progress(Stage::Analyze);
-        Ok(StaticRunResult::default())
+        let temp_dir = request.scratch_dir.join("tmp");
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|error| format!("cannot make {}: {error}", temp_dir.display()))?;
+        let mut runner = SystemRunner {
+            timeout: Duration::from_secs(request.tool_timeout_secs),
+            temp_dir,
+        };
+        Ok(analyze_sample(
+            request,
+            &sample,
+            Path::new(SIGNATURES_DIR),
+            &mut runner,
+        ))
     }
 }
 
@@ -186,7 +202,13 @@ where
         .await
         .map_err(|error| AgentError::Analysis(format!("the analysis stopped: {error}")))?
         .map_err(AgentError::Analysis)?;
-    write_message(stream, &GuestMessage::Result { result }).await?;
+    write_message(
+        stream,
+        &GuestMessage::Result {
+            result: Box::new(result),
+        },
+    )
+    .await?;
 
     match read_message(stream).await? {
         Some(HostMessage::Shutdown) | None => Ok(()),
@@ -281,7 +303,7 @@ mod tests {
         assert_eq!(
             receive(&mut host).await,
             GuestMessage::Result {
-                result: StaticRunResult::default()
+                result: Box::default()
             }
         );
         send(&mut host, HostMessage::Shutdown).await;

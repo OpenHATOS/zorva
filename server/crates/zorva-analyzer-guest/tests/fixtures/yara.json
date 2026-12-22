@@ -1,0 +1,10 @@
+{
+  "version": "1.25.0",
+  "matches": [
+    {
+      "rule": "curl_pipe",
+      "file": "/work/unpacked/0/in/s.sh",
+      "tags": ["suspicious", "linux"]
+    }
+  ]
+}
