@@ -325,6 +325,8 @@ jobs:
 
       - name: Block a file on a second device after an analysis
         run: |
+          # The package index of the runner image can name versions that do not exist any more.
+          sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-x86 qemu-utils xorriso
           sudo chmod 666 /dev/kvm
           cargo build --manifest-path server/Cargo.toml --locked -p zorva-server -p zorva-analyzer
