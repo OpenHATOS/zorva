@@ -197,6 +197,33 @@ fn status_stays_in_the_limits_of_the_server() {
     assert_eq!(status.cpu_set.unwrap().len(), 128);
 }
 
+/// A second process must not remove the runs of the first one.
+#[tokio::test]
+async fn service_refuses_a_state_directory_that_is_in_use() {
+    let server = TestServer::start().await;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let first = tokio::spawn({
+        let (config, shutdown) = (server.config.clone(), shutdown.clone());
+        async move {
+            zorva_analyzer::run_cmd::serve(config, shutdown)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    while server.calls("status").is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let run = server.state_dir().join("runs/live");
+    std::fs::create_dir_all(&run).unwrap();
+    let second = zorva_analyzer::run_cmd::serve(server.config.clone(), shutdown);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(2), second).await;
+    assert!(run.exists(), "the run of the first process stays");
+    let error = second.expect("an immediate error").unwrap_err().to_string();
+    assert!(error.contains("another process"), "{error}");
+    stop.send_replace(true);
+    assert_eq!(first.await.unwrap(), Ok(()));
+}
+
 /// The service must show its problem to the administrator and must not lease
 /// jobs. Plaintext of an earlier process must go before all other steps.
 #[tokio::test]
