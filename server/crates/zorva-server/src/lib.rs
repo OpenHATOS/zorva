@@ -6556,7 +6556,7 @@ mod tests {
             serde_json::to_value(serde_json::from_value::<T>(value).unwrap()).unwrap()
         }
         let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let payload = serde_json::json!({"command_id":"cmd","device_id":"00000000-0000-0000-0000-000000000001","kind":"lock","sequence":1,"issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-02T00:00:00Z","wipe_target_device":null,"issued_by_admin_id":null});
+        let payload = serde_json::json!({"command_id":"cmd","device_id":"00000000-0000-0000-0000-000000000001","kind":"lock","sequence":1,"issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-02T00:00:00Z","sample_sha256": "a".repeat(64), "wipe_target_device":null,"issued_by_admin_id":null});
         let cases = [
             (
                 "SyncCommandPayloadSchema",
