@@ -373,7 +373,38 @@ wait_for "the unknown program is malicious" 300 verdict "$MARKED"
 wait_for "device B blocks the program" 60 blocked b marked
 vm "sudo test ! -e /srv/b/downloads/marked" || fail "device B did not move the program to quarantine"
 
-step "5. An administrator blocks a program, also offline"
+step "5. run-script starts only a script that is known to be good"
+vm "mkdir scripts && cat > scripts/serve.sh" <<EOF
+printf 'echo STARTED BAD # %s\n' '$MARKER' > scripts/bad.sh
+printf 'echo STARTED GOOD "\$1" # %s\n' '$NAME' > scripts/good.sh
+printf 'echo STARTED LOCAL # %s\n' '$NAME' > scripts/local.sh
+sudo mkdir -p /etc/zorva/hash-lists.d
+printf '[[entry]]\nsha256 = "%s"\nkind = "deny"\n' "\$(sha256sum scripts/local.sh | cut -d ' ' -f 1)" |
+    sudo tee /etc/zorva/hash-lists.d/local.toml >/dev/null
+sudo systemd-run --quiet --unit=e2e-web --working-directory="\$PWD/scripts" python3 -m http.server --bind 127.0.0.1 8000
+sudo mkdir -p /srv/c/state /srv/c/protection /srv/c/downloads
+sudo systemctl start zorva-test@c
+EOF
+vm 'bash scripts/serve.sh'
+# script DEVICE NAME CODE TEXT: starts a script, and compares the exit code and the text.
+script() {
+    local output code=0
+    output="$(agent "$1" run-script --yes "http://127.0.0.1:8000/$2.sh" -- argument 2>&1)" || code=$?
+    [[ "$code" == "$3" && "$output" == *"$4"* ]] && return
+    printf 'exit code %s\n%s\n' "$code" "$output" > "$RUN_DIR/script.log"
+    return 1
+}
+wait_for "a device without enrolment uses its local list" 60 script c local 126 "deny list"
+api PUT "/api/v1/devices/$DEVICE_A/deep-scan-policy" '{"upload_scripts": true}' >/dev/null
+shows_scripts() { agent a status | grep -F 'uploads: scripts of run-script'; }
+wait_for "device A shows the new policy" 60 shows_scripts
+script a bad 126 "Verdict: malicious" || { cat "$RUN_DIR/script.log"; fail "device A did not block the script"; }
+wait_for "device B blocks the script without an upload" 60 script b bad 126 "deny list"
+GOOD="$(vm sha256sum scripts/good.sh | cut -d ' ' -f 1)"
+api PUT "$SCAN/lists/$GOOD" '{"kind": "allow", "note": "test"}' >/dev/null
+wait_for "device B starts a permitted script" 60 script b good 0 "STARTED GOOD argument"
+
+step "6. An administrator blocks a program, also offline"
 runs b harmless || fail "device B blocked a harmless program"
 api PUT "$SCAN/lists/$HARMLESS" '{"kind": "deny", "note": "test"}' >/dev/null
 wait_for "device B blocks the program" 60 blocked b harmless
