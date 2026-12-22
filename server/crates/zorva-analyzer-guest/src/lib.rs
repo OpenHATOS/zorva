@@ -5,6 +5,7 @@
 //! (`--agent`).
 
 pub mod client;
+pub mod dynamic;
 pub mod init;
 pub mod protocol;
 pub mod results;

@@ -92,8 +92,8 @@ pub struct SandboxConfig {
     pub vm_vcpus: u32,
     /// Time limit of each analysis run in seconds.
     pub run_time_limit_secs: u64,
-    /// First UID and GID for the VM monitor processes. Each parallel run uses
-    /// its own UID and GID.
+    /// First UID and GID for the VM monitors and the network helpers. Each
+    /// parallel run uses one of its own for each of the two.
     pub uid_base: u32,
     /// Accept the SMT side-channel risk for dynamic runs.
     pub accept_smt_risk: bool,
@@ -281,7 +281,13 @@ fn resolve_sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
             "sandbox.run_time_limit_secs must be greater than zero".to_owned(),
         ));
     }
-    if raw.uid_base < MIN_UID_BASE || raw.uid_base.checked_add(raw.max_parallel_runs).is_none() {
+    if raw.uid_base < MIN_UID_BASE
+        || raw
+            .max_parallel_runs
+            .checked_mul(2)
+            .and_then(|uids| raw.uid_base.checked_add(uids))
+            .is_none()
+    {
         return Err(ConfigError::Invalid(format!(
             "sandbox.uid_base must be at least {MIN_UID_BASE} and leave room for all parallel runs"
         )));
@@ -581,6 +587,11 @@ mod tests {
             ),
             (
                 "[server]\nurl = \"https://zorva.example.org\"\n[sandbox]\nuid_base = 4294967295\n",
+                "uid_base",
+            ),
+            (
+                // The network helper needs the second UID.
+                "[server]\nurl = \"https://zorva.example.org\"\n[sandbox]\nuid_base = 4294967294\nmax_parallel_runs = 1\n",
                 "uid_base",
             ),
             (

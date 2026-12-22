@@ -519,6 +519,9 @@ export interface SignedRemoteCommand {
   lifecycle: 'queued' | 'delivered' | 'running' | 'succeeded' | 'failed' | 'expired'
   result_message?: string | null
   updated_at: string
+  delivered_at?: string | null
+  accepted_at?: string | null
+  executed_at?: string | null
 }
 
 export interface EnqueueCommandRequest {

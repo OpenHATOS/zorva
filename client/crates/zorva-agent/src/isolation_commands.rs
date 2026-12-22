@@ -81,6 +81,22 @@ pub(super) async fn process_with_executor(
             .as_ref()
             .is_none_or(|receipt| payload.sequence > receipt.sequence)
         {
+            // Acknowledge acceptance over mTLS before starting execution so the server
+            // audit trail records `accepted_at` even for long-running or rebooting commands.
+            if let Ok(client) = device_http_client(state, Some(cert)).await {
+                let ack_endpoint = format!(
+                    "{}/api/v1/devices/{device_id}/commands/{id}/ack",
+                    api_url.trim_end_matches('/')
+                );
+                if !client
+                    .post(ack_endpoint)
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+                {
+                    tracing::debug!(%id, "could not record remote command acceptance; continuing");
+                }
+            }
             // The computer checks its own capabilities before it changes anything (`#60`, `#86`).
             // A refusal is a failed result, so the server records it.
             let (lifecycle, message) =

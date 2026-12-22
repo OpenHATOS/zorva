@@ -3,6 +3,7 @@
 //! Each message is one line of JSON that ends with a newline. The host must
 //! treat all guest messages as untrusted: the sample can control the guest.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use crate::dynamic::results::{DynamicRunResult, SampleKind};
 use crate::results::StaticRunResult;
 
 /// Maximum size of one JSON line, without the newline.
@@ -53,6 +55,12 @@ pub enum HostMessage {
         /// Run parameters.
         request: RunRequest,
     },
+    /// Starts the sample and records its behavior. Only the dynamic image
+    /// accepts this message.
+    RunDynamic {
+        /// Run parameters.
+        request: DynamicRequest,
+    },
     /// Stops the guest agent. The agent reads it only between runs. To stop a
     /// run, the host stops the VM.
     Shutdown,
@@ -77,6 +85,11 @@ pub enum GuestMessage {
         /// Normalized tool results.
         result: Box<StaticRunResult>,
     },
+    /// The dynamic run finished.
+    DynamicResult {
+        /// Behavior of the sample.
+        result: Box<DynamicRunResult>,
+    },
     /// The guest failed. The guest agent stops after this message.
     Error {
         /// Reason for the failure.
@@ -84,7 +97,7 @@ pub enum GuestMessage {
     },
 }
 
-/// Stage of a static run.
+/// Stage of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
@@ -92,6 +105,44 @@ pub enum Stage {
     CopySample,
     /// Static tools.
     Analyze,
+    /// The sample runs.
+    Execute,
+    /// Search for new and changed files.
+    Scan,
+}
+
+/// Parameters of one dynamic run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicRequest {
+    /// Job identifier, for messages only.
+    pub job_id: String,
+    /// Exact sample size. The block device can be larger because of padding.
+    pub sample_size: u64,
+    /// Block device with the raw sample.
+    pub sample_device: PathBuf,
+    /// Kind of the sample.
+    pub kind: SampleKind,
+    /// Interpreter that the submitter gave for a script.
+    pub interpreter: Option<String>,
+    /// Time limit for the sample and the scan together.
+    pub time_limit_secs: u64,
+    /// Network of the guest. `None` when the VM has no network device.
+    pub network: Option<GuestNetwork>,
+}
+
+/// Network settings of the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestNetwork {
+    /// Address of the guest.
+    pub address: Ipv4Addr,
+    /// Prefix length of the network.
+    pub prefix: u8,
+    /// Address of the host side. It is also the DNS server.
+    pub gateway: Ipv4Addr,
+    /// Certificate of the CA for this run, in PEM.
+    pub ca_certificate_pem: String,
+    /// URL of the recording proxy. `None` with simulated services.
+    pub proxy_url: Option<String>,
 }
 
 /// Parameters of one static run.
@@ -230,6 +281,23 @@ mod tests {
         round_trip(&[
             HostMessage::Hello,
             HostMessage::Run { request: request() },
+            HostMessage::RunDynamic {
+                request: DynamicRequest {
+                    job_id: "job-1".to_owned(),
+                    sample_size: 68,
+                    sample_device: PathBuf::from("/dev/vdb"),
+                    kind: SampleKind::Script,
+                    interpreter: Some("bash".to_owned()),
+                    time_limit_secs: 100,
+                    network: Some(GuestNetwork {
+                        address: Ipv4Addr::new(10, 77, 0, 2),
+                        prefix: 30,
+                        gateway: Ipv4Addr::new(10, 77, 0, 1),
+                        ca_certificate_pem: "-----BEGIN".to_owned(),
+                        proxy_url: None,
+                    }),
+                },
+            },
             HostMessage::Shutdown,
         ])
         .await;
@@ -248,6 +316,9 @@ mod tests {
                     }],
                     ..StaticRunResult::default()
                 }),
+            },
+            GuestMessage::DynamicResult {
+                result: Box::default(),
             },
             GuestMessage::Error {
                 message: "bad device".to_owned(),

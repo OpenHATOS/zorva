@@ -271,17 +271,29 @@ pub enum ChecksAction {
 pub enum ProtectionCommand {
     /// Show local protection status.
     Status,
-    /// Configure USB reporting decisions (not enforcement).
+    /// Configure USB reporting decisions or opt-in allowlist / read-only enforcement.
     Usb {
-        /// Reporting mode: off, audit, allowlist, or `read_only`.
-        #[arg(long)]
+        /// Policy mode: off, audit, allowlist, or `read_only`.
+        #[arg(long, default_value = "audit")]
         mode: String,
         /// Allowed VID:PID pair; repeat to add entries. Omit to clear the list.
         #[arg(long = "allow")]
         allowlist: Vec<String>,
-        /// Show proposed decisions without saving the policy.
+        /// Show proposed decisions and affected devices without saving the policy.
         #[arg(long)]
         preview: bool,
+        /// Opt in to local USB allowlist (`USBGuard`) or `read_only` block-device enforcement (requires `--confirm-snapshot`).
+        #[arg(long)]
+        enforce: bool,
+        /// Snapshot digest from `--preview` confirming an enforcing change.
+        #[arg(long = "confirm-snapshot")]
+        confirm_snapshot_id: Option<String>,
+        /// Local recovery method (for example `ssh`, `serial`, or `local-console`) when devices would be blocked.
+        #[arg(long = "recovery")]
+        recovery_method: Option<String>,
+        /// Safely restore Zorva's recorded `USBGuard` state without touching foreign rules.
+        #[arg(long)]
+        recover: bool,
     },
     /// Enable host network isolation. Use a local console.
     Isolate,
@@ -381,6 +393,8 @@ pub enum ProtectionRuleKind {
     Url,
     /// SHA-256 file digest.
     Sha256,
+    /// Absolute executable path for per-application local egress rules.
+    Executable,
 }
 
 impl From<ProtectionRuleKind> for zorva_core::protection::RuleKind {
@@ -390,6 +404,7 @@ impl From<ProtectionRuleKind> for zorva_core::protection::RuleKind {
             ProtectionRuleKind::Fqdn => Self::Fqdn,
             ProtectionRuleKind::Url => Self::Url,
             ProtectionRuleKind::Sha256 => Self::Sha256,
+            ProtectionRuleKind::Executable => Self::Executable,
         }
     }
 }
@@ -549,8 +564,37 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 mode,
                 allowlist,
                 preview,
+                enforce,
+                confirm_snapshot_id,
+                recovery_method,
+                recover,
             } => {
-                let update = zorva_core::protection::UsbPolicyUpdate { mode, allowlist };
+                if recover {
+                    let result = client.recover_usb_policy().await?;
+                    return if cli.json {
+                        Ok(serde_json::to_string_pretty(&result)?)
+                    } else {
+                        Ok(format!(
+                            "USBGuard recovery: {}\nRestored: {}\nConflict: {}\n{}",
+                            match result.enforcement_state {
+                                zorva_core::protection::UsbEnforcementState::Inactive => "inactive",
+                                zorva_core::protection::UsbEnforcementState::Active => "active",
+                                zorva_core::protection::UsbEnforcementState::Degraded => "degraded",
+                                zorva_core::protection::UsbEnforcementState::Conflict => "conflict",
+                            },
+                            if result.restored { "yes" } else { "no" },
+                            if result.conflict { "yes" } else { "no" },
+                            result.message
+                        ))
+                    };
+                }
+                let update = zorva_core::protection::UsbPolicyUpdate {
+                    mode,
+                    allowlist,
+                    enforce,
+                    confirm_snapshot_id,
+                    recovery_method,
+                };
                 if preview {
                     let result = client.preview_usb_policy(&update).await?;
                     return if cli.json {
@@ -1149,17 +1193,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 if cli.json {
                     return Ok(serde_json::to_string_pretty(&status)?);
                 }
-                let mut output = format!(
-                    "Mesh address: {}\nConfigured peers: {}\nGrant rules: {}\nReconciled: {}",
-                    status.ipv4_cgnat.as_deref().unwrap_or("(none)"),
-                    status.peer_count,
-                    status.rule_count,
-                    if status.compliant { "yes" } else { "no" },
-                );
-                for note in status.notes {
-                    let _ = write!(output, "\n{note}");
-                }
-                Ok(output)
+                Ok(format_mesh_status(&status))
             }
         },
         Command::Cert { action } => match action {
@@ -2397,6 +2431,26 @@ fn format_flatpaks_output(inv: &zorva_core::FlatpakInventory) -> String {
     out.trim_end().to_owned()
 }
 
+fn format_mesh_status(status: &zorva_core::MeshDataplaneStatus) -> String {
+    let management_path = match status.management_path {
+        zorva_core::ManagementPathState::NotConfigured => "not configured",
+        zorva_core::ManagementPathState::Active => "active",
+        zorva_core::ManagementPathState::Degraded => "degraded",
+    };
+    let mut output = format!(
+        "Mesh address: {}\nConfigured peers: {}\nGrant rules: {}\nManagement path: {}\nReconciled: {}",
+        status.ipv4_cgnat.as_deref().unwrap_or("(none)"),
+        status.peer_count,
+        status.rule_count,
+        management_path,
+        if status.compliant { "yes" } else { "no" },
+    );
+    for note in &status.notes {
+        let _ = write!(output, "\n{note}");
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2549,6 +2603,10 @@ mod tests {
                     mode,
                     allowlist,
                     preview,
+                    enforce,
+                    confirm_snapshot_id,
+                    recovery_method,
+                    recover,
                 },
         } = cli.command
         else {
@@ -2556,6 +2614,10 @@ mod tests {
         };
         assert_eq!(mode, "allowlist");
         assert!(!preview);
+        assert!(!enforce);
+        assert!(confirm_snapshot_id.is_none());
+        assert!(recovery_method.is_none());
+        assert!(!recover);
         assert_eq!(allowlist, ["1234:5678", "abcd:0001"]);
     }
 
@@ -2652,11 +2714,22 @@ mod tests {
             valid_mode: true,
             allowlist: vec!["1234:5678".into()],
             enforcement_active: false,
+            enforcement_requested: false,
+            enforcement_state: zorva_core::protection::UsbEnforcementState::Inactive,
+            enforcement_note: None,
         };
         let output = format_usb_policy(Some(&policy));
         assert!(output.contains("allowlist"));
         assert!(output.contains("1234:5678"));
         assert!(output.contains("inactive; decisions are logged only"));
+        policy.enforcement_active = true;
+        policy.enforcement_requested = true;
+        policy.enforcement_state = zorva_core::protection::UsbEnforcementState::Active;
+        assert!(format_usb_policy(Some(&policy)).contains("USB enforcement: active"));
+        policy.enforcement_active = false;
+        policy.enforcement_state = zorva_core::protection::UsbEnforcementState::Conflict;
+        policy.enforcement_note = Some("foreign rules present".into());
+        assert!(format_usb_policy(Some(&policy)).contains("conflict; foreign rules present"));
         policy.valid_mode = false;
         assert!(format_usb_policy(Some(&policy)).contains("monitor inactive"));
         policy.mode = "off".into();
@@ -3156,5 +3229,30 @@ mod tests {
         pending.state = zorva_core::DeviceState::Stale;
         pending.results.clear();
         assert!(format_checks_list(&pending).contains("score unavailable"));
+    }
+
+    #[test]
+    fn mesh_status_displays_management_path_states() {
+        let mut status = zorva_core::MeshDataplaneStatus {
+            ipv4_cgnat: Some("100.64.0.10".to_owned()),
+            peer_count: 2,
+            rule_count: 1,
+            compliant: true,
+            management_path: zorva_core::ManagementPathState::Active,
+            notes: Vec::new(),
+        };
+        let active = format_mesh_status(&status);
+        assert!(active.contains("Management path: active"));
+        assert!(active.contains("Reconciled: yes"));
+
+        status.compliant = false;
+        status.management_path = zorva_core::ManagementPathState::Degraded;
+        status.notes = vec!["failed: tunnel timeout".to_owned()];
+        let degraded = format_mesh_status(&status);
+        assert!(degraded.contains("Management path: degraded"));
+        assert!(degraded.contains("failed: tunnel timeout"));
+
+        status.management_path = zorva_core::ManagementPathState::NotConfigured;
+        assert!(format_mesh_status(&status).contains("Management path: not configured"));
     }
 }

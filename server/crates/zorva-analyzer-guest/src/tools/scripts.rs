@@ -661,6 +661,8 @@ mod tests {
             mime: "text/x-shellscript".to_owned(),
             format: crate::results::BinaryFormat::Other,
             packed: false,
+            program: false,
+            appimage: false,
         };
         check(&mut context, &sample, Some(&file_type), None, &[], &dir.0);
         assert_eq!(

@@ -1,6 +1,9 @@
 //! Encrypted artifacts of a run.
 
-use std::io::Write as _;
+use std::borrow::Cow;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::PathBuf;
 
 use thiserror::Error;
 use uuid::Uuid;
@@ -10,18 +13,26 @@ use crate::fetch::{FetchError, ObjectClient};
 
 /// Maximum plaintext size of one artifact.
 pub const MAX_ARTIFACT_BYTES: usize = 1024 * 1024;
+/// Maximum plaintext size of one artifact from a file. It is the size limit of
+/// the packet capture.
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Artifact error.
 #[derive(Debug, Error)]
 pub enum ArtifactError {
     /// The artifact is larger than permitted.
-    #[error("the artifact {name} has {size} bytes, but the limit is {MAX_ARTIFACT_BYTES}")]
+    #[error("the artifact {name} has {size} bytes, but the limit is {limit}")]
     TooLarge {
         /// Artifact name.
         name: String,
         /// Size in bytes.
-        size: usize,
+        size: u64,
+        /// Limit in bytes.
+        limit: u64,
     },
+    /// A file of the run is not readable.
+    #[error("cannot read an artifact: {0}")]
+    Read(#[source] io::Error),
     /// The encryption failed.
     #[error("artifact encryption failed: {0}")]
     Encrypt(String),
@@ -40,9 +51,44 @@ pub enum ArtifactError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artifact {
     /// Name without the `.age` suffix.
-    pub name: &'static str,
+    pub name: String,
     /// Plaintext content.
-    pub content: Vec<u8>,
+    pub content: Content,
+}
+
+/// Plaintext content of an artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    /// Data in memory.
+    Bytes(Vec<u8>),
+    /// File of the run. The upload reads one file at a time.
+    File(PathBuf),
+}
+
+impl Content {
+    fn read(&self, name: &str) -> Result<Cow<'_, [u8]>, ArtifactError> {
+        let (size, limit) = match self {
+            Self::Bytes(bytes) => (bytes.len() as u64, MAX_ARTIFACT_BYTES as u64),
+            Self::File(path) => {
+                let metadata = fs::symlink_metadata(path).map_err(ArtifactError::Read)?;
+                if !metadata.is_file() {
+                    return Err(ArtifactError::Read(io::ErrorKind::InvalidInput.into()));
+                }
+                (metadata.len(), MAX_FILE_BYTES)
+            }
+        };
+        if size > limit {
+            return Err(ArtifactError::TooLarge {
+                name: name.to_owned(),
+                size,
+                limit,
+            });
+        }
+        match self {
+            Self::Bytes(bytes) => Ok(Cow::Borrowed(bytes)),
+            Self::File(path) => fs::read(path).map(Cow::Owned).map_err(ArtifactError::Read),
+        }
+    }
 }
 
 /// Encrypts the artifacts for `recipient` and uploads them.
@@ -57,23 +103,15 @@ pub async fn upload(
     job_id: Uuid,
     artifacts: &[Artifact],
 ) -> Result<(), ArtifactError> {
-    let mut encrypted = Vec::with_capacity(artifacts.len());
-    for artifact in artifacts {
-        if artifact.content.len() > MAX_ARTIFACT_BYTES {
-            return Err(ArtifactError::TooLarge {
-                name: artifact.name.to_owned(),
-                size: artifact.content.len(),
-            });
-        }
-        let content = encrypt(recipient, &artifact.content)?;
-        encrypted.push((format!("{}.age", artifact.name), content));
-    }
-    let names: Vec<String> = encrypted.iter().map(|(name, _)| name.clone()).collect();
+    let remote_name = |artifact: &Artifact| format!("{}.age", artifact.name);
+    let names: Vec<String> = artifacts.iter().map(remote_name).collect();
     let urls = api.artifact_urls(job_id, &names).await?;
-    for (name, content) in encrypted {
+    for artifact in artifacts {
+        let name = remote_name(artifact);
         let request = urls
             .get(&name)
             .ok_or_else(|| ArtifactError::MissingUrl(name.clone()))?;
+        let content = encrypt(recipient, &artifact.content.read(&artifact.name)?)?;
         objects.send(request, content).await?;
     }
     Ok(())

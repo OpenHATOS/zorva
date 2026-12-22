@@ -99,13 +99,19 @@ async fn monitor(
             }
         }
         {
-            let policy = policy_updates.borrow().as_ref().and_then(|status| {
-                crate::usb::UsbMode::parse(&status.mode).map(|mode| UsbPolicy {
-                    mode,
-                    allowlist: status.allowlist.clone(),
+            let policy_info = policy_updates.borrow().as_ref().and_then(|status| {
+                crate::usb::UsbMode::parse(&status.mode).map(|mode| {
+                    (
+                        UsbPolicy {
+                            mode,
+                            allowlist: status.allowlist.clone(),
+                        },
+                        status.enforcement_active,
+                        status.enforcement_state,
+                    )
                 })
             });
-            let Some(policy) = policy else {
+            let Some((policy, enforcement_active, enforcement_state)) = policy_info else {
                 continue;
             };
             let root = sysfs_root.clone();
@@ -121,7 +127,43 @@ async fn monitor(
                     continue;
                 }
             };
-            record_observations(&store, &policy, &mut known, devices);
+            record_observations(
+                &store,
+                &policy,
+                enforcement_active,
+                enforcement_state,
+                &mut known,
+                devices,
+            );
+        }
+    }
+}
+
+fn enforcement_outcome_label(
+    policy: &UsbPolicy,
+    decision: UsbDecision,
+    enforcement_active: bool,
+    enforcement_state: zorva_core::protection::UsbEnforcementState,
+) -> &'static str {
+    use zorva_core::protection::UsbEnforcementState;
+    if policy.mode == crate::usb::UsbMode::Audit || decision == UsbDecision::Observe {
+        return "logged_only";
+    }
+    if decision == UsbDecision::Unknown {
+        return match enforcement_state {
+            UsbEnforcementState::Conflict => "conflict",
+            UsbEnforcementState::Inactive => "logged_only",
+            UsbEnforcementState::Active | UsbEnforcementState::Degraded => "degraded",
+        };
+    }
+    if enforcement_active && enforcement_state == UsbEnforcementState::Active {
+        "enforced"
+    } else {
+        match enforcement_state {
+            UsbEnforcementState::Active => "enforced",
+            UsbEnforcementState::Degraded => "degraded",
+            UsbEnforcementState::Conflict => "conflict",
+            UsbEnforcementState::Inactive => "logged_only",
         }
     }
 }
@@ -129,6 +171,8 @@ async fn monitor(
 fn record_observations(
     store: &Store,
     policy: &UsbPolicy,
+    enforcement_active: bool,
+    enforcement_state: zorva_core::protection::UsbEnforcementState,
     known: &mut BTreeSet<DeviceInstance>,
     devices: Vec<UsbDevice>,
 ) {
@@ -144,7 +188,14 @@ fn record_observations(
             old.0 == instance.0 && old.1 == instance.1 && old.2 == instance.2 && old.3 == instance.3
         });
         let decision = policy.evaluate(&device);
-        tracing::info!(identity = %identity, decision = decision.as_str(), "USB device observed");
+        let outcome =
+            enforcement_outcome_label(policy, decision, enforcement_active, enforcement_state);
+        tracing::info!(
+            identity = %identity,
+            decision = decision.as_str(),
+            outcome,
+            "USB device observed"
+        );
         // USB serials come from the device. Escape control characters in the
         // human-readable event so they cannot alter terminal or log output.
         let serial = device
@@ -169,7 +220,7 @@ fn record_observations(
                 AlertSeverity::Medium
             },
             summary: format!(
-                "USB device {}: {identity} port {} serial {serial} class {class} interfaces {:?} complete {} decision {}",
+                "USB device {}: {identity} port {} serial {serial} class {class} interfaces {:?} complete {} decision {} outcome {outcome}",
                 if details_updated {
                     "details updated"
                 } else {
@@ -213,6 +264,22 @@ mod tests {
     use super::*;
     use crate::usb::UsbMode;
 
+    fn observe_inactive(
+        store: &Store,
+        policy: &UsbPolicy,
+        known: &mut BTreeSet<DeviceInstance>,
+        devices: Vec<UsbDevice>,
+    ) {
+        record_observations(
+            store,
+            policy,
+            false,
+            zorva_core::protection::UsbEnforcementState::Inactive,
+            known,
+            devices,
+        );
+    }
+
     fn make_device(root: &std::path::Path, port: &str) {
         let dir = root.join(port);
         std::fs::create_dir(&dir).unwrap();
@@ -237,10 +304,18 @@ mod tests {
             interface_classes: vec![],
             interface_classes_complete: false,
         };
-        record_observations(&store, &policy, &mut BTreeSet::new(), vec![device]);
+        record_observations(
+            &store,
+            &policy,
+            false,
+            zorva_core::protection::UsbEnforcementState::Inactive,
+            &mut BTreeSet::new(),
+            vec![device],
+        );
         let events = store.list_events(10).unwrap();
         assert_eq!(events.len(), 1);
         assert!(events[0].summary.contains(r"serial unit\n\u{1b}[31m"));
+        assert!(events[0].summary.contains("outcome logged_only"));
         assert!(!events[0].summary.contains('\n'));
         assert!(!events[0].summary.contains('\u{1b}'));
     }
@@ -261,10 +336,10 @@ mod tests {
         let mut known = BTreeSet::new();
         make_device(&root, "1-1");
         make_device(&root, "1-2");
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        observe_inactive(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
         assert_eq!(known.len(), 0);
         conn.execute_batch("DROP TRIGGER fail_usb;").unwrap();
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        observe_inactive(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
         let initial = store.list_events(10).unwrap();
         assert_eq!(initial.len(), 2);
         assert!(
@@ -272,12 +347,12 @@ mod tests {
                 .iter()
                 .all(|event| event.summary.contains("decision unknown"))
         );
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        observe_inactive(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
         assert_eq!(store.list_events(10).unwrap().len(), 2);
         let interface = root.join("1-2:1.0");
         std::fs::create_dir(&interface).unwrap();
         std::fs::write(interface.join("bInterfaceClass"), "08").unwrap();
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        observe_inactive(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
         let events = store.list_events(10).unwrap();
         assert_eq!(events.len(), 3);
         assert!(
@@ -288,9 +363,9 @@ mod tests {
                     && event.summary.contains("decision read_only"))
         );
         std::fs::remove_dir_all(root.join("1-1")).unwrap();
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        observe_inactive(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
         make_device(&root, "1-1");
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        observe_inactive(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
         let events = store.list_events(10).unwrap();
         assert_eq!(events.len(), 4);
         assert!(
@@ -322,15 +397,36 @@ mod tests {
             allowlist: vec![],
         };
         let mut known = BTreeSet::new();
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        record_observations(
+            &store,
+            &policy,
+            false,
+            zorva_core::protection::UsbEnforcementState::Inactive,
+            &mut known,
+            scan_sysfs(&root).unwrap(),
+        );
         let interface = root.join("1-1:1.0");
         std::fs::create_dir(&interface).unwrap();
         std::fs::write(interface.join("bInterfaceClass"), "08").unwrap();
         conn.execute_batch("CREATE TRIGGER fail_usb BEFORE INSERT ON events BEGIN SELECT RAISE(FAIL, 'test failure'); END;").unwrap();
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        record_observations(
+            &store,
+            &policy,
+            false,
+            zorva_core::protection::UsbEnforcementState::Inactive,
+            &mut known,
+            scan_sysfs(&root).unwrap(),
+        );
         assert_eq!(store.list_events(10).unwrap().len(), 1);
         conn.execute_batch("DROP TRIGGER fail_usb;").unwrap();
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        record_observations(
+            &store,
+            &policy,
+            false,
+            zorva_core::protection::UsbEnforcementState::Inactive,
+            &mut known,
+            scan_sysfs(&root).unwrap(),
+        );
         let events = store.list_events(10).unwrap();
         assert_eq!(events.len(), 2);
         assert!(
@@ -360,11 +456,25 @@ mod tests {
             allowlist: vec![],
         };
         let mut known = BTreeSet::new();
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        record_observations(
+            &store,
+            &policy,
+            false,
+            zorva_core::protection::UsbEnforcementState::Inactive,
+            &mut known,
+            scan_sysfs(&root).unwrap(),
+        );
         let second = root.join("1-1:1.1");
         std::fs::create_dir(&second).unwrap();
         std::fs::write(second.join("bInterfaceClass"), "03").unwrap();
-        record_observations(&store, &policy, &mut known, scan_sysfs(&root).unwrap());
+        record_observations(
+            &store,
+            &policy,
+            false,
+            zorva_core::protection::UsbEnforcementState::Inactive,
+            &mut known,
+            scan_sysfs(&root).unwrap(),
+        );
         let events = store.list_events(10).unwrap();
         assert_eq!(events.len(), 2);
         assert!(
@@ -389,6 +499,9 @@ mod tests {
             valid_mode: true,
             allowlist: vec![],
             enforcement_active: false,
+            enforcement_requested: false,
+            enforcement_state: zorva_core::protection::UsbEnforcementState::Inactive,
+            enforcement_note: None,
         };
         make_device(dir.path(), "1-1");
         let (policy_tx, policy_rx) = watch::channel(None);
@@ -451,6 +564,9 @@ mod tests {
             valid_mode: true,
             allowlist: vec![],
             enforcement_active: false,
+            enforcement_requested: false,
+            enforcement_state: zorva_core::protection::UsbEnforcementState::Inactive,
+            enforcement_note: None,
         };
         let (policy, receiver) = watch::channel(Some(initial));
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -465,16 +581,17 @@ mod tests {
             mode: "allowlist".into(),
             valid_mode: true,
             allowlist: vec![],
-            enforcement_active: false,
+            enforcement_active: true,
+            enforcement_requested: true,
+            enforcement_state: zorva_core::protection::UsbEnforcementState::Active,
+            enforcement_note: None,
         }));
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if store
-                    .list_events(10)
-                    .unwrap()
-                    .iter()
-                    .any(|event| event.summary.contains("decision block"))
-                {
+                if store.list_events(10).unwrap().iter().any(|event| {
+                    event.summary.contains("decision block")
+                        && event.summary.contains("outcome enforced")
+                }) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

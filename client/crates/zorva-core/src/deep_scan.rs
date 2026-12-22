@@ -355,6 +355,101 @@ pub struct StaticReport {
     pub limits: Vec<ReportLimit>,
     /// Tools that failed.
     pub tool_errors: Vec<ReportToolError>,
+    /// Behavior of the sample. `None` when the sample did not start.
+    pub dynamic: Option<DynamicReport>,
+}
+
+/// Behavior of a sample in a VM.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DynamicReport {
+    /// Version of the guest image.
+    pub image_version: String,
+    /// Duration of the run in milliseconds.
+    pub duration_ms: u64,
+    /// `none`, `simulated` or `proxied`.
+    pub network_profile: String,
+    /// End of the sample, for example `exit code 0` or `time limit`.
+    pub exit: String,
+    /// `bpftrace`, `strace` or `none`.
+    pub tracer: String,
+    /// Programs that the sample started.
+    pub processes: Vec<ReportProcess>,
+    /// New and changed files.
+    pub files: Vec<ReportChangedFile>,
+    /// Changes that start a program again later.
+    pub persistence: Vec<ReportPersistence>,
+    /// Connections that the sample tried to make.
+    pub connections: Vec<ReportConnection>,
+    /// Names that the sample asked the DNS server for.
+    pub dns_names: Vec<String>,
+    /// HTTP requests of the sample.
+    pub requests: Vec<ReportRequest>,
+    /// Limits that the run reached.
+    pub limits: Vec<ReportLimit>,
+    /// Tools that failed.
+    pub tool_errors: Vec<ReportToolError>,
+}
+
+/// Start of one program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportProcess {
+    /// Process ID.
+    pub pid: u32,
+    /// ID of the parent process.
+    pub parent_pid: u32,
+    /// User ID.
+    pub uid: u32,
+    /// Program and arguments.
+    pub argv: Vec<String>,
+}
+
+/// One new or changed file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportChangedFile {
+    /// Absolute path in the VM.
+    pub path: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// SHA-256 in lowercase hexadecimal.
+    pub sha256: String,
+    /// The file has an execute permission.
+    pub executable: bool,
+}
+
+/// One persistence change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportPersistence {
+    /// Mechanism, for example `cron`.
+    pub kind: String,
+    /// Changed file.
+    pub path: String,
+}
+
+/// One connection attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportConnection {
+    /// Process ID.
+    pub pid: u32,
+    /// Destination address.
+    pub address: String,
+    /// Destination port.
+    pub port: u16,
+}
+
+/// One HTTP request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportRequest {
+    /// HTTP method.
+    pub method: String,
+    /// Full URL. Only the host and port when the content was not readable.
+    pub url: String,
+    /// HTTP status. `None` when there was no response.
+    pub status: Option<u16>,
+    /// Size of the response body in bytes.
+    pub size: u64,
+    /// SHA-256 of the response body.
+    pub sha256: Option<String>,
 }
 
 /// One rule that decided the verdict.
@@ -377,6 +472,12 @@ pub struct ReportFileType {
     pub format: String,
     /// The executable code looks compressed or encrypted.
     pub packed: bool,
+    /// The file is a Linux program, not a library.
+    #[serde(default)]
+    pub program: bool,
+    /// The file is an `AppImage`.
+    #[serde(default)]
+    pub appimage: bool,
 }
 
 /// One file from an archive or installer.
@@ -632,6 +733,16 @@ mod tests {
             serde_json::to_value(&r).unwrap(),
             serde_json::json!({"status": "pending", "submission_id": Uuid::nil()})
         );
+    }
+
+    #[test]
+    fn a_report_without_a_dynamic_run_is_accepted() {
+        let report: StaticReport =
+            serde_json::from_str(r#"{"image_version":"1","duration_ms":5}"#).unwrap();
+        assert_eq!(report.dynamic, None);
+        let report: StaticReport =
+            serde_json::from_str(r#"{"dynamic":{"exit":"time limit"}}"#).unwrap();
+        assert_eq!(report.dynamic.unwrap().exit, "time limit");
     }
 
     #[test]

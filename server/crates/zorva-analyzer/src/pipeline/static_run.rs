@@ -1,23 +1,22 @@
-//! One static run in a VM without a network.
+//! Analysis of one sample: the static run, the dynamic run and the report.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use tokio::io::BufReader;
-use tokio::net::UnixStream;
 use uuid::Uuid;
-use zorva_analyzer_guest::protocol::{
-    AGENT_PORT, GuestMessage, HostMessage, RunRequest, read_message, write_message,
-};
+use zorva_analyzer_guest::protocol::{AGENT_PORT, HostMessage, RunRequest};
 use zorva_analyzer_guest::results::StaticRunResult;
-use zorva_core::deep_scan::{AnalysisJob, AnalysisReport, NetworkProfile, Verdict};
+use zorva_core::deep_scan::{AnalysisJob, AnalysisReport, Verdict};
 
+use super::dynamic_run::DynamicRun;
+use super::vm::{VmResult, guest_time_limit};
 use super::{PipelineError, StaticPipeline};
-use crate::artifacts::{Artifact, MAX_ARTIFACT_BYTES, upload};
+use crate::artifacts::{Artifact, Content, MAX_ARTIFACT_BYTES, upload};
 use crate::fetch::{RunDir, fetch_and_prepare};
+use crate::images::ImageName;
 use crate::report::{RunInfo, build_report};
-use crate::sandbox::{RunSpec, SandboxError};
-use crate::verdict::{RunContext, score_static};
+use crate::sandbox::RunSpec;
+use crate::verdict::{RunContext, score, score_static};
 
 const UNPACK_MAX_DEPTH: u32 = 5;
 const UNPACK_MAX_BYTES: u64 = 1024 * 1024 * 1024;
@@ -25,12 +24,11 @@ const UNPACK_MAX_FILES: u32 = 10_000;
 /// Space for the unpacked files and tool files, without the sample. The disk is
 /// a sparse file.
 const SCRATCH_BYTES: u64 = 3 * 1024 * 1024 * 1024;
-const MAX_GUEST_ERROR_CHARS: usize = 300;
 
 impl StaticPipeline {
     pub(super) async fn analyze(&self, job: &AnalysisJob) -> Result<Verdict, PipelineError> {
         let started = Instant::now();
-        let image = self.images.load_verified().await?;
+        let image = self.images.load_verified(ImageName::Static).await?;
         let image = self.backend.prepare(&image).await?;
         let signatures = self.signatures.image().await?;
         let mut notes = Vec::new();
@@ -55,50 +53,60 @@ impl StaticPipeline {
         let sandbox = &self.config.sandbox;
         let spec = RunSpec {
             run_id: Uuid::new_v4(),
-            sample_disk: sample.disk,
+            sample_disk: sample.disk.clone(),
             sample_size: sample.size,
-            signatures_disk: signatures.path,
+            signatures_disk: Some(signatures.path),
             // The guest and an unpacker can each make a copy of the sample.
             scratch_bytes: SCRATCH_BYTES.saturating_add(sample.size.saturating_mul(2)),
             vcpus: sandbox.vm_vcpus,
             memory_mib: sandbox.vm_memory_mib,
             cpu_set: sandbox.cpus.clone(),
             // The network profile of the job is for dynamic runs.
-            network_profile: NetworkProfile::None,
+            network: None,
             vsock_port: AGENT_PORT,
             image: image.clone(),
         };
-        let result = self
-            .run_vm(spec, self.run_request(job, sample.size))
-            .await?;
-        drop(run_dir);
+        let request = self.run_request(job, sample.size);
+        let result = match self.run_vm(spec, HostMessage::Run { request }).await? {
+            VmResult::Static(result) => *result,
+            VmResult::Dynamic(_) => return Err(PipelineError::wrong_result()),
+            VmResult::Stopped(error) => return Err(error),
+        };
 
         let source = job
             .source_url
             .as_deref()
             .and_then(|url| reqwest::Url::parse(url).ok());
-        let trace = score_static(
-            &result,
-            RunContext {
-                yara_expected: signatures.has_yara,
-                yara_incomplete: signatures.yara_incomplete,
-                source_host: source.as_ref().and_then(|url| url.host_str()),
-            },
-        );
-        let info = RunInfo {
+        let context = RunContext {
+            yara_expected: signatures.has_yara,
+            yara_incomplete: signatures.yara_incomplete,
+            source_host: source.as_ref().and_then(|url| url.host_str()),
+        };
+        // A result that is certain needs no dynamic run.
+        let run = if score_static(&result, context).verdict == Verdict::Malicious {
+            DynamicRun::NotNeeded
+        } else {
+            self.run_sample(job, &sample, &result, run_dir.path())
+                .await?
+        };
+        let trace = score(&result, context, &run.outcome());
+        let mut info = RunInfo {
             image_version: image.version,
             duration: started.elapsed(),
             notes,
+            dynamic: run.report(job.network_profile),
         };
+        let run_artifacts = run.artifacts(&mut info.notes);
         let report = build_report(&trace, Some(&result), &info);
         upload(
             self.api.as_ref(),
             &self.objects,
             self.identity.age_recipient(),
             job.job_id,
-            &artifacts(result, &report),
+            &artifacts(result, run_artifacts, &report),
         )
         .await?;
+        drop(run_dir);
         self.api.report(job.job_id, &report).await?;
         Ok(report.verdict)
     }
@@ -120,94 +128,24 @@ impl StaticPipeline {
             time_limit_secs: guest_time_limit(self.config.sandbox.run_time_limit_secs),
         }
     }
-
-    async fn run_vm(
-        &self,
-        spec: RunSpec,
-        request: RunRequest,
-    ) -> Result<StaticRunResult, PipelineError> {
-        let seconds = self.config.sandbox.run_time_limit_secs;
-        let mut handle = self.backend.start(spec).await?;
-        let session = async {
-            let stream = handle.connect().await?;
-            talk(stream, request).await
-        };
-        let result = tokio::time::timeout(Duration::from_secs(seconds), session)
-            .await
-            .unwrap_or(Err(PipelineError::TimedOut(seconds)));
-        if result.is_err() {
-            let log = handle.monitor_log();
-            if !log.is_empty() {
-                tracing::warn!(run_id = %handle.run_id(), log, "messages of the VM monitor");
-            }
-        }
-        self.backend.destroy(handle).await;
-        result
-    }
 }
 
-/// The guest must end before the host stops the VM, because the host then has
-/// no result. The difference is for the VM start and the result.
-fn guest_time_limit(run_secs: u64) -> u64 {
-    run_secs.saturating_sub((run_secs / 6).clamp(1, 30)).max(1)
-}
-
-/// Sends the run to the guest agent and returns its result.
-async fn talk(stream: UnixStream, request: RunRequest) -> Result<StaticRunResult, PipelineError> {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let mut request = Some(request);
-    write_message(&mut writer, &HostMessage::Hello).await?;
-    while let Some(message) = read_message::<GuestMessage, _>(&mut reader).await? {
-        match message {
-            GuestMessage::Ready { version } => {
-                let Some(request) = request.take() else {
-                    return Err(PipelineError::Guest("it sent `ready` again".to_owned()));
-                };
-                tracing::debug!(version, "the guest agent is ready");
-                write_message(&mut writer, &HostMessage::Run { request }).await?;
-            }
-            GuestMessage::Progress { stage } => tracing::debug!(?stage, "guest progress"),
-            GuestMessage::Result { result } => {
-                if request.is_some() {
-                    return Err(PipelineError::Guest(
-                        "it sent a result before the run".to_owned(),
-                    ));
-                }
-                return Ok(*result);
-            }
-            GuestMessage::Error { message } => {
-                return Err(PipelineError::Guest(
-                    message
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(MAX_GUEST_ERROR_CHARS)
-                        .collect(),
-                ));
-            }
-        }
-    }
-    Err(PipelineError::NoResult)
-}
-
-/// The artifacts have no content of the sample apart from tool output.
-fn artifacts(mut result: StaticRunResult, report: &AnalysisReport) -> [Artifact; 2] {
+fn artifacts(
+    mut result: StaticRunResult,
+    dynamic: Vec<Artifact>,
+    report: &AnalysisReport,
+) -> Vec<Artifact> {
     result.limit_size(MAX_ARTIFACT_BYTES);
-    // These types have only text keys, so the conversion cannot fail.
-    [
-        Artifact {
-            name: "static-result.json",
-            content: serde_json::to_vec(&result).unwrap_or_default(),
-        },
-        Artifact {
-            name: "report.json",
-            content: serde_json::to_vec(report).unwrap_or_default(),
-        },
-    ]
+    let mut artifacts = vec![json_artifact("static-result.json", &result)];
+    artifacts.extend(dynamic);
+    artifacts.push(json_artifact("report.json", report));
+    artifacts
 }
 
-impl From<std::io::Error> for PipelineError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Sandbox(SandboxError::Process(error))
+pub(super) fn json_artifact(name: &str, value: &impl serde::Serialize) -> Artifact {
+    Artifact {
+        name: name.to_owned(),
+        // These types have only text keys, so the conversion cannot fail.
+        content: Content::Bytes(serde_json::to_vec(value).unwrap_or_default()),
     }
 }

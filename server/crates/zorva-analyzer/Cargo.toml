@@ -24,7 +24,9 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -36,7 +38,11 @@ async-trait = "0.1"
 base64 = "0.22"
 flate2.workspace = true
 ring = "0.17"
-rustix = { version = "1.1", features = ["process"] }
+http-body-util = { version = "0.1", features = ["channel"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rustix = { version = "1.1", features = ["fs", "net", "process", "thread"] }
 tar = "0.4"
 
 [dev-dependencies]

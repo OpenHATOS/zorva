@@ -8,15 +8,17 @@ use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
+use zorva_core::deep_scan::AnalysisServiceStatus;
 
 use crate::client::{AnalyzerApi, ApiClient};
 use crate::config::Config;
 use crate::fetch::{ObjectClient, RunDir};
 use crate::identity::Identity;
-use crate::images::ImageStore;
-use crate::pipeline::{PipelineParts, StaticPipeline, stopped};
+use crate::images::{ImageName, ImageStore};
+use crate::pipeline::{DynamicSettings, PipelineParts, StaticPipeline, stopped};
 use crate::sandbox::{
-    BackendOptions, FirecrackerBackend, HostPaths, detect_backend, host_state, remove_stale_runs,
+    BackendOptions, FirecrackerBackend, HostPaths, detect_backend, dynamic_gate, host_state,
+    isolate_cpu_set, remove_stale_runs,
 };
 use crate::signatures::{SignatureTools, Signatures};
 use crate::worker::{Worker, WorkerTimes, report_while, static_status, unavailable_status};
@@ -75,6 +77,11 @@ pub async fn serve(
         config.signatures.clone(),
         SignatureTools::default(),
     )?);
+    // Static runs do not need the reservation, so a failure is not fatal. The
+    // gate for dynamic runs reads the real state of the host.
+    if let Err(error) = isolate_cpu_set(&config.sandbox, &paths) {
+        tracing::warn!(%error, "cannot reserve the CPUs for the analysis VMs");
+    }
     let ready = tokio::select! {
         ready = wait_until_ready(&config, &paths, &signatures, api.as_ref()) => ready,
         () = stopped(&mut shutdown) => return Ok(()),
@@ -90,6 +97,7 @@ pub async fn serve(
             }
         }
     });
+    let has_dynamic_image = ready.has_dynamic_image;
     let pipeline = StaticPipeline::new(PipelineParts {
         api: api.clone(),
         objects,
@@ -97,8 +105,18 @@ pub async fn serve(
         images: ready.images,
         signatures,
         backend: Arc::new(ready.backend),
+        dynamic: DynamicSettings {
+            gate: Arc::new({
+                let (sandbox, paths) = (config.sandbox.clone(), paths.clone());
+                move || dynamic_gate(&sandbox, &host_state(&sandbox, &paths))
+            }),
+            helper: std::env::current_exe()?,
+        },
         config: config.clone(),
     });
+    if let Err(reason) = dynamic_gate(&config.sandbox, &host_state(&config.sandbox, &paths)) {
+        tracing::warn!("{reason}");
+    }
     let sandbox = config.sandbox.clone();
     let capacity = sandbox.max_parallel_runs;
     let version = ready.version;
@@ -112,7 +130,11 @@ pub async fn serve(
         api,
         runner: Arc::new(pipeline),
         status: Arc::new(move || {
-            static_status("firecracker", &version, &host_state(&sandbox, &paths))
+            let host = host_state(&sandbox, &paths);
+            AnalysisServiceStatus {
+                dynamic_runs_enabled: has_dynamic_image && dynamic_gate(&sandbox, &host).is_ok(),
+                ..static_status("firecracker", &version, &host)
+            }
         }),
         capacity,
         times: WorkerTimes::default(),
@@ -142,6 +164,7 @@ fn lock_state_dir(state_dir: &Path) -> Result<File, String> {
 struct Ready {
     images: ImageStore,
     image_version: String,
+    has_dynamic_image: bool,
     backend: FirecrackerBackend,
     version: String,
 }
@@ -176,7 +199,15 @@ async fn prepare(
 ) -> Result<Ready, Box<dyn Error + Send + Sync>> {
     // A start with an image that cannot run would fail each job.
     let images = ImageStore::new(&config.images)?;
-    let image = images.load_verified().await?;
+    let image = images.load_verified(ImageName::Static).await?;
+    // Static runs continue without this image.
+    let has_dynamic_image = match images.load_verified(ImageName::Dynamic).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "no dynamic image, so the service does not start samples");
+            false
+        }
+    };
     let binaries = detect_backend(&config.sandbox, paths).await?;
     if let Some(note) = binaries.version_note() {
         tracing::warn!("{note}");
@@ -202,6 +233,7 @@ async fn prepare(
     Ok(Ready {
         images,
         image_version: image.version,
+        has_dynamic_image,
         backend,
         version,
     })

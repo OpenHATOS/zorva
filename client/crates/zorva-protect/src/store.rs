@@ -230,6 +230,29 @@ impl Store {
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1)
             );
 
+            CREATE TABLE IF NOT EXISTS fim_rpm_evidence (
+                evidence_id TEXT PRIMARY KEY,
+                transaction_id TEXT NOT NULL,
+                path_key TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                expires_at_unix INTEGER NOT NULL,
+                consumed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_fim_rpm_evidence_active
+                ON fim_rpm_evidence(consumed_at, expires_at_unix);
+
+            CREATE TABLE IF NOT EXISTS fim_accepted_changes (
+                id TEXT PRIMARY KEY,
+                transaction_id TEXT NOT NULL,
+                package_nevra TEXT NOT NULL,
+                path_key TEXT NOT NULL,
+                change_kind TEXT NOT NULL,
+                evidence_id TEXT NOT NULL,
+                accepted_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fim_accepted_changes_at
+                ON fim_accepted_changes(accepted_at DESC);
+
             INSERT OR IGNORE INTO fim_state (singleton)
                 SELECT 1 WHERE EXISTS (SELECT 1 FROM fim_baseline);
 
@@ -893,10 +916,173 @@ impl Store {
         events: &[SecurityEvent],
         baseline: &crate::fim::FimBaseline,
     ) -> Result<(), StoreError> {
+        self.commit_fim_audit_with_evidence(events, &[], &[], baseline)
+    }
+
+    /// Inserts per-file RPM transaction evidence records, ignoring duplicate `evidence_id` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if encoding or SQLite insertion fails.
+    pub fn insert_rpm_evidence(
+        &self,
+        records: &[crate::fim_rpm::RpmFileEvidence],
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let mut inserted = 0_usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO fim_rpm_evidence
+                    (evidence_id, transaction_id, path_key, record_json, expires_at_unix, consumed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            )?;
+            for record in records {
+                let raw = serde_json::to_string(record)
+                    .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+                inserted += stmt.execute((
+                    &record.evidence_id,
+                    &record.transaction_id,
+                    &record.path_key,
+                    &raw,
+                    record.expires_at_unix,
+                ))?;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Loads unconsumed, unexpired RPM transaction evidence records in deterministic order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding stored records fails.
+    pub fn load_active_rpm_evidence(
+        &self,
+        now_unix: i64,
+    ) -> Result<Vec<crate::fim_rpm::RpmFileEvidence>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT record_json FROM fim_rpm_evidence
+             WHERE consumed_at IS NULL AND expires_at_unix > ?1
+             ORDER BY rowid ASC",
+        )?;
+        let mut records = Vec::new();
+        let rows = stmt.query_map([now_unix], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            records.push(
+                serde_json::from_str(&row?)
+                    .map_err(|e| StoreError::CorruptRecord(e.to_string()))?,
+            );
+        }
+        Ok(records)
+    }
+
+    /// Deletes expired unconsumed RPM transaction evidence records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if cleanup fails.
+    pub fn purge_expired_rpm_evidence(&self, now_unix: i64) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(conn.execute(
+            "DELETE FROM fim_rpm_evidence WHERE consumed_at IS NULL AND expires_at_unix <= ?1",
+            [now_unix],
+        )?)
+    }
+
+    /// Lists accepted RPM file changes retained for local audit (newest first).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or decoding records fails.
+    pub fn list_fim_accepted_changes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::fim_rpm::FimAcceptedChange>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(
+            "SELECT id, transaction_id, package_nevra, path_key, change_kind, evidence_id, accepted_at
+             FROM fim_accepted_changes
+             ORDER BY accepted_at DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit_i64], |row| {
+            let kind_str: String = row.get(4)?;
+            let change_kind: crate::fim::FimChangeKind =
+                serde_json::from_str(&kind_str).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })?;
+            Ok(crate::fim_rpm::FimAcceptedChange {
+                id: row.get(0)?,
+                transaction_id: row.get(1)?,
+                package_nevra: row.get(2)?,
+                path_key: row.get(3)?,
+                change_kind,
+                evidence_id: row.get(5)?,
+                accepted_at: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Atomically commits FIM alerts, accepted-change audit rows, single-use evidence
+    /// consumption, and the next baseline in one SQLite transaction (RFC-0006-R7, R12).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if any insert, evidence consumption, or baseline write fails,
+    /// rolling back the entire transaction.
+    pub fn commit_fim_audit_with_evidence(
+        &self,
+        events: &[SecurityEvent],
+        accepted: &[crate::fim_rpm::FimAcceptedChange],
+        consumed_evidence_ids: &[String],
+        baseline: &crate::fim::FimBaseline,
+    ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction()?;
         for event in events {
             insert_event_conn(&tx, event)?;
+        }
+        let consumed_at = Timestamp::now().to_string();
+        for evidence_id in consumed_evidence_ids {
+            let updated = tx.execute(
+                "UPDATE fim_rpm_evidence SET consumed_at = ?1 WHERE evidence_id = ?2 AND consumed_at IS NULL",
+                (&consumed_at, evidence_id),
+            )?;
+            if updated != 1 {
+                return Err(StoreError::Sql(rusqlite::Error::StatementChangedRows(
+                    updated,
+                )));
+            }
+        }
+        {
+            let mut accepted_stmt = tx.prepare(
+                "INSERT INTO fim_accepted_changes
+                    (id, transaction_id, package_nevra, path_key, change_kind, evidence_id, accepted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for row in accepted {
+                let kind_json = serde_json::to_string(&row.change_kind)
+                    .map_err(|e| StoreError::CorruptRecord(e.to_string()))?;
+                accepted_stmt.execute((
+                    &row.id,
+                    &row.transaction_id,
+                    &row.package_nevra,
+                    &row.path_key,
+                    &kind_json,
+                    &row.evidence_id,
+                    &row.accepted_at,
+                ))?;
+            }
         }
         tx.execute("DELETE FROM fim_baseline", [])?;
         tx.execute("INSERT OR IGNORE INTO fim_state (singleton) VALUES (1)", [])?;
@@ -1045,6 +1231,7 @@ mod tests {
         let policy = zorva_core::protection::UsbPolicyUpdate {
             mode: "allowlist".into(),
             allowlist: vec!["1234:5678".into()],
+            ..Default::default()
         };
         let store = Store::open(&path).unwrap();
         store.save_usb_policy(&policy).unwrap();
@@ -1514,5 +1701,102 @@ mod tests {
             store.list_persistence_baseline().expect("baseline"),
             next_baseline
         );
+    }
+
+    #[test]
+    fn fim_audit_with_evidence_is_atomic_and_single_use() {
+        use crate::fim::{FimBaseline, FimChangeKind, FimMetadata};
+        use crate::fim_rpm::{
+            FimAcceptedChange, RpmFileAction, RpmFileEvidence, RpmTransactionResult,
+        };
+
+        let store = Store::open_in_memory().expect("in-memory sqlite");
+        let now = Timestamp::now().as_second();
+        let meta = |hex_byte: &str| FimMetadata {
+            sha256: hex_byte.repeat(32),
+            is_directory: false,
+            unhashed_fingerprint: None,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let path = "/etc/ssh/sshd_config";
+        store
+            .replace_fim_baseline(&FimBaseline::from([(path.to_owned(), meta("11"))]))
+            .unwrap();
+
+        let evidence = RpmFileEvidence {
+            evidence_id: "ev-atomic-1".to_owned(),
+            transaction_id: "tx-atomic-1".to_owned(),
+            transaction_result: RpmTransactionResult::Succeeded,
+            package_nevra: "openssh-server-9.9p1-1.fc45.x86_64".to_owned(),
+            path_key: path.to_owned(),
+            action: RpmFileAction::Upgrade,
+            before: Some(meta("11")),
+            after: Some(meta("22")),
+            recorded_at_unix: now - 5,
+            expires_at_unix: now + 300,
+        };
+        assert_eq!(
+            store
+                .insert_rpm_evidence(std::slice::from_ref(&evidence))
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.load_active_rpm_evidence(now).unwrap().len(), 1);
+
+        let accepted = FimAcceptedChange {
+            id: Uuid::new_v4().to_string(),
+            transaction_id: evidence.transaction_id.clone(),
+            package_nevra: evidence.package_nevra.clone(),
+            path_key: evidence.path_key.clone(),
+            change_kind: FimChangeKind::Modified,
+            evidence_id: evidence.evidence_id.clone(),
+            accepted_at: Timestamp::now().to_string(),
+        };
+        let next_baseline = FimBaseline::from([(path.to_owned(), meta("22"))]);
+        store
+            .commit_fim_audit_with_evidence(
+                &[],
+                std::slice::from_ref(&accepted),
+                std::slice::from_ref(&evidence.evidence_id),
+                &next_baseline,
+            )
+            .unwrap();
+        assert_eq!(store.load_active_rpm_evidence(now).unwrap(), Vec::new());
+        assert_eq!(
+            store.list_fim_accepted_changes(10).unwrap(),
+            vec![accepted.clone()]
+        );
+        assert_eq!(store.load_fim_baseline().unwrap(), next_baseline);
+
+        // Reusing an already-consumed evidence_id must fail and roll back everything.
+        let rollback_event = SecurityEvent {
+            network_src_ip: None,
+            file_sha256: None,
+            execution_outcome: None,
+            id: Uuid::new_v4(),
+            kind: EventKind::IntegrityChanged,
+            mitre_techniques: zorva_core::protection::event_techniques(EventKind::IntegrityChanged),
+            severity: AlertSeverity::High,
+            summary: "Should be rolled back".to_owned(),
+            target: path.to_owned(),
+            rule_name: Some("fim".to_owned()),
+            occurred_at: Timestamp::now(),
+            process: None,
+        };
+        let err = store.commit_fim_audit_with_evidence(
+            &[rollback_event],
+            &[FimAcceptedChange {
+                id: Uuid::new_v4().to_string(),
+                ..accepted
+            }],
+            std::slice::from_ref(&evidence.evidence_id),
+            &FimBaseline::from([(path.to_owned(), meta("33"))]),
+        );
+        assert!(err.is_err(), "re-consuming evidence must fail");
+        assert_eq!(store.list_events(10).unwrap(), Vec::new());
+        assert_eq!(store.list_fim_accepted_changes(10).unwrap().len(), 1);
+        assert_eq!(store.load_fim_baseline().unwrap(), next_baseline);
     }
 }

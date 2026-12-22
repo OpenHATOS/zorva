@@ -14,7 +14,7 @@ the store is unavailable. An authenticated administrator can check
 period and the result of the store's HTTP health check.
 
 The server accepts device metrics and logs over the management connection.
-Supported Fedora and Hatos agents can collect metrics and system journal logs.
+Supported Fedora, HatOS and Windows agents can collect metrics and system logs.
 Older agents possibly do not collect logs.
 
 The ingest endpoints require a current device certificate and an effective
@@ -60,10 +60,12 @@ of dropped records in `zorva telemetry`.
 The agent truncates each log message to 8 KiB. It drops and counts a journal
 entry if its JSON representation is more than 1 MiB.
 
-The agent must have permission to read the system journal. On Fedora with
-SELinux, install the matching `zorva-agent-selinux` policy package. Check the
-collector status and errors with `zorva telemetry`. A log policy alone does not
-show that the collector is active.
+The agent must have permission to read system logs. On Fedora with
+SELinux, install the matching `zorva-agent-selinux` policy package. On Windows,
+the agent reads the `System` and `Application` Event Log channels and omits
+the `Security` channel. Check the collector status and errors with
+`zorva telemetry`. A log policy alone does not show that the collector is
+active.
 
 ### Read device metrics
 

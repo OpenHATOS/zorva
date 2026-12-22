@@ -539,9 +539,13 @@ pub(super) async fn recover_management_bootstrap(
             return Err("saved bootstrap names a different device key".to_owned());
         }
         let current = state.inner.clone().read_owned().await;
-        if current.isolation_active {
-            return Err("management recovery is paused during host isolation".to_owned());
-        }
+        let isolated = current.isolation_active;
+        let needs_revalidation = current
+            .device
+            .status
+            .facts
+            .get("wireguard_bootstrap")
+            .is_none_or(|fact| !fact.starts_with("ready:"));
         if current.api_url.as_deref() != Some(origin)
             || current.device.id != device_id
             || current.device.enrollment == zorva_core::EnrollmentState::Revoked
@@ -550,6 +554,8 @@ pub(super) async fn recover_management_bootstrap(
             return Err("enrollment changed before management recovery".to_owned());
         }
         let payload = signed.payload.clone();
+        // `restore_bootstrap_peer` never modifies nftables, so active host isolation
+        // chains in `table inet zorva` remain intact during management recovery.
         let created = tokio::task::spawn_blocking(move || {
             // Keep the state read lock until the blocking operation has finished,
             // including if its async caller is cancelled.
@@ -565,9 +571,16 @@ pub(super) async fn recover_management_bootstrap(
         .map_err(|err| err.to_string())??;
         if created {
             probe_private_endpoint(state, certificate, origin).await?;
-            Ok("ready: restored private management peer".to_owned())
+            Ok(if isolated {
+                "ready: restored private management peer (host isolation preserved)".to_owned()
+            } else {
+                "ready: restored private management peer".to_owned()
+            })
+        } else if needs_revalidation {
+            probe_private_endpoint(state, certificate, origin).await?;
+            Ok(format!("ready: {origin}"))
         } else {
-            Ok("present: private management peer not revalidated".to_owned())
+            Ok(format!("ready: {origin}"))
         }
     }
     .await;
@@ -626,7 +639,7 @@ pub(super) async fn probe_private_with_client(
 }
 
 #[cfg(target_os = "linux")]
-async fn probe_private_endpoint(
+pub(super) async fn probe_private_endpoint(
     state: &ServiceState,
     certificate: &ClientCertBundle,
     origin: &str,
@@ -649,7 +662,7 @@ async fn probe_private_endpoint(
 }
 
 #[cfg(windows)]
-async fn probe_private_endpoint(
+pub(super) async fn probe_private_endpoint(
     state: &ServiceState,
     certificate: &ClientCertBundle,
     origin: &str,
@@ -671,7 +684,7 @@ async fn probe_private_endpoint(
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-async fn probe_private_endpoint(
+pub(super) async fn probe_private_endpoint(
     _state: &ServiceState,
     _certificate: &ClientCertBundle,
     _origin: &str,
@@ -680,7 +693,7 @@ async fn probe_private_endpoint(
 }
 
 /// Verifies the signed bootstrap, applies the peer, and returns the private origin.
-async fn apply_signed_bootstrap(
+pub(super) async fn apply_signed_bootstrap(
     state: &ServiceState,
     signed: &zorva_core::enrollment::SignedWireGuardBootstrap,
 ) -> Result<(), String> {

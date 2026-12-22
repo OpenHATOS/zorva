@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zorva_analyzer::client::ApiClient;
 use zorva_analyzer::fetch::ObjectClient;
+use zorva_analyzer::images::ImageName;
 use zorva_analyzer::images::manifest::{ImageManifest, public_key_from_seed, sign_manifest_bytes};
-use zorva_analyzer::images::{MANIFEST_FILE, SIGNATURE_FILE};
 use zorva_analyzer::{Config, GeneratedIdentity, Identity};
 use zorva_core::deep_scan::{AnalysisJob, NetworkProfile, PresignedRequest, SubmissionSource};
 
@@ -101,16 +101,22 @@ pub fn job_for(plain: &[u8], encrypted: &[u8]) -> AnalysisJob {
     }
 }
 
-/// Writes a small signed image and returns the path of its public key.
+/// Writes a small signed static image and returns the path of its public key.
 pub fn signed_image(dir: &Path) -> PathBuf {
+    signed_image_named(dir, ImageName::Static)
+}
+
+/// Writes a small signed image and returns the path of its public key.
+pub fn signed_image_named(dir: &Path, name: ImageName) -> PathBuf {
     let hash = |bytes: &[u8]| sha256_hex(bytes).parse().unwrap();
+    let (kernel, rootfs) = (format!("{name}-vmlinux"), format!("{name}-rootfs.ext4"));
     let manifest = ImageManifest {
         schema_version: 1,
-        name: "static".to_owned(),
+        name,
         version: "test".to_owned(),
-        kernel: "vmlinux".to_owned(),
+        kernel: kernel.clone(),
         kernel_sha256: hash(b"kernel"),
-        rootfs: "static-rootfs.ext4".to_owned(),
+        rootfs: rootfs.clone(),
         rootfs_sha256: hash(b"rootfs"),
         guest_agent_sha256: hash(b"agent"),
         tools: std::collections::BTreeMap::default(),
@@ -119,10 +125,10 @@ pub fn signed_image(dir: &Path) -> PathBuf {
     let manifest = serde_json::to_vec(&manifest).unwrap();
     fs::create_dir_all(dir).unwrap();
     let signature = sign_manifest_bytes(&manifest, &seed).unwrap();
-    fs::write(dir.join(SIGNATURE_FILE), signature).unwrap();
-    fs::write(dir.join(MANIFEST_FILE), manifest).unwrap();
-    fs::write(dir.join("vmlinux"), b"kernel").unwrap();
-    fs::write(dir.join("static-rootfs.ext4"), b"rootfs").unwrap();
+    fs::write(dir.join(name.signature_file()), signature).unwrap();
+    fs::write(dir.join(name.manifest_file()), manifest).unwrap();
+    fs::write(dir.join(kernel), b"kernel").unwrap();
+    fs::write(dir.join(rootfs), b"rootfs").unwrap();
     let key = dir.join("image.pub");
     let public = public_key_from_seed(&seed).unwrap();
     fs::write(

@@ -4,6 +4,7 @@
 //! signatures disk and a new scratch file system, then starts the agent.
 
 use std::ffi::CString;
+use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 
 use rustix::io::Errno;
@@ -20,6 +21,11 @@ pub const SCRATCH_DEVICE: &str = "/dev/vdd";
 pub const SIGNATURES_DIR: &str = "/signatures";
 /// Mount point of the scratch file system.
 pub const SCRATCH_DIR: &str = "/work";
+/// Scratch device of the dynamic image, which has no signatures disk.
+pub const DYNAMIC_SCRATCH_DEVICE: &str = "/dev/vdc";
+/// Writable part of the root file system in the dynamic image. It has only new
+/// and changed files.
+pub const OVERLAY_UPPER_DIR: &str = "/work/upper";
 /// Fixed program search path in the guest.
 pub const GUEST_PATH: &str = "/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin";
 
@@ -60,6 +66,17 @@ pub enum InitStep {
     },
     /// Make an ext4 file system on a device.
     MakeExt4(&'static str),
+    /// Show a directory at a second path.
+    Bind {
+        /// Directory.
+        source: &'static str,
+        /// Second path.
+        target: &'static str,
+    },
+    /// Set the mode of a directory.
+    SetMode(&'static str, u32),
+    /// Change the root directory of init and of all later processes.
+    ChangeRoot(&'static str),
 }
 
 impl std::fmt::Display for InitStep {
@@ -69,6 +86,9 @@ impl std::fmt::Display for InitStep {
             Self::MakeDir(path) => write!(f, "mkdir {path}"),
             Self::Symlink { link, .. } => write!(f, "symlink {link}"),
             Self::MakeExt4(device) => write!(f, "mkfs.ext4 {device}"),
+            Self::Bind { target, .. } => write!(f, "bind {target}"),
+            Self::SetMode(path, _) => write!(f, "chmod {path}"),
+            Self::ChangeRoot(path) => write!(f, "chroot {path}"),
         }
     }
 }
@@ -147,13 +167,90 @@ pub fn init_steps() -> Vec<InitStep> {
     ]
 }
 
+/// Returns the steps for the dynamic image.
+///
+/// The sample gets a writable copy of the root file system. The kernel file
+/// systems are mounted in the copy, and `/tmp` and `/run` stay in it, so that
+/// the scan finds all files that the sample writes.
+#[must_use]
+pub fn dynamic_init_steps() -> Vec<InitStep> {
+    let private = MountFlags::NOSUID | MountFlags::NODEV;
+    let kernel = private | MountFlags::NOEXEC;
+    let mount = |source, target, fstype, flags, data| InitStep::Mount {
+        source,
+        target,
+        fstype,
+        flags,
+        data,
+    };
+    let link = |target, link| InitStep::Symlink { target, link };
+    vec![
+        mount("proc", "/proc", "proc", kernel, ""),
+        mount(
+            "devtmpfs",
+            "/dev",
+            "devtmpfs",
+            MountFlags::NOSUID,
+            "mode=0755",
+        ),
+        InitStep::MakeExt4(DYNAMIC_SCRATCH_DEVICE),
+        mount(DYNAMIC_SCRATCH_DEVICE, SCRATCH_DIR, "ext4", private, ""),
+        InitStep::SetMode(SCRATCH_DIR, 0o700),
+        InitStep::MakeDir(OVERLAY_UPPER_DIR),
+        InitStep::MakeDir("/work/work"),
+        InitStep::MakeDir("/work/root"),
+        mount(
+            "overlay",
+            "/work/root",
+            "overlay",
+            MountFlags::empty(),
+            "lowerdir=/,upperdir=/work/upper,workdir=/work/work",
+        ),
+        mount("proc", "/work/root/proc", "proc", kernel, ""),
+        mount("sysfs", "/work/root/sys", "sysfs", kernel, ""),
+        mount("cgroup2", "/work/root/sys/fs/cgroup", "cgroup2", kernel, ""),
+        mount(
+            "tracefs",
+            "/work/root/sys/kernel/tracing",
+            "tracefs",
+            kernel,
+            "",
+        ),
+        mount(
+            "devtmpfs",
+            "/work/root/dev",
+            "devtmpfs",
+            MountFlags::NOSUID,
+            "mode=0755",
+        ),
+        InitStep::MakeDir("/work/root/dev/pts"),
+        mount(
+            "devpts",
+            "/work/root/dev/pts",
+            "devpts",
+            MountFlags::NOSUID | MountFlags::NOEXEC,
+            "mode=0620,ptmxmode=0666",
+        ),
+        link("/proc/self/fd", "/work/root/dev/fd"),
+        link("/proc/self/fd/0", "/work/root/dev/stdin"),
+        link("/proc/self/fd/1", "/work/root/dev/stdout"),
+        link("/proc/self/fd/2", "/work/root/dev/stderr"),
+        link("/tmp", "/work/root/dev/shm"),
+        InitStep::Bind {
+            source: SCRATCH_DIR,
+            target: "/work/root/work",
+        },
+        InitStep::ChangeRoot("/work/root"),
+    ]
+}
+
 /// Applies all steps and stops at the first failure.
 ///
 /// # Errors
 ///
 /// Returns [`InitError`] with the step that failed.
-pub fn prepare_guest(system: &mut impl GuestSystem) -> Result<(), InitError> {
-    for step in init_steps() {
+pub fn prepare_guest(system: &mut impl GuestSystem, steps: Vec<InitStep>) -> Result<(), InitError> {
+    for step in steps {
         system.apply(&step).map_err(|error| InitError {
             step: step.to_string(),
             message: error.to_string(),
@@ -182,6 +279,14 @@ impl GuestSystem for LinuxGuest {
             InitStep::MakeDir(path) => ignore_existing(std::fs::create_dir(path)),
             InitStep::Symlink { target, link } => {
                 ignore_existing(std::os::unix::fs::symlink(target, link))
+            }
+            InitStep::Bind { source, target } => Ok(rustix::mount::mount_bind(*source, *target)?),
+            InitStep::SetMode(path, mode) => {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode))
+            }
+            InitStep::ChangeRoot(path) => {
+                rustix::process::chroot(*path)?;
+                std::env::set_current_dir("/")
             }
             InitStep::MakeExt4(device) => {
                 // The scratch disk lives for one run, so it needs no journal.
@@ -271,7 +376,7 @@ mod tests {
     #[test]
     fn steps_that_need_a_file_system_run_after_its_mount() {
         let mut guest = FakeGuest::default();
-        prepare_guest(&mut guest).unwrap();
+        prepare_guest(&mut guest, init_steps()).unwrap();
         let steps = guest.applied;
         for (first, second) in [
             ("mount /proc", "symlink /dev/fd"),
@@ -296,6 +401,47 @@ mod tests {
     }
 
     #[test]
+    fn the_dynamic_image_has_a_writable_root_that_the_scan_can_read() {
+        let steps = dynamic_init_steps();
+        for (first, second) in [
+            ("mkfs.ext4 /dev/vdc", "mount /work"),
+            ("mount /work", "mkdir /work/upper"),
+            ("mkdir /work/upper", "mount /work/root"),
+            ("mkdir /work/work", "mount /work/root"),
+            ("mount /work/root", "mount /work/root/proc"),
+            ("mount /work/root", "mount /work/root/dev"),
+            ("mount /work/root/sys", "mount /work/root/sys/fs/cgroup"),
+            (
+                "mount /work/root/sys",
+                "mount /work/root/sys/kernel/tracing",
+            ),
+            ("mount /work/root", "bind /work/root/work"),
+            ("chmod /work", "chroot /work/root"),
+        ] {
+            assert!(
+                position(&steps, first) < position(&steps, second),
+                "{first} must run before {second}"
+            );
+        }
+        assert_eq!(steps.last(), Some(&InitStep::ChangeRoot("/work/root")));
+        // Files in a `tmpfs` are not in the writable directory of the overlay.
+        assert!(!steps.iter().any(|step| matches!(
+            step,
+            InitStep::Mount {
+                fstype: "tmpfs",
+                ..
+            }
+        )));
+        let overlay = &steps[position(&steps, "mount /work/root")];
+        let InitStep::Mount { data, flags, .. } = overlay else {
+            panic!("not a mount");
+        };
+        assert!(data.contains("upperdir=/work/upper"), "{data}");
+        // `sudo` must work for the sample.
+        assert!(!flags.contains(MountFlags::NOSUID));
+    }
+
+    #[test]
     fn signatures_are_read_only_and_not_executable() {
         let steps = init_steps();
         let InitStep::Mount { source, flags, .. } = &steps[position(&steps, "mount /signatures")]
@@ -312,7 +458,7 @@ mod tests {
             fail_at: Some("mkfs.ext4 /dev/vdd"),
             ..FakeGuest::default()
         };
-        let error = prepare_guest(&mut guest).unwrap_err();
+        let error = prepare_guest(&mut guest, init_steps()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "init step `mkfs.ext4 /dev/vdd` failed: bad device"

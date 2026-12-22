@@ -5,21 +5,28 @@ mod common;
 use std::fs;
 use std::io::Read as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{TestServer, sha256_hex, signed_image};
+use common::{TestServer, sha256_hex, signed_image, signed_image_named};
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::watch;
+use zorva_analyzer::images::ImageName;
 use zorva_analyzer::images::{ImageStore, VerifiedImage};
-use zorva_analyzer::pipeline::{JobOutcome, JobRunner as _, PipelineParts, StaticPipeline};
+use zorva_analyzer::pipeline::{
+    DynamicSettings, JobOutcome, JobRunner as _, PipelineParts, StaticPipeline,
+};
 use zorva_analyzer::sandbox::{PreparedImage, RunHandle, RunSpec, SandboxBackend, SandboxError};
 use zorva_analyzer::signatures::{SignatureTools, Signatures};
+use zorva_analyzer_guest::dynamic::results::{
+    DynamicRunResult, Persistence, PersistenceKind, SampleExit, SampleKind, Tracer,
+};
 use zorva_analyzer_guest::protocol::{
-    GuestMessage, HostMessage, RunRequest, Stage, read_message, write_message,
+    DynamicRequest, GuestMessage, HostMessage, RunRequest, Stage, read_message, write_message,
 };
 use zorva_analyzer_guest::results::{
     BinaryFormat, FileTypeResult, ScriptFinding, ScriptRule, Severity, StaticRunResult,
@@ -37,8 +44,20 @@ enum Guest {
     Hurry,
 }
 
+/// Guest of the second run.
+#[derive(Clone)]
+enum Dynamic {
+    Finish(Box<DynamicRunResult>),
+    /// The guest cannot start the sample.
+    Fail,
+    /// The VM stops during the sample.
+    Close,
+}
+
 struct FakeBackend {
     guest: Guest,
+    dynamic: Mutex<Dynamic>,
+    dynamic_requests: Arc<Mutex<Vec<DynamicRequest>>>,
     runs: Mutex<Vec<(RunSpec, Vec<u8>, u32)>>,
     requests: Arc<Mutex<Vec<RunRequest>>>,
     dir: PathBuf,
@@ -71,12 +90,59 @@ impl SandboxBackend for FakeBackend {
         self.runs.lock().unwrap().push((spec, sample, pid));
         let guest = self.guest.clone();
         let requests = self.requests.clone();
+        let is_dynamic = self
+            .runs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .0
+            .signatures_disk
+            .is_none();
+        let dynamic = self.dynamic.lock().unwrap().clone();
+        let dynamic_requests = self.dynamic_requests.clone();
         tokio::spawn(async move {
             let stream = UnixStream::connect(socket).await.unwrap();
-            play(guest, stream, &requests).await
+            if is_dynamic {
+                play_dynamic(dynamic, stream, &dynamic_requests).await
+            } else {
+                play(guest, stream, &requests).await
+            }
         });
         Ok(handle)
     }
+}
+
+async fn play_dynamic(
+    guest: Dynamic,
+    stream: UnixStream,
+    requests: &Mutex<Vec<DynamicRequest>>,
+) -> Option<()> {
+    let mut stream = BufReader::new(stream);
+    let _hello: HostMessage = read_message(&mut stream).await.ok()??;
+    let version = "test".to_owned();
+    write_message(&mut stream, &GuestMessage::Ready { version })
+        .await
+        .ok()?;
+    let HostMessage::RunDynamic { request } = read_message(&mut stream).await.ok()?? else {
+        return None;
+    };
+    requests.lock().unwrap().push(request);
+    let message = match guest {
+        Dynamic::Fail => GuestMessage::Error {
+            message: "no device".to_owned(),
+        },
+        Dynamic::Finish(_) | Dynamic::Close => GuestMessage::Progress {
+            stage: Stage::Execute,
+        },
+    };
+    write_message(&mut stream, &message).await.ok()?;
+    if let Dynamic::Finish(result) = guest {
+        write_message(&mut stream, &GuestMessage::DynamicResult { result })
+            .await
+            .ok()?;
+    }
+    None
 }
 
 async fn play(guest: Guest, stream: UnixStream, requests: &Mutex<Vec<RunRequest>>) -> Option<()> {
@@ -118,6 +184,7 @@ async fn play(guest: Guest, stream: UnixStream, requests: &Mutex<Vec<RunRequest>
 struct Fixture {
     server: TestServer,
     backend: Arc<FakeBackend>,
+    gate_closed: Arc<AtomicBool>,
     pipeline: StaticPipeline,
     stop: watch::Sender<bool>,
 }
@@ -136,10 +203,13 @@ impl Fixture {
         fs::write(config.signatures.dir.join("clamav/test.ndb"), "x").unwrap();
         let backend = Arc::new(FakeBackend {
             guest,
+            dynamic: Mutex::new(Dynamic::Fail),
+            dynamic_requests: Arc::default(),
             runs: Mutex::default(),
             requests: Arc::default(),
             dir: server.state_dir().join("j"),
         });
+        let gate_closed = Arc::new(AtomicBool::new(false));
         let pipeline = StaticPipeline::new(PipelineParts {
             api: Arc::new(server.api()),
             objects: server.objects(),
@@ -149,12 +219,26 @@ impl Fixture {
                 Signatures::new(config.signatures.clone(), SignatureTools::default()).unwrap(),
             ),
             backend: backend.clone(),
+            dynamic: DynamicSettings {
+                gate: Arc::new({
+                    let closed = gate_closed.clone();
+                    move || {
+                        if closed.load(Ordering::Relaxed) {
+                            Err("isolate the VM CPU set".to_owned())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }),
+                helper: PathBuf::from("/nonexistent"),
+            },
             config,
         })
         .with_lease_interval(lease);
         Self {
             server,
             backend,
+            gate_closed,
             pipeline,
             stop: watch::channel(false).0,
         }
@@ -191,6 +275,8 @@ fn clean_elf() -> StaticRunResult {
             mime: "application/x-executable".to_owned(),
             format: BinaryFormat::Elf,
             packed: false,
+            program: false,
+            appimage: false,
         }),
         ..StaticRunResult::default()
     }
@@ -220,7 +306,7 @@ async fn pipeline_reports_the_result_and_uploads_encrypted_artifacts() {
     let (spec, sample, _) = fixture.backend.runs.lock().unwrap()[0].clone();
     assert_eq!(sample, b"sample bytes");
     assert_eq!(spec.sample_size, 12);
-    assert_eq!(spec.network_profile, NetworkProfile::None);
+    assert_eq!(spec.network, None);
     let request = fixture.backend.requests.lock().unwrap()[0].clone();
     assert_eq!(request.sample_size, 12);
     assert_eq!(request.interpreter.as_deref(), Some("bash"));
@@ -277,6 +363,8 @@ async fn pipeline_compares_download_hosts_with_the_script_source() {
             mime: "text/x-shellscript".to_owned(),
             format: BinaryFormat::Other,
             packed: false,
+            program: false,
+            appimage: false,
         }),
         script_findings: vec![ScriptFinding {
             rule: ScriptRule::DownloadExecute,
@@ -287,14 +375,16 @@ async fn pipeline_compares_download_hosts_with_the_script_source() {
         }],
         ..StaticRunResult::default()
     };
-    let fixture = Fixture::new(finish(result)).await;
+    let fixture = dynamic_fixture(result).await;
+    *fixture.backend.dynamic.lock().unwrap() = Dynamic::Finish(Box::new(dynamic_result()));
     for (url, verdict) in [
         ("https://get.example.org/install.sh", Verdict::Clean),
         ("https://other.example.org/install.sh", Verdict::Suspicious),
     ] {
-        let job = fixture
-            .server
-            .add_sample(b"x", |job| job.source_url = Some(url.to_owned()));
+        let job = fixture.server.add_sample(b"x", |job| {
+            job.source_url = Some(url.to_owned());
+            job.network_profile = NetworkProfile::None;
+        });
         assert_eq!(fixture.run(&job).await, JobOutcome::Reported(verdict));
     }
 }
@@ -335,7 +425,7 @@ async fn pipeline_rejects_a_sample_that_does_not_match() {
 #[tokio::test]
 async fn pipeline_does_not_start_an_image_with_a_changed_file() {
     let fixture = Fixture::new(finish(clean_elf())).await;
-    let kernel = fixture.server.state_dir().join("images/vmlinux");
+    let kernel = fixture.server.state_dir().join("images/static-vmlinux");
     fs::remove_file(&kernel).unwrap();
     fs::write(&kernel, "changed").unwrap();
     let job = fixture.server.add_sample(b"x", |_| {});
@@ -401,4 +491,150 @@ async fn pipeline_shutdown_destroys_the_vm_and_fails_the_job() {
         "service shutdown"
     );
     fixture.assert_clean();
+}
+
+fn program() -> StaticRunResult {
+    let mut result = clean_elf();
+    result.file_type.as_mut().unwrap().program = true;
+    result
+}
+
+fn dynamic_result() -> DynamicRunResult {
+    DynamicRunResult {
+        tracer: Tracer::Bpftrace,
+        exit: SampleExit::Code(0),
+        ..DynamicRunResult::default()
+    }
+}
+
+/// Runs one job and returns its outcome and its details.
+async fn run_program(
+    fixture: &Fixture,
+    dynamic: Dynamic,
+    profile: NetworkProfile,
+) -> (JobOutcome, Option<StaticReport>) {
+    *fixture.backend.dynamic.lock().unwrap() = dynamic;
+    let job = fixture.server.add_sample(b"program bytes", |job| {
+        job.network_profile = profile;
+    });
+    let outcome = fixture.run(&job).await;
+    fixture.assert_clean();
+    let details = fixture.server.calls("report").pop().map(|report| {
+        let report: AnalysisReport = serde_json::from_value(report).unwrap();
+        serde_json::from_value(report.details).unwrap()
+    });
+    (outcome, details)
+}
+
+async fn dynamic_fixture(result: StaticRunResult) -> Fixture {
+    let fixture = Fixture::new(finish(result)).await;
+    signed_image_named(&fixture.server.config.images.dir, ImageName::Dynamic);
+    fixture
+}
+
+#[tokio::test]
+async fn pipeline_starts_a_program_in_a_second_vm() {
+    let fixture = dynamic_fixture(program()).await;
+    let mut result = dynamic_result();
+    result.persistence = vec![Persistence {
+        kind: PersistenceKind::Cron,
+        path: "/etc/cron.d/x".to_owned(),
+    }];
+    let (outcome, details) = run_program(
+        &fixture,
+        Dynamic::Finish(Box::new(result)),
+        NetworkProfile::None,
+    )
+    .await;
+    assert_eq!(outcome, JobOutcome::Reported(Verdict::Suspicious));
+    let details = details.unwrap();
+    assert_eq!(details.reasons[0].rule_id, "dynamic.persistence");
+    let dynamic = details.dynamic.unwrap();
+    assert_eq!(dynamic.persistence[0].path, "/etc/cron.d/x");
+    assert_eq!(dynamic.network_profile, "none");
+    assert_eq!(dynamic.exit, "exit code 0");
+
+    let runs = fixture.backend.runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 2);
+    let (spec, sample, _) = &runs[1];
+    assert_eq!(sample[..13], *b"program bytes");
+    assert_eq!(spec.sample_size, 13);
+    assert_eq!(spec.network, None);
+    assert!(spec.image.rootfs.ends_with("dynamic-rootfs.ext4"));
+    let request = fixture.backend.dynamic_requests.lock().unwrap()[0].clone();
+    assert_eq!(request.kind, SampleKind::Elf);
+    assert_eq!(request.sample_size, 13);
+    assert_eq!(request.network, None);
+    assert_eq!(
+        fixture.server.calls("artifact-urls")[0]["names"],
+        serde_json::json!([
+            "static-result.json.age",
+            "dynamic-result.json.age",
+            "report.json.age"
+        ])
+    );
+}
+
+#[tokio::test]
+async fn pipeline_uses_the_interpreter_of_the_job() {
+    let mut script = clean_elf();
+    let file_type = script.file_type.as_mut().unwrap();
+    file_type.mime = "text/plain".to_owned();
+    file_type.format = BinaryFormat::Other;
+    let fixture = dynamic_fixture(script).await;
+    *fixture.backend.dynamic.lock().unwrap() = Dynamic::Finish(Box::new(dynamic_result()));
+    let job = fixture.server.add_sample(b"echo x", |job| {
+        job.interpreter = Some("bash".to_owned());
+        job.network_profile = NetworkProfile::None;
+    });
+    fixture.run(&job).await;
+    let request = fixture.backend.dynamic_requests.lock().unwrap()[0].clone();
+    assert_eq!(request.kind, SampleKind::Script);
+    assert_eq!(request.interpreter.as_deref(), Some("bash"));
+}
+
+#[tokio::test]
+async fn pipeline_without_a_dynamic_run_is_not_clean_but_has_the_static_result() {
+    // There is no dynamic image.
+    let no_image = Fixture::new(finish(program())).await;
+    let closed = dynamic_fixture(program()).await;
+    closed.gate_closed.store(true, Ordering::Relaxed);
+    for (fixture, text) in [(no_image, "dynamic image"), (closed, "isolate")] {
+        let finish = Dynamic::Finish(Box::new(dynamic_result()));
+        let (outcome, details) = run_program(&fixture, finish, NetworkProfile::None).await;
+        assert_eq!(outcome, JobOutcome::Reported(Verdict::Unknown));
+        let details = details.unwrap();
+        assert_eq!(details.reasons[0].rule_id, "dynamic.not_run");
+        assert!(details.reasons[0].message.contains(text), "{details:?}");
+        assert!(details.file_type.is_some());
+        assert_eq!(details.dynamic, None);
+        assert_eq!(fixture.backend.runs.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pipeline_does_not_start_a_sample_that_is_already_malicious() {
+    let mut result = program();
+    result.clamav_hits = vec!["Eicar".to_owned()];
+    let fixture = dynamic_fixture(result).await;
+    let (outcome, _) = run_program(&fixture, Dynamic::Close, NetworkProfile::None).await;
+    assert_eq!(outcome, JobOutcome::Reported(Verdict::Malicious));
+    assert_eq!(fixture.backend.runs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pipeline_separates_a_sample_that_stops_the_vm_from_a_failed_start() {
+    let fixture = dynamic_fixture(program()).await;
+    let (outcome, details) = run_program(&fixture, Dynamic::Close, NetworkProfile::None).await;
+    assert_eq!(outcome, JobOutcome::Reported(Verdict::Suspicious));
+    assert_eq!(details.unwrap().reasons[0].rule_id, "dynamic.stopped_early");
+
+    let fixture = dynamic_fixture(program()).await;
+    let (outcome, _) = run_program(&fixture, Dynamic::Fail, NetworkProfile::None).await;
+    assert_eq!(outcome, JobOutcome::Failed);
+    // The network helper does not exist in this test.
+    let fixture = dynamic_fixture(program()).await;
+    let (outcome, _) = run_program(&fixture, Dynamic::Close, NetworkProfile::Simulated).await;
+    assert_eq!(outcome, JobOutcome::Failed);
+    assert_eq!(fixture.backend.runs.lock().unwrap().len(), 1);
 }

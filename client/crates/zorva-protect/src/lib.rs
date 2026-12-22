@@ -11,11 +11,14 @@ pub mod detection;
 pub mod feed_store;
 pub mod feeds;
 pub mod fim;
+pub mod fim_rpm;
 pub mod network;
 pub mod recovery;
 pub mod scanner;
 pub mod store;
 pub mod usb;
+pub mod usb_readonly;
+pub mod usbguard;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -42,11 +45,12 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use zorva_core::protection::{
     AlertSeverity, CreateRuleRequest, CreateSnapshotRequest, DEFAULT_DATA_DIR,
-    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest, EngineHealth,
-    EventKind, EventPage, FeedStats, IsolationRequest, PersistenceEntry, PolicyRule,
-    ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry, RestoreRequest,
-    RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind, ScanReport, ScanRequest,
-    ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest, SnapshotRecord,
+    DEFAULT_DNS_LISTEN_ADDR, DEFAULT_LOCAL_SOCKET_PATH, DnsBypassProtectionRequest,
+    EgressRulePreview, EngineHealth, EventKind, EventPage, FeedStats, IsolationRequest,
+    PersistenceEntry, PolicyRule, ProblemDetails, ProcessNode, ProtectionStatus, QuarantineEntry,
+    RestoreRequest, RollbackRestoreRequest, RollbackRestoreResponse, RuleAction, RuleKind,
+    ScanReport, ScanRequest, ScanVerdict, SecurityEvent, ServiceStatus, SignedFeedBundleRequest,
+    SnapshotRecord,
 };
 #[cfg(feature = "standalone")]
 use zorva_ipc::legacy_protection::ApiClient;
@@ -149,6 +153,18 @@ pub struct ServiceConfig {
     #[arg(long, env = "EEP_ENABLE_PROCESS_MONITOR", default_value_t = false)]
     pub enable_process_monitor: bool,
 
+    /// Enable local per-process outbound network attribution (RFC-0009).
+    #[arg(long, env = "EEP_ENABLE_NETWORK_ATTRIBUTION", default_value_t = false)]
+    pub enable_network_attribution: bool,
+
+    /// Extra debugger or JIT runtime names/paths exempted from injection/fileless alerts.
+    #[arg(
+        long = "injection-allowlist",
+        env = "EEP_INJECTION_ALLOWLIST",
+        value_delimiter = ','
+    )]
+    pub injection_allowlist: Vec<String>,
+
     /// Enable ransomware canary decoy files and entropy-burst detection.
     #[arg(long, env = "EEP_ENABLE_RANSOMWARE_GUARD", default_value_t = false)]
     pub enable_ransomware_guard: bool,
@@ -243,6 +259,8 @@ impl ServiceConfig {
             fanotify_audit_only: false,
             fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
+            enable_network_attribution: false,
+            injection_allowlist: Vec::new(),
             enable_ransomware_guard: false,
             enable_persistence_auditor: false,
             fim_paths: Vec::new(),
@@ -273,6 +291,8 @@ pub enum ServiceError {
     Forbidden(String),
     /// Requested resource does not exist.
     NotFound(String),
+    /// Request conflicts with current device snapshot or external `USBGuard` ownership.
+    Conflict(String),
     /// Internal I/O or database failure.
     Internal(String),
 }
@@ -283,6 +303,7 @@ impl IntoResponse for ServiceError {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Bad Request", msg),
             Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "Forbidden", msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "Not Found", msg),
+            Self::Conflict(msg) => (StatusCode::CONFLICT, "Conflict", msg),
             Self::Internal(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Internal Server Error",
@@ -322,6 +343,7 @@ pub struct ServiceState {
     auth: AuthPolicy,
     feed_store: Option<FeedStore>,
     process_cache: Arc<RwLock<detection::process::ProcessLineageCache>>,
+    network_attribution: Arc<network::attribution::NetworkAttributionCollector>,
     btrfs: Arc<recovery::btrfs::BtrfsManager>,
     store: Store,
     quarantine_dir: PathBuf,
@@ -331,6 +353,11 @@ pub struct ServiceState {
     online_feeds_enabled: bool,
     usb_policy: watch::Sender<Option<zorva_core::protection::UsbPolicyStatus>>,
     usb_policy_update_lock: Arc<tokio::sync::Mutex<()>>,
+    usbguard_controller: usbguard::UsbGuardController,
+    usbguard_backend: Arc<dyn usbguard::UsbGuardBackend>,
+    usb_readonly_controller: usb_readonly::UsbReadOnlyController,
+    usb_readonly_backend: Arc<dyn usb_readonly::UsbReadOnlyBackend>,
+    usb_sysfs_root: PathBuf,
     #[cfg(feature = "standalone")]
     api_client: Option<ApiClient>,
     api_url: Option<String>,
@@ -433,18 +460,37 @@ impl ServiceState {
         Self::build(config, store, quarantine_dir)
     }
 
+    /// Creates state backed by an explicit store and `USBGuard` backend (for integration tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if database or initial policy loading fails.
+    pub fn with_store_and_usbguard(
+        config: &ServiceConfig,
+        store: Store,
+        usbguard_backend: Arc<dyn usbguard::UsbGuardBackend>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let quarantine_dir = config.data_dir.join("quarantine");
+        Self::build_with_usbguard(config, store, quarantine_dir, usbguard_backend)
+    }
+
     fn build(
         config: &ServiceConfig,
         store: Store,
         quarantine_dir: PathBuf,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let hostname = config
-            .hostname
-            .clone()
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .filter(|h| !h.trim().is_empty())
-            .unwrap_or_else(|| "fedora-workstation".to_owned());
+        Self::build_with_usbguard(
+            config,
+            store,
+            quarantine_dir,
+            Arc::new(usbguard::SystemUsbGuardBackend::default()),
+        )
+    }
 
+    fn load_threats_and_feed_store(
+        config: &ServiceConfig,
+        store: &Store,
+    ) -> Result<(ThreatIndex, Option<FeedStore>), Box<dyn std::error::Error>> {
         let mut threats = ThreatIndex::with_baseline();
         let existing_rules = store.list_rules()?;
         threats.apply_custom_rules(&existing_rules);
@@ -453,7 +499,7 @@ impl ServiceState {
             Some(hex_key) if !hex_key.trim().is_empty() => {
                 let verifying_key = parse_verifying_key_hex(hex_key)?;
                 let fs = FeedStore::new(config.data_dir.join("feeds"), verifying_key);
-                match fs.load_last_known_good(&existing_rules, &store) {
+                match fs.load_last_known_good(&existing_rules, store) {
                     Ok(Some((loaded_index, meta))) => {
                         info!(
                             version = meta.active_version,
@@ -471,6 +517,23 @@ impl ServiceState {
             }
             _ => None,
         };
+        Ok((threats, feed_store))
+    }
+
+    fn build_with_usbguard(
+        config: &ServiceConfig,
+        store: Store,
+        quarantine_dir: PathBuf,
+        usbguard_backend: Arc<dyn usbguard::UsbGuardBackend>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let hostname = config
+            .hostname
+            .clone()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| "fedora-workstation".to_owned());
+
+        let (threats, feed_store) = Self::load_threats_and_feed_store(config, &store)?;
 
         let yara_rules = Arc::new(YaraRuleSet::load_from_dir(
             &config.data_dir.join("rules").join("yara"),
@@ -498,7 +561,18 @@ impl ServiceState {
             ..EngineHealth::default()
         };
 
-        let (usb_policy, _) = watch::channel(initial_usb_policy(config, &store)?);
+        let (
+            usbguard_controller,
+            usbguard_backend,
+            usb_readonly_controller,
+            usb_readonly_backend,
+            usb_policy,
+        ) = init_usb_enforcement_state(
+            config,
+            &store,
+            usbguard_backend,
+            Arc::new(usb_readonly::SystemUsbReadOnlyBackend::default()),
+        )?;
 
         Ok(Self {
             inner: Arc::new(RwLock::new(InnerState {
@@ -523,6 +597,9 @@ impl ServiceState {
             auth,
             feed_store,
             process_cache: Arc::new(RwLock::new(detection::process::ProcessLineageCache::new())),
+            network_attribution: Arc::new(network::attribution::NetworkAttributionCollector::new(
+                config.enable_network_attribution,
+            )),
             btrfs,
             store,
             quarantine_dir,
@@ -532,10 +609,68 @@ impl ServiceState {
             online_feeds_enabled: config.enable_online_feeds,
             usb_policy,
             usb_policy_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            usbguard_controller,
+            usbguard_backend,
+            usb_readonly_controller,
+            usb_readonly_backend,
+            usb_sysfs_root: PathBuf::from("/sys/bus/usb/devices"),
             #[cfg(feature = "standalone")]
             api_client: None,
             api_url: config.api_url.clone().filter(|u| !u.trim().is_empty()),
         })
+    }
+
+    /// Overrides the `USBGuard` backend (for deterministic integration tests).
+    #[must_use]
+    pub fn with_usbguard_backend(mut self, backend: Arc<dyn usbguard::UsbGuardBackend>) -> Self {
+        self.usbguard_backend = backend;
+        self.reconcile_persisted_usb_policy();
+        self
+    }
+
+    /// Overrides the USB read-only block-device backend (for deterministic integration tests).
+    #[must_use]
+    pub fn with_usb_readonly_backend(
+        mut self,
+        backend: Arc<dyn usb_readonly::UsbReadOnlyBackend>,
+    ) -> Self {
+        self.usb_readonly_backend = backend;
+        self.reconcile_persisted_usb_policy();
+        self
+    }
+
+    /// Overrides the sysfs USB root directory (for deterministic integration tests).
+    #[must_use]
+    pub fn with_usb_sysfs_root(mut self, root: PathBuf) -> Self {
+        self.usb_sysfs_root = root;
+        self.reconcile_persisted_usb_policy();
+        self
+    }
+
+    fn reconcile_persisted_usb_policy(&self) {
+        if let Ok(Some(saved)) = self.store.load_usb_policy()
+            && saved.enforce
+            && let Ok(normalized) = crate::usb::normalize_policy(&saved)
+        {
+            let outcome = if normalized.mode == "read_only" {
+                let devices = crate::usb::scan_sysfs(&self.usb_sysfs_root).unwrap_or_default();
+                self.usb_readonly_controller
+                    .reconcile_live_state(self.usb_readonly_backend.as_ref(), &devices)
+            } else {
+                self.usbguard_controller
+                    .reconcile_startup(self.usbguard_backend.as_ref())
+            };
+            let status = zorva_core::protection::UsbPolicyStatus {
+                mode: normalized.mode,
+                valid_mode: true,
+                allowlist: normalized.allowlist,
+                enforcement_active: outcome.active,
+                enforcement_requested: true,
+                enforcement_state: outcome.state,
+                enforcement_note: outcome.note,
+            };
+            self.usb_policy.send_replace(Some(status));
+        }
     }
 
     /// Authorizes a privileged [`PolkitAction`] for the incoming connection's peer credentials.
@@ -562,6 +697,10 @@ impl ServiceState {
         engine_health.fanotify_coverage_degraded = engine_health
             .fanotify_active
             .then(|| self.fanotify_coverage_degraded.load(Ordering::Relaxed));
+        engine_health.network_attribution_active = self.network_attribution.is_active();
+        engine_health.network_attribution_degraded = engine_health
+            .network_attribution_active
+            .then(|| self.network_attribution.is_degraded());
 
         ServiceStatus {
             endpoint_id: guard.endpoint_id,
@@ -580,28 +719,49 @@ impl ServiceState {
         }
     }
 
-    /// Persists and applies a validated USB reporting policy.
+    /// Updates local USB policy reporting or opt-in `USBGuard` allowlist enforcement.
     ///
     /// The caller must authorize the requesting local administrator before
     /// calling this method.
     ///
     /// # Errors
     ///
-    /// Returns an error if validation or persistence fails.
+    /// Returns an error if validation, preview confirmation, or persistence fails.
     pub async fn update_usb_policy(
         &self,
         update: zorva_core::protection::UsbPolicyUpdate,
     ) -> Result<zorva_core::protection::UsbPolicyStatus, ServiceError> {
+        use zorva_core::protection::{UsbPolicyStatus, UsbPolicyUpdate};
         let update = crate::usb::normalize_policy(&update).map_err(ServiceError::BadRequest)?;
         let _guard = self.usb_policy_update_lock.lock().await;
+
+        let (
+            enforcement_active,
+            enforcement_requested,
+            enforcement_state,
+            enforcement_note,
+            persist_enforce,
+        ) = self.apply_usb_enforcement_transition(&update).await?;
+
+        let stored = UsbPolicyUpdate {
+            mode: update.mode.clone(),
+            allowlist: update.allowlist.clone(),
+            enforce: persist_enforce,
+            confirm_snapshot_id: None,
+            recovery_method: update.recovery_method,
+        };
         self.store
-            .save_usb_policy(&update)
+            .save_usb_policy(&stored)
             .map_err(|error| ServiceError::Internal(error.to_string()))?;
-        let status = zorva_core::protection::UsbPolicyStatus {
+
+        let status = UsbPolicyStatus {
             mode: update.mode,
             valid_mode: true,
             allowlist: update.allowlist,
-            enforcement_active: false,
+            enforcement_active,
+            enforcement_requested,
+            enforcement_state,
+            enforcement_note,
         };
         let changed = { self.usb_policy.borrow().as_ref() != Some(&status) };
         if changed {
@@ -610,7 +770,177 @@ impl ServiceState {
         Ok(status)
     }
 
-    /// Previews local USB reporting decisions without changing policy.
+    async fn apply_usb_enforcement_transition(
+        &self,
+        update: &zorva_core::protection::UsbPolicyUpdate,
+    ) -> Result<
+        (
+            bool,
+            bool,
+            zorva_core::protection::UsbEnforcementState,
+            Option<String>,
+            bool,
+        ),
+        ServiceError,
+    > {
+        use zorva_core::protection::UsbEnforcementState;
+        if update.enforce {
+            let confirm_id = update.confirm_snapshot_id.as_deref().ok_or_else(|| {
+                ServiceError::Conflict(
+                    "enforcing USB policy requires a preview snapshot confirmation".to_owned(),
+                )
+            })?;
+            let fresh_devices = {
+                let root = self.usb_sysfs_root.clone();
+                tokio::task::spawn_blocking(move || crate::usb::scan_sysfs(&root))
+                    .await
+                    .map_err(|error| {
+                        ServiceError::Internal(format!("USB device scan task failed: {error}"))
+                    })?
+                    .map_err(|error| {
+                        ServiceError::Internal(format!("USB device scan failed: {error}"))
+                    })?
+            };
+            let current = self.usb_policy.borrow().clone();
+            let fresh_preview = crate::usb::preview_policy(update, current, fresh_devices.clone())
+                .map_err(ServiceError::BadRequest)?;
+            if fresh_preview.snapshot_id != confirm_id {
+                return Err(ServiceError::Conflict(
+                    "USB devices or policy changed since preview; run preview again before confirming".to_owned(),
+                ));
+            }
+            if !fresh_preview.affected_devices.is_empty() && update.recovery_method.is_none() {
+                return Err(ServiceError::BadRequest(
+                    "specify a recovery_method (such as ssh, serial, or local-console) when connected USB devices would be blocked or restricted".to_owned(),
+                ));
+            }
+            let outcome = self.apply_enforced_mode(update, fresh_devices).await?;
+            let persist = outcome.state != UsbEnforcementState::Conflict;
+            return Ok((outcome.active, true, outcome.state, outcome.note, persist));
+        }
+
+        let was_enforcing = self
+            .usb_policy
+            .borrow()
+            .as_ref()
+            .is_some_and(|status| status.enforcement_requested || status.enforcement_active);
+        if !was_enforcing {
+            return Ok((false, false, UsbEnforcementState::Inactive, None, false));
+        }
+        let recovery = self.recover_all_usb_backends().await?;
+        if recovery.conflict {
+            Ok((
+                false,
+                false,
+                UsbEnforcementState::Conflict,
+                Some(recovery.message),
+                false,
+            ))
+        } else if !recovery.restored {
+            Ok((
+                false,
+                false,
+                UsbEnforcementState::Degraded,
+                Some(recovery.message),
+                false,
+            ))
+        } else {
+            Ok((false, false, UsbEnforcementState::Inactive, None, false))
+        }
+    }
+
+    async fn apply_enforced_mode(
+        &self,
+        update: &zorva_core::protection::UsbPolicyUpdate,
+        connected_devices: Vec<crate::usb::UsbDevice>,
+    ) -> Result<usbguard::EnforcementOutcome, ServiceError> {
+        if update.mode == "read_only" {
+            let ug_controller = self.usbguard_controller.clone();
+            let ug_backend = Arc::clone(&self.usbguard_backend);
+            let _ = tokio::task::spawn_blocking(move || ug_controller.recover(ug_backend.as_ref()))
+                .await;
+            let ro_controller = self.usb_readonly_controller.clone();
+            let ro_backend = Arc::clone(&self.usb_readonly_backend);
+            tokio::task::spawn_blocking(move || {
+                ro_controller.apply_readonly(ro_backend.as_ref(), &connected_devices)
+            })
+            .await
+            .map_err(|error| {
+                ServiceError::Internal(format!("USB read-only apply task failed: {error}"))
+            })
+        } else {
+            let ro_controller = self.usb_readonly_controller.clone();
+            let ro_backend = Arc::clone(&self.usb_readonly_backend);
+            let _ = tokio::task::spawn_blocking(move || ro_controller.recover(ro_backend.as_ref()))
+                .await;
+            let controller = self.usbguard_controller.clone();
+            let backend = Arc::clone(&self.usbguard_backend);
+            let allowlist = update.allowlist.clone();
+            tokio::task::spawn_blocking(move || {
+                controller.apply_allowlist(backend.as_ref(), &allowlist)
+            })
+            .await
+            .map_err(|error| ServiceError::Internal(format!("USBGuard apply task failed: {error}")))
+        }
+    }
+
+    async fn recover_all_usb_backends(
+        &self,
+    ) -> Result<zorva_core::protection::UsbPolicyRecoveryResult, ServiceError> {
+        let ug_controller = self.usbguard_controller.clone();
+        let ug_backend = Arc::clone(&self.usbguard_backend);
+        let ro_controller = self.usb_readonly_controller.clone();
+        let ro_backend = Arc::clone(&self.usb_readonly_backend);
+        tokio::task::spawn_blocking(move || {
+            let ug = ug_controller.recover(ug_backend.as_ref());
+            let ro = ro_controller.recover(ro_backend.as_ref());
+            combine_usb_recovery(ug, ro)
+        })
+        .await
+        .map_err(|error| ServiceError::Internal(format!("USB recovery task failed: {error}")))
+    }
+
+    /// Safely restores Zorva's recorded `USBGuard` state without touching foreign rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if persistence or the background recovery worker fails.
+    pub async fn recover_usb_policy(
+        &self,
+    ) -> Result<zorva_core::protection::UsbPolicyRecoveryResult, ServiceError> {
+        let _guard = self.usb_policy_update_lock.lock().await;
+        let result = self.recover_all_usb_backends().await?;
+        let current_status = self.usb_policy.borrow().clone();
+        if result.restored
+            && let Some(mut status) = current_status
+        {
+            status.enforcement_active = false;
+            status.enforcement_requested = false;
+            status.enforcement_state = result.enforcement_state;
+            status.enforcement_note = None;
+            let stored = zorva_core::protection::UsbPolicyUpdate {
+                mode: status.mode.clone(),
+                allowlist: status.allowlist.clone(),
+                enforce: false,
+                confirm_snapshot_id: None,
+                recovery_method: None,
+            };
+            self.store
+                .save_usb_policy(&stored)
+                .map_err(|error| ServiceError::Internal(error.to_string()))?;
+            self.usb_policy.send_replace(Some(status));
+        } else if result.conflict
+            && let Some(mut status) = current_status
+        {
+            status.enforcement_active = false;
+            status.enforcement_state = zorva_core::protection::UsbEnforcementState::Conflict;
+            status.enforcement_note = Some(result.message.clone());
+            self.usb_policy.send_replace(Some(status));
+        }
+        Ok(result)
+    }
+
+    /// Previews local USB reporting or enforcement decisions without changing policy.
     ///
     /// # Errors
     ///
@@ -620,11 +950,11 @@ impl ServiceState {
         update: zorva_core::protection::UsbPolicyUpdate,
     ) -> Result<zorva_core::protection::UsbPolicyPreview, ServiceError> {
         let current = self.usb_policy.borrow().clone();
+        let root = self.usb_sysfs_root.clone();
         tokio::task::spawn_blocking(move || {
-            let devices = crate::usb::scan_sysfs(std::path::Path::new("/sys/bus/usb/devices"))
-                .map_err(|error| {
-                    ServiceError::Internal(format!("USB device scan failed: {error}"))
-                })?;
+            let devices = crate::usb::scan_sysfs(&root).map_err(|error| {
+                ServiceError::Internal(format!("USB device scan failed: {error}"))
+            })?;
             crate::usb::preview_policy(&update, current, devices).map_err(ServiceError::BadRequest)
         })
         .await
@@ -1007,8 +1337,10 @@ fn protection_routes() -> Router<ServiceState> {
         .route("/quarantine/{id}", delete(delete_quarantine))
         .route("/scan", post(post_scan))
         .route("/rules", post(post_rule))
+        .route("/rules/preview", post(post_rule_preview))
         .route("/usb-policy", post(post_usb_policy))
         .route("/usb-policy/preview", post(post_usb_policy_preview))
+        .route("/usb-policy/recover", post(post_usb_policy_recover))
         .route("/rules/{id}", delete(delete_rule))
         .route("/feeds/update", post(post_feeds_update))
         .route("/feeds/bundle", post(post_feed_bundle))
@@ -1028,29 +1360,133 @@ async fn get_status(State(state): State<ServiceState>) -> Json<ServiceStatus> {
     Json(state.status().await)
 }
 
+type UsbEnforcementInitState = (
+    usbguard::UsbGuardController,
+    Arc<dyn usbguard::UsbGuardBackend>,
+    usb_readonly::UsbReadOnlyController,
+    Arc<dyn usb_readonly::UsbReadOnlyBackend>,
+    watch::Sender<Option<zorva_core::protection::UsbPolicyStatus>>,
+);
+
+fn combine_usb_recovery(
+    ug: zorva_core::protection::UsbPolicyRecoveryResult,
+    ro: zorva_core::protection::UsbPolicyRecoveryResult,
+) -> zorva_core::protection::UsbPolicyRecoveryResult {
+    use zorva_core::protection::{UsbEnforcementState, UsbPolicyRecoveryResult};
+    let conflict = ug.conflict || ro.conflict;
+    let restored = ug.restored && ro.restored;
+    let enforcement_state = if conflict {
+        UsbEnforcementState::Conflict
+    } else if !restored {
+        UsbEnforcementState::Degraded
+    } else {
+        UsbEnforcementState::Inactive
+    };
+    let message = if conflict {
+        [
+            ug.conflict.then_some(ug.message),
+            ro.conflict.then_some(ro.message),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ")
+    } else if !restored {
+        [
+            (!ug.restored).then_some(ug.message),
+            (!ro.restored).then_some(ro.message),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ")
+    } else {
+        format!("{} {}", ug.message, ro.message)
+    };
+    UsbPolicyRecoveryResult {
+        restored,
+        conflict,
+        enforcement_state,
+        message,
+    }
+}
+
+fn init_usb_enforcement_state(
+    config: &ServiceConfig,
+    store: &Store,
+    usbguard_backend: Arc<dyn usbguard::UsbGuardBackend>,
+    usb_readonly_backend: Arc<dyn usb_readonly::UsbReadOnlyBackend>,
+) -> Result<UsbEnforcementInitState, Box<dyn std::error::Error>> {
+    let usbguard_controller = usbguard::UsbGuardController::new(config.data_dir.join("usbguard"));
+    let usb_readonly_controller =
+        usb_readonly::UsbReadOnlyController::new(config.data_dir.join("usb-readonly"));
+    let (usb_policy, _) = watch::channel(initial_usb_policy(
+        config,
+        store,
+        &usbguard_controller,
+        usbguard_backend.as_ref(),
+        &usb_readonly_controller,
+        usb_readonly_backend.as_ref(),
+    )?);
+    Ok((
+        usbguard_controller,
+        usbguard_backend,
+        usb_readonly_controller,
+        usb_readonly_backend,
+        usb_policy,
+    ))
+}
+
 fn initial_usb_policy(
     config: &ServiceConfig,
     store: &Store,
+    usbguard_controller: &usbguard::UsbGuardController,
+    usbguard_backend: &dyn usbguard::UsbGuardBackend,
+    usb_readonly_controller: &usb_readonly::UsbReadOnlyController,
+    usb_readonly_backend: &dyn usb_readonly::UsbReadOnlyBackend,
 ) -> Result<Option<zorva_core::protection::UsbPolicyStatus>, Box<dyn std::error::Error>> {
+    use zorva_core::protection::{UsbEnforcementState, UsbPolicyStatus};
     if let Some(saved) = store.load_usb_policy()? {
         let saved = crate::usb::normalize_policy(&saved).map_err(std::io::Error::other)?;
-        Ok(Some(zorva_core::protection::UsbPolicyStatus {
-            mode: saved.mode,
-            valid_mode: true,
-            allowlist: saved.allowlist,
-            enforcement_active: false,
-        }))
-    } else {
-        Ok(config
-            .usb_mode
-            .as_ref()
-            .map(|mode| zorva_core::protection::UsbPolicyStatus {
-                mode: mode.clone(),
-                valid_mode: mode.trim().eq_ignore_ascii_case("off")
-                    || crate::usb::UsbMode::parse(mode).is_some(),
-                allowlist: config.usb_allowlist.clone(),
-                enforcement_active: false,
+        if saved.enforce {
+            let outcome = if saved.mode == "read_only" {
+                let devices =
+                    crate::usb::scan_sysfs(Path::new("/sys/bus/usb/devices")).unwrap_or_default();
+                usb_readonly_controller.reconcile_live_state(usb_readonly_backend, &devices)
+            } else {
+                usbguard_controller.reconcile_startup(usbguard_backend)
+            };
+            Ok(Some(UsbPolicyStatus {
+                mode: saved.mode,
+                valid_mode: true,
+                allowlist: saved.allowlist,
+                enforcement_active: outcome.active,
+                enforcement_requested: true,
+                enforcement_state: outcome.state,
+                enforcement_note: outcome.note,
             }))
+        } else {
+            Ok(Some(UsbPolicyStatus {
+                mode: saved.mode,
+                valid_mode: true,
+                allowlist: saved.allowlist,
+                enforcement_active: false,
+                enforcement_requested: false,
+                enforcement_state: UsbEnforcementState::Inactive,
+                enforcement_note: None,
+            }))
+        }
+    } else {
+        Ok(config.usb_mode.as_ref().map(|mode| UsbPolicyStatus {
+            mode: mode.clone(),
+            valid_mode: mode.trim().eq_ignore_ascii_case("off")
+                || crate::usb::UsbMode::parse(mode).is_some(),
+            allowlist: config.usb_allowlist.clone(),
+            enforcement_active: false,
+            enforcement_requested: false,
+            enforcement_state: UsbEnforcementState::Inactive,
+            enforcement_note: None,
+        }))
     }
 }
 
@@ -1080,6 +1516,19 @@ async fn post_usb_policy_preview(
     }
     state.authorize(PolkitAction::ManagePolicy, creds).await?;
     state.preview_usb_policy(update).await.map(Json)
+}
+
+async fn post_usb_policy_recover(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+) -> Result<Json<zorva_core::protection::UsbPolicyRecoveryResult>, ServiceError> {
+    if creds.is_none() {
+        return Err(ServiceError::Forbidden(
+            "USB policy recovery requires a Unix socket connection".to_owned(),
+        ));
+    }
+    state.authorize(PolkitAction::ManagePolicy, creds).await?;
+    state.recover_usb_policy().await.map(Json)
 }
 
 #[cfg(feature = "standalone")]
@@ -1379,6 +1828,23 @@ async fn post_rule(
     Ok((StatusCode::CREATED, Json(rule)))
 }
 
+async fn post_rule_preview(
+    State(state): State<ServiceState>,
+    creds: Option<Extension<ConnectInfo<PeerCreds>>>,
+    Json(req): Json<CreateRuleRequest>,
+) -> Result<Json<EgressRulePreview>, ServiceError> {
+    state.authorize(PolkitAction::ManagePolicy, creds).await?;
+    let normalized = validate_rule_value(req.kind, &req.value)?;
+    let active_processes = state.process_cache.read().await.snapshot(256);
+    let preview = network::attribution::preview_egress_rule(
+        req.kind,
+        &normalized,
+        req.action,
+        &active_processes,
+    );
+    Ok(Json(preview))
+}
+
 async fn delete_rule(
     State(state): State<ServiceState>,
     creds: Option<Extension<ConnectInfo<PeerCreds>>>,
@@ -1519,6 +1985,8 @@ fn validate_rule_value(kind: RuleKind, raw: &str) -> Result<String, ServiceError
             }
             Ok(digest)
         }
+        RuleKind::Executable => network::attribution::validate_executable_rule_path(raw)
+            .map_err(ServiceError::BadRequest),
     }
 }
 
@@ -1715,6 +2183,7 @@ async fn start_dns_filter(
             Arc::clone(&dns_state.threats),
             dns_state.store.clone(),
             dns_state.local_dns_answers.clone(),
+            Some(Arc::clone(&dns_state.network_attribution)),
             shutdown_rx,
         )
         .await;
@@ -1793,10 +2262,12 @@ async fn start_process_monitor(
     if !config.enable_process_monitor {
         return None;
     }
+    let allowlist = detection::process::InjectionAllowlist::with_extra(&config.injection_allowlist);
     match detection::process::spawn_process_monitor_with_activity(
         state.store.clone(),
         Arc::clone(&state.process_cache),
         Arc::clone(&state.process_monitor_active),
+        allowlist,
     )
     .await
     {
@@ -1849,9 +2320,17 @@ fn start_fim_monitor(
     let roots = config.fim_paths.clone();
     let interval = std::time::Duration::from_secs(config.fim_interval_secs.max(1));
     let store = state.store.clone();
+    let evidence_spool_dir = Some(config.data_dir.join("fim-rpm-evidence"));
     let rx = shutdown_rx.clone();
     bg_tasks.push(tokio::spawn(async move {
-        detection::fim::run_fim_monitor(store, roots, interval, rx).await;
+        detection::fim::run_fim_monitor_with_evidence_dir(
+            store,
+            roots,
+            evidence_spool_dir,
+            interval,
+            rx,
+        )
+        .await;
     }));
 }
 
@@ -2129,6 +2608,7 @@ mod tests {
             .update_usb_policy(zorva_core::protection::UsbPolicyUpdate {
                 mode: "allowlist".into(),
                 allowlist: vec!["abcd:1234".into()],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2137,12 +2617,279 @@ mod tests {
             .update_usb_policy(zorva_core::protection::UsbPolicyUpdate {
                 mode: "off".into(),
                 allowlist: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
         assert_eq!(disabled.mode, "off");
         assert!(disabled.summary().contains("USB reporting is disabled"));
         assert!(changes.has_changed().unwrap());
+    }
+
+    #[derive(Debug)]
+    struct MemUsbGuard {
+        path: PathBuf,
+        file: std::sync::Mutex<Option<String>>,
+        live: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::usbguard::UsbGuardBackend for MemUsbGuard {
+        fn rules_path(&self) -> &Path {
+            &self.path
+        }
+        fn is_available(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_rules_file(&self) -> Result<Option<String>, String> {
+            Ok(self.file.lock().unwrap().clone())
+        }
+        fn write_rules_file(&self, content: &str) -> Result<(), String> {
+            *self.file.lock().unwrap() = Some(content.to_owned());
+            Ok(())
+        }
+        fn reload_daemon(&self) -> Result<(), String> {
+            let text = self.file.lock().unwrap().clone().unwrap_or_default();
+            *self.live.lock().unwrap() = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_owned)
+                .collect();
+            Ok(())
+        }
+        fn list_live_rules(&self) -> Result<Vec<String>, String> {
+            Ok(self.live.lock().unwrap().clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn enforcing_usb_policy_requires_fresh_preview_and_supports_safe_recovery() {
+        use std::sync::Mutex;
+        use zorva_core::protection::{UsbEnforcementState, UsbPolicyUpdate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path().join("sysfs");
+        let dev = sysfs.join("1-1");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("idVendor"), "058f").unwrap();
+        std::fs::write(dev.join("idProduct"), "6387").unwrap();
+
+        let backend = Arc::new(MemUsbGuard {
+            path: dir.path().join("rules.conf"),
+            file: Mutex::new(None),
+            live: Mutex::new(Vec::new()),
+        });
+        let config = test_config(dir.path().to_path_buf());
+        let store = Store::open_in_memory().unwrap();
+        let state = ServiceState::with_store(&config, store.clone())
+            .unwrap()
+            .with_usbguard_backend(backend.clone())
+            .with_usb_sysfs_root(sysfs.clone());
+
+        let proposal = UsbPolicyUpdate {
+            mode: "allowlist".into(),
+            allowlist: vec!["1d6b:0002".into()],
+            enforce: true,
+            confirm_snapshot_id: None,
+            recovery_method: Some("ssh".into()),
+        };
+
+        // 1. Missing snapshot confirmation is rejected (RFC-0005-R2).
+        assert!(matches!(
+            state.update_usb_policy(proposal.clone()).await,
+            Err(ServiceError::Conflict(_))
+        ));
+
+        // 2. Preview highlights the affected device that would be blocked (RFC-0005-R7).
+        let preview = state.preview_usb_policy(proposal.clone()).await.unwrap();
+        assert_eq!(preview.affected_devices.len(), 1);
+        assert_eq!(preview.affected_devices[0].vid, "058f");
+
+        // 3. Stale snapshot (after a new device plugs in) is rejected with Conflict.
+        let dev2 = sysfs.join("1-2");
+        std::fs::create_dir_all(&dev2).unwrap();
+        std::fs::write(dev2.join("idVendor"), "1234").unwrap();
+        std::fs::write(dev2.join("idProduct"), "5678").unwrap();
+        let stale_confirm = UsbPolicyUpdate {
+            confirm_snapshot_id: Some(preview.snapshot_id),
+            ..proposal.clone()
+        };
+        assert!(matches!(
+            state.update_usb_policy(stale_confirm).await,
+            Err(ServiceError::Conflict(_))
+        ));
+
+        // 4. Fresh preview + confirmation applies and verifies USBGuard rules (RFC-0005-R3).
+        let fresh = state.preview_usb_policy(proposal.clone()).await.unwrap();
+        let confirmed = UsbPolicyUpdate {
+            confirm_snapshot_id: Some(fresh.snapshot_id),
+            ..proposal
+        };
+        let status = state.update_usb_policy(confirmed).await.unwrap();
+        assert!(status.enforcement_active);
+        assert_eq!(status.enforcement_state, UsbEnforcementState::Active);
+
+        // 5. Offline restart reconciles the confirmed policy and stays Active (RFC-0005-R8).
+        let restarted = ServiceState::with_store_and_usbguard(&config, store, backend.clone())
+            .unwrap()
+            .with_usb_sysfs_root(sysfs);
+        let restarted_status = restarted.status().await.usb_policy.unwrap();
+        assert!(restarted_status.enforcement_active);
+        assert_eq!(
+            restarted_status.enforcement_state,
+            UsbEnforcementState::Active
+        );
+
+        // 6. Safe recovery restores prior state and clears enforcement (RFC-0005-R10).
+        let recovered = restarted.recover_usb_policy().await.unwrap();
+        assert!(recovered.restored);
+        assert!(!recovered.conflict);
+        assert!(
+            !restarted
+                .status()
+                .await
+                .usb_policy
+                .unwrap()
+                .enforcement_active
+        );
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct MemUsbReadOnly {
+        path: PathBuf,
+        rule: std::sync::Mutex<Option<String>>,
+        blocks: std::sync::Mutex<Vec<crate::usb_readonly::UsbBlockDeviceState>>,
+    }
+
+    #[cfg(unix)]
+    impl crate::usb_readonly::UsbReadOnlyBackend for MemUsbReadOnly {
+        fn udev_rule_path(&self) -> &Path {
+            &self.path
+        }
+        fn is_available(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_udev_rule(&self) -> Result<Option<String>, String> {
+            Ok(self.rule.lock().unwrap().clone())
+        }
+        fn write_udev_rule(&self, content: &str) -> Result<(), String> {
+            *self.rule.lock().unwrap() = Some(content.to_owned());
+            Ok(())
+        }
+        fn remove_udev_rule(&self) -> Result<(), String> {
+            *self.rule.lock().unwrap() = None;
+            Ok(())
+        }
+        fn reload_and_trigger_udev(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_block_device_readonly(&self, dev_path: &str) -> Result<(), String> {
+            for b in self.blocks.lock().unwrap().iter_mut() {
+                if b.dev_path == dev_path {
+                    b.kernel_ro = true;
+                }
+            }
+            Ok(())
+        }
+        fn discover_usb_block_devices(
+            &self,
+        ) -> Result<Vec<crate::usb_readonly::UsbBlockDeviceState>, String> {
+            Ok(self.blocks.lock().unwrap().clone())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enforcing_usb_readonly_policy_requires_preview_verifies_and_recovers() {
+        use std::sync::Mutex;
+        use zorva_core::protection::{UsbEnforcementState, UsbPolicyUpdate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path().join("sysfs");
+        let dev = sysfs.join("1-2");
+        let iface = sysfs.join("1-2:1.0");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::write(dev.join("idVendor"), "0781").unwrap();
+        std::fs::write(dev.join("idProduct"), "5581").unwrap();
+        std::fs::write(dev.join("bDeviceClass"), "00").unwrap();
+        std::fs::write(dev.join("bNumInterfaces"), "1").unwrap();
+        std::fs::write(iface.join("bInterfaceClass"), "08").unwrap();
+
+        let ro_backend = Arc::new(MemUsbReadOnly {
+            path: dir.path().join("75-zorva-usb-readonly.rules"),
+            rule: Mutex::new(None),
+            blocks: Mutex::new(vec![
+                crate::usb_readonly::UsbBlockDeviceState {
+                    dev_path: "/dev/sdb".into(),
+                    is_partition: false,
+                    usb_location: Some("1-2".into()),
+                    kernel_ro: false,
+                    writable_mounts: vec![],
+                    has_sg_passthrough: false,
+                },
+                crate::usb_readonly::UsbBlockDeviceState {
+                    dev_path: "/dev/sdb1".into(),
+                    is_partition: true,
+                    usb_location: Some("1-2".into()),
+                    kernel_ro: false,
+                    writable_mounts: vec![],
+                    has_sg_passthrough: false,
+                },
+            ]),
+        });
+        let config = test_config(dir.path().to_path_buf());
+        let store = Store::open_in_memory().unwrap();
+        let state = ServiceState::with_store(&config, store.clone())
+            .unwrap()
+            .with_usb_readonly_backend(ro_backend.clone())
+            .with_usb_sysfs_root(sysfs.clone());
+
+        let proposal = UsbPolicyUpdate {
+            mode: "read_only".into(),
+            allowlist: vec![],
+            enforce: true,
+            confirm_snapshot_id: None,
+            recovery_method: Some("ssh".into()),
+        };
+        assert!(matches!(
+            state.update_usb_policy(proposal.clone()).await,
+            Err(ServiceError::Conflict(_))
+        ));
+
+        let preview = state.preview_usb_policy(proposal.clone()).await.unwrap();
+        assert_eq!(preview.affected_devices.len(), 1);
+        let status = state
+            .update_usb_policy(UsbPolicyUpdate {
+                confirm_snapshot_id: Some(preview.snapshot_id),
+                ..proposal
+            })
+            .await
+            .unwrap();
+        assert!(status.enforcement_active);
+        assert_eq!(status.enforcement_state, UsbEnforcementState::Active);
+
+        // Offline restart reconciles read-only enforcement cleanly (RFC-0005-R8).
+        let restarted = ServiceState::with_store(&config, store)
+            .unwrap()
+            .with_usb_readonly_backend(ro_backend.clone())
+            .with_usb_sysfs_root(sysfs);
+        assert_eq!(
+            restarted
+                .status()
+                .await
+                .usb_policy
+                .unwrap()
+                .enforcement_state,
+            UsbEnforcementState::Active
+        );
+
+        // Recovery removes Zorva's owned udev rule safely (RFC-0005-R10).
+        let recovered = restarted.recover_usb_policy().await.unwrap();
+        assert!(recovered.restored);
+        assert!(!recovered.conflict);
+        assert!(ro_backend.rule.lock().unwrap().is_none());
     }
 
     fn test_config(data_dir: PathBuf) -> ServiceConfig {
@@ -2167,6 +2914,8 @@ mod tests {
             fanotify_audit_only: false,
             fanotify_timeout_ms: 2000,
             enable_process_monitor: false,
+            enable_network_attribution: false,
+            injection_allowlist: Vec::new(),
             enable_ransomware_guard: false,
             enable_persistence_auditor: false,
             fim_paths: Vec::new(),
@@ -2514,5 +3263,98 @@ mod tests {
             .await
             .expect("router");
         assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn executable_egress_rule_preview_and_creation_enforce_auth_and_report_health() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = test_config(dir.path().to_path_buf());
+        config.enforce_polkit = true;
+        config.enable_network_attribution = true;
+
+        let state = ServiceState::in_memory(&config, dir.path().join("quarantine"))
+            .expect("in-memory state");
+        let status = state.status().await;
+        assert!(status.engine_health.network_attribution_active);
+        assert_eq!(
+            status.engine_health.network_attribution_degraded,
+            Some(false)
+        );
+
+        let app = build_router(state.clone());
+        let body =
+            r#"{"kind":"executable","value":"/usr/bin/curl","action":"block","reason":"test"}"#;
+        let non_root = ConnectInfo(PeerCreds {
+            uid: 1000,
+            gid: 1000,
+            pid: None,
+        });
+        let root = ConnectInfo(PeerCreds {
+            uid: 0,
+            gid: 0,
+            pid: None,
+        });
+
+        // Non-root caller is rejected for preview (RFC-0009-R6).
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rules/preview")
+                    .header("content-type", "application/json")
+                    .extension(non_root)
+                    .body(Body::from(body))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // Authorized preview succeeds and reports scope (RFC-0009-R13).
+        let preview_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rules/preview")
+                    .header("content-type", "application/json")
+                    .extension(root)
+                    .body(Body::from(body))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(preview_res.status(), StatusCode::OK);
+        let preview_bytes = axum::body::to_bytes(preview_res.into_body(), 64 * 1024)
+            .await
+            .expect("bytes");
+        let preview: EgressRulePreview =
+            serde_json::from_slice(&preview_bytes).expect("decode preview");
+        assert_eq!(preview.kind, RuleKind::Executable);
+        assert_eq!(preview.value, "/usr/bin/curl");
+
+        // Authorized creation persists the offline rule and loads it into ThreatIndex (RFC-0009-R5).
+        let created = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rules")
+                    .header("content-type", "application/json")
+                    .extension(root)
+                    .body(Body::from(body))
+                    .expect("req"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert!(
+            state
+                .threats
+                .read()
+                .await
+                .match_blocked_executable("/usr/bin/curl")
+                .is_some()
+        );
     }
 }

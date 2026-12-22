@@ -1,12 +1,21 @@
-//! Verdict rules for a static run (RFC-0010 section 6.10).
+//! Verdict rules (RFC-0010 section 6.10).
 
+use std::net::{IpAddr, Ipv4Addr};
+
+use zorva_analyzer_guest::dynamic::results::{
+    DynamicRunResult, PersistenceKind, SampleExit, Tracer,
+};
 use zorva_analyzer_guest::results::{
     BinaryFormat, Limit, LimitHit, ScriptFinding, ScriptRule, Severity, StaticRunResult,
 };
 use zorva_analyzer_guest::tools::unpack::is_container;
 use zorva_core::deep_scan::{RuleReason, Verdict};
 
+use crate::network::NetworkRecord;
+
 const MAX_REASONS: usize = 50;
+/// The guest agent prepares 24 documents. A program can compress a few files.
+const MIN_ENCRYPTED_DOCUMENTS: u32 = 10;
 /// Name of the sample in the guest results.
 const SAMPLE_PATH: &str = "sample";
 /// A failure of these tools hides information, but no detection.
@@ -34,15 +43,36 @@ pub struct VerdictTrace {
     pub trusted_signature: Option<String>,
 }
 
-/// Applies the verdict rules to the result of a static run.
+/// End of the dynamic run of a sample.
+#[derive(Debug)]
+pub enum DynamicOutcome<'a> {
+    /// The sample has a type that no VM can start, or its verdict is certain.
+    NotNeeded,
+    /// The service could not start the sample, with the reason.
+    NotRun(String),
+    /// The VM stopped without a result, with the reason.
+    Stopped(String),
+    /// The run ended with a result.
+    Ran(&'a DynamicRunResult, &'a NetworkRecord),
+}
+
+/// Applies the verdict rules to the results of a sample.
 ///
 /// A rule that supports `malicious` always wins. A trusted signature then
 /// removes the effect of the `suspicious` rules. The verdict is `clean` only
 /// when all necessary scans finished.
 #[must_use]
-pub fn score_static(result: &StaticRunResult, context: RunContext<'_>) -> VerdictTrace {
+pub fn score(
+    result: &StaticRunResult,
+    context: RunContext<'_>,
+    dynamic: &DynamicOutcome<'_>,
+) -> VerdictTrace {
     let mut reasons = detections(result, context);
-    let incomplete = incomplete_reasons(result, context);
+    let mut incomplete = incomplete_reasons(result, context);
+    let (behavior, dynamic_incomplete) = dynamic_reasons(result, dynamic);
+    reasons.extend(behavior);
+    reasons.sort_by_key(|r| r.verdict != Verdict::Malicious);
+    incomplete.extend(dynamic_incomplete);
     let has = |reasons: &[RuleReason], verdict| reasons.iter().any(|r| r.verdict == verdict);
     let trusted = result
         .signatures
@@ -83,6 +113,12 @@ pub fn score_static(result: &StaticRunResult, context: RunContext<'_>) -> Verdic
         reasons,
         trusted_signature: trusted,
     }
+}
+
+/// Applies the verdict rules to a sample without a dynamic run.
+#[must_use]
+pub fn score_static(result: &StaticRunResult, context: RunContext<'_>) -> VerdictTrace {
+    score(result, context, &DynamicOutcome::NotNeeded)
 }
 
 /// Verdict for a run without a result.
@@ -154,6 +190,122 @@ fn detections(result: &StaticRunResult, context: RunContext<'_>) -> Vec<RuleReas
     }
     reasons.sort_by_key(|r| r.verdict != Verdict::Malicious);
     reasons
+}
+
+/// Returns the detections of the dynamic run, and the reasons that make a
+/// `clean` verdict impossible.
+fn dynamic_reasons(
+    result: &StaticRunResult,
+    dynamic: &DynamicOutcome<'_>,
+) -> (Vec<RuleReason>, Vec<RuleReason>) {
+    let not_run = |message: &str| {
+        let message = format!("the sample was not started: {message}");
+        reason("dynamic.not_run", Verdict::Unknown, message)
+    };
+    let stopped = |message: &str| {
+        let message = format!("the run of the sample stopped early: {message}");
+        reason("dynamic.stopped_early", Verdict::Suspicious, message)
+    };
+    match dynamic {
+        DynamicOutcome::NotNeeded => (Vec::new(), Vec::new()),
+        DynamicOutcome::NotRun(message) => (Vec::new(), vec![not_run(message)]),
+        DynamicOutcome::Stopped(message) => (vec![stopped(message)], Vec::new()),
+        DynamicOutcome::Ran(run, network) => {
+            let mut detections = behavior(result, run);
+            let mut incomplete = Vec::new();
+            let mut unknown = |message: String| {
+                incomplete.push(reason("dynamic.incomplete", Verdict::Unknown, message));
+            };
+            if run.tracer == Tracer::None && !matches!(run.exit, SampleExit::NotStarted(_)) {
+                unknown("no tracer recorded the sample until its end".to_owned());
+            }
+            for hit in &run.limits {
+                unknown(format!("the run reached a limit of {}", hit.subject));
+            }
+            for hit in &network.limits {
+                unknown(format!("the network reached the limit {}", hit.limit));
+            }
+            // A tracer that failed has no effect when the other one worked.
+            for error in &run.tool_errors {
+                if !matches!(error.tool.as_str(), "bpftrace" | "strace") {
+                    unknown(format!("{} failed: {}", error.tool, error.message));
+                }
+            }
+            match &run.exit {
+                SampleExit::Code(_) => {}
+                SampleExit::Signal(signal) => {
+                    detections.push(stopped(&format!("signal {signal}")));
+                }
+                // A sample can wait until the analysis ends.
+                SampleExit::TimeLimit => {
+                    unknown("the sample still ran at the time limit".to_owned());
+                }
+                SampleExit::NotStarted(message) => incomplete.insert(0, not_run(message)),
+            }
+            (detections, incomplete)
+        }
+    }
+}
+
+fn behavior(result: &StaticRunResult, run: &DynamicRunResult) -> Vec<RuleReason> {
+    let mut reasons = Vec::new();
+    if run.encrypted_documents >= MIN_ENCRYPTED_DOCUMENTS {
+        reasons.push(reason(
+            "dynamic.encrypts_files",
+            Verdict::Malicious,
+            format!(
+                "encrypted {} documents of the user",
+                run.encrypted_documents
+            ),
+        ));
+    }
+    for change in &run.persistence {
+        let (id, verdict) = match change.kind {
+            PersistenceKind::Preload => ("dynamic.preload", Verdict::Malicious),
+            // Many installers add a directory to `PATH`.
+            PersistenceKind::ShellProfile => continue,
+            _ => ("dynamic.persistence", Verdict::Suspicious),
+        };
+        let message = format!("changed {}, so a program starts again later", change.path);
+        reasons.push(reason(id, verdict, message));
+    }
+    let known = result.floss.iter().flat_map(|floss| {
+        [
+            &floss.static_strings,
+            &floss.stack_strings,
+            &floss.tight_strings,
+            &floss.decoded_strings,
+        ]
+        .into_iter()
+        .flatten()
+    });
+    let known: Vec<IpAddr> = known.flat_map(|text| addresses(text)).collect();
+    let connection = run.connections.iter().find(|connection| {
+        known.contains(&connection.address) && !connection.address.is_loopback()
+    });
+    if let Some(connection) = connection {
+        reasons.push(reason(
+            "dynamic.known_address",
+            Verdict::Suspicious,
+            format!(
+                "connected to {} port {}, which is an address in its own code",
+                connection.address, connection.port
+            ),
+        ));
+    }
+    reasons
+}
+
+/// Finds the IP addresses in a text, also with a port after an IPv4 address.
+fn addresses(text: &str) -> impl Iterator<Item = IpAddr> {
+    text.split(|c: char| !(c.is_ascii_hexdigit() || matches!(c, '.' | ':')))
+        .filter_map(|word| {
+            let v4 = word.split(':').next().unwrap_or(word).trim_matches('.');
+            v4.parse::<Ipv4Addr>()
+                .map(IpAddr::V4)
+                .or_else(|_| word.parse())
+                .ok()
+        })
 }
 
 /// Returns a limit that left files without a check.

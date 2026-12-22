@@ -89,6 +89,12 @@ pub struct EngineHealth {
     /// Absent when the guard is inactive or the agent predates this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fanotify_coverage_degraded: Option<bool>,
+    /// Whether local per-process network attribution is enabled (RFC-0009-R1).
+    #[serde(default)]
+    pub network_attribution_active: bool,
+    /// Whether the network attribution collector has observed errors or coverage gaps (RFC-0009-R4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_attribution_degraded: Option<bool>,
     /// Directories currently watched for downloaded files.
     pub watched_dirs: Vec<String>,
 }
@@ -101,6 +107,20 @@ impl EngineHealth {
             match self.fanotify_coverage_degraded {
                 Some(true) => "active; coverage degraded (check agent journal)",
                 Some(false) => "active; no coverage gap reported",
+                None => "active; coverage unknown",
+            }
+        } else {
+            "inactive"
+        }
+    }
+
+    /// Human-readable local process network attribution state (RFC-0009-R1, R4).
+    #[must_use]
+    pub fn network_attribution_summary(&self) -> &'static str {
+        if self.network_attribution_active {
+            match self.network_attribution_degraded {
+                Some(true) => "active; degraded (incomplete coverage or collector error)",
+                Some(false) => "active",
                 None => "active; coverage unknown",
             }
         } else {
@@ -175,6 +195,21 @@ pub struct ServiceStatus {
     pub usb_policy: Option<UsbPolicyStatus>,
 }
 
+/// Observed local USB enforcement state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsbEnforcementState {
+    /// Enforcement is turned off; decisions are logged only or reporting is disabled.
+    #[default]
+    Inactive,
+    /// Local enforcement is applied and verified against live daemon state.
+    Active,
+    /// Enforcement was requested, but live verification failed or a dependency is unavailable.
+    Degraded,
+    /// A conflicting non-Zorva `USBGuard` policy or external edit was detected; Zorva left it untouched.
+    Conflict,
+}
+
 /// Local USB policy configuration and enforcement availability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbPolicyStatus {
@@ -184,29 +219,63 @@ pub struct UsbPolicyStatus {
     pub valid_mode: bool,
     /// Configured permitted VID:PID pairs.
     pub allowlist: Vec<String>,
-    /// Whether the service actively enforces USB decisions.
+    /// Whether the service actively enforces USB decisions (true only when verified).
     pub enforcement_active: bool,
+    /// Whether enforcement was explicitly requested by an administrator.
+    #[serde(default)]
+    pub enforcement_requested: bool,
+    /// Verified enforcement state (`inactive`, `active`, `degraded`, or `conflict`).
+    #[serde(default)]
+    pub enforcement_state: UsbEnforcementState,
+    /// Diagnostic explanation when enforcement is degraded, conflicted, or inactive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement_note: Option<String>,
 }
 
-/// A request to configure local USB policy reporting.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A request to configure local USB policy reporting or opt-in enforcement.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbPolicyUpdate {
-    /// Reporting mode: `off`, `audit`, `allowlist`, or `read_only`.
+    /// Policy mode: `off`, `audit`, `allowlist`, or `read_only`.
     pub mode: String,
     /// Permitted VID:PID pairs for allowlist mode.
     #[serde(default)]
     pub allowlist: Vec<String>,
+    /// Explicit local opt-in to enforce decisions via `USBGuard`. Defaults to `false`.
+    #[serde(default)]
+    pub enforce: bool,
+    /// Preview snapshot digest confirming an enforcing policy change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_snapshot_id: Option<String>,
+    /// Declared local recovery method that does not rely on affected USB devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_method: Option<String>,
 }
 
-/// A read-only view of proposed USB reporting decisions.
+/// Result of a local `USBGuard` recovery operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPolicyRecoveryResult {
+    /// Whether Zorva restored its prior recorded `USBGuard` state.
+    pub restored: bool,
+    /// Whether recovery stopped due to a foreign or externally edited `USBGuard` state.
+    pub conflict: bool,
+    /// Resulting enforcement state after recovery.
+    pub enforcement_state: UsbEnforcementState,
+    /// Human-readable summary of the recovery outcome.
+    pub message: String,
+}
+
+/// A read-only view of proposed USB decisions and affected connected devices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbPolicyPreview {
-    /// Normalized proposed reporting policy.
+    /// Normalized proposed policy.
     pub proposal: UsbPolicyUpdate,
     /// Current policy, when configured.
     pub current: Option<UsbPolicyStatus>,
     /// Connected devices and the proposed decision for each one.
     pub devices: Vec<UsbPolicyPreviewDevice>,
+    /// Connected devices that would be blocked or restricted if enforced.
+    #[serde(default)]
+    pub affected_devices: Vec<UsbPolicyPreviewDevice>,
     /// Digest of the proposal, current policy and device snapshot; not an authorization token.
     pub snapshot_id: String,
 }
@@ -233,16 +302,35 @@ pub struct UsbPolicyPreviewDevice {
 }
 
 impl UsbPolicyPreview {
-    /// Formats the preview without implying that a decision is enforced.
+    /// Formats the preview and highlights any devices affected by enforcement.
     #[must_use]
     pub fn summary(&self) -> String {
         use std::fmt::Write as _;
+        let enforcement_line = if self.proposal.enforce {
+            "Enforcement requested: explicit confirmation with this snapshot is required."
+        } else {
+            "Decisions are not enforced."
+        };
         let mut out = format!(
-            "USB policy preview: {}\nAllowlist: {}\nSnapshot: {}\nDecisions are not enforced.\n",
+            "USB policy preview: {}\nAllowlist: {}\nSnapshot: {}\n{enforcement_line}\n",
             self.proposal.mode,
             self.proposal.allowlist.join(", "),
             self.snapshot_id
         );
+        if self.proposal.enforce && !self.affected_devices.is_empty() {
+            let _ = writeln!(
+                out,
+                "Affected connected devices ({} may be disconnected or restricted):",
+                self.affected_devices.len()
+            );
+            for device in &self.affected_devices {
+                let _ = writeln!(
+                    out,
+                    "  ! {} {}:{} ({})",
+                    device.location, device.vid, device.pid, device.decision
+                );
+            }
+        }
         if self.devices.is_empty() {
             out.push_str("No USB devices found.\n");
         }
@@ -265,7 +353,7 @@ impl UsbPolicyPreview {
 }
 
 impl UsbPolicyStatus {
-    /// Summarizes the configured policy without implying that it is enforced.
+    /// Summarizes the configured policy and verified enforcement state.
     #[must_use]
     pub fn summary(&self) -> String {
         let mode = if self.valid_mode {
@@ -279,11 +367,25 @@ impl UsbPolicyStatus {
             self.allowlist.join(", ")
         };
         let enforcement = if !self.valid_mode || self.mode.trim().eq_ignore_ascii_case("off") {
-            "inactive; USB reporting is disabled"
-        } else if self.enforcement_active {
-            "active"
+            "inactive; USB reporting is disabled".to_owned()
+        } else if self.enforcement_active && self.enforcement_state == UsbEnforcementState::Active {
+            "active".to_owned()
         } else {
-            "inactive; decisions are logged only"
+            match self.enforcement_state {
+                UsbEnforcementState::Active => "active".to_owned(),
+                UsbEnforcementState::Degraded => match &self.enforcement_note {
+                    Some(note) => format!("degraded; {note}"),
+                    None => "degraded; enforcement could not be verified".to_owned(),
+                },
+                UsbEnforcementState::Conflict => match &self.enforcement_note {
+                    Some(note) => format!("conflict; {note}"),
+                    None => "conflict; existing USBGuard policy left untouched".to_owned(),
+                },
+                UsbEnforcementState::Inactive => match &self.enforcement_note {
+                    Some(note) if self.enforcement_requested => format!("inactive; {note}"),
+                    _ => "inactive; decisions are logged only".to_owned(),
+                },
+            }
         };
         format!("USB policy: {mode}\nAllowed VID:PID: {allowlist}\nUSB enforcement: {enforcement}")
     }
@@ -301,6 +403,8 @@ pub enum RuleKind {
     Url,
     /// Hex-encoded SHA-256 file digest.
     Sha256,
+    /// Absolute executable path for per-application local egress rules (RFC-0009).
+    Executable,
 }
 
 /// Enforcement action for a local policy rule.
@@ -335,12 +439,30 @@ pub struct PolicyRule {
 pub struct CreateRuleRequest {
     /// Indicator type.
     pub kind: RuleKind,
-    /// Raw indicator value (IP/CIDR, FQDN, URL, or SHA-256).
+    /// Raw indicator value (IP/CIDR, FQDN, URL, SHA-256, or absolute executable path).
     pub value: String,
     /// Enforcement action.
     pub action: RuleAction,
     /// Optional human-readable reason.
     pub reason: Option<String>,
+}
+
+/// Read-only preview describing the scope and affected active processes of a proposed rule (RFC-0009-R13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRulePreview {
+    /// Indicator type.
+    pub kind: RuleKind,
+    /// Normalized indicator value.
+    pub value: String,
+    /// Proposed enforcement action.
+    pub action: RuleAction,
+    /// Currently tracked local processes matching this rule (when applicable).
+    #[serde(default)]
+    pub affected_active_processes: Vec<String>,
+    /// Summary of where the rule applies.
+    pub enforcement_scope: String,
+    /// Explicit note on attribution and coverage limits.
+    pub coverage_note: String,
 }
 
 /// Category of security event recorded in the local SQLite log.
@@ -821,6 +943,8 @@ mod tests {
                 persistence_auditor_active: true,
                 fanotify_active: true,
                 fanotify_coverage_degraded: Some(false),
+                network_attribution_active: false,
+                network_attribution_degraded: None,
                 watched_dirs: vec!["/home/user/Downloads".to_owned()],
             },
             feed_stats: FeedStats {
@@ -851,6 +975,23 @@ mod tests {
         let old_status: ServiceStatus = serde_json::from_value(old_wire).unwrap();
         assert!(old_status.usb_policy.is_none());
         assert_eq!(old_status.engine_health.fanotify_coverage_degraded, None);
+
+        // Legacy saved report-only USB policies decode with enforcement disabled (RFC-0005-R1).
+        let legacy_update: UsbPolicyUpdate =
+            serde_json::from_str(r#"{"mode":"allowlist","allowlist":["1d6b:0002"]}"#)
+                .expect("decode legacy UsbPolicyUpdate");
+        assert!(!legacy_update.enforce);
+        assert!(legacy_update.confirm_snapshot_id.is_none());
+        let legacy_status: UsbPolicyStatus = serde_json::from_str(
+            r#"{"mode":"allowlist","valid_mode":true,"allowlist":["1d6b:0002"],"enforcement_active":false}"#,
+        )
+        .expect("decode legacy UsbPolicyStatus");
+        assert!(!legacy_status.enforcement_active);
+        assert!(!legacy_status.enforcement_requested);
+        assert_eq!(
+            legacy_status.enforcement_state,
+            UsbEnforcementState::Inactive
+        );
     }
 
     #[test]

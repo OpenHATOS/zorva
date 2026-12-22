@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use goblin::elf::Elf;
-use goblin::elf::program_header::{PF_X, PT_LOAD};
+use goblin::elf::dynamic::DF_1_PIE;
+use goblin::elf::header::{ET_DYN, ET_EXEC};
+use goblin::elf::program_header::{PF_X, PT_INTERP, PT_LOAD};
 
 use super::{ToolCommand, ToolContext, truncate};
 use crate::results::{BinaryFormat, FileTypeResult};
@@ -31,7 +33,36 @@ pub fn identify(context: &mut ToolContext<'_>, sample: &Path) -> Option<FileType
         mime,
         format,
         packed,
+        program: is_program(&bytes),
+        appimage: is_appimage(&bytes),
     })
+}
+
+/// Returns `true` for an ELF file that Linux can start. `file` gives the same
+/// type for a library and for some programs.
+fn is_program(bytes: &[u8]) -> bool {
+    let Ok(header) = Elf::parse_header(bytes) else {
+        return false;
+    };
+    match header.e_type {
+        ET_EXEC => true,
+        // A file that the parser cannot read can still start, so it is a
+        // program. The dynamic run then shows its behavior.
+        ET_DYN => Elf::parse(bytes).map_or(true, |elf| {
+            elf.program_headers
+                .iter()
+                .any(|segment| segment.p_type == PT_INTERP)
+                || elf
+                    .dynamic
+                    .is_some_and(|dynamic| dynamic.info.flags_1 & DF_1_PIE != 0)
+        }),
+        _ => false,
+    }
+}
+
+/// Returns `true` for an `AppImage` of type 1 or 2.
+fn is_appimage(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF") && matches!(bytes.get(8..11), Some(b"AI\x01" | b"AI\x02"))
 }
 
 /// Returns `true` for a file that capa and FLOSS can examine.
@@ -111,25 +142,48 @@ fn has_upx_marker(bytes: &[u8]) -> bool {
     bytes.windows(4).any(|window| window == b"UPX!")
 }
 
-/// Shannon entropy in bits for each byte.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "sizes are far below 2^52, and the result is a heuristic"
-)]
-fn entropy(bytes: &[u8]) -> f64 {
-    let mut counts = [0u64; 256];
-    for byte in bytes {
-        counts[usize::from(*byte)] += 1;
+/// Number of times that each byte value occurs.
+pub(crate) struct ByteCounts([u64; 256]);
+
+impl Default for ByteCounts {
+    fn default() -> Self {
+        Self([0; 256])
     }
-    let total = bytes.len() as f64;
-    counts
-        .iter()
-        .filter(|count| **count > 0)
-        .map(|count| {
-            let share = *count as f64 / total;
-            -share * share.log2()
-        })
-        .sum()
+}
+
+impl ByteCounts {
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0[usize::from(*byte)] += 1;
+        }
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.0.iter().sum()
+    }
+
+    /// Shannon entropy in bits for each byte.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sizes are far below 2^52, and the result is a heuristic"
+    )]
+    pub(crate) fn entropy(&self) -> f64 {
+        let total = self.total() as f64;
+        self.0
+            .iter()
+            .filter(|count| **count > 0)
+            .map(|count| {
+                let share = *count as f64 / total;
+                -share * share.log2()
+            })
+            .sum()
+    }
+}
+
+fn entropy(bytes: &[u8]) -> f64 {
+    let mut counts = ByteCounts::default();
+    counts.add(bytes);
+    counts.entropy()
 }
 
 #[cfg(test)]
@@ -175,6 +229,31 @@ mod tests {
             classify(&elf_with_code(b"....UPX!....")),
             (BinaryFormat::Elf, true)
         );
+    }
+
+    #[test]
+    fn a_program_is_not_a_library_or_an_object_file() {
+        let mut elf = elf_with_code(b"code");
+        assert!(is_program(&elf));
+        // ET_REL, then ET_DYN without an interpreter and without the PIE flag.
+        for kind in [1u8, 3] {
+            elf[16] = kind;
+            assert!(!is_program(&elf), "{kind}");
+        }
+        // PT_INTERP.
+        elf[64] = 3;
+        assert!(is_program(&elf));
+        assert!(is_program(&std::fs::read("/proc/self/exe").unwrap()));
+        assert!(!is_program(b"#!/bin/sh\n"));
+    }
+
+    #[test]
+    fn an_appimage_has_its_own_magic() {
+        let mut elf = elf_with_code(b"code");
+        assert!(!is_appimage(&elf));
+        elf[8..11].copy_from_slice(b"AI\x02");
+        assert!(is_appimage(&elf));
+        assert!(!is_appimage(b"12345678AI\x02"));
     }
 
     #[test]

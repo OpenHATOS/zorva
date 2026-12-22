@@ -1,6 +1,6 @@
 # Deep scan analyzer guest images
 
-This directory builds the static guest images for `zorva-analyzer`.
+This directory builds the static and the dynamic guest image for `zorva-analyzer`.
 
 ## Files
 
@@ -8,6 +8,9 @@ This directory builds the static guest images for `zorva-analyzer`.
   kprobes, uprobes, BPF events, vsock and overlay.
 - `Containerfile.rootfs` builds the Fedora 45 minimal root file system with
   the static analysis tools and the guest agent.
+- `Containerfile.dynamic` builds the Fedora 45 root file system in which the
+  guest agent starts a sample. It has common programs of a Linux desktop, the
+  user `sample` with `sudo`, and the tracers `bpftrace` and `strace`.
 - `kernel-zorva.fragment` holds the Zorva kernel configuration additions.
 - `requirements-unblob.txt` locks `unblob` and all its Python packages with
   SHA-256 values. The build accepts only these wheels.
@@ -37,7 +40,8 @@ This directory builds the static guest images for `zorva-analyzer`.
 
 ```sh
 cd server/deploy/analyzer-images
-./build.sh --output out --signing-key /path/to/image-signing-key.pem
+./build.sh --name static --output out --signing-key /path/to/image-signing-key.pem
+./build.sh --name dynamic --output out --signing-key /path/to/image-signing-key.pem
 ```
 
 The Firecracker guest configuration files come from Firecracker v1.19.0. The
@@ -49,7 +53,11 @@ exact manifest bytes with `openssl pkeyutl -sign -rawin`. If there is no
 signing key, `build.sh` writes an unsigned manifest. Use `--skip-sign` to
 suppress the warning.
 
-The output directory contains:
+The two images can be in the same directory. The files of the dynamic image
+start with `dynamic`, and its kernel is `dynamic-vmlinux`. The analyzer works
+without the dynamic image, but then it does not start samples.
+
+For the static image, the output directory contains:
 
 - `vmlinux`: the stripped kernel with the `.BTF` section.
 - `static-rootfs.ext4`: the Fedora 45 root file system.

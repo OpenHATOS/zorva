@@ -477,6 +477,8 @@ mod tests {
             mime: "application/gzip".to_owned(),
             format: BinaryFormat::Other,
             packed: false,
+            program: false,
+            appimage: false,
         }
     }
 
@@ -750,6 +752,8 @@ mod tests {
             mime: "application/x-executable".to_owned(),
             format: BinaryFormat::Elf,
             packed: false,
+            program: false,
+            appimage: false,
         };
         let result = with_tools(&elf, (0, DAMAGED, &[]), (0, &[]));
         assert_eq!(result.tool_errors, []);

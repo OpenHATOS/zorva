@@ -273,23 +273,33 @@ jobs:
             sudo install -m 0755 "release-${VERSION}-x86_64/${program}-${VERSION}-x86_64" "/usr/local/bin/${program}"
           done
 
-      - name: Build and sign the guest image
+      - name: Build and sign the guest images
         working-directory: server
         run: |
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --locked -p zorva-analyzer-guest --target x86_64-unknown-linux-musl
           openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/image-key.pem"
           openssl pkey -in "$RUNNER_TEMP/image-key.pem" -pubout -outform DER | tail -c 32 > "$RUNNER_TEMP/image.pub"
-          deploy/analyzer-images/build.sh --output "$RUNNER_TEMP/image" --signing-key "$RUNNER_TEMP/image-key.pem"
+          for name in static dynamic; do
+            deploy/analyzer-images/build.sh --name "$name" --output "$RUNNER_TEMP/image" --signing-key "$RUNNER_TEMP/image-key.pem"
+          done
 
       - name: Analyze samples in VMs under jailer
         working-directory: server
         run: |
           export ZORVA_TEST_ANALYZER_IMAGE="$RUNNER_TEMP/image"
           export ZORVA_TEST_IMAGE_KEY="$RUNNER_TEMP/image.pub"
+          # The last CPU and its sibling threads, for the test of the CPU set.
+          ZORVA_TEST_CPUS="$(cat "/sys/devices/system/cpu/cpu$(($(nproc) - 1))/topology/thread_siblings_list")"
+          export ZORVA_TEST_CPUS
           # The jailer needs root.
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
           cargo test --locked -p zorva-analyzer --test firecracker_config --test kvm_static -- --ignored --nocapture --test-threads=1
+          # These tests add network devices and change the name server, so they
+          # have their own namespaces. They also make test packages.
+          sudo apt-get install --yes --no-install-recommends rpm
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E unshare --net --mount"
+          cargo test --locked -p zorva-analyzer --test network_helper --test kvm_dynamic -- --ignored --nocapture --test-threads=1
 
       - name: Analyze samples with the restrictions of the systemd unit
         working-directory: server
@@ -297,6 +307,8 @@ jobs:
           test_program="$(cargo test --locked -p zorva-analyzer --test kvm_static --no-run --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "kvm_static") | .executable')"
           sudo install -m 0755 "$test_program" /usr/local/bin/zorva-kvm-test
+          cargo build --locked -p zorva-analyzer
+          sudo install -m 0755 target/debug/zorva-analyzer /usr/local/bin/zorva-analyzer
           sudo cp -r "$RUNNER_TEMP/image" /opt/zorva-image
           sudo cp "$RUNNER_TEMP/image.pub" /opt/zorva-image.pub
           sudo install -m 0644 deploy/systemd/zorva-analyzer.service /etc/systemd/system/
@@ -304,6 +316,7 @@ jobs:
           printf '%s\n' '[Service]' 'Type=oneshot' 'Restart=no' 'ExecStart=' \
             'ExecStart=/usr/local/bin/zorva-kvm-test --ignored --nocapture' \
             'Environment=TMPDIR=/var/lib/zorva-analyzer' \
+            'Environment=ZORVA_TEST_HELPER=/usr/local/bin/zorva-analyzer' \
             'Environment=ZORVA_TEST_ANALYZER_IMAGE=/opt/zorva-image' \
             'Environment=ZORVA_TEST_IMAGE_KEY=/opt/zorva-image.pub' \
             | sudo tee /etc/systemd/system/zorva-analyzer.service.d/test.conf

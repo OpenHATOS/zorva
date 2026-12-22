@@ -1,7 +1,8 @@
 //! Guest image verification and the local image store.
 //!
-//! An image directory holds `static.manifest.json`, its detached Ed25519
-//! signature `static.manifest.json.sig`, the kernel and the root file system.
+//! An image directory holds the static and the dynamic image. Each image has a
+//! manifest, for example `static.manifest.json`, its detached Ed25519 signature
+//! `static.manifest.json.sig`, a kernel and a root file system.
 //! The manifest signature is verified before any field or image file is used.
 
 pub mod manifest;
@@ -21,12 +22,9 @@ use uuid::Uuid;
 use zorva_core::deep_scan::Sha256Hex;
 
 use crate::config::ImagesConfig;
+pub use manifest::ImageName;
 use manifest::{ImageManifest, parse_manifest, verify_manifest_signature};
 
-/// Manifest file name inside an image directory.
-pub const MANIFEST_FILE: &str = "static.manifest.json";
-/// Detached signature file name inside an image directory.
-pub const SIGNATURE_FILE: &str = "static.manifest.json.sig";
 /// Fixed base URL for release image archives.
 pub const RELEASE_BASE_URL: &str = "https://github.com/OpenHATOS/zorva/releases/download";
 
@@ -115,8 +113,8 @@ pub enum ImageError {
 /// A guest image whose signature and file hashes were verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedImage {
-    /// Image name (`static`).
-    pub name: String,
+    /// Image name.
+    pub name: ImageName,
     /// Image version.
     pub version: String,
     /// Image directory.
@@ -129,7 +127,7 @@ pub struct VerifiedImage {
     pub manifest_sha256: Sha256Hex,
 }
 
-/// Verifies the static image in `dir` against `public_key`.
+/// Verifies the image `name` in `dir` against `public_key`.
 ///
 /// The function checks the manifest signature over the exact manifest bytes
 /// before it parses the manifest, rejects symlinks and path separators, checks
@@ -141,7 +139,11 @@ pub struct VerifiedImage {
 ///
 /// Returns [`ImageError`] when a file is missing, a path is a symlink, the
 /// signature is invalid, the manifest is invalid, or a hash differs.
-pub fn verify_image(dir: &Path, public_key: &[u8]) -> Result<VerifiedImage, ImageError> {
+pub fn verify_image(
+    dir: &Path,
+    name: ImageName,
+    public_key: &[u8],
+) -> Result<VerifiedImage, ImageError> {
     if public_key.len() != 32 {
         return Err(ImageError::InvalidPublicKey(
             "public key must be 32 bytes".to_owned(),
@@ -152,12 +154,18 @@ pub fn verify_image(dir: &Path, public_key: &[u8]) -> Result<VerifiedImage, Imag
         return Err(ImageError::InvalidDirectory(dir.to_path_buf()));
     }
 
-    let manifest_path = dir.join(MANIFEST_FILE);
-    let signature_path = dir.join(SIGNATURE_FILE);
+    let manifest_path = dir.join(name.manifest_file());
+    let signature_path = dir.join(name.signature_file());
     let manifest_bytes = read_regular_file(&manifest_path)?;
     let signature = read_regular_file(&signature_path)?;
     verify_manifest_signature(&manifest_bytes, public_key, &signature)?;
     let manifest = parse_manifest(&manifest_bytes)?;
+    if manifest.name != name {
+        return Err(ImageError::InvalidManifest(format!(
+            "it is for the image `{}`, not `{name}`",
+            manifest.name
+        )));
+    }
 
     let kernel_path = dir.join(&manifest.kernel);
     let rootfs_path = dir.join(&manifest.rootfs);
@@ -253,10 +261,10 @@ impl ImageStore {
     ///
     /// Returns [`ImageError`] when verification fails, no image is configured
     /// or the download cannot be verified.
-    pub async fn load_verified(&self) -> Result<VerifiedImage, ImageError> {
-        let manifest_path = self.dir.join(MANIFEST_FILE);
+    pub async fn load_verified(&self, name: ImageName) -> Result<VerifiedImage, ImageError> {
+        let manifest_path = self.dir.join(name.manifest_file());
         match fs::symlink_metadata(&manifest_path) {
-            Ok(_) => return verify_image(&self.dir, &self.public_key),
+            Ok(_) => return verify_image(&self.dir, name, &self.public_key),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(image_io(&manifest_path, error)),
         }
@@ -271,18 +279,19 @@ impl ImageStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
             Err(error) => return Err(image_io(&self.dir, error)),
         };
-        if !dir_empty {
-            return verify_image(&self.dir, &self.public_key);
+        // The static image can be there without the dynamic image.
+        if !dir_empty && name == ImageName::Static {
+            return verify_image(&self.dir, name, &self.public_key);
         }
         let Some(tag) = self.release_tag.as_deref() else {
             return Err(ImageError::ImageNotConfigured);
         };
-        self.download_release(tag).await?;
-        verify_image(&self.dir, &self.public_key)
+        self.download_release(name, tag).await?;
+        verify_image(&self.dir, name, &self.public_key)
     }
 
-    async fn download_release(&self, tag: &str) -> Result<(), ImageError> {
-        let url = release_archive_url(tag)?;
+    async fn download_release(&self, name: ImageName, tag: &str) -> Result<(), ImageError> {
+        let url = release_archive_url(name, tag)?;
         let parent = self
             .dir
             .parent()
@@ -333,8 +342,8 @@ impl ImageStore {
         drop(archive_file);
         extract_release_archive(&archive_path, &temp.0)?;
 
-        verify_image(&temp.0, &self.public_key)?;
-        let manifest_bytes = read_regular_file(&temp.0.join(MANIFEST_FILE))?;
+        verify_image(&temp.0, name, &self.public_key)?;
+        let manifest_bytes = read_regular_file(&temp.0.join(name.manifest_file()))?;
         let manifest = parse_manifest(&manifest_bytes)?;
         create_image_dir(&self.dir)?;
         move_verified_files(&temp.0, &self.dir, &manifest)?;
@@ -370,9 +379,13 @@ fn move_verified_files(
     dest_dir: &Path,
     manifest: &ImageManifest,
 ) -> Result<(), ImageError> {
+    let (manifest_file, signature_file) = (
+        manifest.name.manifest_file(),
+        manifest.name.signature_file(),
+    );
     let names = [
-        MANIFEST_FILE,
-        SIGNATURE_FILE,
+        manifest_file.as_str(),
+        signature_file.as_str(),
         manifest.kernel.as_str(),
         manifest.rootfs.as_str(),
     ];
@@ -539,9 +552,9 @@ fn validate_release_tag(tag: &str) -> Result<(), ImageError> {
     Ok(())
 }
 
-fn release_archive_url(tag: &str) -> Result<String, ImageError> {
+fn release_archive_url(name: ImageName, tag: &str) -> Result<String, ImageError> {
     validate_release_tag(tag)?;
-    let url = format!("{RELEASE_BASE_URL}/{tag}/zorva-analyzer-static-{tag}.tar.gz");
+    let url = format!("{RELEASE_BASE_URL}/{tag}/zorva-analyzer-{name}-{tag}.tar.gz");
     let parsed = reqwest::Url::parse(&url)
         .map_err(|error| ImageError::InvalidReleaseUrl(error.to_string()))?;
     if !redirect_url_allowed(&parsed) {
@@ -644,7 +657,7 @@ mod tests {
 
     #[test]
     fn release_url_is_fixed_to_github_and_rejects_bad_tags() {
-        let url = release_archive_url("v1.2.3").unwrap();
+        let url = release_archive_url(ImageName::Static, "v1.2.3").unwrap();
         assert_eq!(
             url,
             "https://github.com/OpenHATOS/zorva/releases/download/v1.2.3/zorva-analyzer-static-v1.2.3.tar.gz"
@@ -652,7 +665,7 @@ mod tests {
         for tag in ["", ".", "..", ".hidden", "v1/2", "v1?x", "a b", "../x"] {
             assert!(
                 matches!(
-                    release_archive_url(tag).unwrap_err(),
+                    release_archive_url(ImageName::Static, tag).unwrap_err(),
                     ImageError::InvalidReleaseTag(_)
                 ),
                 "{tag}"
@@ -782,7 +795,9 @@ mod tests {
             "guest_agent_sha256": hash, "tools": {}
         }))
         .unwrap();
-        for name in [MANIFEST_FILE, SIGNATURE_FILE, "vmlinux", "rootfs.ext4"] {
+        let manifest_file = ImageName::Static.manifest_file();
+        let signature_file = ImageName::Static.signature_file();
+        for name in [&manifest_file, &signature_file, "vmlinux", "rootfs.ext4"] {
             fs::write(source.0.join(name), b"new").unwrap();
         }
         fs::write(dest.0.join("vmlinux"), b"old").unwrap();
@@ -790,8 +805,8 @@ mod tests {
             move_verified_files(&source.0, &dest.0, &manifest).unwrap_err(),
             ImageError::DestinationNotEmpty(_)
         ));
-        assert!(!dest.0.join(MANIFEST_FILE).exists());
-        assert!(!dest.0.join(SIGNATURE_FILE).exists());
+        assert!(!dest.0.join(&manifest_file).exists());
+        assert!(!dest.0.join(&signature_file).exists());
         assert_eq!(fs::read(dest.0.join("vmlinux")).unwrap(), b"old");
     }
 }

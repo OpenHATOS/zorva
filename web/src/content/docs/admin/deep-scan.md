@@ -10,8 +10,7 @@ administrator sends the file for analysis in an isolated virtual machine. The
 result is a verdict and a report.
 
 :::caution
-This version does a static analysis only. Devices do not send files
-automatically yet. A job stays queued until an analysis service leases it.
+Devices do not send files automatically yet. A job stays queued until an analysis service leases it.
 :::
 
 The server keeps the job queue. The

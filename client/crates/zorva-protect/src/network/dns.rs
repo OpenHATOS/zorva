@@ -18,6 +18,7 @@ use uuid::Uuid;
 use zorva_core::protection::{AlertSeverity, EventKind, SecurityEvent};
 
 use crate::feeds::ThreatIndex;
+use crate::network::attribution::{AttributionResult, NetworkAttributionCollector};
 use crate::store::Store;
 
 /// Path of the `systemd-resolved` drop-in managed by `eep-service` on Fedora Workstation.
@@ -314,7 +315,7 @@ pub async fn run_dns_filter(
 ) -> std::io::Result<()> {
     let socket = UdpSocket::bind(listen_addr).await?;
     info!(listen = %socket.local_addr()?, upstream = %upstream, "local DNS filter listening");
-    serve_dns_filter(socket, upstream, threats, store, None, shutdown_rx).await;
+    serve_dns_filter(socket, upstream, threats, store, None, None, shutdown_rx).await;
     Ok(())
 }
 
@@ -324,6 +325,7 @@ pub(crate) async fn serve_dns_filter(
     threats: Arc<RwLock<ThreatIndex>>,
     store: Store,
     local_answers: Option<Arc<dyn LocalDnsAnswers>>,
+    attribution: Option<Arc<NetworkAttributionCollector>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let socket = Arc::new(socket);
@@ -354,6 +356,7 @@ pub(crate) async fn serve_dns_filter(
         let threats_clone = Arc::clone(&threats);
         let store_clone = store.clone();
         let local_answers = local_answers.clone();
+        let attribution = attribution.clone();
 
         queries.spawn(async move {
             handle_dns_packet(
@@ -364,12 +367,17 @@ pub(crate) async fn serve_dns_filter(
                 &threats_clone,
                 &store_clone,
                 local_answers.as_deref(),
+                attribution.as_deref(),
             )
             .await;
         });
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "DNS request handler receives shared filter, store, local answers, and optional attribution collector"
+)]
 async fn handle_dns_packet(
     socket: &UdpSocket,
     peer: SocketAddr,
@@ -378,20 +386,42 @@ async fn handle_dns_packet(
     threats: &Arc<RwLock<ThreatIndex>>,
     store: &Store,
     local_answers: Option<&dyn LocalDnsAnswers>,
+    attribution: Option<&NetworkAttributionCollector>,
 ) {
     let Some(parsed) = parse_dns_query(packet) else {
         return;
     };
-    let matched = {
+    let proven_identity =
+        attribution.and_then(|collector| match collector.attribute_udp_peer(peer) {
+            AttributionResult::Proven(identity) => Some(identity),
+            AttributionResult::Unknown(_) => None,
+        });
+    let process_ctx = proven_identity
+        .as_ref()
+        .map(crate::network::attribution::ProcessIdentity::to_process_context);
+
+    let (matched_fqdn, blocked_executable) = {
         let guard = threats.read().await;
-        guard.match_blocked_fqdn(&parsed.qname)
+        let fqdn = guard.match_blocked_fqdn(&parsed.qname);
+        let exe_rule = proven_identity
+            .as_ref()
+            .and_then(|id| guard.match_blocked_executable(&id.exe_path));
+        (fqdn, exe_rule)
     };
 
-    if let Some(source) = matched {
+    if let Some(source) = matched_fqdn.or(blocked_executable) {
         debug!(fqdn = %parsed.qname, source = %source, "sinkholing blocked DNS query");
         if let Some(reply) = build_nxdomain_reply(packet, &parsed) {
             let _ = socket.send_to(&reply, peer).await;
         }
+        let summary = if source == "egress.executable_block" {
+            format!(
+                "Blocked DNS query for `{}` by per-application egress rule",
+                parsed.qname
+            )
+        } else {
+            format!("Blocked DNS query for malicious domain `{}`", parsed.qname)
+        };
         let event = SecurityEvent {
             network_src_ip: Some(peer.ip()),
             file_sha256: None,
@@ -402,11 +432,11 @@ async fn handle_dns_packet(
                 EventKind::NetworkFqdnBlocked,
             ),
             severity: AlertSeverity::High,
-            summary: format!("Blocked DNS query for malicious domain `{}`", parsed.qname),
+            summary,
             target: parsed.qname,
             rule_name: Some(source),
             occurred_at: Timestamp::now(),
-            process: None,
+            process: process_ctx,
         };
         let _ = store.insert_event(&event);
         return;
@@ -509,6 +539,7 @@ mod tests {
             threats,
             store.clone(),
             None,
+            None,
             rx,
         ));
 
@@ -542,6 +573,76 @@ mod tests {
         );
         let page = store.list_events_after(0, 10).expect("page events");
         assert_eq!(page.events[0].network_src_ip, events[0].network_src_ip);
+
+        let _ = tx.send(true);
+        let _ = server.await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn attributes_blocked_dns_and_enforces_local_executable_egress_rule() {
+        use zorva_core::protection::{PolicyRule, RuleAction, RuleKind};
+
+        let store = Store::open_in_memory().expect("in-memory store");
+        let exe_path = std::env::current_exe()
+            .expect("current exe")
+            .canonicalize()
+            .expect("canonical exe")
+            .to_string_lossy()
+            .into_owned();
+        let mut index = ThreatIndex::with_baseline();
+        index.apply_custom_rules(&[PolicyRule {
+            id: Uuid::new_v4(),
+            kind: RuleKind::Executable,
+            value: exe_path.clone(),
+            action: RuleAction::Block,
+            reason: Some("RFC-0009 offline per-binary egress test".to_owned()),
+            created_at: Timestamp::now(),
+        }]);
+        let threats = Arc::new(RwLock::new(index));
+        let attribution = Arc::new(NetworkAttributionCollector::new(true));
+        let (tx, rx) = watch::channel(false);
+
+        let listener = UdpSocket::bind("127.0.0.1:0").await.expect("bind test dns");
+        let listen_addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(serve_dns_filter(
+            listener,
+            "127.0.0.1:5353".parse().expect("dummy upstream"),
+            threats,
+            store.clone(),
+            None,
+            Some(attribution),
+            rx,
+        ));
+
+        let wire = encode_test_query(0x4321, "allowed-domain.example");
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        client
+            .send_to(&wire, listen_addr)
+            .await
+            .expect("send dns query");
+
+        let mut buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("dns reply timeout")
+            .expect("recv reply");
+        assert!(n >= DNS_HEADER_LEN);
+        assert_eq!(u16::from_be_bytes([buf[2], buf[3]]) & 0x000F, 3);
+
+        let events = store.list_events(10).expect("list events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].rule_name.as_deref(),
+            Some("egress.executable_block")
+        );
+        let ctx = events[0]
+            .process
+            .as_ref()
+            .expect("attributed process context");
+        assert_eq!(ctx.process.pid, std::process::id());
+        assert_eq!(ctx.process.exe.as_deref(), Some(exe_path.as_str()));
+        assert!(ctx.process.uid.is_some());
 
         let _ = tx.send(true);
         let _ = server.await;

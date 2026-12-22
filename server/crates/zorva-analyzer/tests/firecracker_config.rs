@@ -10,16 +10,18 @@ use std::time::Duration;
 
 use uuid::Uuid;
 use zorva_analyzer::config::{Config, SandboxConfig};
-use zorva_analyzer::images::verify_image;
+use zorva_analyzer::images::{ImageName, verify_image};
 use zorva_analyzer::sandbox::firecracker::firecracker_config;
+use zorva_analyzer::sandbox::jailer::{JailPaths, jailer_args};
 use zorva_analyzer::sandbox::{
-    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, PreparedImage, RunOutcome,
-    RunSpec, SandboxBackend as _, SandboxError, detect_backend, host_state, remove_stale_runs,
+    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, HostState,
+    NetworkAttachment, PreparedImage, RunOutcome, RunSpec, SandboxBackend as _, SandboxError,
+    detect_backend, dynamic_gate, host_state, isolate_cpu_set, remove_stale_runs,
 };
 use zorva_analyzer_guest::protocol::{
     AGENT_PORT, GuestMessage, HostMessage, RunRequest, read_message, write_message,
 };
-use zorva_core::deep_scan::{NetworkProfile, Sha256Hex};
+use zorva_core::deep_scan::Sha256Hex;
 
 /// Does the file work of `jailer` that is possible without root.
 const FAKE_JAILER: &str = r#"#!/bin/sh
@@ -107,12 +109,12 @@ impl Fixture {
             },
             sample_disk: self.path("sample.raw"),
             sample_size: 10,
-            signatures_disk: self.path("sigs"),
+            signatures_disk: Some(self.path("sigs")),
             scratch_bytes: 1 << 20,
             vcpus: 2,
             memory_mib: 1024,
             cpu_set: Some("2-3".to_owned()),
-            network_profile: NetworkProfile::None,
+            network: None,
             vsock_port: AGENT_PORT,
         }
     }
@@ -193,19 +195,9 @@ fn sandbox_config_has_no_network_and_only_a_writable_scratch_disk() {
 }
 
 #[tokio::test]
-async fn sandbox_start_rejects_other_network_profiles_and_bad_values() {
+async fn sandbox_start_rejects_bad_values() {
     let fixture = Fixture::new();
     let backend = fixture.backend();
-    for profile in [NetworkProfile::Simulated, NetworkProfile::Proxied] {
-        let spec = RunSpec {
-            network_profile: profile,
-            ..fixture.spec()
-        };
-        assert!(matches!(
-            backend.start(spec).await,
-            Err(SandboxError::UnsupportedProfile(rejected)) if rejected == profile
-        ));
-    }
     for spec in [
         RunSpec {
             vcpus: 0,
@@ -454,6 +446,115 @@ fn sandbox_host_state_needs_a_valid_partition_with_all_siblings() {
     assert!(!host_state(&sandbox_config("cpus = \"2\""), &paths).cpu_set_isolated);
 }
 
+#[test]
+fn a_run_with_a_network_has_one_device_in_its_namespace() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec();
+    let arguments = |spec: &RunSpec| -> Vec<String> {
+        let paths = JailPaths::new(Path::new("/jails"), "firecracker", spec.run_id);
+        jailer_args(spec, &paths, Path::new("/jails"), Path::new("/fc"), 90_000)
+            .into_iter()
+            .map(|argument| argument.into_string().unwrap())
+            .collect()
+    };
+    let config = firecracker_config(&spec).unwrap();
+    assert!(config.get("network-interfaces").is_none());
+    assert!(!arguments(&spec).contains(&"--netns".to_owned()));
+
+    spec.network = Some(NetworkAttachment {
+        namespace: PathBuf::from("/proc/7/fd/3"),
+        tap: "tap0".to_owned(),
+    });
+    let config = firecracker_config(&spec).unwrap();
+    let devices = config["network-interfaces"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["host_dev_name"], "tap0");
+    let arguments = arguments(&spec);
+    let option = arguments.iter().position(|a| a == "--netns").unwrap();
+    let end = arguments.iter().position(|a| a == "--").unwrap();
+    assert!(option < end);
+    assert_eq!(arguments[option + 1], "/proc/7/fd/3");
+}
+
+#[test]
+fn firecracker_config_of_a_dynamic_run_has_no_signatures_disk() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec();
+    spec.signatures_disk = None;
+    let config = firecracker_config(&spec).unwrap();
+    let ids: Vec<&str> = config["drives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|drive| drive["drive_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["rootfs", "sample", "scratch"]);
+}
+
+#[test]
+fn sandbox_reserves_the_configured_cpus() {
+    let fixture = Fixture::new();
+    let paths = HostPaths {
+        cpu_dir: fixture.path("cpu"),
+        cgroup_root: fixture.path("cgroup"),
+        kvm: fixture.path("kvm"),
+    };
+    let group = fixture.path("cgroup/zorva-analyzer");
+    fs::create_dir_all(fixture.path("cgroup")).unwrap();
+    isolate_cpu_set(&sandbox_config(""), &paths).unwrap();
+    assert!(!group.exists(), "no setting, no control group");
+
+    isolate_cpu_set(&sandbox_config("cpus = \"2-3\""), &paths).unwrap();
+    let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+    assert_eq!(
+        read(fixture.path("cgroup/cgroup.subtree_control")),
+        "+cpuset"
+    );
+    assert_eq!(read(group.join("cpuset.cpus")), "2-3");
+    assert_eq!(read(group.join("cpuset.cpus.exclusive")), "2-3");
+    assert_eq!(read(group.join("cpuset.cpus.partition")), "isolated");
+}
+
+#[test]
+fn sandbox_starts_samples_only_without_a_side_channel_risk() {
+    let config = sandbox_config("cpus = \"2-3\"");
+    let state = |exposed: bool, isolated: bool| HostState {
+        cpu_set: Some("2-3".to_owned()),
+        cpu_set_isolated: isolated,
+        smt_exposure: exposed
+            .then(|| "mds: SMT vulnerable".to_owned())
+            .into_iter()
+            .collect(),
+    };
+    for (exposed, isolated) in [(false, false), (false, true), (true, true)] {
+        assert_eq!(dynamic_gate(&config, &state(exposed, isolated)), Ok(()));
+    }
+    assert_eq!(
+        dynamic_gate(&config, &state(true, false)).unwrap_err(),
+        "Dynamic runs stopped: isolate the VM CPU set or accept the risk"
+    );
+    let accepted = sandbox_config("accept_smt_risk = true");
+    assert_eq!(dynamic_gate(&accepted, &state(true, false)), Ok(()));
+}
+
+/// Needs root. Set `ZORVA_TEST_CPUS` to CPUs with all their sibling threads.
+#[test]
+#[ignore = "needs root and changes the control groups of the host"]
+fn sandbox_isolates_cpus_of_this_host() {
+    let cpus = std::env::var("ZORVA_TEST_CPUS").expect("set ZORVA_TEST_CPUS");
+    let config = sandbox_config(&format!("cpus = \"{cpus}\""));
+    let paths = HostPaths::default();
+    isolate_cpu_set(&config, &paths).unwrap();
+    let state = host_state(&config, &paths);
+    println!("{state:?}");
+    fs::write(
+        "/sys/fs/cgroup/zorva-analyzer/cpuset.cpus.partition",
+        "member",
+    )
+    .unwrap();
+    assert!(state.cpu_set_isolated);
+}
+
 /// Boots the signed image. Set `ZORVA_TEST_ANALYZER_IMAGE` to the image
 /// directory and `ZORVA_TEST_IMAGE_KEY` to the raw public key file. Without
 /// root, a script replaces `jailer`, so the test then has no chroot, no control
@@ -468,7 +569,7 @@ async fn firecracker_boots_static_image() {
     let env = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
     let fixture = Fixture::new();
     let key = fs::read(env("ZORVA_TEST_IMAGE_KEY")).unwrap();
-    let image = verify_image(&env("ZORVA_TEST_ANALYZER_IMAGE"), &key).unwrap();
+    let image = verify_image(&env("ZORVA_TEST_ANALYZER_IMAGE"), ImageName::Static, &key).unwrap();
 
     let is_root = fixture.uid == 0;
     let binaries = detect_backend(&sandbox_config(""), &HostPaths::default())
@@ -505,7 +606,7 @@ async fn firecracker_boots_static_image() {
     fs::write(fixture.path("sample.raw"), sample).unwrap();
     let mut spec = fixture.spec();
     spec.image = backend.prepare(&image).await.unwrap();
-    spec.signatures_disk = signatures;
+    spec.signatures_disk = Some(signatures);
     spec.sample_size = sample.len() as u64;
     spec.scratch_bytes = 1 << 30;
     spec.cpu_set = None;
