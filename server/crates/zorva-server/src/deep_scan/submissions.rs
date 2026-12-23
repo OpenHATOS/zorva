@@ -533,7 +533,7 @@ pub(crate) async fn uploaded_from_admin(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use axum::response::Response;
@@ -549,7 +549,7 @@ mod tests {
     use crate::tests::{create_test_admin_session, enroll_test_peer, post_json_with_peer};
     use crate::{ApiDoc, build_router};
 
-    fn config() -> DeepScanConfig {
+    pub(crate) fn config() -> DeepScanConfig {
         DeepScanConfig {
             target: S3Target {
                 endpoint: "http://127.0.0.1:39000".into(),

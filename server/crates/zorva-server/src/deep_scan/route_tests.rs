@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 use zorva_core::deep_scan::{
-    AnalysisReport, ListKind, Sha256Hex, SubmissionRequest, SubmissionSource, Verdict,
-    verify_hash_list,
+    AnalysisReport, DeviceSubmission, ListKind, Sha256Hex, SubmissionRequest, SubmissionSource,
+    Verdict, verify_hash_list,
 };
 use zorva_core::{
     AdminRole, AgentDetails, DeviceId, PolicyKeyRing, RemoteCommandKind, SyncRequest, SyncResponse,
@@ -108,6 +108,29 @@ impl Server {
         let device = DeviceId::new();
         let peer = enroll_test_peer(&self.app, device, "deep-scan-host").await;
         self.sync(device, &peer, deep_scan, None).await;
+        (device, peer)
+    }
+
+    /// Enrols a device in an organization other than the default one.
+    async fn device_of(&self, tenant: Uuid) -> (DeviceId, Peer) {
+        let (device, peer) = self.device(true).await;
+        match &self.state.store {
+            crate::DeviceStore::Memory(mem) => {
+                let mut guard = mem.write().await;
+                guard.tenancy.device_tenants.insert(device, tenant);
+            }
+            crate::DeviceStore::Postgres(pool) => {
+                sqlx::query(
+                    "WITH device AS (UPDATE devices SET tenant_id = $2 WHERE id = $1)
+                     UPDATE device_certificates SET tenant_id = $2 WHERE device_id = $1",
+                )
+                .bind(device.as_uuid())
+                .bind(tenant)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
         (device, peer)
     }
 
@@ -597,6 +620,16 @@ async fn postgres_another_tenant_gets_no_data_from_the_routes() {
 
 async fn no_data_for_another_tenant(server: Server) {
     let (submission_id, job_id) = server.analysed(Verdict::Malicious).await;
+    let (device, _) = server.device(true).await;
+    let waiting = SubmissionRequest {
+        sha256: "b".repeat(64).parse().unwrap(),
+        ..submission(false)
+    };
+    let submitter = Submitter::Device(device);
+    let store = &server.state.store;
+    store::begin_submission(store, DEFAULT_TENANT_ID, &submitter, &waiting, Utc::now())
+        .await
+        .unwrap();
     let (_, other) = server.other_tenant().await;
     let verdict = format!("verdicts/{}", hash());
     let change = json!({ "verdict": "clean", "reason": "checked" });
@@ -609,6 +642,23 @@ async fn no_data_for_another_tenant(server: Server) {
     let not_found = StatusCode::NOT_FOUND;
     for (method, path, body, status) in [
         (Method::GET, format!("jobs/{job_id}"), None, forbidden),
+        // Other forms of the same ID.
+        (
+            Method::GET,
+            format!("jobs/{}", job_id.simple()),
+            None,
+            forbidden,
+        ),
+        (
+            Method::GET,
+            format!(
+                "jobs/%{:02X}{}",
+                job_id.to_string().as_bytes()[0],
+                &job_id.to_string()[1..]
+            ),
+            None,
+            forbidden,
+        ),
         (Method::GET, format!("jobs/{missing}"), None, not_found),
         (Method::POST, uploaded, None, forbidden),
         (
@@ -646,6 +696,85 @@ async fn no_data_for_another_tenant(server: Server) {
     // The first organization continues to see its data.
     let response = server.owner(Method::GET, &verdict, None).await;
     assert_eq!(read::<Value>(response).await["verdict"], "malicious");
+}
+
+#[tokio::test]
+async fn a_known_hash_of_another_tenant_is_new_for_a_tenant() {
+    known_hash_is_new_for_another_tenant(Server::with(with_store_config()).await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable ZORVA_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_a_known_hash_of_another_tenant_is_new_for_a_tenant() {
+    let store = Server::postgres().await.state.store;
+    let state = AppState {
+        store,
+        ..with_store_config()
+    };
+    known_hash_is_new_for_another_tenant(Server::with(state).await).await;
+}
+
+fn with_store_config() -> AppState {
+    AppState::default().with_deep_scan(super::submissions::tests::config())
+}
+
+/// The first organization has a report and a `deny` entry for the file.
+async fn known_hash_is_new_for_another_tenant(server: Server) {
+    server.analysed(Verdict::Malicious).await;
+    let (tenant, admin) = server.other_tenant().await;
+    let (device, peer) = server.device_of(tenant).await;
+
+    let verdict = Request::get(format!(
+        "/api/v1/deep-scan/verdicts/{}?device_id={device}",
+        hash()
+    ))
+    .extension(peer.clone())
+    .body(Body::empty())
+    .unwrap();
+    let response = server.app.clone().oneshot(verdict).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let list = server.sync(device, &peer, true, Some(9)).await.hash_list;
+    let keys = server.state.signing_keys.read().await.clone();
+    let keys: Vec<_> = keys.iter().map(|key| key.public_key()).collect();
+    let ring = PolicyKeyRing::from_keys(&keys).unwrap();
+    let list = verify_hash_list(&ring, &list.expect("a list"), 0).unwrap();
+    assert_eq!(list.tenant_id, tenant.to_string());
+    assert_eq!(list.entries, Vec::new());
+
+    // Only the hash.
+    let submit = async |request: SubmissionRequest| -> Value {
+        let body = DeviceSubmission {
+            device_id: device,
+            request,
+        };
+        let path = "/api/v1/deep-scan/submissions";
+        let response = post_json_with_peer(&server.app, path, &body, Some(peer.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        read(response).await
+    };
+    assert_eq!(submit(submission(false)).await["status"], "pending_admin");
+
+    // With the file, from the console and from a device. A file that no organization has gets the
+    // same answer.
+    let unknown = SubmissionRequest {
+        sha256: "c".repeat(64).parse().unwrap(),
+        ..submission(true)
+    };
+    let reference = submit(unknown).await;
+    let console = json!(submission(true));
+    let response = server
+        .call(&admin, Method::POST, "submissions", Some(console))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let answer: Value = read(response).await;
+    let fields =
+        |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(answer["status"], "upload");
+    assert_eq!(fields(&answer), fields(&reference));
+    let upload = answer["upload"].to_string();
+    assert!(upload.contains(&format!("samples/{tenant}/")), "{upload}");
+    assert!(!upload.contains(&DEFAULT_TENANT_ID.to_string()), "{upload}");
 }
 
 #[tokio::test]
