@@ -1,8 +1,8 @@
 //! QEMU backend for hosts without Firecracker.
 //!
 //! It uses the machine type `microvm`, which has no PCI, USB or graphics devices. QEMU starts as
-//! root to open its files. Before it starts the VM, it changes its root directory to an empty
-//! directory and its user to the user of the run.
+//! root to open its files. Then it changes its root directory to an empty directory and its user to
+//! the user of the run.
 
 use std::ffi::OsString;
 use std::fs;
