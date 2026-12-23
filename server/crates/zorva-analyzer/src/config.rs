@@ -86,10 +86,12 @@ pub struct ServerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendChoice {
-    /// Use Firecracker when `/dev/kvm` and the Firecracker binary are available.
+    /// Use Firecracker. Without a Firecracker program, use QEMU.
     Auto,
     /// Require the Firecracker backend.
     Firecracker,
+    /// Require the QEMU backend.
+    Qemu,
 }
 
 /// Sandbox section.
@@ -116,6 +118,8 @@ pub struct SandboxConfig {
     pub firecracker_path: Option<PathBuf>,
     /// Optional path to the jailer binary.
     pub jailer_path: Option<PathBuf>,
+    /// Optional path to the QEMU binary.
+    pub qemu_path: Option<PathBuf>,
 }
 
 /// Images section.
@@ -203,6 +207,7 @@ struct RawSandbox {
     accept_smt_risk: bool,
     firecracker_path: Option<PathBuf>,
     jailer_path: Option<PathBuf>,
+    qemu_path: Option<PathBuf>,
 }
 
 impl Default for RawSandbox {
@@ -218,6 +223,7 @@ impl Default for RawSandbox {
             accept_smt_risk: false,
             firecracker_path: None,
             jailer_path: None,
+            qemu_path: None,
         }
     }
 }
@@ -355,6 +361,7 @@ fn resolve_sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
         accept_smt_risk: raw.accept_smt_risk,
         firecracker_path: raw.firecracker_path,
         jailer_path: raw.jailer_path,
+        qemu_path: raw.qemu_path,
     })
 }
 
@@ -761,7 +768,7 @@ mod tests {
                 "server.url must be an HTTP or HTTPS origin",
             ),
             (
-                "[server]\nurl = \"https://zorva.example.org\"\n[sandbox]\nbackend = \"qemu\"\n",
+                "[server]\nurl = \"https://zorva.example.org\"\n[sandbox]\nbackend = \"xen\"\n",
                 "unknown variant",
             ),
             (

@@ -1,20 +1,28 @@
 //! Detection of the backend and of the CPU side-channel state of the host.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::process::Command;
 
-use super::SandboxError;
 use super::jailer::PARENT_CGROUP;
-use crate::config::SandboxConfig;
+use super::{
+    BackendOptions, FirecrackerBackend, QemuBackend, QemuBinary, SandboxBackend, SandboxError,
+};
+use crate::config::{BackendChoice, SandboxConfig};
 
 /// Firecracker release whose guest configuration the images use.
 pub const IMAGE_FIRECRACKER_VERSION: &str = "1.19.0";
 
+const FIRECRACKER: &str = "firecracker";
+const QEMU: &str = "qemu-system-x86_64";
+/// Older versions cannot change the root directory together with the other options.
+const MIN_QEMU: (u32, u32) = (8, 2);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CPU: u32 = 8191;
 
@@ -75,7 +83,67 @@ pub struct HostState {
     pub smt_exposure: Vec<String>,
 }
 
-/// Finds the Firecracker programs and checks KVM access.
+/// VM monitor that the service uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Monitor {
+    /// Firecracker with `jailer`.
+    Firecracker(FirecrackerBinaries),
+    /// QEMU.
+    Qemu(QemuBinary),
+}
+
+impl Monitor {
+    /// Name for the service status.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Firecracker(_) => "firecracker",
+            Self::Qemu(_) => "qemu",
+        }
+    }
+
+    /// Version for the service status.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        match self {
+            Self::Firecracker(binaries) => &binaries.version,
+            Self::Qemu(qemu) => &qemu.version,
+        }
+    }
+
+    /// Returns a note for the service log.
+    #[must_use]
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::Firecracker(binaries) => binaries.version_note(),
+            Self::Qemu(_) => Some(
+                "QEMU runs the analysis VMs. Firecracker gives a sample fewer ways to attack the host"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Makes the backend. `helper` is the `zorva-analyzer` program.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError`] when the jail directory cannot be made.
+    pub fn into_backend(
+        self,
+        options: BackendOptions,
+        helper: PathBuf,
+    ) -> Result<Arc<dyn SandboxBackend>, SandboxError> {
+        Ok(match self {
+            Self::Firecracker(binaries) => Arc::new(FirecrackerBackend::new(binaries, options)?),
+            Self::Qemu(qemu) => Arc::new(QemuBackend::new(qemu, helper, options)?),
+        })
+    }
+}
+
+/// Finds the VM monitor and checks KVM access.
+///
+/// QEMU is only used without a configuration for it when there is no Firecracker program. A
+/// Firecracker installation with an error is not a reason to use more device code.
 ///
 /// # Errors
 ///
@@ -83,12 +151,72 @@ pub struct HostState {
 pub async fn detect_backend(
     config: &SandboxConfig,
     paths: &HostPaths,
-) -> Result<FirecrackerBinaries, SandboxError> {
-    let mut problems = Vec::new();
-    if let Err(error) = OpenOptions::new().read(true).write(true).open(&paths.kvm) {
-        problems.push(format!("cannot open {}: {error}", paths.kvm.display()));
+) -> Result<Monitor, SandboxError> {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let configured = [&config.firecracker_path, &config.jailer_path].map(Option::as_deref);
+    match config.backend {
+        BackendChoice::Qemu => detect_qemu(config, paths).await,
+        BackendChoice::Auto if !has_firecracker(configured, &search) => detect_qemu(config, paths)
+            .await
+            .map_err(|error| match error {
+                SandboxError::Unavailable(mut problems) => {
+                    problems.insert(0, not_installed(FIRECRACKER));
+                    SandboxError::Unavailable(problems)
+                }
+                error => error,
+            }),
+        BackendChoice::Auto | BackendChoice::Firecracker => detect_firecracker(config, paths).await,
     }
-    let firecracker = find_program("firecracker", config.firecracker_path.as_deref()).await;
+}
+
+/// Without KVM, QEMU would run the VM in its own code. The QEMU project does not see that as a
+/// protection against a guest.
+fn kvm_problem(paths: &HostPaths) -> Option<String> {
+    let error = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&paths.kvm)
+        .err()?;
+    Some(format!("cannot open {}: {error}", paths.kvm.display()))
+}
+
+async fn detect_qemu(config: &SandboxConfig, paths: &HostPaths) -> Result<Monitor, SandboxError> {
+    let mut problems = Vec::from_iter(kvm_problem(paths));
+    let (path, version) = match find_program(QEMU, config.qemu_path.as_deref()).await {
+        Ok(found) => found,
+        Err(problem) => {
+            problems.push(problem);
+            return Err(SandboxError::Unavailable(problems));
+        }
+    };
+    let qemu = QemuBinary { path, version };
+    let (major, minor) = MIN_QEMU;
+    if qemu.release() < Some(MIN_QEMU) {
+        problems.push(format!(
+            "QEMU {} is installed, but version {major}.{minor} or later is necessary",
+            qemu.version
+        ));
+    }
+    match program_output(&qemu.path, &["-machine", "help"]).await {
+        Ok(machines) if machines.lines().any(|line| line.starts_with("microvm ")) => {}
+        Ok(_) => problems.push(format!(
+            "{} does not have the machine type `microvm`",
+            qemu.path.display()
+        )),
+        Err(problem) => problems.push(problem),
+    }
+    if !problems.is_empty() {
+        return Err(SandboxError::Unavailable(problems));
+    }
+    Ok(Monitor::Qemu(qemu))
+}
+
+async fn detect_firecracker(
+    config: &SandboxConfig,
+    paths: &HostPaths,
+) -> Result<Monitor, SandboxError> {
+    let mut problems = Vec::from_iter(kvm_problem(paths));
+    let firecracker = find_program(FIRECRACKER, config.firecracker_path.as_deref()).await;
     let jailer = find_program("jailer", config.jailer_path.as_deref()).await;
     let (firecracker, jailer) = match (firecracker, jailer) {
         (Ok(firecracker), Ok(jailer)) => (firecracker, jailer),
@@ -117,40 +245,70 @@ pub async fn detect_backend(
     if !problems.is_empty() {
         return Err(SandboxError::Unavailable(problems));
     }
-    Ok(FirecrackerBinaries {
+    Ok(Monitor::Firecracker(FirecrackerBinaries {
         firecracker: firecracker.0,
         jailer: jailer.0,
         version: firecracker.1,
-    })
+    }))
 }
 
-async fn find_program(name: &str, configured: Option<&Path>) -> Result<(PathBuf, String), String> {
-    let path = match configured {
-        Some(path) => path.to_path_buf(),
-        None => std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-            .ok_or_else(|| format!("{name} is not installed"))?,
-    };
-    // `jailer` uses the resolved file name for its directories.
-    let path = fs::canonicalize(&path)
-        .map_err(|error| format!("cannot find {}: {error}", path.display()))?;
-    let output = Command::new(&path)
-        .arg("--version")
+/// Tells whether the operator installed a part of Firecracker.
+fn has_firecracker(configured: [Option<&Path>; 2], search: &OsStr) -> bool {
+    // A link to a removed program is also a part of an installation.
+    configured.iter().any(Option::is_some)
+        || std::env::split_paths(search).any(|dir| {
+            [FIRECRACKER, "jailer"]
+                .iter()
+                .any(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|file| !file.is_dir()))
+        })
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+fn not_installed(name: &str) -> String {
+    format!("{name} is not installed")
+}
+
+/// Starts a program that only prints text.
+async fn program_output(path: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(path)
+        .args(args)
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
     let output = tokio::time::timeout(VERSION_TIMEOUT, output)
         .await
-        .map_err(|_| format!("{} --version did not stop", path.display()))?
+        .map_err(|_| format!("{} {} did not stop", path.display(), args.join(" ")))?
         .map_err(|error| format!("cannot start {}: {error}", path.display()))?;
-    let version = parse_version(name, &String::from_utf8_lossy(&output.stdout))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn find_program(name: &str, configured: Option<&Path>) -> Result<(PathBuf, String), String> {
+    let path = match configured {
+        Some(path) => path.to_path_buf(),
+        None => find_in_path(name).ok_or_else(|| not_installed(name))?,
+    };
+    // `jailer` uses the resolved file name for its directories.
+    let path = fs::canonicalize(&path)
+        .map_err(|error| format!("cannot find {}: {error}", path.display()))?;
+    let output = program_output(&path, &["--version"]).await?;
+    let version = parse_version(name, &output)
         .ok_or_else(|| format!("{} did not report a {name} version", path.display()))?;
     Ok((path, version))
 }
 
 fn parse_version(name: &str, output: &str) -> Option<String> {
-    let (program, version) = output.lines().next()?.trim().split_once(" v")?;
+    let line = output.lines().next()?.trim();
+    if name == QEMU {
+        // For example `QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1)`.
+        let version = line.strip_prefix("QEMU emulator version ")?;
+        return version.split_whitespace().next().map(ToOwned::to_owned);
+    }
+    let (program, version) = line.split_once(" v")?;
     (program.eq_ignore_ascii_case(name) && version.starts_with(|c: char| c.is_ascii_digit()))
         .then(|| version.to_owned())
 }
@@ -288,6 +446,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_part_of_firecracker_is_an_installation() {
+        let dir = std::env::temp_dir().join(format!("zorva-host-{}", uuid::Uuid::new_v4()));
+        let installed = |name: &str| {
+            let bin = dir.join(name);
+            std::fs::create_dir_all(&bin).unwrap();
+            // A link to a removed version.
+            std::os::unix::fs::symlink("/missing/program", bin.join(name)).unwrap();
+            has_firecracker([None, None], bin.as_os_str())
+        };
+        assert!(!installed("qemu-system-x86_64"));
+        let path = Some(Path::new("/opt/program"));
+        let found = [
+            installed("firecracker"),
+            installed("jailer"),
+            has_firecracker([path, None], dir.as_os_str()),
+            has_firecracker([None, path], dir.as_os_str()),
+        ];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [true; 4]);
+    }
+
+    #[test]
     fn cpu_lists_are_parsed_and_bad_lists_are_rejected() {
         assert_eq!(
             parse_cpu_list("0,2-4\n"),
@@ -305,6 +485,15 @@ mod tests {
             parse_version("firecracker", "Firecracker v1.13.1\n\n2026 exiting v9\n").as_deref(),
             Some("1.13.1")
         );
+        assert_eq!(
+            parse_version(
+                QEMU,
+                "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.10)\nCopyright\n"
+            )
+            .as_deref(),
+            Some("8.2.2")
+        );
+        assert_eq!(parse_version(QEMU, "Firecracker v1.13.1\n"), None);
         assert_eq!(parse_version("jailer", "Firecracker v1.13.1\n"), None);
         assert_eq!(parse_version("jailer", "usage: jailer\n"), None);
     }

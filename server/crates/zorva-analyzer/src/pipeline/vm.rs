@@ -1,12 +1,13 @@
 //! Session with the guest agent of one VM.
 
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use zorva_analyzer_guest::dynamic::results::DynamicRunResult;
 use zorva_analyzer_guest::protocol::{
-    GuestMessage, HostMessage, Stage, read_message, write_message,
+    GuestMessage, HostMessage, ProtocolError, Stage, read_message, write_message,
 };
 use zorva_analyzer_guest::results::StaticRunResult;
 
@@ -83,8 +84,19 @@ async fn talk(
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut request = Some(request);
-    write_message(&mut writer, &HostMessage::Hello).await?;
-    while let Some(message) = read_message::<GuestMessage, _>(&mut reader).await? {
+    // QEMU connects before the guest starts. An old image has no agent for its serial port, so
+    // QEMU can stop before it reads the greeting.
+    let greeting = write_message(&mut writer, &HostMessage::Hello).await;
+    if !greeting.as_ref().is_err_and(is_closed) {
+        greeting?;
+    }
+    loop {
+        let message = match read_message::<GuestMessage, _>(&mut reader).await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(error) if request.is_some() && is_closed(&error) => break,
+            Err(error) => return Err(error.into()),
+        };
         let result = match message {
             GuestMessage::Ready { version } => {
                 let Some(request) = request.take() else {
@@ -118,5 +130,57 @@ async fn talk(
         }
         return Ok(result);
     }
+    if request.is_some() {
+        return Err(PipelineError::Guest(
+            "it stopped before its agent was ready. If the guest images are older than the service, make new images".to_owned(),
+        ));
+    }
     Err(PipelineError::NoResult)
+}
+
+/// Tells whether the other side closed the connection before it read all data.
+fn is_closed(error: &ProtocolError) -> bool {
+    matches!(error, ProtocolError::Io(error)
+        if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_old_image_gives_a_clear_error() {
+        let (host, guest) = UnixStream::pair().unwrap();
+        // The guest reads the greeting and stops.
+        let guest = tokio::spawn(async move {
+            let mut guest = BufReader::new(guest);
+            let _ = read_message::<HostMessage, _>(&mut guest).await;
+        });
+        let result = talk(host, HostMessage::Shutdown, &mut false).await;
+        guest.await.unwrap();
+        assert_old_image(result);
+
+        // QEMU does not read the greeting when no agent opened the port. The kernel then reports
+        // a reset, not the end of the file.
+        let (host, guest) = UnixStream::pair().unwrap();
+        let guest = tokio::spawn(async move {
+            guest.readable().await.unwrap();
+            drop(guest);
+        });
+        let result = talk(host, HostMessage::Shutdown, &mut false).await;
+        guest.await.unwrap();
+        assert_old_image(result);
+
+        // QEMU stopped before the greeting.
+        let (host, guest) = UnixStream::pair().unwrap();
+        drop(guest);
+        assert_old_image(talk(host, HostMessage::Shutdown, &mut false).await);
+    }
+
+    fn assert_old_image(result: Result<VmResult, PipelineError>) {
+        let Err(error) = result else {
+            panic!("a guest without an agent gives no result");
+        };
+        assert!(error.to_string().contains("make new images"), "{error}");
+    }
 }

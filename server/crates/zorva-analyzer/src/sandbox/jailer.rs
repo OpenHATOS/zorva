@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use uuid::Uuid;
 
+use super::shared::scratch_size;
 use super::{RunSpec, SandboxError};
 
 /// Parent control group of all analysis VMs.
@@ -17,7 +18,7 @@ pub const PARENT_CGROUP: &str = "zorva-analyzer";
 /// Host memory for the VM monitor in addition to the guest memory.
 const MONITOR_MEMORY_MIB: u64 = 256;
 const MAX_PROCESSES: u32 = 64;
-const MAX_OPEN_FILES: u32 = 256;
+pub(crate) const MAX_OPEN_FILES: u32 = 256;
 const CPU_PERIOD_US: u64 = 100_000;
 const SECTOR_BYTES: u64 = 512;
 
@@ -93,6 +94,25 @@ impl JailPaths {
     }
 }
 
+/// Returns the control group settings of one run.
+pub(crate) fn vm_limits(spec: &RunSpec, max_processes: u32) -> Vec<(&'static str, String)> {
+    let memory_max = (u64::from(spec.memory_mib) + MONITOR_MEMORY_MIB) * 1024 * 1024;
+    let mut limits = vec![
+        ("memory.max", memory_max.to_string()),
+        // Plaintext must not go to the swap space of the host.
+        ("memory.swap.max", "0".to_owned()),
+        ("pids.max", max_processes.to_string()),
+        (
+            "cpu.max",
+            format!("{} {CPU_PERIOD_US}", u64::from(spec.vcpus) * CPU_PERIOD_US),
+        ),
+    ];
+    if let Some(cpus) = &spec.cpu_set {
+        limits.push(("cpuset.cpus", cpus.clone()));
+    }
+    limits
+}
+
 /// Returns the `jailer` arguments for one run.
 #[must_use]
 pub fn jailer_args(
@@ -102,21 +122,6 @@ pub fn jailer_args(
     firecracker: &Path,
     uid: u32,
 ) -> Vec<OsString> {
-    let memory_max = (u64::from(spec.memory_mib) + MONITOR_MEMORY_MIB) * 1024 * 1024;
-    let mut cgroups = vec![
-        format!("memory.max={memory_max}"),
-        // Plaintext must not go to the swap space of the host.
-        "memory.swap.max=0".to_owned(),
-        format!("pids.max={MAX_PROCESSES}"),
-        format!(
-            "cpu.max={} {CPU_PERIOD_US}",
-            u64::from(spec.vcpus) * CPU_PERIOD_US
-        ),
-    ];
-    if let Some(cpus) = &spec.cpu_set {
-        cgroups.push(format!("cpuset.cpus={cpus}"));
-    }
-
     let mut args: Vec<OsString> = Vec::new();
     let mut option = |name: &str, value: OsString| args.extend([name.into(), value]);
     option("--id", paths.id.clone().into());
@@ -129,12 +134,12 @@ pub fn jailer_args(
     if let Some(network) = &spec.network {
         option("--netns", network.namespace.clone().into());
     }
-    for cgroup in cgroups {
-        option("--cgroup", cgroup.into());
+    for (name, value) in vm_limits(spec, MAX_PROCESSES) {
+        option("--cgroup", format!("{name}={value}").into());
     }
     option(
         "--resource-limit",
-        format!("fsize={}", spec.scratch_bytes).into(),
+        format!("fsize={}", scratch_size(spec)).into(),
     );
     option(
         "--resource-limit",
