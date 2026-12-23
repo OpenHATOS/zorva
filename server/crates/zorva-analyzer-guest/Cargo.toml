@@ -20,14 +20,15 @@ workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 zorva-script.workspace = true
 
 goblin = "0.10"
-rustix = { version = "1.1", features = ["fs", "mount", "process", "system"] }
+rustix = { version = "1.1", features = ["event", "fs", "mount", "process", "system"] }
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
 tokio-vsock = "0.7"
 
 [dev-dependencies]
+rustix = { version = "1.1", features = ["pty", "termios"] }
 uuid.workspace = true

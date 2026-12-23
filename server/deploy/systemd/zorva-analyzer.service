@@ -6,8 +6,8 @@ After=network-online.target
 
 [Service]
 Type=simple
-# The jailer program needs root to make a chroot, a control group and a
-# separate UID for each virtual machine.
+# The service and the jailer program need root to make a chroot, a control
+# group and a separate UID for each virtual machine.
 ExecStart=/usr/local/bin/zorva-analyzer run --config /etc/zorva-analyzer/config.toml
 Restart=on-failure
 RestartSec=10

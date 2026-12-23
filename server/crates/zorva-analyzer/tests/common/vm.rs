@@ -4,9 +4,11 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use zorva_analyzer::config::SandboxConfig;
+use std::sync::Arc;
+
+use zorva_analyzer::config::{BackendChoice, SandboxConfig};
 use zorva_analyzer::sandbox::{
-    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, detect_backend,
+    BackendOptions, FirecrackerBinaries, HostPaths, Monitor, SandboxBackend, detect_backend,
 };
 
 const FAKE_JAILER: &str = r#"#!/bin/sh
@@ -41,15 +43,20 @@ pub fn helper() -> PathBuf {
 /// (`ZORVA_TEST_FAKE_JAILER`), a script replaces it. The root user of a user
 /// namespace cannot make device files.
 ///
+/// `ZORVA_TEST_BACKEND=qemu` selects QEMU, which needs root or a user namespace.
+///
 /// Returns the VM monitor, the number of its slots, and `true` when the test can
 /// make network namespaces.
 pub async fn test_backend(
     dir: &Path,
     sandbox: &mut SandboxConfig,
     slots: u32,
-) -> (FirecrackerBackend, u32, bool) {
+) -> (Arc<dyn SandboxBackend>, u32, bool) {
     let uid = fs::metadata(dir).unwrap().uid();
-    let binaries = detect_backend(sandbox, &HostPaths::default())
+    if std::env::var_os("ZORVA_TEST_BACKEND").is_some_and(|name| name == "qemu") {
+        sandbox.backend = BackendChoice::Qemu;
+    }
+    let mut monitor = detect_backend(sandbox, &HostPaths::default())
         .await
         .unwrap();
     let mut options = BackendOptions {
@@ -58,20 +65,25 @@ pub async fn test_backend(
         uid_base: sandbox.uid_base,
         slots,
     };
-    let mut jailer = binaries.jailer.clone();
     if uid != 0 || std::env::var_os("ZORVA_TEST_FAKE_JAILER").is_some() {
-        jailer = dir.join("jailer");
-        fs::write(&jailer, FAKE_JAILER).unwrap();
-        fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).unwrap();
-        options.cgroup_root = dir.join("cgroup");
-        options.uid_base = uid;
-        // All slots have the UID of the test, so one slot must be sufficient.
-        options.slots = 1;
-        // A user namespace has only 65536 UIDs for the network helpers.
+        // A user namespace has only 65536 UIDs.
         sandbox.uid_base = 4321;
+        if let Monitor::Firecracker(binaries) = monitor {
+            let jailer = dir.join("jailer");
+            fs::write(&jailer, FAKE_JAILER).unwrap();
+            fs::set_permissions(&jailer, fs::Permissions::from_mode(0o755)).unwrap();
+            monitor = Monitor::Firecracker(FirecrackerBinaries { jailer, ..binaries });
+            options.uid_base = uid;
+            // All slots have the UID of the test, so one slot must be sufficient.
+            options.slots = 1;
+        } else {
+            options.uid_base = sandbox.uid_base;
+        }
+        options.cgroup_root = dir.join("cgroup");
+        fs::create_dir_all(&options.cgroup_root).unwrap();
     }
-    println!("{binaries:?} root={}", uid == 0);
+    println!("{monitor:?} root={}", uid == 0);
     let slots = options.slots;
-    let backend = FirecrackerBackend::new(FirecrackerBinaries { jailer, ..binaries }, options);
+    let backend = monitor.into_backend(options, helper());
     (backend.unwrap(), slots, uid == 0)
 }

@@ -84,6 +84,7 @@ async fn talk(
     let mut reader = BufReader::new(reader);
     let mut request = Some(request);
     write_message(&mut writer, &HostMessage::Hello).await?;
+    // QEMU connects before the guest starts. An old image has no agent for its serial port.
     while let Some(message) = read_message::<GuestMessage, _>(&mut reader).await? {
         let result = match message {
             GuestMessage::Ready { version } => {
@@ -118,5 +119,31 @@ async fn talk(
         }
         return Ok(result);
     }
+    if request.is_some() {
+        return Err(PipelineError::Guest(
+            "it stopped before its agent was ready. If the guest images are older than the service, make new images".to_owned(),
+        ));
+    }
     Err(PipelineError::NoResult)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_old_image_gives_a_clear_error() {
+        let (host, guest) = UnixStream::pair().unwrap();
+        // The guest reads the greeting and stops.
+        let guest = tokio::spawn(async move {
+            let mut guest = BufReader::new(guest);
+            let _ = read_message::<HostMessage, _>(&mut guest).await;
+        });
+        let result = talk(host, HostMessage::Shutdown, &mut false).await;
+        guest.await.unwrap();
+        let Err(error) = result else {
+            panic!("a guest without an agent gives no result");
+        };
+        assert!(error.to_string().contains("make new images"), "{error}");
+    }
 }

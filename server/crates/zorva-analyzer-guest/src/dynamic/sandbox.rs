@@ -131,7 +131,7 @@ fn prepare() -> io::Result<()> {
 }
 
 fn is_removed_device(name: &str) -> bool {
-    name.starts_with("vd") || REMOVED_DEVICES.contains(&name)
+    name.starts_with("vd") || name.starts_with("vport") || REMOVED_DEVICES.contains(&name)
 }
 
 /// Reads the end of the sample from the output of [`run`].
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn raw_disks_and_memory_are_removed_devices() {
-        for name in ["vda", "vdc", "mem", "vsock"] {
+        for name in ["vda", "vdc", "mem", "vsock", "vport3p1"] {
             assert!(is_removed_device(name), "{name}");
         }
         for name in ["null", "tty", "urandom", "pts"] {

@@ -14,7 +14,7 @@ use zorva_analyzer::images::{ImageName, verify_image};
 use zorva_analyzer::sandbox::firecracker::firecracker_config;
 use zorva_analyzer::sandbox::jailer::{JailPaths, jailer_args};
 use zorva_analyzer::sandbox::{
-    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, HostState,
+    BackendOptions, FirecrackerBackend, FirecrackerBinaries, HostPaths, HostState, Monitor,
     NetworkAttachment, PreparedImage, RunOutcome, RunSpec, SandboxBackend as _, SandboxError,
     detect_backend, dynamic_gate, host_state, isolate_cpu_set, remove_stale_runs,
 };
@@ -228,7 +228,8 @@ async fn sandbox_start_rejects_bad_values() {
 async fn sandbox_jail_has_read_only_inputs_and_limits() {
     let fixture = Fixture::new();
     let backend = fixture.backend();
-    let spec = fixture.spec();
+    let mut spec = fixture.spec();
+    spec.scratch_bytes = (1 << 20) - 1000;
     let handle = backend.start(spec.clone()).await.unwrap();
     let root = handle.run_dir().join("root");
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -259,7 +260,8 @@ async fn sandbox_jail_has_read_only_inputs_and_limits() {
     assert!(sample.starts_with(b"#!/bin/sh\n"));
     assert_eq!(
         fs::metadata(root.join("scratch.raw")).unwrap().len(),
-        1 << 20
+        1 << 20,
+        "the guest can write each sector"
     );
 
     let args_file = fixture.path("jailer.args");
@@ -271,6 +273,7 @@ async fn sandbox_jail_has_read_only_inputs_and_limits() {
         format!("--uid\n{uid}\n--gid\n{uid}\n"),
         "--cgroup-version\n2\n".to_owned(),
         "--cgroup\nmemory.swap.max=0\n".to_owned(),
+        "fsize=1048576\n".to_owned(),
         format!("--cgroup\nmemory.max={}\n", (1024_u64 + 256) << 20),
         "--cgroup\ncpuset.cpus=2-3\n".to_owned(),
         "--\n--no-api\n--config-file\nconfig.json\n".to_owned(),
@@ -380,8 +383,8 @@ async fn sandbox_detection_reports_each_problem() {
         ..HostPaths::default()
     };
     let found = detect_backend(&config, &paths).await.unwrap();
-    assert_eq!(found.version, "1.19.0");
-    assert_eq!(found.version_note(), None);
+    assert_eq!((found.name(), found.version()), ("firecracker", "1.19.0"));
+    assert_eq!(found.note(), None);
 
     fixture.script("jailer", "#!/bin/sh\necho Jailer v1.13.1\n");
     let error = detect_backend(&config, &paths).await.unwrap_err();
@@ -400,6 +403,77 @@ async fn sandbox_detection_reports_each_problem() {
         error.contains("no-kvm") && error.contains("missing"),
         "{error}"
     );
+}
+
+/// QEMU with this version and these machine types.
+fn fake_qemu(version: &str, machines: &str) -> String {
+    format!(
+        "#!/bin/sh\ncase $1 in --version) echo 'QEMU emulator version {version} (test)' ;; \
+         -machine) printf 'Supported machines are:\\n{machines}' ;; esac\n"
+    )
+}
+
+#[tokio::test]
+async fn qemu_detection_reports_each_problem() {
+    const MICROVM: &str = "microvm              microvm (i386)\\n";
+    let fixture = Fixture::new();
+    let mut config = sandbox_config("backend = \"qemu\"");
+    config.qemu_path = Some(fixture.path("qemu"));
+    let mut paths = HostPaths {
+        kvm: fixture.path("sample.raw"),
+        ..HostPaths::default()
+    };
+    fixture.script("qemu", &fake_qemu("8.2.2", MICROVM));
+    let found = detect_backend(&config, &paths).await.unwrap();
+    assert_eq!((found.name(), found.version()), ("qemu", "8.2.2"));
+    assert!(found.note().unwrap().contains("Firecracker"));
+
+    paths.kvm = fixture.path("no-kvm");
+    let error = detect_backend(&config, &paths).await.unwrap_err();
+    assert!(error.to_string().contains("no-kvm"), "{error}");
+    paths.kvm = fixture.path("sample.raw");
+    for (script, problem) in [
+        (fake_qemu("8.1.5", MICROVM), "version 8.2 or later"),
+        (fake_qemu("10.1.0", "q35   PC\\n"), "microvm"),
+        ("#!/bin/sh\necho other\n".to_owned(), "did not report"),
+    ] {
+        fixture.script("qemu", &script);
+        let error = detect_backend(&config, &paths).await.unwrap_err();
+        assert!(error.to_string().contains(problem), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_firecracker_does_not_select_qemu() {
+    let fixture = Fixture::new();
+    fixture.script("qemu", &fake_qemu("10.1.0", "microvm   microvm\\n"));
+    let mut config = sandbox_config("");
+    config.qemu_path = Some(fixture.path("qemu"));
+    config.firecracker_path = Some(fixture.path("firecracker"));
+    config.jailer_path = Some(fixture.path("missing"));
+    let paths = HostPaths {
+        kvm: fixture.path("sample.raw"),
+        ..HostPaths::default()
+    };
+    let error = detect_backend(&config, &paths).await.unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+
+    // Without a Firecracker program, `auto` uses QEMU. A computer of a developer can have one.
+    if Command::new("firecracker")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        config.firecracker_path = None;
+        let found = detect_backend(&config, &paths).await.unwrap();
+        assert_eq!(found.name(), "qemu");
+        config.qemu_path = Some(fixture.path("missing"));
+        let error = detect_backend(&config, &paths).await.unwrap_err();
+        assert!(
+            error.to_string().contains("firecracker is not installed"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -575,7 +649,10 @@ async fn firecracker_boots_static_image() {
     let binaries = detect_backend(&sandbox_config(""), &HostPaths::default())
         .await
         .unwrap();
-    println!("{binaries:?} {:?} root={is_root}", binaries.version_note());
+    println!("{binaries:?} {:?} root={is_root}", binaries.note());
+    let Monitor::Firecracker(binaries) = binaries else {
+        panic!("this test needs Firecracker");
+    };
     let binaries = FirecrackerBinaries {
         jailer: if is_root {
             binaries.jailer

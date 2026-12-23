@@ -298,6 +298,21 @@ jobs:
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E unshare --net --mount"
           cargo test --locked -p zorva-analyzer --test network_helper --test kvm_dynamic -- --ignored --nocapture --test-threads=1
 
+      - name: Analyze the same samples with QEMU
+        working-directory: server
+        run: |
+          # The package index of the runner image can name versions that do not exist any more.
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86
+          qemu-system-x86_64 --version
+          export ZORVA_TEST_BACKEND=qemu
+          export ZORVA_TEST_ANALYZER_IMAGE="$RUNNER_TEMP/image"
+          export ZORVA_TEST_IMAGE_KEY="$RUNNER_TEMP/image.pub"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+          cargo test --locked -p zorva-analyzer --test kvm_static -- --ignored --nocapture --test-threads=1
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E unshare --net --mount"
+          cargo test --locked -p zorva-analyzer --test kvm_dynamic -- --ignored --nocapture --test-threads=1
+
       - name: Analyze samples with the restrictions of the systemd unit
         working-directory: server
         run: |
@@ -317,10 +332,14 @@ jobs:
             'Environment=ZORVA_TEST_ANALYZER_IMAGE=/opt/zorva-image' \
             'Environment=ZORVA_TEST_IMAGE_KEY=/opt/zorva-image.pub' \
             | sudo tee /etc/systemd/system/zorva-analyzer.service.d/test.conf
-          sudo systemctl daemon-reload
           result=0
-          sudo systemctl start zorva-analyzer || result=$?
-          sudo journalctl -u zorva-analyzer --no-pager -o cat | tail -n 200
+          for backend in firecracker qemu; do
+            printf '%s\n' '[Service]' "Environment=ZORVA_TEST_BACKEND=$backend" \
+              | sudo tee /etc/systemd/system/zorva-analyzer.service.d/backend.conf
+            sudo systemctl daemon-reload
+            sudo systemctl start zorva-analyzer || result=$?
+          done
+          sudo journalctl -u zorva-analyzer --no-pager -o cat | tail -n 400
           exit "$result"
 
       - name: Block a file on a second device after an analysis

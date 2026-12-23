@@ -18,7 +18,7 @@ use crate::identity::Identity;
 use crate::images::{ImageName, ImageStore};
 use crate::pipeline::{DynamicSettings, PipelineParts, StaticPipeline, stopped};
 use crate::sandbox::{
-    BackendOptions, FirecrackerBackend, HostPaths, detect_backend, dynamic_gate, host_state,
+    BackendOptions, HostPaths, SandboxBackend, detect_backend, dynamic_gate, host_state,
     isolate_cpu_set, remove_stale_runs,
 };
 use crate::signatures::{SignatureTools, Signatures};
@@ -117,7 +117,7 @@ pub async fn serve(
         identity,
         images: ready.images,
         signatures,
-        backend: Arc::new(ready.backend),
+        backend: ready.backend,
         dynamic: DynamicSettings {
             gate: Arc::new({
                 let (sandbox, paths) = (config.sandbox.clone(), paths.clone());
@@ -134,10 +134,11 @@ pub async fn serve(
     let sandbox = config.sandbox.clone();
     let capacity = sandbox.max_parallel_runs;
     let models = ai_models(config.ai.as_ref());
-    let version = ready.version;
+    let (monitor, version) = (ready.monitor, ready.version);
     tracing::info!(
         image = ready.image_version,
-        firecracker = version,
+        backend = monitor,
+        version,
         capacity,
         "the service is ready"
     );
@@ -149,7 +150,7 @@ pub async fn serve(
             AnalysisServiceStatus {
                 dynamic_runs_enabled: has_dynamic_image && dynamic_gate(&sandbox, &host).is_ok(),
                 ai_models: models.clone(),
-                ..static_status("firecracker", &version, &host)
+                ..static_status(monitor, &version, &host)
             }
         }),
         capacity,
@@ -181,7 +182,8 @@ struct Ready {
     images: ImageStore,
     image_version: String,
     has_dynamic_image: bool,
-    backend: FirecrackerBackend,
+    backend: Arc<dyn SandboxBackend>,
+    monitor: &'static str,
     version: String,
 }
 
@@ -224,20 +226,18 @@ async fn prepare(
             false
         }
     };
-    let binaries = detect_backend(&config.sandbox, paths).await?;
-    if let Some(note) = binaries.version_note() {
+    let monitor = detect_backend(&config.sandbox, paths).await?;
+    if let Some(note) = monitor.note() {
         tracing::warn!("{note}");
     }
-    let version = binaries.version.clone();
-    let backend = FirecrackerBackend::new(
-        binaries,
-        BackendOptions {
-            jail_base: config.server.state_dir.join(JAIL_DIR),
-            cgroup_root: paths.cgroup_root.clone(),
-            uid_base: config.sandbox.uid_base,
-            slots: config.sandbox.max_parallel_runs,
-        },
-    )?;
+    let (name, version) = (monitor.name(), monitor.version().to_owned());
+    let options = BackendOptions {
+        jail_base: config.server.state_dir.join(JAIL_DIR),
+        cgroup_root: paths.cgroup_root.clone(),
+        uid_base: config.sandbox.uid_base,
+        slots: config.sandbox.max_parallel_runs,
+    };
+    let backend = monitor.into_backend(options, std::env::current_exe()?)?;
     if signatures.is_stale() {
         update_signatures(signatures).await;
     }
@@ -251,6 +251,7 @@ async fn prepare(
         image_version: image.version,
         has_dynamic_image,
         backend,
+        monitor: name,
         version,
     })
 }

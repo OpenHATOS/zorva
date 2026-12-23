@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
-use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
 
 use crate::dynamic::results::DynamicRunResult;
 use crate::init::SIGNATURES_DIR;
+use crate::port;
 use crate::protocol::{
-    AGENT_PORT, DynamicRequest, GuestMessage, HostMessage, ProtocolError, RunRequest, Stage,
-    read_message, write_message,
+    DynamicRequest, GuestMessage, HostMessage, ProtocolError, RunRequest, Stage, read_message,
+    write_message,
 };
 use crate::results::StaticRunResult;
 use crate::tools::{SystemRunner, analyze_sample};
@@ -160,14 +160,18 @@ where
     outcome
 }
 
-/// Connects to the host over vsock and serves one session.
+/// Connects to the host and serves one session.
 ///
 /// # Errors
 ///
 /// Returns [`AgentError`] when the connection, the protocol or the analysis
 /// fails.
 pub async fn run(analyzer: impl Analyzer) -> Result<(), AgentError> {
-    serve(connect().await?, analyzer).await
+    serve(
+        port::connect().await.map_err(ProtocolError::from)?,
+        analyzer,
+    )
+    .await
 }
 
 /// Tells the host that the guest failed before the agent started.
@@ -176,13 +180,9 @@ pub async fn run(analyzer: impl Analyzer) -> Result<(), AgentError> {
 ///
 /// Returns [`AgentError`] when the host does not accept the message.
 pub async fn report_failure(message: String) -> Result<(), AgentError> {
-    let mut stream = connect().await?;
+    let mut stream = port::connect().await.map_err(ProtocolError::from)?;
     write_message(&mut stream, &GuestMessage::Error { message }).await?;
     Ok(())
-}
-
-async fn connect() -> Result<VsockStream, ProtocolError> {
-    Ok(VsockStream::connect(VsockAddr::new(VMADDR_CID_HOST, AGENT_PORT)).await?)
 }
 
 async fn session<S, A>(stream: &mut BufReader<S>, mut analyzer: A) -> Result<(), AgentError>

@@ -20,7 +20,7 @@ use uuid::Uuid;
 use vm::{env, helper, test_backend};
 use zorva_analyzer::images::{ImageName, verify_image};
 use zorva_analyzer::network::{NetworkResult, RunNetwork};
-use zorva_analyzer::sandbox::{FirecrackerBackend, RunSpec, SandboxBackend as _};
+use zorva_analyzer::sandbox::{RunSpec, SandboxBackend};
 use zorva_analyzer_guest::dynamic::results::{
     DynamicRunResult, PersistenceKind, SampleExit, SampleKind, Tracer,
 };
@@ -30,7 +30,7 @@ use zorva_analyzer_guest::protocol::{
 use zorva_core::deep_scan::NetworkProfile;
 
 struct Host {
-    backend: FirecrackerBackend,
+    backend: std::sync::Arc<dyn SandboxBackend>,
     image: zorva_analyzer::sandbox::PreparedImage,
     dir: PathBuf,
 }
@@ -105,7 +105,7 @@ impl Host {
         };
         let started = Instant::now();
         let mut handle = self.backend.start(spec).await.unwrap();
-        let console = handle.run_dir().join("serial.log");
+        let logs = ["serial.log", "monitor.log"].map(|name| handle.run_dir().join(name));
         let request = DynamicRequest {
             job_id: "test".to_owned(),
             sample_size: size,
@@ -135,7 +135,8 @@ impl Host {
         let result = tokio::time::timeout(limit, session)
             .await
             .unwrap_or_else(|_| Err("time limit of the host".to_owned()));
-        let console = fs::read_to_string(console).unwrap_or_default();
+        let console = logs.map(|log| fs::read_to_string(log).unwrap_or_default());
+        let console = console.concat();
         self.backend.destroy(handle).await;
         let result = result.unwrap_or_else(|error| panic!("{error}\n{console}"));
         println!("after {:?}: {result:#?}", started.elapsed());

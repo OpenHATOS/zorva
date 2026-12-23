@@ -45,7 +45,7 @@ ends, the service deletes the VM and all its files.
 |---|---|
 | Computer | Linux on x86_64 with access to `/dev/kvm` |
 | Control groups | Version 2, mounted at `/sys/fs/cgroup` |
-| Firecracker | `firecracker` and `jailer` with the same version. The guest images are made for version 1.19.0 |
+| VM monitor | `firecracker` and `jailer` with the same version. The guest images are made for version 1.19.0. As an alternative, [use QEMU](#use-qemu) |
 | Programs | `freshclam` from ClamAV, `mkfs.ext4` from e2fsprogs, `ip` from iproute2, and `unshare` from util-linux |
 | Memory | 2 GiB (the value of `vm_memory_mib`) for each parallel run, and 1 GiB for the host |
 | Disk | 15 GiB for images and signatures, and 6 GiB for each parallel run |
@@ -54,6 +54,40 @@ Install `firecracker` and `jailer` from the
 [Firecracker releases](https://github.com/firecracker-microvm/firecracker/releases).
 Check the SHA-256 of the archive before you install it. Keep `firecracker` in
 the name of the program file.
+
+### Use QEMU
+
+If you cannot install Firecracker, the service can run the VMs with QEMU. Install
+`qemu-system-x86_64` version 8.2 or later from your distribution. In Debian and
+Ubuntu, the package is `qemu-system-x86`. In Fedora, it is `qemu-system-x86-core`.
+The program must have the machine type `microvm`. To see it, use
+`qemu-system-x86_64 -machine help`.
+
+The service selects the VM monitor when it starts:
+
+| `sandbox.backend` | VM monitor |
+|---|---|
+| `auto` | Firecracker. If there is no program `firecracker`, then QEMU. |
+| `firecracker` | Only Firecracker. |
+| `qemu` | Only QEMU. |
+
+If the installation of Firecracker has an error, `auto` does not change to QEMU.
+The service then runs no jobs, and the [status](#see-the-status) has the reason.
+
+The two VM monitors use the same guest images and give the same verdicts. They
+have these differences:
+
+| Item | Firecracker | QEMU |
+|---|---|---|
+| Code that a sample can attack | Small. Its only purpose is such VMs. | Larger. The service uses only the disks, the network, a serial console and a serial port. |
+| Protection of the host | `jailer` | An empty root directory, a user ID for each run, a control group, and a filter for system calls |
+| Connection to the guest agent | vsock | Virtio serial port |
+| Updates | You install new versions yourself | Your distribution gives security updates |
+
+Use Firecracker if you can. If you use QEMU, install its security updates
+immediately. The two VM monitors need `/dev/kvm`. The service does not use QEMU
+without KVM, because the QEMU project does not see that mode as a protection
+against malware.
 
 ## Install the service
 
@@ -78,8 +112,8 @@ code.
 3. Make the directory `/etc/zorva-analyzer`.
 4. Write the configuration file `/etc/zorva-analyzer/config.toml`.
 
-The unit runs the service as root. The `jailer` program needs root to give
-each VM its own user ID, root directory and control group. The VM monitor
+The unit runs the service as root. The service and the `jailer` program need
+root to give each VM its own user ID, root directory and control group. The VM monitor
 itself runs without root.
 
 ## Configure the service
@@ -102,7 +136,7 @@ The service refuses a configuration file with an unknown key.
 | `server.url` | Address of the Zorva server. It must use HTTPS, except for a server on the same host. | Required |
 | `server.ca_file` | CA certificate in PEM format for the server and the object store. | System certificates |
 | `server.state_dir` | Directory for keys, images, signatures and runs. | `/var/lib/zorva-analyzer` |
-| `sandbox.backend` | `auto` or `firecracker`. | `auto` |
+| `sandbox.backend` | `auto`, `firecracker` or `qemu`. Refer to [Use QEMU](#use-qemu). | `auto` |
 | `sandbox.max_parallel_runs` | Number of VMs that run at the same time. | `2` |
 | `sandbox.vm_memory_mib` | Memory of each VM in MiB. | `2048` |
 | `sandbox.vm_vcpus` | Number of virtual CPUs of each VM. | `2` |
@@ -110,7 +144,7 @@ The service refuses a configuration file with an unknown key.
 | `sandbox.cpus` | Host CPUs for the VMs, for example `36-39`. | All CPUs |
 | `sandbox.accept_smt_risk` | `true` starts samples also on a host that does not isolate the CPUs of the VMs. Refer to [Isolate the CPUs](#isolate-the-cpus). | `false` |
 | `sandbox.uid_base` | First user ID and group ID for the VMs and their network programs. Each parallel run uses two IDs. No other user can have these IDs. | `90000` |
-| `sandbox.firecracker_path`, `sandbox.jailer_path` | Paths of the programs. | Search in `PATH` |
+| `sandbox.firecracker_path`, `sandbox.jailer_path`, `sandbox.qemu_path` | Paths of the programs. | Search in `PATH` |
 | `images.dir` | Directory of the guest images. | `images` in the state directory |
 | `images.public_key_file` | Public key of the person who signed the images. | Required |
 | `images.release_tag` | Release from which the service downloads the images. | No download |
@@ -430,6 +464,8 @@ journalctl -u zorva-analyzer
 | `there is no ClamAV database` | Make sure that the host can connect to `database.clamav.net`. Then restart the service. |
 | `cannot open /dev/kvm` | Turn on virtualization in the firmware, and load the KVM module. |
 | `must have the same version` | Install `firecracker` and `jailer` from the same release. |
+| `firecracker is not installed` | Install Firecracker, or [use QEMU](#use-qemu). |
+| `make new images` | The guest agent did not start. [Make the guest images](#make-the-guest-images) again. |
 | `the state directory path is too long` | Use a shorter `server.state_dir`. |
 | `another process uses the state directory` | Stop the other `zorva-analyzer run` process. Only one service can use a state directory. |
 | `Read-only file system` for your own `server.state_dir` | The systemd unit permits write access only to `/var/lib/zorva-analyzer`. Enter `sudo systemctl edit zorva-analyzer`, and add the lines `[Service]` and `ReadWritePaths=/your/directory`. |

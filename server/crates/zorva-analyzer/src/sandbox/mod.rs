@@ -7,6 +7,9 @@
 pub mod firecracker;
 pub mod host;
 pub mod jailer;
+pub mod qemu;
+mod shared;
+pub mod start_helper;
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -24,11 +27,13 @@ use zorva_core::deep_scan::Sha256Hex;
 use crate::images::VerifiedImage;
 use jailer::SlotGuard;
 
-pub use firecracker::{BackendOptions, FirecrackerBackend, remove_stale_runs};
+pub use firecracker::FirecrackerBackend;
 pub use host::{
-    FirecrackerBinaries, HostPaths, HostState, detect_backend, dynamic_gate, host_state,
+    FirecrackerBinaries, HostPaths, HostState, Monitor, detect_backend, dynamic_gate, host_state,
     isolate_cpu_set,
 };
+pub use qemu::{QemuBackend, QemuBinary};
+pub use shared::{BackendOptions, remove_stale_runs};
 
 /// File in the run directory with the error output of the VM monitor.
 pub const MONITOR_LOG: &str = "monitor.log";

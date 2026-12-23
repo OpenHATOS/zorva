@@ -18,6 +18,10 @@ use crate::results::StaticRunResult;
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Vsock port on which the host listens for the guest agent.
 pub const AGENT_PORT: u32 = 5000;
+/// Name of the virtio serial port to the host. Only QEMU uses it.
+pub const AGENT_PORT_NAME: &str = "org.openhatos.zorva.agent";
+/// Kernel argument that selects the serial port and not vsock.
+pub const SERIAL_AGENT_ARGUMENT: &str = "zorva.agent=serial";
 
 /// Protocol error.
 #[derive(Debug, Error)]
