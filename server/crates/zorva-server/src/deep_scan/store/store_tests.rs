@@ -48,6 +48,7 @@ scenarios!(
     a_request_sample_needs_the_tenant_and_a_waiting_submission,
     a_device_can_start_its_own_upload_again,
     another_tenant_does_not_get_the_verdict_or_the_job,
+    only_the_tenant_of_a_submission_can_confirm_the_upload,
     the_verdict_of_a_script_names_its_downloads,
     downloads_from_a_simulated_network_are_not_shown,
     entry_50001_is_refused,
@@ -122,9 +123,22 @@ impl Env {
         .unwrap()
     }
 
-    async fn uploaded(&self, submission_id: Uuid, device: DeviceId) -> Result<Uuid, ApiError> {
+    async fn uploaded(
+        &self,
+        tenant: Uuid,
+        submission_id: Uuid,
+        device: DeviceId,
+    ) -> Result<Uuid, ApiError> {
         let submitter = Submitter::Device(device);
-        mark_uploaded(&self.store, submission_id, &submitter, None, self.now).await
+        mark_uploaded(
+            &self.store,
+            tenant,
+            submission_id,
+            &submitter,
+            None,
+            self.now,
+        )
+        .await
     }
 
     /// Submits a hash, runs the analysis and stores a report with the verdict.
@@ -146,7 +160,7 @@ impl Env {
         else {
             panic!("expected an upload");
         };
-        let job_id = self.uploaded(submission_id, device).await.unwrap();
+        let job_id = self.uploaded(tenant, submission_id, device).await.unwrap();
         let job = lease_job(&self.store, self.service, self.now)
             .await
             .unwrap()
@@ -439,7 +453,7 @@ async fn a_submission_without_encrypted_object_is_pending_admin(env: Env) {
     assert_eq!(waiting[0].path.as_deref(), Some("/home/sam/tool.bin"));
     // There is no object, so an analysis cannot start.
     assert!(matches!(
-        env.uploaded(submission_id, device).await,
+        env.uploaded(tenant, submission_id, device).await,
         Err(ApiError::Conflict(_))
     ));
 
@@ -463,7 +477,7 @@ async fn a_submission_without_encrypted_object_is_pending_admin(env: Env) {
     else {
         panic!("expected an upload");
     };
-    env.uploaded(upload, device).await.unwrap();
+    env.uploaded(tenant, upload, device).await.unwrap();
     let uploaded = list_approvals(&env.store, tenant, Approval::Uploaded, 10)
         .await
         .unwrap();
@@ -481,6 +495,10 @@ async fn a_request_sample_needs_the_tenant_and_a_waiting_submission(env: Env) {
     };
     assert!(matches!(
         request_sample(&env.store, two, submission_id, "admin@example.org").await,
+        Err(ApiError::Forbidden(_))
+    ));
+    assert!(matches!(
+        request_sample(&env.store, two, Uuid::new_v4(), "admin@example.org").await,
         Err(ApiError::NotFound(_))
     ));
     assert_eq!(
@@ -499,7 +517,7 @@ async fn a_request_sample_needs_the_tenant_and_a_waiting_submission(env: Env) {
         Err(ApiError::Conflict(_))
     ));
     // A known hash needs no approval.
-    env.uploaded(submission_id, device).await.unwrap();
+    env.uploaded(one, submission_id, device).await.unwrap();
     assert!(matches!(
         env.begin(one, DeviceId::new(), &hash_only(&hash(2))).await,
         BeginOutcome::Pending { .. }
@@ -528,11 +546,11 @@ async fn a_device_can_start_its_own_upload_again(env: Env) {
     // Only the submission with the open upload starts the analysis.
     for (submission, from) in [(old, device), (waiting, other)] {
         assert!(matches!(
-            env.uploaded(submission, from).await,
+            env.uploaded(tenant, submission, from).await,
             Err(ApiError::Conflict(_))
         ));
     }
-    env.uploaded(new, device).await.unwrap();
+    env.uploaded(tenant, new, device).await.unwrap();
 }
 
 async fn another_tenant_does_not_get_the_verdict_or_the_job(env: Env) {
@@ -544,9 +562,39 @@ async fn another_tenant_does_not_get_the_verdict_or_the_job(env: Env) {
         env.begin(two, DeviceId::new(), &hash_only(&hash(1))).await,
         BeginOutcome::PendingAdmin { .. }
     ));
-    // Its own upload gives its own job (RFC-0010-R37).
-    let own = env.analysed(two, &hash(1), Verdict::Malicious).await;
+    // Its own upload gives its own job (RFC-0010-R37). Until the end of that job, the answers do
+    // not tell that the server knows the file.
+    let device = DeviceId::new();
+    let BeginOutcome::NeedsUpload { submission_id } =
+        env.begin(two, device, &request(&hash(1))).await
+    else {
+        panic!("expected an upload");
+    };
+    let own = env.uploaded(two, submission_id, device).await.unwrap();
     assert_ne!(own, job_id);
+    assert!(matches!(
+        env.begin(two, DeviceId::new(), &request(&hash(1))).await,
+        BeginOutcome::Pending { .. }
+    ));
+    assert_eq!(env.verdict(two, &hash(1)).await, None);
+    assert_eq!(env.document(two).await, (0, Vec::new()));
+}
+
+async fn only_the_tenant_of_a_submission_can_confirm_the_upload(env: Env) {
+    let (one, two) = (env.tenant().await, env.tenant().await);
+    // The device moves to another tenant during the upload.
+    let device = DeviceId::new();
+    let BeginOutcome::NeedsUpload { submission_id } =
+        env.begin(one, device, &request(&hash(1))).await
+    else {
+        panic!("expected an upload");
+    };
+    assert!(matches!(
+        env.uploaded(two, submission_id, device).await,
+        Err(ApiError::Forbidden(_))
+    ));
+    assert_eq!(list_jobs(&env.store, one, 10).await.unwrap(), Vec::new());
+    env.uploaded(one, submission_id, device).await.unwrap();
 }
 
 async fn entry_50001_is_refused(env: Env) {

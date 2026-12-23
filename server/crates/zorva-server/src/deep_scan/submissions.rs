@@ -383,6 +383,7 @@ pub(crate) async fn uploaded_from_device(
     require_device_tls_identity(&state.store, uploaded.device_id, peer).await?;
     let job_id = store::mark_uploaded(
         &state.store,
+        device_tenant(&state, uploaded.device_id).await?,
         submission_id,
         &Submitter::Device(uploaded.device_id),
         None,
@@ -515,11 +516,13 @@ pub(crate) async fn submit_from_admin(
 pub(crate) async fn uploaded_from_admin(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSessionInfo>,
+    Extension(tenant): Extension<TenantContext>,
     Path(id): Path<String>,
 ) -> Result<Json<UploadedResponse>, ApiError> {
     let submission_id = parse_id(&id, "submission id")?;
     let job_id = store::mark_uploaded(
         &state.store,
+        tenant.tenant_id,
         submission_id,
         &Submitter::Admin(session.user.email.clone()),
         None,
@@ -530,7 +533,7 @@ pub(crate) async fn uploaded_from_admin(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use axum::response::Response;
@@ -546,7 +549,7 @@ mod tests {
     use crate::tests::{create_test_admin_session, enroll_test_peer, post_json_with_peer};
     use crate::{ApiDoc, build_router};
 
-    fn config() -> DeepScanConfig {
+    pub(crate) fn config() -> DeepScanConfig {
         DeepScanConfig {
             target: S3Target {
                 endpoint: "http://127.0.0.1:39000".into(),
@@ -970,9 +973,16 @@ mod tests {
         .unwrap() else {
             panic!("expected an upload request");
         };
-        let job = store::mark_uploaded(&state.store, submission_id, &admin, None, now)
-            .await
-            .unwrap();
+        let job = store::mark_uploaded(
+            &state.store,
+            DEFAULT_TENANT,
+            submission_id,
+            &admin,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
         store::lease_job(&state.store, service, now)
             .await
             .unwrap()

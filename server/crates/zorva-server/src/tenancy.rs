@@ -4,6 +4,7 @@
 //! without requiring multi-tenant configuration. When multiple tenants exist, every administrator
 //! session, device identity, store query, and background worker is strictly scoped to its tenant.
 
+use crate::deep_scan::store::{Record, tenant_of};
 use crate::{ApiError, AppState, DeviceStore, admin_auth, parse_device_id};
 use axum::{
     Extension, Json,
@@ -532,6 +533,13 @@ pub(crate) async fn enforce_path_tenant_boundary(
                 }
             }
         }
+        ("admin", Some("deep-scan"), Some(kind)) => {
+            if let Some(owner) = deep_scan_record_tenant(store, kind, raw_segments.get(5)).await?
+                && owner != tenant_id
+            {
+                return Err(cross_tenant_forbidden());
+            }
+        }
         ("protection", Some("webhook-dead-letters"), Some(raw_delivery)) => {
             if let Ok(delivery_id) = Uuid::parse_str(raw_delivery)
                 && let Some(owner) = resolve_webhook_delivery_tenant(store, delivery_id).await?
@@ -543,6 +551,30 @@ pub(crate) async fn enforce_path_tenant_boundary(
         _ => {}
     }
     Ok(())
+}
+
+/// Returns the tenant of the job or the submission in a deep scan path.
+///
+/// Paths with a hash are different. They give `404`, because `403` would tell that another tenant
+/// has the file (RFC-0010-R37).
+async fn deep_scan_record_tenant(
+    store: &DeviceStore,
+    kind: &str,
+    raw_id: Option<&&str>,
+) -> Result<Option<Uuid>, ApiError> {
+    let record = match kind {
+        "jobs" => Record::Job,
+        "submissions" => Record::Submission,
+        _ => return Ok(None),
+    };
+    let Some(raw_id) = raw_id else {
+        return Ok(None);
+    };
+    match Uuid::parse_str(&decode_uri_segment(raw_id)?) {
+        Ok(id) => tenant_of(store, record(id)).await,
+        // The route refuses the ID.
+        Err(_) => Ok(None),
+    }
 }
 
 /// Returns a standard RFC 9457 `403 Forbidden` error for cross-tenant access attempts (RFC-0008-R3).

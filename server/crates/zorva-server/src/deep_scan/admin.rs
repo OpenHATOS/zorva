@@ -138,6 +138,7 @@ pub(crate) async fn list_jobs(
     responses((status = 200, description = "Job detail", body = JobDetailSchema),
               (status = 400, description = "Invalid job UUID"),
               (status = 401, description = "Missing administrator session"),
+              (status = 403, description = "The job belongs to another tenant"),
               (status = 404, description = "Job not found"),
               (status = 500, description = "Store failure")))]
 pub(crate) async fn get_job(
@@ -219,9 +220,16 @@ mod tests {
         else {
             panic!("expected an upload request");
         };
-        store::mark_uploaded(&state.store, submission_id, &admin, None, at)
-            .await
-            .unwrap()
+        store::mark_uploaded(
+            &state.store,
+            DEFAULT_TENANT,
+            submission_id,
+            &admin,
+            None,
+            at,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]

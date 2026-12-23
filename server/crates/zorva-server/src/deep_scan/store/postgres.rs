@@ -13,12 +13,13 @@ use zorva_core::deep_scan::{
 };
 
 use super::{
-    BeginOutcome, Decision, JobDetail, JobState, JobSummary, SampleRef, SampleState, StoredReport,
-    SubmissionInfo, Submitter, UploadState, conflict_deleted, conflict_not_leased,
+    BeginOutcome, Decision, JobDetail, JobState, JobSummary, Record, SampleRef, SampleState,
+    StoredReport, SubmissionInfo, Submitter, UploadState, conflict_deleted, conflict_not_leased,
     conflict_other_upload, decide_submission, lists, profile_for, rejected_report, unknown_report,
     upload_expiry,
 };
 use crate::ApiError;
+use crate::tenancy::cross_tenant_forbidden;
 
 pub(super) fn db(error: &sqlx::Error) -> ApiError {
     tracing::error!(%error, "deep scan database error");
@@ -270,8 +271,25 @@ pub(super) async fn begin_submission(
     Ok(decision.outcome(submission_id, needs_admin))
 }
 
+/// Returns the tenant of a record.
+pub(super) async fn tenant_of(pool: &PgPool, record: Record) -> Result<Option<Uuid>, ApiError> {
+    let (query, id) = match record {
+        Record::Job(id) => ("SELECT tenant_id FROM analysis_jobs WHERE job_id = $1", id),
+        Record::Submission(id) => (
+            "SELECT tenant_id FROM analysis_submissions WHERE submission_id = $1",
+            id,
+        ),
+    };
+    sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| db(&e))
+}
+
 pub(super) async fn mark_uploaded(
     pool: &PgPool,
+    tenant: Uuid,
     submission_id: Uuid,
     submitter: &Submitter,
     network_profile: Option<NetworkProfile>,
@@ -286,6 +304,9 @@ pub(super) async fn mark_uploaded(
     .await
     .map_err(|e| db(&e))?
     .ok_or_else(|| ApiError::NotFound(format!("submission {submission_id} not found")))?;
+    if row.try_get::<Uuid, _>("tenant_id").map_err(|e| db(&e))? != tenant {
+        return Err(cross_tenant_forbidden());
+    }
     let device_id: Option<Uuid> = row.try_get("device_id").map_err(|e| db(&e))?;
     let admin_email: Option<String> = row.try_get("admin_email").map_err(|e| db(&e))?;
     if (device_id, admin_email.as_deref()) != identity(submitter) {
@@ -293,7 +314,6 @@ pub(super) async fn mark_uploaded(
             "the submission belongs to another identity".to_owned(),
         ));
     }
-    let tenant: Uuid = row.try_get("tenant_id").map_err(|e| db(&e))?;
     let sha256: String = row.try_get("sha256").map_err(|e| db(&e))?;
     let source: SubmissionSource = parse(&row.try_get::<String, _>("source").map_err(|e| db(&e))?)?;
 
@@ -813,7 +833,7 @@ mod tests {
                 .unwrap(),
             BeginOutcome::Pending { .. }
         ));
-        let job_id = mark_uploaded(&pool, submission_id, &admin, None, now)
+        let job_id = mark_uploaded(&pool, TENANT, submission_id, &admin, None, now)
             .await
             .unwrap();
 
@@ -876,7 +896,7 @@ mod tests {
             else {
                 panic!("expected an upload request");
             };
-            let job_id = mark_uploaded(&pool, submission_id, &admin, None, now)
+            let job_id = mark_uploaded(&pool, TENANT, submission_id, &admin, None, now)
                 .await
                 .unwrap();
             lease_job(&pool, service, now).await.unwrap().unwrap();
@@ -886,7 +906,7 @@ mod tests {
             assert_eq!(rejected.sha256, sha256);
             // The object is gone, so the old submission cannot start a job.
             assert!(matches!(
-                mark_uploaded(&pool, submission_id, &admin, None, now).await,
+                mark_uploaded(&pool, TENANT, submission_id, &admin, None, now).await,
                 Err(ApiError::Conflict(_))
             ));
             let detail = get_job(&pool, TENANT, job_id).await.unwrap().unwrap();

@@ -147,8 +147,8 @@ pub(crate) async fn list_submissions(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError::NotFound`] when the tenant has no such submission and
-/// [`ApiError::Conflict`] when the submission does not wait for a sample, or the agent of the
+/// Returns [`ApiError::NotFound`] for an unknown submission, [`ApiError::Forbidden`] for a
+/// submission of another tenant, and [`ApiError::Conflict`] when the submission does not wait for a sample, or the agent of the
 /// device cannot send samples.
 #[utoipa::path(post, path = "/api/v1/admin/deep-scan/requests", security(("admin_session" = [])),
     params(("x-csrf-token" = String, Header, description = "Session CSRF token")),
@@ -157,7 +157,7 @@ pub(crate) async fn list_submissions(
               (status = 200, description = "The command was in the queue already", body = SampleRequestedSchema),
               (status = 400, description = "Invalid request body"),
               (status = 401, description = "Missing administrator session"),
-              (status = 403, description = "Insufficient role or invalid CSRF token"),
+              (status = 403, description = "Insufficient role, invalid CSRF token, or a submission of another tenant"),
               (status = 404, description = "Submission not found"),
               (status = 409, description = "The submission does not wait for a sample, or the agent cannot send samples"),
               (status = 500, description = "Store failure")))]

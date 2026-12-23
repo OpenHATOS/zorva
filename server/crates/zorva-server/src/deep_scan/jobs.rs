@@ -546,9 +546,16 @@ mod tests {
         else {
             panic!("expected an upload request");
         };
-        store::mark_uploaded(&state.store, submission_id, &admin, None, now)
-            .await
-            .unwrap()
+        store::mark_uploaded(
+            &state.store,
+            DEFAULT_TENANT,
+            submission_id,
+            &admin,
+            None,
+            now,
+        )
+        .await
+        .unwrap()
     }
 
     async fn call(

@@ -9,6 +9,8 @@ use zorva_core::deep_scan::{Sha256Hex, SubmissionSource};
 use zorva_core::{CommandLifecycle, DeviceId, SignedRemoteCommand};
 
 use super::postgres::{db, parse, sha, text, to_u64};
+use super::{Record, tenant_of};
+use crate::tenancy::cross_tenant_forbidden;
 use crate::{ApiError, DeviceStore};
 
 /// State of a submission that needs an administrator.
@@ -137,8 +139,9 @@ pub(crate) async fn list_approvals(
 ///
 /// # Errors
 ///
-/// Returns [`ApiError::NotFound`] when the tenant has no such submission and
-/// [`ApiError::Conflict`] when the server does not need the sample.
+/// Returns [`ApiError::NotFound`] for an unknown submission, [`ApiError::Forbidden`] for a
+/// submission of another tenant, and [`ApiError::Conflict`] when the server does not need the
+/// sample.
 pub(crate) async fn approval_of(
     store: &DeviceStore,
     tenant: Uuid,
@@ -170,7 +173,10 @@ pub(crate) async fn approval_of(
             .approval_of(tenant, submission_id),
     };
     match found {
-        None => Err(not_found(submission_id)),
+        None => match tenant_of(store, Record::Submission(submission_id)).await? {
+            Some(_) => Err(cross_tenant_forbidden()),
+            None => Err(not_found(submission_id)),
+        },
         Some((Some(device), sha256, Some(Approval::Pending | Approval::Requested))) => {
             Ok((DeviceId::from_uuid(device), sha(&sha256)?))
         }
