@@ -459,12 +459,10 @@ async fn a_wrong_firecracker_does_not_select_qemu() {
     assert!(error.to_string().contains("missing"), "{error}");
 
     // Without a Firecracker program, `auto` uses QEMU. A computer of a developer can have one.
-    if Command::new("firecracker")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    let missing = |name| Command::new(name).arg("--version").output().is_err();
+    if missing("firecracker") && missing("jailer") {
         config.firecracker_path = None;
+        config.jailer_path = None;
         let found = detect_backend(&config, &paths).await.unwrap();
         assert_eq!(found.name(), "qemu");
         config.qemu_path = Some(fixture.path("missing"));
