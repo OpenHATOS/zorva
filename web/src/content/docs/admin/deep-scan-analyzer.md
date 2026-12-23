@@ -67,11 +67,14 @@ The service selects the VM monitor when it starts:
 
 | `sandbox.backend` | VM monitor |
 |---|---|
-| `auto` | Firecracker. If there is no program `firecracker`, then QEMU. |
+| `auto` | Firecracker. If there is no program `firecracker` or `jailer`, then QEMU. |
 | `firecracker` | Only Firecracker. |
 | `qemu` | Only QEMU. |
 
 If the installation of Firecracker has an error, `auto` does not change to QEMU.
+This includes an installation with only one of the two programs. The service
+finds a program in `PATH` only by its exact name, `firecracker` or `jailer`. For
+a different name, set `sandbox.firecracker_path` and `sandbox.jailer_path`.
 The service then runs no jobs, and the [status](#see-the-status) has the reason.
 
 The two VM monitors use the same guest images and give the same verdicts. They

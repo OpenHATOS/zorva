@@ -11,7 +11,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::Command;
 
-use rustix::process::{Resource, Rlimit, setrlimit};
+use rustix::process::{Resource, Rlimit, geteuid, setrlimit};
 use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
 
 /// Settings of the helper.
@@ -64,10 +64,56 @@ pub fn run(options: &StartOptions) -> io::Result<()> {
         };
         setrlimit(resource, limit).map_err(|error| step("cannot set a limit", error.into()))?;
     }
+    let error = command(options, geteuid().is_root())?.exec();
+    Err(step("cannot start the VM monitor", error))
+}
+
+/// Returns the command that replaces this process.
+fn command(options: &StartOptions, root: bool) -> io::Result<Command> {
     let (program, arguments) = options
         .command
         .split_first()
         .ok_or_else(|| io::Error::other("there is no program"))?;
-    let error = Command::new(program).args(arguments).exec();
-    Err(step("cannot start the VM monitor", error))
+    // A VM without a network gets an empty network namespace. Thus, a sample that controls the VM
+    // monitor cannot connect to the host. Only root can make the namespace, and only root can
+    // start a real VM monitor here, because it changes its user.
+    let mut command = if options.network_namespace.is_none() && root {
+        let mut command = Command::new("unshare");
+        command.args(["--net", "--"]).arg(program);
+        command
+    } else {
+        Command::new(program)
+    };
+    command.args(arguments);
+    Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_without_a_network_cannot_use_the_network_of_the_host() {
+        let options = |network_namespace: Option<&str>| StartOptions {
+            cgroup: "/cgroup".into(),
+            network_namespace: network_namespace.map(Into::into),
+            max_file_size: 1,
+            max_open_files: 1,
+            command: ["/usr/bin/qemu", "-nodefaults"].map(Into::into).to_vec(),
+        };
+        let words = |options: &StartOptions, root| {
+            let command = command(options, root).unwrap();
+            std::iter::once(command.get_program())
+                .chain(command.get_args())
+                .map(|word| word.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            words(&options(None), true),
+            ["unshare", "--net", "--", "/usr/bin/qemu", "-nodefaults"]
+        );
+        let direct = ["/usr/bin/qemu", "-nodefaults"];
+        assert_eq!(words(&options(Some("/proc/7/fd/3")), true), direct);
+        assert_eq!(words(&options(None), false), direct);
+    }
 }

@@ -1,6 +1,7 @@
 //! Detection of the backend and of the CPU side-channel state of the host.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -151,20 +152,19 @@ pub async fn detect_backend(
     config: &SandboxConfig,
     paths: &HostPaths,
 ) -> Result<Monitor, SandboxError> {
-    let has_firecracker = config.firecracker_path.is_some() || find_in_path(FIRECRACKER).is_some();
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let configured = [&config.firecracker_path, &config.jailer_path].map(Option::as_deref);
     match config.backend {
         BackendChoice::Qemu => detect_qemu(config, paths).await,
-        BackendChoice::Auto if !has_firecracker => {
-            detect_qemu(config, paths)
-                .await
-                .map_err(|error| match error {
-                    SandboxError::Unavailable(mut problems) => {
-                        problems.insert(0, not_installed(FIRECRACKER));
-                        SandboxError::Unavailable(problems)
-                    }
-                    error => error,
-                })
-        }
+        BackendChoice::Auto if !has_firecracker(configured, &search) => detect_qemu(config, paths)
+            .await
+            .map_err(|error| match error {
+                SandboxError::Unavailable(mut problems) => {
+                    problems.insert(0, not_installed(FIRECRACKER));
+                    SandboxError::Unavailable(problems)
+                }
+                error => error,
+            }),
         BackendChoice::Auto | BackendChoice::Firecracker => detect_firecracker(config, paths).await,
     }
 }
@@ -250,6 +250,17 @@ async fn detect_firecracker(
         jailer: jailer.0,
         version: firecracker.1,
     }))
+}
+
+/// Tells whether the operator installed a part of Firecracker.
+fn has_firecracker(configured: [Option<&Path>; 2], search: &OsStr) -> bool {
+    // A link to a removed program is also a part of an installation.
+    configured.iter().any(Option::is_some)
+        || std::env::split_paths(search).any(|dir| {
+            [FIRECRACKER, "jailer"]
+                .iter()
+                .any(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|file| !file.is_dir()))
+        })
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -433,6 +444,28 @@ pub(crate) fn parse_cpu_list(text: &str) -> Option<BTreeSet<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_of_firecracker_is_an_installation() {
+        let dir = std::env::temp_dir().join(format!("zorva-host-{}", uuid::Uuid::new_v4()));
+        let installed = |name: &str| {
+            let bin = dir.join(name);
+            std::fs::create_dir_all(&bin).unwrap();
+            // A link to a removed version.
+            std::os::unix::fs::symlink("/missing/program", bin.join(name)).unwrap();
+            has_firecracker([None, None], bin.as_os_str())
+        };
+        assert!(!installed("qemu-system-x86_64"));
+        let path = Some(Path::new("/opt/program"));
+        let found = [
+            installed("firecracker"),
+            installed("jailer"),
+            has_firecracker([path, None], dir.as_os_str()),
+            has_firecracker([None, path], dir.as_os_str()),
+        ];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [true; 4]);
+    }
 
     #[test]
     fn cpu_lists_are_parsed_and_bad_lists_are_rejected() {
