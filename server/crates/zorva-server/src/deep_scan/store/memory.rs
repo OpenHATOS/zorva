@@ -10,12 +10,13 @@ use zorva_core::deep_scan::{
 };
 
 use super::{
-    Approval, ApprovalInfo, BeginOutcome, Decision, JobDetail, JobState, JobSummary, SampleRef,
-    SampleState, StoredReport, SubmissionInfo, Submitter, UploadState, conflict_deleted,
+    Approval, ApprovalInfo, BeginOutcome, Decision, JobDetail, JobState, JobSummary, Record,
+    SampleRef, SampleState, StoredReport, SubmissionInfo, Submitter, UploadState, conflict_deleted,
     conflict_not_leased, conflict_other_upload, decide_submission, profile_for, rejected_report,
     unknown_report, upload_expiry,
 };
 use crate::ApiError;
+use crate::tenancy::cross_tenant_forbidden;
 
 #[derive(Debug, Clone)]
 struct Sample {
@@ -220,8 +221,25 @@ impl DeepScanMemory {
         decision.outcome(submission_id, needs_admin)
     }
 
+    /// Returns the tenant of a record.
+    pub(crate) fn tenant_of(&self, record: Record) -> Option<Uuid> {
+        match record {
+            Record::Job(id) => self
+                .jobs
+                .iter()
+                .find(|job| job.id == id)
+                .map(|job| job.tenant),
+            Record::Submission(id) => self
+                .submissions
+                .iter()
+                .find(|submission| submission.id == id)
+                .map(|submission| submission.tenant),
+        }
+    }
+
     pub(crate) fn mark_uploaded(
         &mut self,
+        tenant: Uuid,
         submission_id: Uuid,
         submitter: &Submitter,
         network_profile: Option<NetworkProfile>,
@@ -233,6 +251,9 @@ impl DeepScanMemory {
             .find(|submission| submission.id == submission_id)
             .ok_or_else(|| ApiError::NotFound(format!("submission {submission_id} not found")))?
             .clone();
+        if submission.tenant != tenant {
+            return Err(cross_tenant_forbidden());
+        }
         if !submission.is_from(submitter) {
             return Err(ApiError::Forbidden(
                 "the submission belongs to another identity".to_owned(),
@@ -684,7 +705,7 @@ mod tests {
             panic!("expected an upload request");
         };
         store
-            .mark_uploaded(submission_id, &admin(), None, at)
+            .mark_uploaded(TENANT, submission_id, &admin(), None, at)
             .unwrap()
     }
 
@@ -737,14 +758,14 @@ mod tests {
         };
         let other = Submitter::Admin("other@example.org".to_owned());
         assert!(matches!(
-            store.mark_uploaded(submission_id, &other, None, now()),
+            store.mark_uploaded(TENANT, submission_id, &other, None, now()),
             Err(ApiError::Forbidden(_))
         ));
         let first = store
-            .mark_uploaded(submission_id, &admin(), None, now())
+            .mark_uploaded(TENANT, submission_id, &admin(), None, now())
             .unwrap();
         let second = store
-            .mark_uploaded(submission_id, &admin(), None, now())
+            .mark_uploaded(TENANT, submission_id, &admin(), None, now())
             .unwrap();
         assert_eq!(first, second);
         assert_eq!(store.jobs.len(), 1);
@@ -843,7 +864,7 @@ mod tests {
             .unwrap();
         let old = store.submissions[0].id;
         assert!(matches!(
-            store.mark_uploaded(old, &admin(), None, now()),
+            store.mark_uploaded(TENANT, old, &admin(), None, now()),
             Err(ApiError::Conflict(_))
         ));
         assert_eq!(store.jobs.len(), 1);

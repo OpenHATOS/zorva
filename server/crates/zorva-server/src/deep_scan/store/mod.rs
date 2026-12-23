@@ -333,14 +333,37 @@ pub(crate) async fn begin_submission(
     }
 }
 
+/// Record of a tenant with an ID that a request can name.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Record {
+    Job(Uuid),
+    Submission(Uuid),
+}
+
+/// Returns the tenant of a record.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Internal`] when the store fails.
+pub(crate) async fn tenant_of(
+    store: &DeviceStore,
+    record: Record,
+) -> Result<Option<Uuid>, ApiError> {
+    match store {
+        DeviceStore::Postgres(pool) => postgres::tenant_of(pool, record).await,
+        DeviceStore::Memory(mem) => Ok(mem.read().await.deep_scan.tenant_of(record)),
+    }
+}
+
 /// Confirms an upload and creates the analysis job.
 ///
 /// # Errors
 ///
 /// Returns [`ApiError::NotFound`] for an unknown submission and
-/// [`ApiError::Forbidden`] when another identity made the submission.
+/// [`ApiError::Forbidden`] when another identity or tenant made the submission.
 pub(crate) async fn mark_uploaded(
     store: &DeviceStore,
+    tenant: Uuid,
     submission_id: Uuid,
     submitter: &Submitter,
     network_profile: Option<NetworkProfile>,
@@ -348,9 +371,11 @@ pub(crate) async fn mark_uploaded(
 ) -> Result<Uuid, ApiError> {
     match store {
         DeviceStore::Postgres(pool) => {
-            postgres::mark_uploaded(pool, submission_id, submitter, network_profile, now).await
+            postgres::mark_uploaded(pool, tenant, submission_id, submitter, network_profile, now)
+                .await
         }
         DeviceStore::Memory(mem) => mem.write().await.deep_scan.mark_uploaded(
+            tenant,
             submission_id,
             submitter,
             network_profile,

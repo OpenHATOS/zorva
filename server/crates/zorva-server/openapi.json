@@ -7490,6 +7490,9 @@
           "401": {
             "description": "Missing administrator session"
           },
+          "403": {
+            "description": "The job belongs to another tenant"
+          },
           "404": {
             "description": "Job not found"
           },
@@ -7700,7 +7703,7 @@
     },
     "/api/v1/admin/deep-scan/requests": {
       "post": {
-        "description": "The device gets a signed command that is valid for 7 days. A second request for the same\nfile does not add a second command.\n\n# Errors\n\nReturns [`ApiError::NotFound`] when the tenant has no such submission and\n[`ApiError::Conflict`] when the submission does not wait for a sample, or the agent of the\ndevice cannot send samples.",
+        "description": "The device gets a signed command that is valid for 7 days. A second request for the same\nfile does not add a second command.\n\n# Errors\n\nReturns [`ApiError::NotFound`] for an unknown submission, [`ApiError::Forbidden`] for a\nsubmission of another tenant, and [`ApiError::Conflict`] when the submission does not wait for a sample, or the agent of the\ndevice cannot send samples.",
         "operationId": "request_sample",
         "parameters": [
           {
@@ -7751,7 +7754,7 @@
             "description": "Missing administrator session"
           },
           "403": {
-            "description": "Insufficient role or invalid CSRF token"
+            "description": "Insufficient role, invalid CSRF token, or a submission of another tenant"
           },
           "404": {
             "description": "Submission not found"

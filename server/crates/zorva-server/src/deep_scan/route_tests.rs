@@ -26,6 +26,9 @@ use crate::{AppState, build_router, tls};
 
 type Peer = ConnectInfo<tls::TlsPeer>;
 
+/// Path of the organizations, relative to the deep scan routes.
+const TENANTS: &str = "/api/v1/tenants";
+
 struct Server {
     state: AppState,
     app: axum::Router,
@@ -61,15 +64,39 @@ impl Server {
         path: &str,
         body: Option<Value>,
     ) -> Response {
+        let uri = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/api/v1/admin/deep-scan/{path}")
+        };
         let request = Request::builder()
             .method(method)
-            .uri(format!("/api/v1/admin/deep-scan/{path}"))
+            .uri(uri)
             .header(header::COOKIE, &auth.0)
             .header("x-csrf-token", &auth.1)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
             .unwrap();
         self.app.clone().oneshot(request).await.unwrap()
+    }
+
+    /// Makes a second organization. Returns its ID and the session of its owner.
+    async fn other_tenant(&self) -> (Uuid, (String, String)) {
+        let auth = create_test_admin_session(&self.state, AdminRole::Owner).await;
+        let slug = format!("other-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let body = json!({ "slug": slug, "display_name": "Other" });
+        let response = self.call(&auth, Method::POST, TENANTS, Some(body)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let tenant: Uuid = read::<Value>(response).await["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let select = format!("{TENANTS}/select");
+        let body = json!({ "tenant_id": tenant });
+        let response = self.call(&auth, Method::POST, &select, Some(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        (tenant, auth)
     }
 
     async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> Response {
@@ -120,7 +147,7 @@ impl Server {
     }
 
     /// Stores a report with the verdict for the test hash.
-    async fn analysed(&self, verdict: Verdict) {
+    async fn analysed(&self, verdict: Verdict) -> (Uuid, Uuid) {
         let (now, service) = (Utc::now(), Uuid::new_v4());
         let admin = Submitter::Admin("admin@example.org".into());
         let store = &self.state.store;
@@ -131,9 +158,17 @@ impl Server {
         else {
             panic!("expected an upload");
         };
-        let job = store::mark_uploaded(store, submission_id, &admin, None, now)
+        let job = store::mark_uploaded(store, DEFAULT_TENANT_ID, submission_id, &admin, None, now)
             .await
             .unwrap();
+        let record = store::ServiceRecord {
+            service_id: service,
+            name: "test".into(),
+            fingerprint_sha256: service.to_string(),
+            age_recipient: "age1test".into(),
+            created_at: now,
+        };
+        store::add_service(store, &record).await.unwrap();
         store::lease_job(store, service, now).await.unwrap();
         let report = AnalysisReport {
             verdict,
@@ -145,6 +180,7 @@ impl Server {
         store::complete_job(store, job, service, &report, now)
             .await
             .unwrap();
+        (submission_id, job)
     }
 
     async fn audit(&self, action: &str) -> Vec<String> {
@@ -544,8 +580,72 @@ async fn another_tenant_cannot_request_the_sample() {
             Some(json!({ "submission_id": submission_id })),
         )
         .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(samples(&server.sync(device, &peer, true, None).await), 0);
+}
+
+#[tokio::test]
+async fn another_tenant_gets_no_data_from_the_routes() {
+    no_data_for_another_tenant(Server::new().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn postgres_another_tenant_gets_no_data_from_the_routes() {
+    no_data_for_another_tenant(Server::postgres().await).await;
+}
+
+async fn no_data_for_another_tenant(server: Server) {
+    let (submission_id, job_id) = server.analysed(Verdict::Malicious).await;
+    let (_, other) = server.other_tenant().await;
+    let verdict = format!("verdicts/{}", hash());
+    let change = json!({ "verdict": "clean", "reason": "checked" });
+    let uploaded = format!("submissions/{submission_id}/uploaded");
+    let missing = Uuid::new_v4();
+
+    // The ID of a record says nothing about a file, so the answer is the same as for other
+    // records. A hash is different: `403` would tell that another organization has the file.
+    let forbidden = StatusCode::FORBIDDEN;
+    let not_found = StatusCode::NOT_FOUND;
+    for (method, path, body, status) in [
+        (Method::GET, format!("jobs/{job_id}"), None, forbidden),
+        (Method::GET, format!("jobs/{missing}"), None, not_found),
+        (Method::POST, uploaded, None, forbidden),
+        (
+            Method::POST,
+            format!("submissions/{missing}/uploaded"),
+            None,
+            not_found,
+        ),
+        (
+            Method::POST,
+            "requests".to_owned(),
+            Some(json!({ "submission_id": submission_id })),
+            forbidden,
+        ),
+        (Method::GET, verdict.clone(), None, not_found),
+        (Method::PUT, verdict.clone(), Some(change), not_found),
+        (Method::DELETE, entry_path(), None, not_found),
+    ] {
+        let response = server.call(&other, method.clone(), &path, body).await;
+        assert_eq!(response.status(), status, "{method} {path}");
+        let content_type = &response.headers()[header::CONTENT_TYPE];
+        assert_eq!(content_type, "application/problem+json", "{path}");
+        let text = read::<Value>(response).await.to_string();
+        for secret in ["malicious", "admin@example.org", "tool.bin"] {
+            assert!(!text.contains(secret), "{method} {path}: {text}");
+        }
+    }
+    for path in ["jobs", "submissions?approval=pending", "lists"] {
+        let response = server.call(&other, Method::GET, path, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let text = read::<Value>(response).await.to_string();
+        let empty = ["[]", r#"{"entries":[],"version":0}"#];
+        assert!(empty.contains(&text.as_str()), "{path}: {text}");
+    }
+    // The first organization continues to see its data.
+    let response = server.owner(Method::GET, &verdict, None).await;
+    assert_eq!(read::<Value>(response).await["verdict"], "malicious");
 }
 
 #[tokio::test]
